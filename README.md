@@ -38,6 +38,18 @@ dependencies as Maven 3.10.0
 
 ## Install
 
+A candidate of the next release, 0.7.0-rc.1, is out for testing: its
+[release notes](https://github.com/raeva-io/raeva/releases/tag/v0.7.0-rc.1)
+say what changed and how to install it. The commands below install 0.6.1.
+
+Using repository credentials with 0.6.1? An `[[auth]]` entry without an
+`id`, in `raeva.toml` or your user `config.toml`, can be sent to a
+repository it was not meant for when you sync a checkout you do not trust.
+Give every entry the `id` of its repository. It then goes where that id is
+declared, as a Maven `<server>` does, so still review a checkout's
+repositories before you sync it with credentials. The candidate corrects
+this, and 0.7.0 will.
+
 Linux and macOS:
 
 ```bash

@@ -36,13 +36,17 @@ const LOCK_REPO_IDS_KEY: &str = "repo_ids";
 /// Normalizes a repository URL to a trailing-slash form.
 ///
 /// Trims whitespace and appends a trailing slash if one is not already
-/// present, so URL comparison and path joining stay consistent. A `file:`
-/// URL is spelled as a fetch parses it, so that `${project.basedir}`'s
-/// native separators on Windows and a configured URL for the same directory
-/// compare equal. That reads only the text, never the filesystem.
+/// present, so URL comparison and path joining stay consistent. An `http:`
+/// or `https:` URL takes its scheme and host in lower case and drops the
+/// scheme's default port, as a fetch reads them; the rest of it stays as
+/// written, which Maven's checks read. A `file:` URL is spelled as a fetch
+/// parses it, so that `${project.basedir}`'s native separators on Windows
+/// and a configured URL for the same directory compare equal. That reads
+/// only the text, never the filesystem.
 pub fn normalize_repo_url(url: &str) -> String {
     let trimmed = url.trim();
-    if let Ok(mut file) = Url::parse(trimmed)
+    if file_scheme(trimmed)
+        && let Ok(mut file) = Url::parse(trimmed)
         && file.scheme() == "file"
     {
         if !file.path().ends_with('/') {
@@ -51,11 +55,63 @@ pub fn normalize_repo_url(url: &str) -> String {
         }
         return file.into();
     }
+    let trimmed = web_authority_normalized(trimmed);
     if trimmed.ends_with('/') {
-        trimmed.to_string()
+        trimmed
     } else {
         format!("{trimmed}/")
     }
+}
+
+/// Whether `Url::parse` may read `url` with the `file` scheme: the text
+/// before its first `:`, without the leading controls and spaces and the
+/// tabs and newlines the parser drops, is `file` in any case. This spares
+/// the full parse of every web URL.
+fn file_scheme(url: &str) -> bool {
+    let start = url.trim_start_matches(|c: char| c <= ' ');
+    let scheme = (start.chars())
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .take_while(|c| *c != ':');
+    scheme.map(|c| c.to_ascii_lowercase()).eq("file".chars())
+}
+
+/// `url` with an `http:` or `https:` scheme and host in lower case, its
+/// port written as a number and without the scheme's default or an empty
+/// one; any other text as it is.
+fn web_authority_normalized(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return url.to_string(),
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let (userinfo, host_port) = match authority.rfind('@') {
+        Some(at) => authority.split_at(at + 1),
+        None => ("", authority),
+    };
+    // A host other than an IPv6 literal holds no `:`, so the first one
+    // starts the port.
+    let host_end = match host_port.starts_with('[') {
+        true => host_port.find(']').map_or(host_port.len(), |at| at + 1),
+        false => host_port.find(':').unwrap_or(host_port.len()),
+    };
+    let (host, port) = host_port.split_at(host_end);
+    let host = host.to_ascii_lowercase();
+    let port = match port.strip_prefix(':') {
+        Some("") => String::new(),
+        Some(digits) if digits.bytes().all(|b| b.is_ascii_digit()) => match digits.parse::<u16>() {
+            Ok(number) if number == default_port => String::new(),
+            Ok(number) => format!(":{number}"),
+            Err(_) => port.to_string(),
+        },
+        _ => port.to_string(),
+    };
+    format!("{scheme}://{userinfo}{host}{port}{tail}")
 }
 
 /// [`Url::to_file_path`], or `None` where it would give no absolute path:
@@ -245,6 +301,20 @@ pub fn recorded_key(recorded: &str) -> String {
     }
 }
 
+/// Maven Central's two names, raeva's default and Maven's built-in
+/// `central`'s, as [`recorded_key`] spells them.
+pub const CENTRAL_ORIGINS: [&str; 2] = [
+    "https://repo1.maven.org/maven2/",
+    "https://repo.maven.apache.org/maven2/",
+];
+
+/// Whether `recorded` names Maven Central: under [`recorded_key`], one of
+/// [`CENTRAL_ORIGINS`]. Another scheme, port, host or path, including
+/// another case of the path, is another origin.
+pub fn is_central_origin(recorded: &str) -> bool {
+    CENTRAL_ORIGINS.contains(&recorded_key(recorded).as_str())
+}
+
 /// The directory a lockfile's project-relative origins are relative to, in
 /// every spelling a declared `file:` URL may use for it.
 #[derive(Debug, Clone)]
@@ -377,6 +447,18 @@ impl LockOrigins {
         Some(url.to_string())
     }
 
+    /// Whether `a` and `b` name one repository as the lock records it: one
+    /// key ([`Self::declared`]). For an http or https URL that is its
+    /// normalized text; a `file:` URL inside or beside the project is the
+    /// directory it names, so a path through a link and the path it leads to
+    /// are one. Text that matches needs no look at the disk.
+    pub fn same_repository(&self, a: &str, b: &str) -> bool {
+        normalize_repo_url(a) == normalize_repo_url(b)
+            || file_scheme(a)
+                && file_scheme(b)
+                && (self.declared(a)).is_some_and(|key| self.declared(b) == Some(key))
+    }
+
     /// Whether a lock origin names the repository declared with `url`: the
     /// declaration's key ([`Self::key`]) equals the origin's. A declaration
     /// whose URL the lock cannot record matches only the empty origin, which
@@ -456,10 +538,11 @@ impl LockOrigins {
         inside(&path).or_else(|| {
             // A path through a link, such as the shell's name for the
             // launcher's directory, is read where it leads, which `../`
-            // counts to from the canonical root. A URL with a host names a
-            // network share on Windows, which is not resolved.
+            // counts to from the canonical root; a missing directory is
+            // placed under its deepest existing one. A URL with a host
+            // names a network share on Windows, which is not resolved.
             let resolved = match url.host() {
-                None => dunce::canonicalize(&path).map_or(path, |path| plain_path(&path)),
+                None => plain_path(&resolved_directory(&path)),
                 Some(_) => path,
             };
             inside(&resolved).or_else(|| relative_origin(self.canonical.as_ref()?, &resolved, true))
@@ -640,6 +723,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn central_is_two_https_names_at_maven2() {
+        for url in [
+            "https://repo1.maven.org/maven2/",
+            "https://repo.maven.apache.org/maven2",
+            " HTTPS://Repo1.Maven.Org:443/maven2/ ",
+        ] {
+            assert!(is_central_origin(url), "{url}");
+        }
+        for url in [
+            "http://repo1.maven.org/maven2/",
+            "https://repo1.maven.org:8443/maven2/",
+            "https://repo1.maven.org/MAVEN2/",
+            "https://repo1.maven.org/maven2/sub/",
+            "https://repo1.maven.org/",
+            "https://repo1.maven.org./maven2/",
+            "https://repo1.maven.org.example/maven2/",
+            "https://user@repo.maven.apache.org/maven2/",
+            "https://repo.maven.apache.org/maven2/?x",
+            "./maven2/",
+            "",
+        ] {
+            assert!(!is_central_origin(url), "{url}");
+        }
+    }
+
+    #[test]
     fn http_origins_use_the_parsed_scheme() {
         for url in [
             "http://repo.example/maven2/",
@@ -661,6 +770,39 @@ mod tests {
         }
     }
 
+    /// An `http:` or `https:` URL names one repository whatever the case
+    /// of its scheme and host and whether it spells the default port; its
+    /// user, path and query keep their spelling.
+    #[test]
+    fn web_urls_normalize_their_scheme_host_and_default_port() {
+        for (url, normalized) in [
+            (
+                "HTTPS://Repo.Example:443/Maven2",
+                "https://repo.example/Maven2/",
+            ),
+            ("http://Repo.Example:80", "http://repo.example/"),
+            ("http://repo.example:8080/a/", "http://repo.example:8080/a/"),
+            ("https://repo.example:80/", "https://repo.example:80/"),
+            ("http://User:Pass@HOST:80/x", "http://User:Pass@host/x/"),
+            ("http://[::1]:80/", "http://[::1]/"),
+            // A port is a number, as a fetch reads it.
+            ("https://repo.example:0443/m2", "https://repo.example/m2/"),
+            ("http://[::1]:0080/", "http://[::1]/"),
+            ("http://repo.example:08080/", "http://repo.example:8080/"),
+            ("https://repo.example:/m2/", "https://repo.example/m2/"),
+            (
+                "https://repo.example:8080:/m2/",
+                "https://repo.example:8080:/m2/",
+            ),
+            ("https://Repo.example:ABC/", "https://repo.example:ABC/"),
+            (r"http://host:8080\sub/", r"http://host:8080\sub/"),
+            ("ftp://Host/x", "ftp://Host/x/"),
+        ] {
+            assert_eq!(normalize_repo_url(url), normalized, "{url}");
+            assert_eq!(normalize_repo_url(normalized), normalized, "{url}");
+        }
+    }
+
     fn origins(root: &Path) -> LockOrigins {
         LockOrigins::for_root(root)
     }
@@ -673,6 +815,37 @@ mod tests {
     /// it: a drive path with native separators, as `${project.basedir}`
     /// spells one on Windows, matches its URL spelling, and the result does
     /// not depend on whether the directory exists or is a link.
+    /// The parser reads a `file` scheme through case, leading controls and
+    /// dropped tabs and newlines, and no other.
+    #[test]
+    fn only_a_file_scheme_is_parsed() {
+        for url in [
+            "file:/r",
+            "FILE:/r",
+            "\u{1}file:/r",
+            "fi\tle:/r",
+            "f\nile:/r",
+            "fi\rle:/r",
+        ] {
+            assert!(file_scheme(url), "{url:?}");
+            assert_eq!(Url::parse(url).unwrap().scheme(), "file", "{url:?}");
+        }
+        for url in [
+            "https://h/r",
+            "files:/r",
+            "fil:/r",
+            "file/r",
+            "\u{a0}file:/r",
+            "x",
+        ] {
+            assert!(!file_scheme(url), "{url:?}");
+            assert!(
+                !Url::parse(url).is_ok_and(|parsed| parsed.scheme() == "file"),
+                "{url:?}"
+            );
+        }
+    }
+
     #[test]
     fn file_urls_normalize_from_their_text() {
         assert_eq!(

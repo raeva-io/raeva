@@ -2,6 +2,9 @@
 # collection) and Maven 3.9 (maven-resolver 1.9, depth-first) may differ.
 # Maven 3.9 with its breadth-first collector gives the 3.10 result unless an
 # `expect 3.9-bf` line says otherwise.
+# An `expect 3.10.1` line gives what Maven 3.10.1 and later resolve where
+# that is not the 3.10.0 result (maven-resolver 2.0.25 expands every node a
+# range asks for).
 # differential.py checks the expect lines against real Maven; the Rust tests
 # in rv-resolver/src/solver/tests/modes.rs check raeva in each mode.
 
@@ -17,6 +20,7 @@ old:1
 new:1
 expect 3.9: a:1 b:1 new:1 x:2
 expect 3.10: a:1 b:1 x:2
+expect 3.10.1: a:1 b:1 new:1 x:2
 
 ## range-first-keeps-children
 root: b:1 a:1
@@ -159,9 +163,7 @@ expect 3.10: a:1 b:1
 # depth 3, less than that of core and util, which depend on each other, so
 # the sorter breaks their cycle at sniffer. By then guava:24 is cut, and
 # gathering does not enter core or util: the group has no items and no
-# winner, and Maven keeps its nodes as they are (dynamic-tp). Were they of
-# two versions, Maven would keep both, and raeva keeps the first, as a lock
-# holds one version of an artifact.
+# winner, and Maven keeps its nodes as they are (dynamic-tp).
 root: guava:31 x:1 y:1
 x:1 > guava:24
 guava:24 > sniffer:1.14
@@ -174,6 +176,25 @@ util:1 > core:1 sniffer:1.23
 sniffer:1.14
 sniffer:1.23
 expect 3.9: core:1 guava:31 sniffer:1.23 util:1 w:1 x:1 y:1 z:1
+expect 3.10: core:1 guava:31 sniffer:1.23 util:1 w:1 x:1 y:1 z:1
+
+## cycle-sorted-after-a-group-keeps-two-versions
+# As above, with util taking sniffer:1.24: the group has no winner, and
+# Maven 3.9.11 keeps both versions. Maven 3.10.0 sorts the ids apart and
+# mediates the group.
+root: guava:31 x:1 y:1
+x:1 > guava:24
+guava:24 > sniffer:1.14
+guava:31
+y:1 > w:1
+w:1 > z:1
+z:1 > core:1
+core:1 > util:1 sniffer:1.23
+util:1 > core:1 sniffer:1.24
+sniffer:1.14
+sniffer:1.23
+sniffer:1.24
+expect 3.9: core:1 guava:31 sniffer:1.23 sniffer:1.24 util:1 w:1 x:1 y:1 z:1
 expect 3.10: core:1 guava:31 sniffer:1.23 util:1 w:1 x:1 y:1 z:1
 
 ## cycle-sorted-after-a-group-leaves-its-declared-scope
@@ -248,6 +269,7 @@ u:1
 v:1
 expect 3.9: a:1 c:1 d:1 e:1 v:1 x:2
 expect 3.10: a:1 c:1 d:1 e:1 x:2
+expect 3.10.1: a:1 c:1 d:1 e:1 v:1 x:2
 
 ## relocated-sibling-first
 # The relocated a:1 is read as b:1 before b:2, which wins as the higher
@@ -377,6 +399,7 @@ c:1 > d:1
 d:1 > p:[2,2]
 expect 3.9: b:1 c:1 d:1 p:2 x:2 z:1
 expect 3.10: b:1 c:1 d:1 p:2
+expect 3.10.1: b:1 c:1 d:1 p:2 x:2
 
 ## range-cycle-through-winner
 root: a:1 d:1 b:1
@@ -447,6 +470,7 @@ p2:1 > p3:1
 p3:1 > a:[2]
 expect 3.9: a:2 c:2 leaf:1 p1:1 p2:1 p3:1
 expect 3.10: a:2 p1:1 p2:1 p3:1
+expect 3.10.1: a:2 c:2 p1:1 p2:1 p3:1
 
 ## range-winner-child-loses
 root: a:1 d:1
@@ -458,6 +482,7 @@ a:2 > x:1
 x:1
 expect 3.9: a:2 d:1 x:1
 expect 3.10: a:2 d:1
+expect 3.10.1: a:2 d:1 x:1
 
 ## skipped-winner-child-nearer
 root: a:1 b:1 c:1 e:1
@@ -499,6 +524,7 @@ x:2 > z4:1
 z4:1
 expect 3.9: a:1 c:1 d:2 p:1 x:1 z2:1 z3:1
 expect 3.10: ERR Unsolvable hard constraint combination; Could not resolve version conflict among [g:x:jar:[1,1], g:a:jar:1 -> g:d:jar:1 -> g:x:jar:[2,2]]
+expect 3.10.1: a:1 c:1 d:2 p:1 x:1 z2:1 z3:1
 
 ## hard-pins-equal-only-in-3.9
 # [alpha] and [0] name one version in Maven 3.9 and two in Maven 3.10.

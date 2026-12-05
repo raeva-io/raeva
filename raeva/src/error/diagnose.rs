@@ -29,6 +29,9 @@ pub(crate) struct HintEnv {
     /// The ids of the settings.xml servers whose encrypted password raeva
     /// could not decrypt, which give no credential.
     pub(crate) dropped_passwords: Vec<String>,
+    /// The core extensions the project loads, which may make a model no
+    /// pom.xml gives.
+    pub(crate) core_extensions: Vec<String>,
 }
 
 impl HintEnv {
@@ -42,6 +45,7 @@ impl HintEnv {
             file_proxies: Vec::new(),
             credential_scope: None,
             dropped_passwords: Vec::new(),
+            core_extensions: Vec::new(),
         }
     }
 
@@ -58,8 +62,25 @@ impl HintEnv {
                 .filter(|entry| entry.password_dropped)
                 .filter_map(|entry| entry.id.clone())
                 .collect(),
+            core_extensions: crate::commands::doctor::model_extensions(&config.mvn_dir()),
             ..Self::from_paths(Some(&config.paths))
         }
+    }
+
+    /// Why a project input raeva cannot read may still build in Maven: a
+    /// core extension it loads.
+    pub(crate) fn core_extension_hint(&self) -> Option<String> {
+        let names = match self.core_extensions.as_slice() {
+            [] => return None,
+            [one] => format!("the core extension {one}"),
+            many => format!("the core extensions {}", many.join(", ")),
+        };
+        Some(format!(
+            "Maven loads {names} from .mvn/extensions.xml. A core extension may make a module's \
+             model where there is no pom.xml, as Tycho's pomless build does, or set a value no \
+             POM gives, such as a version computed from git. raeva reads POM files only and runs \
+             no core extension, so it cannot lock what one makes"
+        ))
     }
 
     /// Whether sync keeps the settings.xml username and password of `id`
@@ -206,6 +227,28 @@ impl CliError {
                 report::list_failures(&mut message, "Failed", &failures);
                 return Diagnostic { message, ..cause };
             }
+            CliError::Rerouted {
+                cause,
+                rerouted,
+                refetch,
+                whole,
+            } => {
+                let held = report::rerouted_files(rerouted, refetch);
+                let cause = cause.diagnose(env);
+                if *whole {
+                    return Diagnostic {
+                        message: held,
+                        hints: Vec::new(),
+                        location: None,
+                        ..cause
+                    };
+                }
+                let mut message = format!("{held}\n\n{}", cause.message);
+                if !message.ends_with('\n') {
+                    message.push('\n');
+                }
+                return Diagnostic { message, ..cause };
+            }
             CliError::Store(err) => {
                 return Diagnostic::new(S::Failure, "STORE", report::render_store_error(err, env));
             }
@@ -250,6 +293,43 @@ impl CliError {
                     ..cause
                 };
             }
+            CliError::LockCheck(cause) => {
+                let cause = cause.diagnose(env);
+                return Diagnostic {
+                    status: cause.status.of_failed_scan(),
+                    ..cause
+                };
+            }
+            CliError::BaseLockSchema { .. } => {
+                let mut rendered = Rendered::plain(self.to_string());
+                rendered.hints.push(
+                    "The change that moves raeva across a lock schema fails this check once; \
+                     review its raeva.lock change by hand and accept it, and later changes are \
+                     checked against the new base"
+                        .to_string(),
+                );
+                return Diagnostic::new(S::Config, "LOCK_CHECK_SCHEMA", rendered);
+            }
+            CliError::CheckLockWithoutPlatform { base, .. } => {
+                let mut rendered = Rendered::plain(self.to_string());
+                rendered.hints.push(match base {
+                    true => "Compare against a base revision or path whose raeva.lock records \
+                             the project's platforms"
+                        .to_string(),
+                    false => "Run 'raeva sync' and commit raeva.lock".to_string(),
+                });
+                return Diagnostic::new(S::Config, "LOCKFILE_INVALID", rendered);
+            }
+            CliError::WithHint { cause, hint } => {
+                let mut cause = cause.diagnose(env);
+                let lock = matches!(cause.code, "LOCKFILE_MISSING" | "LOCKFILE_INVALID");
+                if cause.status == S::LockMismatch || lock {
+                    cause.hints.push(hint.clone());
+                } else if cause.status == S::Network {
+                    cause.hints.insert(0, hint.clone());
+                }
+                return cause;
+            }
             CliError::OfflinePlugins(cause) => {
                 let mut cause = cause.diagnose(env);
                 if cause.code == "OFFLINE_NOT_CACHED" {
@@ -268,7 +348,11 @@ impl CliError {
                 rv_lock::LockError::UnrecordableOrigin(_) => (S::Config, "REPOSITORY_CONFIG"),
                 _ => (S::Config, "LOCKFILE_INVALID"),
             },
-            CliError::InvalidProjectInput { .. } => (S::Config, "INVALID_PROJECT_INPUT"),
+            CliError::InvalidProjectInput { .. } => {
+                let mut rendered = Rendered::plain(self.to_string());
+                rendered.hints.extend(env.core_extension_hint());
+                return Diagnostic::new(S::Config, "INVALID_PROJECT_INPUT", rendered);
+            }
             CliError::RepositoryOriginAlias { .. } => (S::Config, "REPOSITORY_ORIGIN_ALIAS"),
             CliError::ProjectFileMissing { .. } => {
                 let mut rendered = Rendered::plain(self.to_string());
@@ -368,7 +452,7 @@ impl CliError {
                 );
                 return Diagnostic::new(S::Config, "OTHER_PLATFORM_ORIGIN", rendered);
             }
-            CliError::LockfileMismatch { details, hint } => {
+            CliError::LockfileMismatch { details, hint, .. } => {
                 let mut rendered = Rendered::plain(details.clone());
                 rendered.hints.push(
                     hint.clone()
@@ -393,8 +477,63 @@ impl CliError {
             CliError::Serialization(_) | CliError::Internal(_) => (S::Failure, "INTERNAL"),
             CliError::NoDependencyPath { .. } => (S::Failure, "NOT_FOUND"),
             CliError::DoctorChecksFailed { status, .. } => (*status, "DOCTOR_CHECKS_FAILED"),
-            CliError::VulnerabilitiesFound { .. } => (S::Failure, "VULNERABILITIES_FOUND"),
+            CliError::VulnerabilitiesFound { vex, .. } => {
+                let mut rendered = Rendered::plain(self.to_string());
+                rendered.hints.extend(vex.as_ref().map(|vex| {
+                    match &vex[..] {
+                        [] => "No --vex was given, so no statement accepts a finding; raeva \
+                               vuln triage with --author creates a VEX file, which the check \
+                               reads once it is given with --vex, as CI does from the base branch"
+                            .to_string(),
+                        files => format!(
+                            "The check reads VEX statements from {} alone, which CI takes from \
+                             the base branch, never from the pull request: a statement takes \
+                             effect once it is merged there",
+                            files.join(" and ")
+                        ),
+                    }
+                }));
+                return Diagnostic::new(S::Failure, "VULNERABILITIES_FOUND", rendered);
+            }
+            CliError::JdkVersionUnnamed { .. } => {
+                let mut rendered = Rendered::plain(self.to_string());
+                rendered.hints.push(
+                    "Set JAVA_HOME to the JDK the build uses, or JAVA_VERSION to its version, or \
+                     list the JDKs in [lock] jdks in raeva.toml"
+                        .to_string(),
+                );
+                return Diagnostic::new(S::Config, "JDK_VERSION_UNNAMED", rendered);
+            }
+            CliError::LockCheckFailed { policy, .. } => {
+                let mut rendered = Rendered::plain(self.to_string());
+                rendered.hints.push(match policy {
+                    Some(path) => format!(
+                        "The check reads [policy] from {path} alone, which CI takes from the base \
+                         branch, never from the pull request: an entry takes effect once it is \
+                         merged there"
+                    ),
+                    None => "No --policy was given, so every rule is on with no exception; pass \
+                             the base branch's raeva.toml with --policy to apply its [policy]"
+                        .to_string(),
+                });
+                return Diagnostic::new(S::Failure, "LOCK_CHECK_FAILED", rendered);
+            }
             CliError::Message(_) => (S::Failure, "ERROR"),
+            CliError::Launcher(_) => (S::Config, "CONFIG"),
+            CliError::Cloud { failure, hints, .. } => {
+                use crate::error::CloudFailure as F;
+                let (status, code) = match failure {
+                    F::Config => (S::Config, "CONFIG"),
+                    F::Auth => (S::Config, "AUTH"),
+                    F::ProxyAuth => (S::Config, "PROXY_AUTH"),
+                    F::Tls => (S::Config, "TLS"),
+                    F::Network => (S::Network, "NETWORK"),
+                    F::Refused => (S::Resolution, "CLOUD"),
+                };
+                let mut rendered = Rendered::plain(self.to_string());
+                rendered.hints.clone_from(hints);
+                return Diagnostic::new(status, code, rendered);
+            }
         };
         Diagnostic::plain(status, code, self.to_string())
     }
@@ -405,8 +544,8 @@ impl CliError {
 /// service's own.
 fn vuln_class(err: &rv_vuln::VulnError) -> (ExitStatus, &'static str) {
     use rv_vuln::VulnError;
-    // A proxy's refusal, of the tunnel or of a plain request, as a download
-    // classes it.
+    // A proxy's 407, to the tunnel or to a plain request, as a download
+    // classes it; another refusal of the tunnel is the network's.
     let proxy = || {
         (
             ErrorClass::ProxyAuth.exit_status(),
@@ -414,19 +553,21 @@ fn vuln_class(err: &rv_vuln::VulnError) -> (ExitStatus, &'static str) {
         )
     };
     match err {
-        VulnError::Http(source) if rv_http::transient::tunnel_refusal(source).is_some() => proxy(),
+        VulnError::Http(source) => match rv_http::transient::tunnel_refusal(source) {
+            Some(rv_http::transient::TunnelRefusal::AuthRequired) => proxy(),
+            Some(rv_http::transient::TunnelRefusal::Refused) => (ExitStatus::Network, "NETWORK"),
+            None if rv_http::tls_cause(source).is_some_and(rv_http::tls_failure_is_permanent) => {
+                (ExitStatus::Config, "TLS")
+            }
+            None if rv_http::transient::transport_is_transient(source) => {
+                (ExitStatus::Network, "NETWORK")
+            }
+            None => (ExitStatus::Failure, "VULNERABILITY_SERVICE"),
+        },
         VulnError::HttpStatus { status, .. }
             if *status == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED =>
         {
             proxy()
-        }
-        VulnError::Http(source)
-            if rv_http::tls_cause(source).is_some_and(rv_http::tls_failure_is_permanent) =>
-        {
-            (ExitStatus::Config, "TLS")
-        }
-        VulnError::Http(source) if rv_http::transient::transport_is_transient(source) => {
-            (ExitStatus::Network, "NETWORK")
         }
         VulnError::RateLimited { .. } | VulnError::Truncated { .. } => {
             (ExitStatus::Network, "NETWORK")
@@ -604,11 +745,11 @@ pub(crate) fn diagnose_resolve(err: &ResolveError, env: &HintEnv) -> Diagnostic 
             "INVALID_POM",
             report::render_pom_error(source),
         ),
-        ResolveError::LocalPom { path, source } => Diagnostic::new(
-            S::Config,
-            "INVALID_POM",
-            report::render_local_pom_error(path, source),
-        ),
+        ResolveError::LocalPom { path, source } => {
+            let mut rendered = report::render_local_pom_error(path, source);
+            rendered.hints.splice(0..0, env.core_extension_hint());
+            Diagnostic::new(S::Config, "INVALID_POM", rendered)
+        }
         ResolveError::Config(_) => Diagnostic::plain(S::Config, "CONFIG", err.to_string()),
         ResolveError::UnrecordableScope { .. } => {
             Diagnostic::plain(S::Config, "INVALID_POM", err.to_string())
@@ -651,6 +792,12 @@ pub(crate) fn diagnose_resolve(err: &ResolveError, env: &HintEnv) -> Diagnostic 
                          {property} on the command line of both raeva and mvn: \
                          -D{property}=<value>",
                         unread.as_deref().unwrap_or_default()
+                    ),
+                    property if property.starts_with("os.detected.") => format!(
+                        "Only os-maven-plugin sets {property}, as a build extension, and this \
+                         build does not load it, so Maven fails here too: declare \
+                         kr.motd.maven:os-maven-plugin in <build><extensions> of a module, or \
+                         define the value: raeva sync -D{property}=<value>"
                     ),
                     property if rv_maven_model::jvm_owned(property) => format!(
                         "Maven takes {property} from the JVM, which raeva does not read from \
@@ -824,6 +971,7 @@ pub(crate) fn diagnose_resolve(err: &ResolveError, env: &HintEnv) -> Diagnostic 
             },
         ),
         ResolveError::RelocationCycle(_)
+        | ResolveError::UnmediatedCycle(_)
         | ResolveError::WorkspaceDependencyCycle { .. }
         | ResolveError::ReactorChoice { .. }
         | ResolveError::SplitListing { .. }
@@ -836,11 +984,15 @@ pub(crate) fn diagnose_resolve(err: &ResolveError, env: &HintEnv) -> Diagnostic 
         | ResolveError::GraphLimitExceeded { .. }
         | ResolveError::MediationDiverged { .. }
         | ResolveError::UnrecordableSnapshotBuild { .. }
+        | ResolveError::UnrecordablePomBuild { .. }
         | ResolveError::PluginSnapshot { .. }
+        | ResolveError::RecordedSnapshot { .. }
         | ResolveError::UnorderedTestClasspath { .. }
         | ResolveError::ConflictingPluginBytes { .. }
         | ResolveError::UnrecordablePluginPom { .. }
         | ResolveError::UnreadableJar { .. }
+        | ResolveError::MavenHome(_)
+        | ResolveError::MavenData { .. }
         | ResolveError::Version(_) => {
             Diagnostic::plain(S::Resolution, "RESOLUTION", err.to_string())
         }
@@ -898,6 +1050,17 @@ fn diagnose_export(err: &ExportError, env: &HintEnv) -> Diagnostic {
                 "Run '{sync}' with network access to restore the locked POMs, then retry the export"
             )),
         ),
+        // A sync through these settings fetches the files again and records
+        // the route; `--offline` cannot.
+        ExportError::FetchedElsewhere { .. } => (
+            S::LockMismatch,
+            "LOCKFILE_MISMATCH",
+            Some(format!(
+                "Run '{sync}' once with these settings and network access, so raeva fetches the \
+                 locked files through the repositories and mirrors they name, then retry the \
+                 export"
+            )),
+        ),
         ExportError::NotStored(_) => (
             S::LockMismatch,
             "LOCKFILE_MISMATCH",
@@ -934,8 +1097,7 @@ fn diagnose_export(err: &ExportError, env: &HintEnv) -> Diagnostic {
                  a version in the POM"
             )),
         ),
-        ExportError::UnsupportedChecksum { .. }
-        | ExportError::ConflictingMarkers { .. }
+        ExportError::ConflictingMarkers { .. }
         | ExportError::SecretOrigin { .. }
         | ExportError::InvalidCoordinate(_)
         | ExportError::WindowsUnsafeName { .. }
@@ -1033,6 +1195,16 @@ mod tests {
     use rv_repo::RepoError;
     use rv_resolver::ResolveError;
 
+    /// Two hosts not reached for different reasons are said without one.
+    #[test]
+    fn hosts_unreached_for_different_reasons_name_neither_reason() {
+        use crate::error::Refetch;
+        let refused = || Refetch::Unreached(Some("connection refused".to_string()));
+        let timed_out = Refetch::Unreached(Some("connection timed out".to_string()));
+        assert_eq!(refused().and(refused()), refused());
+        assert_eq!(refused().and(timed_out), Refetch::Unreached(None));
+    }
+
     fn env() -> HintEnv {
         HintEnv {
             store_dir: Some("/home/u/.raeva/store".into()),
@@ -1043,6 +1215,7 @@ mod tests {
             file_proxies: Vec::new(),
             credential_scope: None,
             dropped_passwords: Vec::new(),
+            core_extensions: Vec::new(),
         }
     }
 
@@ -1215,6 +1388,43 @@ mod tests {
 
         let s = |text: &str| text.to_string();
         let io = |kind| std::io::Error::new(kind, "io detail");
+        // The mirror `stored` at old.example, with a password in its URL,
+        // or the repository itself for no id; the mirror `current` at the
+        // same URL, or at new.example under the same id.
+        // A 429 from the mirror at old.example, after the fetch's retries.
+        let too_many = || RepoError::Retried {
+            error: Box::new(RepoError::HttpStatus {
+                status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+                url: s("https://user:pw@old.example/m2/g/a/0/a-0.jar"),
+                redirected_to: None,
+                retry_after: None,
+            }),
+            attempts: 4,
+        };
+        let rerouted = |stored: &str, current: &str, files: usize| {
+            let route = |id: &str, host: &str| rv_store::ServedRoute {
+                repo_url: s("https://repo.example/m2/"),
+                endpoint_url: match id {
+                    "" => s("https://repo.example/m2/"),
+                    _ => format!("https://user:pw@{host}.example/m2/"),
+                },
+                endpoint_id: s(id),
+            };
+            let host = if stored == current { "new" } else { "old" };
+            rv_repo::Rerouted {
+                stored: route(stored, "old"),
+                current: route(current, host),
+                files: (0..files)
+                    .map(|n| {
+                        rv_maven_types::ArtifactCoord::of(
+                            rv_maven_types::Gav::new("g", "a", &n.to_string()),
+                            "jar",
+                            None,
+                        )
+                    })
+                    .collect(),
+            }
+        };
         let sqlite = |code| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
         let db = |code| Store::DbContext {
             ctx: s("open"),
@@ -1263,6 +1473,20 @@ mod tests {
             url: s("https://repo.example/m2/a.pom"),
             redirected_to: None,
             sent: None,
+            kept: false,
+        };
+        let pinned = |mirror: Option<&str>, unlike| RepoError::ChecksumMismatch {
+            subject: "g/a/1/a-1.pom".into(),
+            artifact: None,
+            expected: rv_maven_types::Digest::of_bytes(rv_maven_types::HashAlgorithm::Sha256, b"a"),
+            actual: rv_maven_types::Digest::of_bytes(rv_maven_types::HashAlgorithm::Sha256, b"b"),
+            check: rv_repo::IntegritySource::LockPin,
+            served: Some(Box::new(rv_repo::Served {
+                repo_id: Some(s("corp")),
+                repo_url: s("https://repo.example/m2/"),
+                mirror: mirror.map(s),
+                unlike,
+            })),
         };
         let pom = |err| CliError::Resolve(ResolveError::Pom(err));
         let malformed = || PomError::NotWellFormed {
@@ -1320,8 +1544,15 @@ mod tests {
             db(rusqlite::ffi::SQLITE_IOERR_SHMSIZE).into(),
             Store::IntegrityError(s("bad")).into(),
             Store::LockTimeout {
-                path: "lock".into(),
-                holder_info: s("pid 7"),
+                path: "/raeva/store/.lock".into(),
+                waited: std::time::Duration::from_secs(60),
+                holder: rv_store::LockHolder::Process(s("pid 7")),
+            }
+            .into(),
+            Store::LockTimeout {
+                path: "/raeva/store/gc.lock".into(),
+                waited: std::time::Duration::from_secs(60),
+                holder: rv_store::LockHolder::StoreUsers,
             }
             .into(),
             newer("index.sqlite").into(),
@@ -1351,6 +1582,14 @@ mod tests {
             repo(auth(401), vec![refused_with(401, Some("raeva"), wrong)]),
             repo(auth(401), vec![refused_with(401, Some("raeva"), unset)]),
             repo(auth(403), vec![refused_with(403, Some("corp"), user)]),
+            repo(pinned(None, None), Vec::new()),
+            repo(
+                pinned(
+                    Some("https://gate.example/"),
+                    Some(rv_repo::Unlike::HtmlForPom),
+                ),
+                Vec::new(),
+            ),
             repo(timeout(), Vec::new()),
             repo(
                 RepoError::HttpStatus {
@@ -1370,6 +1609,12 @@ mod tests {
                 },
                 vec![searched(500)],
             ),
+            repo(RepoError::NoTransport, {
+                let mut gems =
+                    RepoSearchStatus::new("mavengem:https://rubygems.org", RepoStatus::Other);
+                gems.repo_id = Some(s("mavengems"));
+                vec![gems, searched(404)]
+            }),
             pom(PomError::ParentNotFound(s("g"), s("p"), s("1-SNAPSHOT"))),
             pom(PomError::InvalidSystemPath(s("x"))),
             pom(malformed()),
@@ -1478,7 +1723,6 @@ mod tests {
             ResolveError::RelocationCycle(s("a -> b")).into(),
             Export::PinMismatch {
                 key: s("k"),
-                algorithm: s("sha256"),
                 expected: s("1"),
                 actual: s("2"),
             }
@@ -1492,6 +1736,11 @@ mod tests {
             .into(),
             Export::MissingPinnedPom {
                 coordinate: s("k"),
+                digest: s("1"),
+            }
+            .into(),
+            Export::FetchedElsewhere {
+                file: s("k"),
                 digest: s("1"),
             }
             .into(),
@@ -1529,6 +1778,84 @@ mod tests {
             CliError::Download {
                 failures: (0..12).map(|n| format!("g:a{n}:1: refused")).collect(),
                 first: auth(401),
+            },
+            CliError::Rerouted {
+                cause: Box::new(CliError::Download {
+                    failures: Vec::new(),
+                    first: timeout(),
+                }),
+                rerouted: vec![rerouted("q07-mirror-b", "q07-mirror-c", 4)],
+                refetch: crate::error::Refetch::Unreached(None),
+                whole: true,
+            },
+            CliError::Rerouted {
+                cause: Box::new(CliError::Download {
+                    failures: Vec::new(),
+                    first: timeout(),
+                }),
+                rerouted: vec![
+                    rerouted("q07-mirror-a", "q07-mirror-c", 3),
+                    rerouted("q07-mirror-b", "q07-mirror-c", 1),
+                ],
+                refetch: crate::error::Refetch::Unreached(None),
+                whole: true,
+            },
+            CliError::Rerouted {
+                cause: Box::new(CliError::Download {
+                    failures: Vec::new(),
+                    first: timeout(),
+                }),
+                rerouted: vec![
+                    rerouted("q07-mirror-b", "q07-mirror-c", 2),
+                    rerouted("q07-mirror-b", "q07-mirror-d", 1),
+                ],
+                refetch: crate::error::Refetch::Unreached(None),
+                whole: true,
+            },
+            CliError::Rerouted {
+                cause: Box::new(CliError::Download {
+                    failures: vec![s("g:b:1:jar: transfer failed: slow")],
+                    first: timeout(),
+                }),
+                rerouted: vec![
+                    rerouted("q07-mirror-b", "q07-mirror-c", 1),
+                    rerouted("m", "m", 2),
+                ],
+                refetch: crate::error::Refetch::Unreached(None),
+                whole: false,
+            },
+            CliError::Rerouted {
+                cause: Box::new(RepoError::OfflineNotCached(s("g/a/1/a-1.pom")).into()),
+                rerouted: vec![
+                    rerouted("q07-mirror-b", "q07-mirror-c", 1),
+                    rerouted("", "central", 2),
+                ],
+                refetch: crate::error::Refetch::Offline,
+                whole: true,
+            },
+            CliError::Rerouted {
+                cause: Box::new(repo(
+                    RepoError::OfflineNotCached(s("g/b/1/b-1.pom")),
+                    Vec::new(),
+                )),
+                rerouted: vec![rerouted("q07-mirror-b", "q07-mirror-c", 2)],
+                refetch: crate::error::Refetch::Offline,
+                whole: false,
+            },
+            CliError::Rerouted {
+                cause: Box::new(repo(timeout(), Vec::new())),
+                rerouted: vec![rerouted("m", "m", 2)],
+                refetch: crate::error::Refetch::Unreached(None),
+                whole: false,
+            },
+            CliError::Rerouted {
+                cause: Box::new(CliError::Download {
+                    failures: Vec::new(),
+                    first: too_many(),
+                }),
+                rerouted: vec![rerouted("q07-mirror-b", "q07-mirror-c", 4)],
+                refetch: crate::error::Refetch::of(&too_many()),
+                whole: true,
             },
             CliError::PlatformMissing {
                 platform: s("linux-x86_64"),
@@ -1575,10 +1902,29 @@ mod tests {
                 status: ExitStatus::Partial,
             },
         ];
-        let rendered: Vec<String> = errors
-            .iter()
-            .map(|err| {
-                let diagnostic = err.diagnose(&env());
+        // A project that loads a core extension, which may make a module
+        // with no pom.xml or a version no POM gives.
+        let extended = HintEnv {
+            core_extensions: vec![s("org.eclipse.tycho:tycho-build")],
+            ..env()
+        };
+        let with_extension: Vec<CliError> = vec![
+            CliError::InvalidProjectInput {
+                path: "/p/pom.xml".into(),
+                reason: s("child module `a` (a/pom.xml) declared by pom.xml does not exist"),
+            },
+            ResolveError::LocalPom {
+                path: s("/p/pom.xml"),
+                source: PomError::InvalidModel(s(
+                    "'version' must be a constant version but is '${dynamic.version}'.",
+                )),
+            }
+            .into(),
+        ];
+        let rendered: Vec<String> = (errors.iter().map(|err| (err, env())))
+            .chain(with_extension.iter().map(|err| (err, extended.clone())))
+            .map(|(err, env)| {
+                let diagnostic = err.diagnose(&env);
                 format!(
                     "{} {:?}\n{}",
                     diagnostic.code,

@@ -1,4 +1,6 @@
-//! Ordinary HTTP/1.1 fixtures. Transport failures belong in individual tests.
+//! Ordinary HTTP/1.1 fixtures. Transport failures belong in individual tests,
+//! except a connection closed or reset in place of an answer
+//! ([`Response::unanswered`], [`Response::reset`]).
 
 use std::net::{SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -7,6 +9,8 @@ use std::thread::{self, JoinHandle};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
+
+use crate::net::ClosedPort;
 
 /// Reads from `stream` until the request head ends with a blank line.
 ///
@@ -49,6 +53,8 @@ pub struct Request {
     pub body: Vec<u8>,
     /// Request text, including the body, for credential and payload assertions.
     pub raw: String,
+    /// Which request this is on its connection, from 1.
+    pub on_connection: usize,
 }
 
 impl Request {
@@ -64,6 +70,10 @@ pub struct Response {
     /// How long the server waits before it sends the response, while it
     /// goes on serving other connections.
     pub delay: Option<std::time::Duration>,
+    /// Whether the server closes the connection instead of answering.
+    pub unanswered: bool,
+    /// Whether the server resets the connection instead of answering.
+    pub reset: bool,
 }
 
 impl Response {
@@ -73,6 +83,28 @@ impl Response {
             headers: Vec::new(),
             body: body.into(),
             delay: None,
+            unanswered: false,
+            reset: false,
+        }
+    }
+
+    /// No answer: the server closes the connection once it has read the
+    /// request, as one that drops a kept-alive connection while the next
+    /// request is on its way down it does.
+    pub fn unanswered() -> Self {
+        Self {
+            unanswered: true,
+            ..Self::new(0, "")
+        }
+    }
+
+    /// No answer: the server resets the connection once it has read the
+    /// request, as a server's kernel does when the server closes it with
+    /// the request unread.
+    pub fn reset() -> Self {
+        Self {
+            reset: true,
+            ..Self::unanswered()
         }
     }
 
@@ -92,6 +124,10 @@ struct State {
     connections: AtomicUsize,
     answered: AtomicUsize,
     requests: Mutex<Vec<Request>>,
+    /// Whether the next connection holds the port for [`StubServer::close`]
+    /// rather than being served, and that connection's accepting end.
+    hold: std::sync::atomic::AtomicBool,
+    held: Mutex<Option<std::net::TcpStream>>,
 }
 
 /// Runs on its own thread so synchronous tests and subprocesses can use it too.
@@ -138,6 +174,11 @@ impl StubServer {
                         }
                         accepted = listener.accept() => {
                             let (socket, _) = accepted.expect("accept HTTP connection");
+                            if serving.hold.swap(false, Ordering::SeqCst) {
+                                let socket = socket.into_std().expect("holding connection");
+                                *serving.held.lock().expect("held connection") = Some(socket);
+                                continue;
+                            }
                             serving.connections.fetch_add(1, Ordering::SeqCst);
                             let handler = handler.clone();
                             let state = serving.clone();
@@ -182,6 +223,28 @@ impl StubServer {
     pub fn stop(self) {
         drop(self);
     }
+
+    /// Stop the server and keep its port, which then refuses connections
+    /// while the returned value lives, rather than free it for the next
+    /// server that binds port 0. No request may be under way: the next
+    /// connection is the one that holds the port.
+    pub fn close(self) -> ClosedPort {
+        self.state.hold.store(true, Ordering::SeqCst);
+        let connection = std::net::TcpStream::connect(self.addr).expect("connect to hold the port");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let accepted = loop {
+            if let Some(accepted) = self.state.held.lock().expect("held connection").take() {
+                break accepted;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the stub accepted no connection to hold its port"
+            );
+            thread::sleep(std::time::Duration::from_millis(1));
+        };
+        drop(self);
+        ClosedPort::held(accepted, connection)
+    }
 }
 
 impl Drop for StubServer {
@@ -207,7 +270,9 @@ async fn serve(
     state: &State,
 ) -> std::io::Result<()> {
     let mut socket = BufReader::new(socket);
+    let mut on_connection = 0;
     loop {
+        on_connection += 1;
         let mut raw = String::new();
         if socket.read_line(&mut raw).await? == 0 {
             return Ok(());
@@ -242,6 +307,7 @@ async fn serve(
             headers,
             body,
             raw,
+            on_connection,
         };
         state
             .requests
@@ -249,6 +315,12 @@ async fn serve(
             .expect("request log")
             .push(request.clone());
         let response = handler(&request);
+        if response.reset {
+            return socket.get_ref().set_zero_linger();
+        }
+        if response.unanswered {
+            return socket.get_mut().shutdown().await;
+        }
         let keep_alive = !header(&response.headers, "Connection")
             .is_some_and(|value| value.eq_ignore_ascii_case("close"))
             && !request

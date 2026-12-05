@@ -18,7 +18,9 @@ mod relocation;
 pub(crate) use self::management::Management;
 use self::management::resolve_version_str;
 use self::queue::QueueItem;
-pub(crate) use self::queue::{ExclusionKey, PathNode, excludes, is_legacy_core};
+pub(crate) use self::queue::{
+    ExclusionKey, PathNode, excludes, extend_exclusions, is_legacy_core, is_legacy_core_of,
+};
 
 #[cfg(test)]
 mod tests;
@@ -46,6 +48,12 @@ pub(crate) trait Backend {
     /// The Maven line to resolve as.
     fn maven_mode(&self) -> MavenMode {
         MavenMode::Maven39
+    }
+
+    /// Whether breadth-first collection expands every node a range asked
+    /// for, as from Maven 3.10.1.
+    fn expands_range_candidates(&self) -> bool {
+        false
     }
 
     /// Order `versions`, a range's listing of `groupId:artifactId` sorted
@@ -177,6 +185,19 @@ pub(crate) trait Backend {
     /// asked for it, so the backend may start fetching. A hint only.
     fn prefetch_project(&self, _coord: &Coord, _repos: &RepoContext) {}
 
+    /// [`Backend::prefetch_project`] for a dependency's POM, below which the
+    /// backend may read ahead under the root's `management` and the
+    /// `exclusions` in force. A hint only.
+    fn prefetch_project_ahead(
+        &self,
+        coord: &Coord,
+        repos: &RepoContext,
+        _management: &Arc<Management>,
+        _exclusions: Arc<[ExclusionKey]>,
+    ) {
+        self.prefetch_project(coord, repos);
+    }
+
     /// `coord` is queued where the graph likely keeps it at that version,
     /// so its artifact will likely be fetched once its POM is read, and the
     /// backend may start downloading it then. A hint only.
@@ -188,6 +209,22 @@ pub(crate) trait Backend {
     /// only.
     fn prefetch_range_version(&self, coord: &Coord, repos: &RepoContext) {
         self.prefetch_project(coord, repos);
+    }
+
+    /// A range whose bounds are one version, `[1.0]` or `[1.0,1.0]`, pins
+    /// `group_id:artifact_id` at `pinned`, which the resolver takes without
+    /// a version list. Maven's legacy resolver, with which plugins such as
+    /// maven-remote-resources-plugin 1.5 resolve a project's dependencies,
+    /// reads the list, so the backend may record which repositories list
+    /// `pinned`.
+    fn note_pinned_range<'a>(
+        &'a self,
+        _group_id: &'a str,
+        _artifact_id: &'a str,
+        _pinned: &'a Version,
+        _repos: &'a RepoContext,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
     }
 
     /// A queued declaration reads the versions of `group_id:artifact_id`
@@ -463,6 +500,11 @@ async fn requested_versions<B: Backend>(
     unbuilt: Option<&str>,
 ) -> Result<(RequestedRequirement, Vec<ResolvedVersion>, ResolvedVersion)> {
     let requirement = parse_requested_requirement(group_id, artifact_id, version, solver.mode())?;
+    if let RequestedRequirement::Exact(pinned) = &requirement {
+        (solver.backend)
+            .note_pinned_range(group_id, artifact_id, pinned, repos)
+            .await?;
+    }
     let mut versions =
         resolve_requirement_versions(solver, group_id, artifact_id, &requirement, repos, unbuilt)
             .await?;

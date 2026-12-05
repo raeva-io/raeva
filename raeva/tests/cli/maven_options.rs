@@ -152,11 +152,114 @@ fn frozen_follows_the_profile_option() {
     assert_status(&project.frozen(&[]), 7, "no -P");
     assert_status(&project.frozen(&["-Pextra", "-P!extra"]), 7, "-P!extra");
 
-    // A deselected profile that was off anyway still changes the input.
+    // A deselected profile that was off anyway changes nothing raeva
+    // resolves, and neither does a profile no POM defines.
     project.sync(&["-P!extra"]);
     assert_eq!(project.locked(), ["lib:1.0"]);
     assert_success(&project.frozen(&["-P!extra"]), "same -P!");
-    assert_status(&project.frozen(&[]), 7, "-P! dropped");
+    assert_success(&project.frozen(&[]), "-P! dropped");
+    assert_success(&project.frozen(&["-Pnone"]), "-P of no profile");
+}
+
+/// A `-P` makes the lock stale only where the profiles it turns on or off
+/// change the resolution, and then names them: one that sets only a
+/// property no model reads keeps the lock, as does a `-P` of no profile.
+#[test]
+fn frozen_compares_what_a_profile_option_changes() {
+    let project = Project::new();
+    let pom = fs::read_to_string(project.path().join("pom.xml")).expect("pom.xml");
+    project.write(
+        "pom.xml",
+        &pom.replace(
+            "</profiles>",
+            "<profile><id>fast</id><properties><skipTests>true</skipTests></properties>\
+             </profile><profile><id>usual</id><activation><activeByDefault>true\
+             </activeByDefault></activation><properties><x>1</x></properties></profile>\
+             </profiles>",
+        ),
+    );
+    project.sync(&[]);
+    for options in [&["-Pnone"][..], &["-Pusual"], &["-Pfast"], &["-P!usual"]] {
+        assert_success(&project.frozen(options), &format!("{options:?}"));
+    }
+    let extra = project.frozen(&["-Pextra"]);
+    assert_status(&extra, 7, "-Pextra, which adds a dependency");
+    assert!(
+        stderr(&extra)
+            .contains("Maven profile extra is active here and was not when raeva.lock was written")
+            && stderr(&extra).contains("extra"),
+        "{}",
+        stderr(&extra)
+    );
+    // A lock written under -Pfast holds for the plain build too.
+    project.sync(&["-Pfast"]);
+    assert_success(&project.frozen(&[]), "no -P after a lock under -Pfast");
+}
+
+/// A `-P` of a settings.xml profile counts by what the profile gives the
+/// resolution: a property a POM reads or a repository makes the lock
+/// stale, as a POM profile does, while one that gives nothing keeps it.
+#[test]
+fn frozen_compares_what_a_settings_profile_option_gives() {
+    let project = Project::new();
+    fs::create_dir_all(project.home.path().join(".m2")).expect("mkdir");
+    let corp = project.path().join("corp-repository");
+    publish(&corp, "lib", "1.0");
+    fs::write(
+        project.home.path().join(".m2/settings.xml"),
+        format!(
+            "<settings><profiles><profile><id>pin</id><properties>\
+             <lib.version>2.0</lib.version></properties></profile>\
+             <profile><id>corp</id><repositories><repository><id>corp</id>\
+             <url>file://{}</url></repository></repositories></profile>\
+             <profile><id>idle</id><properties><unread>1</unread></properties></profile>\
+             </profiles></settings>",
+            corp.display()
+        ),
+    )
+    .expect("settings");
+    project.sync(&[]);
+    assert_success(
+        &project.frozen(&["-Pidle"]),
+        "-P of a profile that gives nothing",
+    );
+    for id in ["pin", "corp"] {
+        let output = project.frozen(&[&format!("-P{id}")]);
+        assert_status(&output, 7, &format!("-P{id}"));
+    }
+}
+
+/// A profile only a parent POM defines counts as the project's own.
+#[test]
+fn frozen_compares_a_profile_of_a_parent() {
+    let project = Project::new();
+    let pom = fs::read_to_string(project.path().join("pom.xml")).expect("pom.xml");
+    let profiles = &pom[pom.find("<profiles>").unwrap()..pom.find("</project>").unwrap()];
+    project.write(
+        "parent/pom.xml",
+        &format!(
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.test</groupId>\
+             <artifactId>parent</artifactId><version>1</version><packaging>pom</packaging>\
+             {profiles}</project>"
+        ),
+    );
+    project.write(
+        "pom.xml",
+        &pom.replace(profiles, "").replace(
+            "<artifactId>app</artifactId>",
+            "<parent><groupId>org.test</groupId><artifactId>parent</artifactId>\
+             <version>1</version><relativePath>parent/pom.xml</relativePath></parent>\
+             <artifactId>app</artifactId>",
+        ),
+    );
+    project.sync(&[]);
+    let output = project.frozen(&["-Pextra"]);
+    assert_status(&output, 7, "-Pextra of the parent");
+    assert!(
+        stderr(&output).contains("Maven profile extra is active here"),
+        "{}",
+        stderr(&output)
+    );
 }
 
 /// raeva.lock names each `-P` id as Maven reads it, so two spellings of
@@ -304,8 +407,8 @@ fn a_project_repository_a_turned_off_profile_also_names_precedes_central() {
 /// A `-P` value of `.mvn/maven.config` or `MAVEN_ARGS` that takes a
 /// variable set here but outside `allow_env_substitution` names a profile
 /// Maven reads and raeva cannot, so the sync refuses (exit 3), as a POM
-/// activation on it does; 0.6.0 warned and locked without the profile.
-/// Allowed, the variable is read, and `--frozen` fails once it changes.
+/// activation on it does, rather than lock without the profile. Allowed,
+/// the variable is read, and `--frozen` fails once it changes.
 #[test]
 fn a_hidden_variable_in_a_profile_option_refuses() {
     let project = Project::new();
@@ -373,7 +476,7 @@ fn ignoring_transitive_repositories_is_read_from_maven_config_only() {
 /// A Maven Wrapper script of the `script` type, as Maven Wrapper 3.1.1 to
 /// 3.3.x write it, passes `MAVEN_CONFIG` to Maven before its own
 /// arguments, where `mvn` and the `only-script` type pass none of it, so
-/// with such a script in the project, or as the traced build's launcher,
+/// with such a script in the project, or as the recorded build's launcher,
 /// raeva refuses a `MAVEN_CONFIG` that holds options Maven reads (exit 3),
 /// but for a reactor selection, which it ignores as in `MAVEN_ARGS`, and
 /// without one it is left out, as is a value such as the `maven` image's
@@ -435,13 +538,13 @@ fn a_maven_config_a_wrapper_script_passes_refuses() {
         );
     }
     assert_status(&run("-pl app -Dlib.version=2.0"), 3, "-pl with -D");
-    // The same script as the traced build's launcher.
+    // The same script as the recorded build's launcher.
     let script = fs::read_to_string(project.path().join("mvnw")).unwrap();
     fs::remove_file(project.path().join("mvnw")).unwrap();
     project.write("tools/mvnw", &script);
     project.write(
         "raeva.toml",
-        "[plugins]\nlock = true\ntrace = [\"validate\"]\nmvn = \"tools/mvnw\"\n",
+        "[plugins]\nlock = true\nrecord = [\"validate\"]\nmvn = \"tools/mvnw\"\n",
     );
     assert_status(&run("-Pextra"), 3, "traced launcher");
 }
@@ -492,8 +595,7 @@ fn a_configuration_fifo_is_not_opened() {
     );
 }
 
-/// A profile `.mvn/maven.config` turns on is named in the `--frozen` error,
-/// which the lock's recorded command line cannot do.
+/// A profile `.mvn/maven.config` turns on is named in the `--frozen` error.
 #[test]
 fn frozen_names_a_profile_maven_config_activates() {
     let project = Project::new();
@@ -502,7 +604,8 @@ fn frozen_names_a_profile_maven_config_activates() {
     let output = project.frozen(&[]);
     assert_status(&output, 7, "maven.config -P");
     assert!(
-        stderr(&output).contains("-Pextra is set here and was not when raeva.lock was written"),
+        stderr(&output)
+            .contains("Maven profile extra is active here and was not when raeva.lock was written"),
         "{}",
         stderr(&output)
     );
@@ -1497,6 +1600,37 @@ fn whitespace_in_a_dependency_pom_version_drops_nothing() {
     project.write("pom.xml", &pom);
     project.sync(&["-Drevision=1.0 "]);
     assert_eq!(project.locked(), ["good:1.0", "lib:1.0", "mid:1.0"]);
+}
+
+/// A groupId that reads the version before its turn reads it interpolated,
+/// as Maven 3.9.12 and 3.10.0 build `org.${project.version}` with
+/// `<version>${revision}</version>` and `-Drevision=1` as `org.1:demo:1`.
+#[test]
+fn a_group_reading_the_version_reads_it_interpolated() {
+    let project = Project::new();
+    let pom = fs::read_to_string(project.path().join("pom.xml")).expect("pom.xml");
+    project.write(
+        "pom.xml",
+        &pom.replacen(
+            "<groupId>org.test</groupId><artifactId>app</artifactId><version>1</version>",
+            "<groupId>org.${project.version}</groupId><artifactId>demo</artifactId>\
+             <version>${revision}</version>",
+            1,
+        ),
+    );
+    project.sync(&["-Drevision=1"]);
+    let lock = fs::read_to_string(project.path().join("raeva.lock")).expect("raeva.lock");
+    assert!(lock.contains("gav = \"org.1:demo:1\""), "{lock}");
+    assert_success(&project.frozen(&["-Drevision=1"]), "frozen");
+    // A version left unresolved leaves the group invalid, as in Maven.
+    let output = project.raeva(&["sync", "--offline"]);
+    assert_status(&output, 3, "no revision");
+    let message = stderr(&output);
+    assert!(
+        message
+            .contains("'groupId' with value 'org.${revision}' does not match a valid id pattern"),
+        "{message}"
+    );
 }
 
 /// An active settings.xml profile repository whose URL does not parse, or

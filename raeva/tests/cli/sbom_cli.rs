@@ -155,7 +155,22 @@ fn sbom_emits_effective_licenses_offline_from_locked_bytes() {
         .output()
         .unwrap();
     assert_success(&written, "write licensed SBOM");
-    assert_eq!(fs::read(file).unwrap(), first.stdout);
+    assert_eq!(fs::read(&file).unwrap(), first.stdout);
+    // An output that is a symbolic link is written at the file it names.
+    #[cfg(unix)]
+    {
+        let link = project.path().join("link.json");
+        std::os::unix::fs::symlink("bom.json", &link).unwrap();
+        fs::write(&file, b"old").unwrap();
+        let written = raeva_command(project.path(), home.path())
+            .args(["sbom", "--offline", "-o"])
+            .arg(&link)
+            .output()
+            .unwrap();
+        assert_success(&written, "write the SBOM through a link");
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(fs::read(&file).unwrap(), first.stdout);
+    }
 
     let store = rv_store::Store::open(&home.path().join("store")).unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -195,8 +210,9 @@ fn sbom_license_metadata_does_not_require_imported_boms() {
     );
 }
 
-/// A property cycle in a fetched parent's licenses is that parent's error
-/// (exit 5), not the project's.
+/// A property cycle in a fetched parent, here one its licenses read, is
+/// that parent's error (exit 5), not the project's, and fails the sync
+/// before any SBOM, as Maven fails the build.
 #[test]
 fn a_license_cycle_in_a_fetched_parent_is_the_parents() {
     let (project, home) = temp_project();
@@ -221,12 +237,10 @@ fn a_license_cycle_in_a_fetched_parent_is_the_parents() {
         ),
     )
     .unwrap();
-    let sync = raeva_command(project.path(), home.path())
+    let output = raeva_command(project.path(), home.path())
         .args(["sync", "--offline"])
         .output()
         .unwrap();
-    assert_success(&sync, "sync");
-    let output = sbom(project.path(), home.path());
     assert_eq!(output.status.code(), Some(5), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(

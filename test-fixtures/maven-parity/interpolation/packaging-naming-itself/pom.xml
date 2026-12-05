@@ -1,0 +1,2 @@
+<project><modelVersion>4.0.0</modelVersion><groupId>org.interp</groupId><artifactId>packaging-naming-itself</artifactId><version>1.0</version>
+<packaging>${packaging}</packaging></project>

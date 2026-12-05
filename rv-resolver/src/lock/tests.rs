@@ -66,6 +66,7 @@ fn module(pom_path: &str, packages: Vec<ResolvedPackage>) -> WorkspaceModuleReso
         optional: false,
         repo_url: None,
         build_repo: None,
+        snapshot: None,
         checksum: None,
         workspace_module: None,
         local: false,
@@ -258,14 +259,16 @@ fn a_system_file_is_recorded_relative_to_the_project() {
 
 /// Support POMs merged across modules keep a known repository id over an
 /// id-less record of the same bytes, in either order, so the exported POM
-/// keeps its `_remote.repositories` marker; an id the lock cannot record
-/// counts as id-less. Different bytes for one
+/// keeps its `_remote.repositories` marker, and the other repository as one
+/// more origin; an id the lock cannot record counts as id-less. Different
+/// bytes for one
 /// coordinate fail the sync, naming the coordinate and both modules.
 #[test]
 fn aggregated_support_poms_keep_one_pin_per_coordinate() {
     let provenance = |repo_id: &str, digest: char| SupportPomProvenance {
         repo_id: repo_id.to_string(),
         repo_url: format!("https://{repo_id}.example/"),
+        other_origins: Default::default(),
         snapshot: None,
         sha256: digest.to_string().repeat(64),
     };
@@ -280,7 +283,16 @@ fn aggregated_support_poms_keep_one_pin_per_coordinate() {
             merge_support_pom(&mut aggregate, "g:a:1.0", &provenance(repo_id, 'a'), module)
                 .expect("agreeing bytes merge");
         }
-        assert_eq!(aggregate["g:a:1.0"].provenance, provenance("corp", 'a'));
+        let merged = &aggregate["g:a:1.0"].provenance;
+        let other = order.into_iter().find(|id| *id != "corp").unwrap();
+        assert_eq!(
+            (merged.repo_id.as_str(), merged.repo_url.as_str()),
+            ("corp", "https://corp.example/")
+        );
+        assert_eq!(
+            merged.other_repo_urls(),
+            [format!("https://{other}.example/")]
+        );
     }
 
     let mut aggregate = BTreeMap::new();
@@ -423,6 +435,7 @@ fn support_pom_conflict_names_both_repositories() {
     let provenance = |repo: &str, bytes: &[u8]| SupportPomProvenance {
         repo_id: "id".to_string(),
         repo_url: repo.to_string(),
+        other_origins: Default::default(),
         snapshot: None,
         sha256: BlobId::from_bytes(bytes).to_string(),
     };

@@ -84,10 +84,11 @@ fn diff_after(
     let json = project.raeva(&["--json", "lock", "diff", old]);
     assert_success(&json, "lock diff --json");
     let envelope: Value = serde_json::from_slice(&json.stdout).unwrap();
-    (
-        String::from_utf8(text.stdout).unwrap(),
-        envelope["data"].clone(),
-    )
+    let text = String::from_utf8(text.stdout).unwrap();
+    let body = text
+        .strip_prefix("Lockfile diff\n")
+        .unwrap_or_else(|| panic!("{text}"));
+    (body.to_string(), envelope["data"].clone())
 }
 
 fn root(project: &Project, artifact: &str, body: &str) -> String {

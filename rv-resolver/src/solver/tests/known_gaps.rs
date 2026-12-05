@@ -82,3 +82,76 @@ async fn relocated_range_loses_to_nearer_soft_with_children() {
     let solved = Solver::new(&backend).solve(root("old:lib:1 b:1")).await;
     assert_eq!(render(solved), "b:1 child:1 old:lib:1");
 }
+
+/// Conflict resolution gathers a group only through the groups resolved
+/// before it, so a node below a cycle that the sorter puts after the group
+/// stays in the tree, here a node that closes a cycle. Maven 3.9.11 then
+/// fails with a StackOverflowError, its JavaDependencyContextRefiner
+/// walking the cycle without end, and so does raeva in the 3.9 mode, naming
+/// the cycle. Maven 3.10.0 resolves each graph as raeva does.
+#[tokio::test]
+async fn a_cycle_left_after_conflict_resolution_fails_in_the_39_mode() {
+    let cases: [(&str, &[&str], &str, &str); 3] = [
+        (
+            "c:2 g:1",
+            &[
+                "b:2 > b:1 f:1",
+                "c:2 > e:1",
+                "e:1 > g:2 b:2",
+                "f:1 > f:2",
+                "g:2 > f:1",
+            ],
+            "b:2 c:2 e:1 f:1 g:1",
+            "g:f:1 -> g:f:2",
+        ),
+        (
+            "c:2 b:2",
+            &[
+                "b:1 > f:1",
+                "b:2 > g:1",
+                "c:2 > b:1",
+                "d:1 > f:1",
+                "e:2 > f:2 g:1",
+                "f:2 > d:1",
+                "g:1 > e:2 g:1",
+            ],
+            "b:2 c:2 d:1 e:2 f:2 g:1",
+            "g:f:2 -> g:d:1 -> g:f:1",
+        ),
+        (
+            "d:1 b:2",
+            &[
+                "a:1 > c:1",
+                "b:1 > c:1",
+                "c:2 > a:1",
+                "d:1 > b:1 g:1",
+                "e:1 > c:2 g:1",
+                "g:1 > g:2 e:1",
+            ],
+            "a:1 b:2 c:2 d:1 e:1 g:1",
+            "g:c:2 -> g:a:1 -> g:c:1",
+        ),
+    ];
+    for (roots, lines, resolved, cycle) in cases {
+        let mut lines: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+        for name in ["a", "b", "c", "d", "e", "f", "g"] {
+            for version in ["1", "2"] {
+                let coord = format!("{name}:{version}");
+                if !(lines.iter()).any(|line| line.split(' ').next() == Some(&coord)) {
+                    lines.push(coord);
+                }
+            }
+        }
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let solved = Solver::new(&maven_310(backend(&lines)))
+            .solve(root(roots))
+            .await;
+        assert_eq!(render(solved), resolved, "{roots}");
+        let solved = Solver::new(&backend(&lines)).solve(root(roots)).await;
+        let error = render(solved);
+        assert!(
+            error.starts_with("ERR UnmediatedCycle") && error.contains(cycle),
+            "{roots}: {error}"
+        );
+    }
+}

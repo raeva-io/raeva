@@ -7,7 +7,7 @@ use rv_store::metadata_cache::CacheError;
 use rv_store::{DbFailure, StoreError};
 use std::fmt::Write;
 
-use super::{ErrorClass, HintEnv};
+use super::{ErrorClass, HintEnv, Refetch};
 
 /// How many failures an error lists one per line, after the cause; a dead
 /// repository fails every file, and "... and N more" stands for the rest.
@@ -23,6 +23,141 @@ pub(crate) fn list_failures(out: &mut String, heading: &str, lines: &[String]) {
         && more > 0
     {
         let _ = writeln!(out, "    ... and {more} more");
+    }
+}
+
+/// The files of `rerouted` as one count: "N pinned files", and the pronoun
+/// for them.
+pub(crate) fn rerouted_count(rerouted: &[rv_repo::Rerouted]) -> (String, &'static str) {
+    match rerouted.iter().map(|group| group.files.len()).sum() {
+        1 => ("1 pinned file".to_string(), "it"),
+        count => (format!("{count} pinned files"), "them"),
+    }
+}
+
+/// The routes of `rerouted` as a message names them, each once: those
+/// that fetched the files, then those these settings reach them through.
+/// A side of several routes gives each one's share of the files; one
+/// route of one side stands for them all.
+pub(crate) fn rerouted_routes(rerouted: &[rv_repo::Rerouted]) -> (String, String) {
+    let side = |of: fn(&rv_repo::Rerouted) -> &rv_store::ServedRoute| {
+        let mut shares: Vec<(String, usize)> = Vec::new();
+        for group in rerouted {
+            let name = route(of(group));
+            match shares.iter_mut().find(|(named, _)| *named == name) {
+                Some((_, files)) => *files += group.files.len(),
+                None => shares.push((name, group.files.len())),
+            }
+        }
+        let named: Vec<String> = match shares.as_slice() {
+            [(name, _)] => vec![name.clone()],
+            _ => (shares.iter())
+                .map(|(name, files)| match files {
+                    1 => format!("{name} (1 file)"),
+                    files => format!("{name} ({files} files)"),
+                })
+                .collect(),
+        };
+        match named.split_last() {
+            Some((last, [])) => last.clone(),
+            Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+            None => String::new(),
+        }
+    };
+    (side(|group| &group.stored), side(|group| &group.current))
+}
+
+/// What the store holds of the files `rerouted` names, as one count, as
+/// fetched through routes of their repositories that these settings reach
+/// through others, and what to do as `refetch` says why the check did not
+/// fetch them again: run once with network access where it could not
+/// reach the current routes' hosts, without --offline, or later where the
+/// hosts answered with a status the fetch retries.
+pub(crate) fn rerouted_files(rerouted: &[rv_repo::Rerouted], refetch: &Refetch) -> String {
+    let (files, them) = rerouted_count(rerouted);
+    let held = match them {
+        "it" => "is in the store but was",
+        _ => "are in the store but were",
+    };
+    let (stored, current) = rerouted_routes(rerouted);
+    let mut out = format!(
+        "{files} {held} fetched as {stored}; these settings reach {them} as {current}. raeva \
+         uses a stored file only through the route that fetched it"
+    );
+    match refetch {
+        Refetch::Offline => {}
+        Refetch::Unreached(why) => {
+            let mut hosts: Vec<String> = Vec::new();
+            for group in rerouted {
+                let host = host(&group.current.endpoint_url);
+                if !hosts.contains(&host) {
+                    hosts.push(host);
+                }
+            }
+            let _ = write!(
+                out,
+                ", and could not reach {} to fetch {them} again",
+                hosts.join(" or ")
+            );
+            if let Some(why) = why {
+                let _ = write!(out, " ({why})");
+            }
+        }
+        Refetch::Answered(answers) => {
+            let _ = write!(
+                out,
+                ", and {} when asked for {them} again",
+                answers.join(" and ")
+            );
+        }
+    }
+    let changed = |group: &rv_repo::Rerouted| {
+        let (stored, current) = (&group.stored, &group.current);
+        let mirrored =
+            stored.endpoint_url != stored.repo_url || current.endpoint_url != current.repo_url;
+        match (stored.endpoint_url == current.endpoint_url, mirrored) {
+            (true, true) => "mirror id",
+            (true, false) => "repository id",
+            (false, _) => "mirror",
+        }
+    };
+    let mut earlier = rerouted.iter().map(changed);
+    let first = earlier.next().unwrap_or("settings");
+    let earlier = match earlier.all(|other| other == first) {
+        true => first,
+        false => "settings",
+    };
+    let run = match refetch {
+        Refetch::Offline => "Run once without --offline",
+        Refetch::Unreached(_) => "Run once with network access",
+        Refetch::Answered(_) => "Try again later",
+    };
+    let _ = write!(out, ". {run}, or restore the earlier {earlier}.");
+    out
+}
+
+/// The host, and port when the URL names one, of `url`, redacted.
+pub(crate) fn host(url: &str) -> String {
+    let redacted = redact_url(url);
+    url::Url::parse(&redacted)
+        .ok()
+        .and_then(|url| {
+            let host = url.host_str()?.to_string();
+            Some(match url.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host,
+            })
+        })
+        .unwrap_or(redacted)
+}
+
+/// A route as a message names it: the id, then its URL, redacted; a
+/// route without a mirror is the repository's own.
+pub(crate) fn route(route: &rv_store::ServedRoute) -> String {
+    let url = redact_url(&route.endpoint_url);
+    match route.endpoint_id.as_str() {
+        "" => url,
+        id => format!("{} at {url}", crate::output::inline_text(id)),
     }
 }
 
@@ -139,6 +274,7 @@ pub(crate) fn render_repo_error(
         return render_network_error(err, searched, env);
     }
     match err {
+        RepoError::NoTransport => return render_no_transport(searched),
         RepoError::InvalidMetadata(_) => return render_invalid_metadata(err, searched),
         RepoError::Store(store) => return render_store_error(store, env),
         RepoError::Cache(cache) => return render_metadata_cache_error(cache, env),
@@ -176,12 +312,20 @@ pub(crate) fn render_repo_error(
         other => other,
     };
     match unshared {
-        RepoError::MissingChecksum(_) => out.hint(format!(
-            "If you trust this repository without checksum files, run '{}' and review \
-             raeva.lock (SUPPLY-CHAIN RISK: the bytes are not checked against a checksum the \
-             server publishes)",
-            crate::output::command_line("sync --allow-missing-checksums")
-        )),
+        RepoError::MissingChecksum { page: Some(_), .. } => out.hint(NOT_THE_FILE),
+        RepoError::MissingChecksum { .. } => {
+            out.hint(
+                "A repository that is still publishing a release, or a proxy that has not \
+                 fetched the checksum file yet, may answer 404 for a while: run the command \
+                 again later",
+            );
+            out.hint(format!(
+                "If you trust this repository without checksum files, run '{}' and review \
+                 raeva.lock (SUPPLY-CHAIN RISK: the bytes are not checked against a checksum \
+                 the server publishes)",
+                crate::output::command_line("sync --allow-missing-checksums")
+            ));
+        }
         RepoError::MissingMetadataChecksum(_) => out.hint(format!(
             "The repository must publish one; to accept the metadata unverified, set its \
              checksum policy to warn or ignore and run '{}', then review raeva.lock",
@@ -199,11 +343,33 @@ pub(crate) fn render_repo_error(
     }
     if class == ErrorClass::Offline {
         out.hint(
-            "--offline reads only what raeva already downloaded; run 'raeva sync' without \
-             --offline once to download it",
+            "--offline reads only what raeva already downloaded through the mirrors and \
+             repository ids these settings use; run 'raeva sync' without --offline once with \
+             them to download it",
         );
     }
-    if class == ErrorClass::Integrity(rv_repo::IntegritySource::LockPin) {
+    let served = match unshared {
+        RepoError::ChecksumMismatch {
+            check: rv_repo::IntegritySource::LockPin,
+            served: Some(served),
+            ..
+        } => Some(served),
+        _ => None,
+    };
+    if let Some(served) =
+        served.filter(|served| !served.unlike.is_some_and(rv_repo::Unlike::is_empty))
+    {
+        let answer = match served.unlike {
+            Some(unlike) => format!("answered with {}", unlike.describe()),
+            None => "served these bytes".to_string(),
+        };
+        let line = format!("The {} {answer}.", served.server());
+        out.message
+            .push_str(&format!("\n  {}\n", crate::output::inline_text(&line)));
+    }
+    if served.is_some_and(|served| served.unlike.is_some()) {
+        out.hint(NOT_THE_FILE);
+    } else if class == ErrorClass::Integrity(rv_repo::IntegritySource::LockPin) {
         out.hint(format!(
             "Ask the publisher, or the operator of the mirror, why the bytes changed: a \
              republished release, a mirror that rewrites files, and tampering look the same \
@@ -267,6 +433,13 @@ pub(crate) fn render_repo_error(
     }
     out
 }
+
+/// The advice for a pinned file a repository answered with something else
+/// in place of, where the tampering and `sync --update` advice is wrong.
+pub(crate) const NOT_THE_FILE: &str = "A login page, a bot wall or a captive portal answers this \
+     way in place of the file, and raeva.lock is not at fault: run the command again later or \
+     from another network, or check the repository's access rules and the credentials raeva \
+     sends to it";
 
 /// The metadata cache, without the SQLite error text behind it.
 fn render_metadata_cache_error(err: &CacheError, env: &HintEnv) -> Rendered {
@@ -337,9 +510,13 @@ pub(crate) fn render_pom_error(err: &PomError) -> Rendered {
                 bounded(version)
             );
             if is_snapshot_version(version) {
-                out.hint("SNAPSHOT parents require a repository with snapshots = true");
+                out.hint("SNAPSHOT parents require a repository with snapshots enabled");
             }
-            out.hint("If the parent is internal, add its repository to raeva.toml");
+            out.hint(
+                "If the parent is internal, declare its repository where Maven looks for it too: \
+                 in the POM's <repositories> (<pluginRepositories> for a plugin's parent), or in \
+                 an active profile of settings.xml",
+            );
             out.hint(
                 "raeva does not search a file: repository that a fetched POM, a dependency's or \
                  a plugin's, declares, even with allow_transitive_repositories",
@@ -357,7 +534,11 @@ pub(crate) fn render_pom_error(err: &PomError) -> Rendered {
                 bounded(artifact),
                 bounded(version)
             );
-            out.hint("If the BOM is internal, add its repository to raeva.toml");
+            out.hint(
+                "If the BOM is internal, declare its repository where Maven looks for it too: in \
+                 the POM's <repositories> (<pluginRepositories> for a plugin's BOM), or in an \
+                 active profile of settings.xml",
+            );
             out.doctor_hint();
         }
         PomError::Unlockable(_) => {
@@ -686,8 +867,26 @@ pub(crate) fn render_version_conflict(coord: &str, requested: &str, selected: &s
         "Version conflict: {coord}\n\n  Requested: {requested}\n  Selected: {selected}\n"
     ));
     out.hint("Pin the version in pom.xml, with <dependencyManagement> or a direct dependency");
-    out.hint("Run 'raeva tree' to locate conflicting requests");
     out
+}
+
+/// Where the credentials of the proxy that asked for them go.
+pub(crate) fn proxy_credentials_hint(env: &HintEnv) -> Option<String> {
+    if !env.env_proxies.is_empty() {
+        Some(format!(
+            "The proxy is {}; give it as {}",
+            env.env_proxies.join(" and "),
+            rv_config::PROXY_FORM
+        ))
+    } else if !env.file_proxies.is_empty() {
+        Some(format!(
+            "The proxy is {}, from config.toml or settings.xml; give its credentials in that \
+             entry, since HTTPS_PROXY and HTTP_PROXY are not read while a file names a proxy",
+            env.file_proxies.join(" and ")
+        ))
+    } else {
+        None
+    }
 }
 
 fn render_auth_error(
@@ -699,23 +898,14 @@ fn render_auth_error(
     let code = err.status_code();
     if !matches!(code, Some(401 | 403)) {
         // Proxy refusals and incomplete credential entries explain themselves.
-        let _ = writeln!(out.message, "Authentication failed: {err}");
+        let text = err.to_string();
+        let text = text.strip_prefix("auth error: ").unwrap_or(&text);
+        let _ = writeln!(out.message, "Authentication failed: {text}");
         append_searched_section(&mut out.message, searched);
-        if err.class() == rv_repo::ErrorClass::ProxyAuth {
-            if !env.env_proxies.is_empty() {
-                out.hint(format!(
-                    "The proxy is {}; give it as http://user:password@host:port, with special \
-                     characters percent-encoded",
-                    env.env_proxies.join(" and ")
-                ));
-            } else if !env.file_proxies.is_empty() {
-                out.hint(format!(
-                    "The proxy is {}, from config.toml or settings.xml; give its credentials in \
-                     that entry, since HTTPS_PROXY and HTTP_PROXY are not read while a file \
-                     names a proxy",
-                    env.file_proxies.join(" and ")
-                ));
-            }
+        if err.class() == rv_repo::ErrorClass::ProxyAuth
+            && let Some(hint) = proxy_credentials_hint(env)
+        {
+            out.hint(hint);
         }
         out.doctor_hint();
         return out;
@@ -732,6 +922,7 @@ fn render_auth_error(
             url,
             redirected_to,
             sent: Some(sent),
+            ..
         } = err
     {
         downloaded = CredentialTarget {
@@ -922,7 +1113,8 @@ fn render_auth_error(
         }
         auth.push_str(
             "\n      A registry token that stands in for a password goes in password; use\n      \
-             token = \"...\" only for HTTP Bearer authentication.\n",
+             token = \"...\" only for HTTP Bearer authentication. An entry without an id\n      \
+             lists the URLs it may be sent to instead: urls = [\"https://host/path/\"].\n",
         );
         out.hint(auth);
     } else if unsent
@@ -931,7 +1123,8 @@ fn render_auth_error(
     {
         out.hint(format!(
             "Give the repository an id to configure its credentials in {} or the user \
-             config.toml",
+             config.toml, or list its URL in the urls of a config.toml [[auth]] entry without \
+             an id",
             env.settings_location()
         ));
     }
@@ -1124,7 +1317,7 @@ fn render_network_error(
         out.doctor_hint();
         return out;
     }
-    if err.is_transient() {
+    if err.holds_search() {
         out.hint(
             "Run the command again later: when resolving, raeva does not fall back to \
              another repository after a failure like this, on purpose, so raeva.lock does \
@@ -1166,6 +1359,36 @@ fn render_invalid_metadata(err: &RepoError, searched: Option<&[RepoSearchStatus]
     out
 }
 
+/// A repository whose URL only a Maven extension reads, such as
+/// `mavengem:https://rubygems.org`. It is named by its id: its URL may
+/// come from a secret's variable.
+fn render_no_transport(searched: Option<&[RepoSearchStatus]>) -> Rendered {
+    let ids: Vec<String> = (searched.into_iter().flatten())
+        .filter(|entry| entry.served_by.is_none())
+        .filter(|entry| {
+            url::Url::parse(&entry.repo_url).map_or(true, |url| {
+                !matches!(url.scheme(), "http" | "https" | "file")
+            })
+        })
+        .filter_map(|entry| entry.repo_id.as_deref())
+        .map(|id| bounded(id).to_string())
+        .collect();
+    let repository = match ids.as_slice() {
+        [] => "a repository".to_string(),
+        ids => format!("repository {}", ids.join(", ")),
+    };
+    let mut out = Rendered::plain(format!(
+        "Repository error: {repository} has no http, https or file URL. Maven reads such a URL \
+         only through a build extension, such as a wagon, which raeva does not run.\n"
+    ));
+    append_searched_section(&mut out.message, searched);
+    out.hint(
+        "raeva cannot lock what only that repository serves: declare a repository with an \
+         http, https or file URL that serves it, or build without the module that needs it",
+    );
+    out
+}
+
 pub(crate) fn append_searched_section(out: &mut String, searched: Option<&[RepoSearchStatus]>) {
     let Some(searched) = searched else {
         return;
@@ -1186,6 +1409,18 @@ pub(crate) fn append_searched_section(out: &mut String, searched: Option<&[RepoS
             .map(|mirror| format!(" through mirror {}", redact_url(mirror)))
             .unwrap_or_default();
         let url = rv_config::redact_repository_url(&entry.repo_url);
+        if url == rv_config::UNRECORDED_URL && mirror.is_empty() {
+            // No request went there, and its URL may hold a secret.
+            let repository = entry.repo_id.as_deref().map_or_else(
+                || "a repository".to_string(),
+                |id| format!("repository {}", bounded(id)),
+            );
+            let _ = writeln!(
+                out,
+                "    - {repository}, not asked: no http, https or file URL"
+            );
+            continue;
+        }
         let _ = writeln!(out, "    - {url}{mirror} ({})", entry.status);
     }
 }
@@ -1209,8 +1444,7 @@ pub(crate) fn render_store_error(err: &StoreError, env: &HintEnv) -> Rendered {
     let sync = "raeva sync";
     let store = env.store_location();
     let detail = match err {
-        // Already actionable (process info, advice on NOT deleting the lock
-        // file), with no implementation details.
+        // Already says who holds the store and what to do.
         StoreError::LockTimeout { .. } => return Rendered::plain(err.to_string()),
         // The store index is not a cache: deleting it loses what the store
         // holds.
@@ -1362,7 +1596,8 @@ mod tests {
     }
 
     /// A URL with no http, https or file scheme, which settings.xml may
-    /// have expanded with a variable's value, is not shown.
+    /// have expanded with a variable's value, is not shown: no request went
+    /// there.
     #[test]
     fn the_searched_section_hides_a_url_the_lock_does_not_record() {
         let searched = vec![
@@ -1377,8 +1612,11 @@ mod tests {
             rendered.contains("https://repo1.maven.org/maven2/"),
             "{rendered}"
         );
+        assert!(!rendered.contains(rv_config::UNRECORDED_URL), "{rendered}");
         assert_eq!(
-            rendered.matches(rv_config::UNRECORDED_URL).count(),
+            rendered
+                .matches("- a repository, not asked: no http, https or file URL")
+                .count(),
             2,
             "{rendered}"
         );
@@ -1441,6 +1679,7 @@ mod tests {
                     .to_string(),
                 redirected_to: None,
                 sent: None,
+                kept: false,
             }),
             searched,
         }
@@ -1622,6 +1861,7 @@ mod tests {
                 ),
                 actual: rv_maven_types::Digest::of_bytes(rv_maven_types::HashAlgorithm::Sha1, b"b"),
                 check: rv_repo::IntegritySource::Sidecar,
+                served: None,
             }),
             searched,
         };

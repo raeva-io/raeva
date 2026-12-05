@@ -47,7 +47,7 @@ impl PlatformResolver {
             request.role,
             PluginRole::ProcessorPath | PluginRole::TestProvider
         );
-        let mode = self.ctx.config.lock.maven.mode;
+        let mode = self.ctx.config.lock.maven.mode();
         let (paths, own) = processor_paths(request, mode);
         let extension_types = Arc::new(ExtensionTypes::known(mode, request.handlers.clone(), own));
         extension_types
@@ -125,12 +125,17 @@ impl PlatformResolver {
                 let (root, resolved) = (fetched.target, fetched.resolved);
                 let project = &resolved.project;
                 let managed = &project.dependency_management.dependencies;
-                let dependencies = plugin_dependencies(
-                    &project.dependencies,
-                    &plugin.dependencies,
-                    managed,
-                    &types,
-                );
+                // Checking a version, Maven reads the descriptor and the
+                // jar, none of the dependencies.
+                let dependencies = match request.role {
+                    PluginRole::VersionCheck => Vec::new(),
+                    _ => plugin_dependencies(
+                        &project.dependencies,
+                        &plugin.dependencies,
+                        managed,
+                        &types,
+                    ),
+                };
                 let management = Management::new(managed.clone(), types.clone());
                 drop(resolved);
                 let own = match jar {
@@ -284,6 +289,7 @@ impl PlatformResolver {
             range_versions,
             pom_reads,
             reactor_later,
+            idle: false,
         })
     }
 
@@ -465,13 +471,8 @@ impl PlatformResolver {
         closure: impl IntoIterator<Item = &'a ResolvedPackage>,
         describe: &str,
     ) -> Result<ExtensionHandlers> {
-        let exported = |package: &ResolvedPackage| {
-            let coordinate = &package.coordinate;
-            let ga = format!("{}:{}", coordinate.group_id(), coordinate.artifact_id());
-            super::request::CORE_EXPORTS.contains(&ga.as_str())
-        };
         let members = (closure.into_iter())
-            .filter(|package| package.coordinate.extension() == "jar" && !exported(package));
+            .filter(|package| package.coordinate.extension() == "jar" && !core_provided(package));
         let mut jars = Vec::new();
         let mut files = Vec::new();
         let mut key = Vec::new();
@@ -542,7 +543,13 @@ impl PlatformResolver {
             (descriptors.handlers).push(self.realm_handlers(own, closure, &describe)?);
         }
         let mut mapped = BTreeSet::new();
-        for package in &set.artifacts {
+        // Maven leaves the jars its core provides out of the realm, so their
+        // descriptors, such as an old maven-core's lifecycle mappings, count
+        // for nothing.
+        let realm = (set.artifacts.iter().enumerate())
+            .filter(|(index, package)| *index == 0 || !core_provided(package))
+            .map(|(_, package)| package);
+        for package in realm {
             let Some(artifact) = &package.artifact else {
                 continue;
             };
@@ -579,6 +586,14 @@ impl PlatformResolver {
         }
         Ok(descriptors)
     }
+}
+
+/// Whether Maven's core provides `package`, one of its `exportedArtifacts`,
+/// which a plugin or extension realm takes from the core, not the jar.
+fn core_provided(package: &ResolvedPackage) -> bool {
+    let coordinate = &package.coordinate;
+    let ga = format!("{}:{}", coordinate.group_id(), coordinate.artifact_id());
+    super::request::CORE_EXPORTS.contains(&ga.as_str())
 }
 
 /// The paths of `request`, and for a processor path the types they take.

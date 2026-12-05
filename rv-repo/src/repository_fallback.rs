@@ -11,10 +11,16 @@ enum Failure {
 }
 
 impl RepositoryFallback {
-    /// Remember an auth refusal, unreachable host or non-retried server
-    /// error from the effective, post-mirror repository. Returns whether
-    /// the failure will be reported when another repository serves it.
+    /// Remember an auth refusal, or any failure the search passed over that
+    /// may not repeat ([`crate::MoveOn::Failed`]), from the effective,
+    /// post-mirror repository. Returns whether the failure is reported when
+    /// another repository serves it: a refusal raeva kept from an earlier
+    /// run was, by the run that met it, so it is not remembered again.
     pub fn failed(&mut self, repo: &Repository, error: &RepoError) -> bool {
+        crate::moved_on(error);
+        if error.is_kept_refusal() {
+            return true;
+        }
         let failure = if let Some(status @ (401 | 403)) = error.status_code() {
             let unset = match error.cause() {
                 RepoError::Unauthorized {
@@ -23,21 +29,10 @@ impl RepositoryFallback {
                 _ => String::new(),
             };
             Failure::Authentication { status, unset }
-        } else if let RepoError::Http(http) = error.cause()
-            && error.is_unreachable()
+        } else if crate::MoveOn::of(error) == crate::MoveOn::Failed
+            && error.moves_to_next_repository()
         {
-            Failure::Unavailable(if http.is_dns() {
-                "host name did not resolve".to_string()
-            } else {
-                rv_http::transient::transport_detail(http)
-                    .unwrap_or_else(|| "repository unreachable".to_string())
-            })
-        } else if let Some(tls) = error.tls_cause() {
-            Failure::Unavailable(format!("TLS handshake failed: {tls}"))
-        } else if let Some(status @ 500..=599) = error.status_code()
-            && !error.is_transient()
-        {
-            Failure::Unavailable(format!("HTTP {status}"))
+            Failure::Unavailable(reason(error))
         } else {
             return false;
         };
@@ -119,10 +114,32 @@ fn same_endpoint(a: &Repository, b: &Repository) -> bool {
     }
 }
 
-fn repository_name(repo: &Repository) -> String {
+pub(crate) fn repository_name(repo: &Repository) -> String {
     repo.id
         .clone()
         .unwrap_or_else(|| rv_config::redact_repository_url(&repo.url))
+}
+
+/// The reason a `REPOSITORY_FALLBACK` warning gives for `error`.
+pub fn reason(error: &RepoError) -> String {
+    if let Some(tls) = error.tls_cause() {
+        return format!("TLS handshake failed: {tls}");
+    }
+    match error.cause() {
+        RepoError::Http(http) if http.is_dns() => "host name did not resolve".to_string(),
+        RepoError::Http(http) => rv_http::transient::transport_detail(http)
+            .unwrap_or_else(|| "repository unreachable".to_string()),
+        RepoError::TooLarge { .. } => "answer too large".to_string(),
+        RepoError::RedirectRejected { kind, .. } => kind.summary().to_string(),
+        RepoError::NonGlobalAddress { .. } => "address not public".to_string(),
+        RepoError::InvalidMetadata(_) => "invalid metadata".to_string(),
+        // Not its text, which may hold a path with a secret in it.
+        RepoError::Io(io) => format!("I/O error: {}", io.kind()),
+        _ => match error.status_code() {
+            Some(status) => format!("HTTP {status}"),
+            None => "repository failed".to_string(),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -156,7 +173,9 @@ mod tests {
     }
 
     #[test]
-    fn only_auth_refusals_and_non_retried_server_statuses_are_remembered() {
+    /// Every status the search passes over is remembered, which leaves out
+    /// those retried; a 404 is `RepoError::NotFound`, never this.
+    fn every_status_but_a_retried_one_is_remembered() {
         let repo = Repository::new(Some("corp".into()), "https://corp.example/", true, false);
         for status in 400..=599 {
             let mut fallback = RepositoryFallback::default();
@@ -171,7 +190,7 @@ mod tests {
             );
             assert_eq!(
                 remembered,
-                matches!(status, 401 | 403 | 500..=501 | 505..=599),
+                !matches!(status, 429 | 502..=504),
                 "HTTP {status}"
             );
         }
@@ -273,6 +292,7 @@ mod tests {
                     url: refusing.url.clone(),
                     redirected_to: None,
                     sent: None,
+                    kept: false,
                 },
             );
             fallback.served(
@@ -302,6 +322,7 @@ mod tests {
                     url: refusing.url.clone(),
                     redirected_to: None,
                     sent: None,
+                    kept: false,
                 },
             );
             fallback.served(
@@ -313,5 +334,38 @@ mod tests {
         assert!(log.contains("AUTH_FALLBACK"), "{log}");
         assert!(log.contains(&rv_config::redact_url(&refusing.url)), "{log}");
         assert!(!log.contains("secret"), "{log}");
+    }
+
+    /// A refusal raeva kept from an earlier run counts as reported, and a
+    /// later repository serving the file warns of nothing.
+    #[test]
+    fn a_kept_refusal_warns_of_nothing() {
+        let refusing = Repository::new(Some("corp".into()), "https://corp.example/", true, false);
+        let serving = Repository::new(
+            Some("central".into()),
+            "https://public.example/",
+            true,
+            false,
+        );
+        let log = rv_test_support::capture_warnings(|| {
+            let mut fallback = RepositoryFallback::default();
+            let reported = fallback.failed(
+                &refusing,
+                &RepoError::Unauthorized {
+                    status: reqwest::StatusCode::UNAUTHORIZED,
+                    url: refusing.url.clone(),
+                    redirected_to: None,
+                    sent: None,
+                    kept: true,
+                },
+            );
+            assert!(reported);
+            fallback.served(
+                &serving,
+                &crate::ArtifactRequest::new("g", "a", "1"),
+                "a.pom".into(),
+            );
+        });
+        assert!(!log.contains("AUTH_FALLBACK"), "{log}");
     }
 }

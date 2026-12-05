@@ -153,6 +153,54 @@ fn the_maven_310_launcher_sets_the_jline_properties() {
     );
 }
 
+/// An empty `java.version` fails a `<jdk>` profile the build evaluates, a
+/// settings.xml one too, and one `-P` names or turns off is not evaluated:
+/// so Maven 3.9.12 and 3.10.0 run `-Djava.version=` in .mvn/maven.config
+/// ("Failed to determine Java version for profile j", exit 1; `-Pj` and
+/// `-P!j` exit 0).
+#[test]
+fn an_empty_java_version_fails_a_jdk_profile() {
+    let project = project(&pom(&profile("j", "<jdk>[17,)</jdk>", "p1"), ""));
+    let root = project.root();
+    fs::create_dir_all(root.join(".mvn")).unwrap();
+    fs::write(root.join(".mvn/maven.config"), "-Djava.version=\n").unwrap();
+    for mode in MODES {
+        set_mode(&root, mode);
+        let output = project.raeva(&["sync", "--offline"]);
+        assert_status(&output, 3, mode);
+        let message = stderr(&output);
+        assert!(
+            message.contains("Failed to determine Java version for profile j")
+                && message.contains("pom.xml"),
+            "{message}"
+        );
+        assert_success(&project.raeva(&["sync", "--offline", "-Pj"]), mode);
+        assert_eq!(locked(&root), ["p1"], "{mode} -Pj");
+        set_mode(&root, mode);
+        assert_success(&project.raeva(&["sync", "--offline", "-P!j"]), mode);
+        assert_eq!(locked(&root), Vec::<String>::new(), "{mode} -P!j");
+    }
+    // Maven fails a settings.xml profile alike ("for profile sj @
+    // (external profiles)").
+    fs::write(
+        root.join("settings.xml"),
+        "<settings><profiles><profile><id>sj</id><activation><jdk>[17,)</jdk></activation>\
+         </profile></profiles></settings>",
+    )
+    .unwrap();
+    let settings = root.join("settings.xml");
+    let config = format!("-Djava.version=\n-s\n{}\n", settings.display());
+    fs::write(root.join(".mvn/maven.config"), config).unwrap();
+    let output = project.raeva(&["sync", "--offline", "-Pj"]);
+    assert!(!output.status.success(), "settings.xml profile");
+    let message = stderr(&output);
+    assert!(
+        message.contains("Failed to determine Java version for profile sj")
+            && message.contains("settings.xml"),
+        "{message}"
+    );
+}
+
 /// `MavenCli.populateProperties` sets `maven.version` and
 /// `maven.build.version` over a `.mvn/jvm.config` value, so the JVM option
 /// changes nothing; a command-line `-D` still wins, as a user property.
@@ -1118,7 +1166,7 @@ fn a_jdk_8_entry_answers_its_update_prefix() {
 /// raeva knows the host JDK's `java.home` and `JAVA_HOME`, not another's:
 /// under `[lock] jdks` a path that takes either refuses unless the lock
 /// lists the host's JDK alone, even with `JAVA_HOME` in
-/// `allow_env_substitution`, which 0.6.0 read for every JDK.
+/// `allow_env_substitution`, which reads it for the host's JDK only.
 #[test]
 fn java_home_under_jdks_is_the_hosts_only_for_its_own_jdk() {
     let config = |allowed: bool| match allowed {

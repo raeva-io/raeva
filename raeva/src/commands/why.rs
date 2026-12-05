@@ -473,7 +473,7 @@ mod tests {
         assert_eq!(
             stdout,
             format!(
-                "1. {} (direct dependency)\n2. {}\n       -> {}\n       -> {}\n\
+                "why a\n1. {} (direct dependency)\n2. {}\n       -> {}\n       -> {}\n\
                  3. g:core:1 (workspace, direct dependency)\n\
                  4. g:lib:1.0(custom) (direct dependency)\n",
                 long(1),

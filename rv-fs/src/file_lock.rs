@@ -19,7 +19,21 @@ use std::time::Instant;
 /// the file object, and a blocked `LockFileEx` stalls reads and writes of
 /// every handle to that object, so the helper reopens the file.
 pub fn lock_exclusive_until(file: &mut File, deadline: Instant) -> Result<(), TryLockError> {
-    match file.try_lock() {
+    lock_until(file, deadline, false)
+}
+
+/// [`lock_exclusive_until`] for a shared lock, which other shared holders
+/// do not block.
+pub fn lock_shared_until(file: &mut File, deadline: Instant) -> Result<(), TryLockError> {
+    lock_until(file, deadline, true)
+}
+
+fn lock_until(file: &mut File, deadline: Instant, shared: bool) -> Result<(), TryLockError> {
+    match if shared {
+        file.try_lock_shared()
+    } else {
+        file.try_lock()
+    } {
         Err(TryLockError::WouldBlock) => {}
         result => return result,
     }
@@ -29,7 +43,11 @@ pub fn lock_exclusive_until(file: &mut File, deadline: Instant) -> Result<(), Tr
     thread::Builder::new()
         .name("raeva-file-lock".to_string())
         .spawn(move || {
-            let result = waiter.lock();
+            let result = if shared {
+                waiter.lock_shared()
+            } else {
+                waiter.lock()
+            };
             let (lock, ready) = &*helper_state;
             let mut wait = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             match (&*wait, result) {
@@ -121,7 +139,7 @@ mod tests {
     use std::fs::{File, OpenOptions, TryLockError};
     use std::time::{Duration, Instant};
 
-    use super::lock_exclusive_until;
+    use super::{lock_exclusive_until, lock_shared_until};
 
     fn open(path: &std::path::Path) -> File {
         let mut options = OpenOptions::new();
@@ -157,5 +175,37 @@ mod tests {
         ));
         contender.unlock().unwrap();
         lock_exclusive_until(&mut open(&path), Instant::now()).unwrap();
+    }
+
+    /// Shared holders do not wait for each other; one waits for an
+    /// exclusive holder, and an exclusive one for every shared holder.
+    ///
+    /// Windows: shared and exclusive `LockFileEx` locks of one byte range
+    /// from separate handles of one process.
+    #[test]
+    fn a_shared_lock_waits_only_for_an_exclusive_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gc.lock");
+        let soon = || Instant::now() + Duration::from_millis(30);
+        let mut first = open(&path);
+        lock_shared_until(&mut first, soon()).unwrap();
+        let mut second = open(&path);
+        lock_shared_until(&mut second, soon()).unwrap();
+        let result = lock_exclusive_until(&mut open(&path), soon());
+        assert!(matches!(result, Err(TryLockError::WouldBlock)));
+        first.unlock().unwrap();
+        second.unlock().unwrap();
+
+        let mut exclusive = open(&path);
+        lock_exclusive_until(&mut exclusive, soon()).unwrap();
+        let result = lock_shared_until(&mut open(&path), soon());
+        assert!(matches!(result, Err(TryLockError::WouldBlock)));
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            exclusive.unlock().unwrap();
+        });
+        let mut waiter = open(&path);
+        lock_shared_until(&mut waiter, Instant::now() + Duration::from_secs(10)).unwrap();
+        release.join().unwrap();
     }
 }

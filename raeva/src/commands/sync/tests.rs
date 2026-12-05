@@ -206,6 +206,9 @@ fn snapshot_policies_are_scoped_to_the_platform_and_module() {
         .into_iter()
         .map(|os| discover_reactor_model(&config, &Platform::new(os, "x86_64").unwrap()).unwrap())
         .collect();
+    // Taken before the call: a check stamped after the call's own clock
+    // reading is one from the future, which counts as none.
+    let checked_at = chrono::Local::now().timestamp();
     for (snapshot_os, snapshot_module, due) in [
         ("linux", "pom.xml", false),
         ("linux", "child/pom.xml", true),
@@ -238,7 +241,7 @@ fn snapshot_policies_are_scoped_to_the_platform_and_module() {
         }
         assert_eq!(
             lock_requires_snapshot_refresh(&lock, &config, &models, |_| {
-                Some(check(chrono::Local::now().timestamp()))
+                Some(check(checked_at))
             }),
             due,
             "snapshot in {snapshot_os}/{snapshot_module}"
@@ -410,54 +413,6 @@ fn with_origins_of_copies_support_pom_urls() {
     assert_eq!(pin.sha256, sha('a'));
 }
 
-/// A file raeva.lock pins by SHA-1 alone is held to it: a resolution that
-/// put other bytes in the store is refused, and the pinned bytes pass.
-#[tokio::test]
-async fn a_sha1_pin_is_checked_against_the_resolved_bytes() {
-    use rv_maven_types::{BlobId, Digest, HashAlgorithm};
-
-    let temp = tempfile::tempdir().unwrap();
-    let store = rv_store::Store::open(temp.path()).unwrap();
-    let lock_with = |checksum: Digest| {
-        let mut lock = Lockfile::new();
-        let mut platform = empty_platform("linux", "x86_64");
-        let mut artifact = package("g", "a", "1");
-        artifact.checksums = vec![checksum];
-        push_package(&mut platform, artifact);
-        lock.platforms.push(platform);
-        lock
-    };
-    let served = store.put_bytes(b"served").await.unwrap();
-    let fresh = lock_with(Digest::Sha256(served.clone()));
-    let sha1_of = |bytes: &[u8]| Digest::of_reader(HashAlgorithm::Sha1, bytes).unwrap();
-
-    let reviewed = lock_with(sha1_of(b"reviewed"));
-    let err = super::download::check_repinned(&reviewed, &fresh, &store)
-        .await
-        .unwrap_err()
-        .to_string();
-    let expected = format!(
-        "g/a/1/a-1.jar: expected sha1 {}, got {}",
-        sha1_of(b"reviewed").hex(),
-        sha1_of(b"served").hex()
-    );
-    assert!(err.contains(&expected), "{err}");
-
-    let same = lock_with(sha1_of(b"served"));
-    super::download::check_repinned(&same, &fresh, &store)
-        .await
-        .unwrap();
-    let gone = lock_with(Digest::Sha256(BlobId::from_bytes(b"gone")));
-    let missing = super::download::check_repinned(&same, &gone, &store).await;
-    assert!(
-        missing
-            .unwrap_err()
-            .to_string()
-            .contains("not in the store"),
-        "an unstored file cannot pass"
-    );
-}
-
 #[test]
 fn only_a_missing_listed_version_lets_a_failed_replay_report_drift() {
     use crate::error::CliError;
@@ -483,4 +438,22 @@ fn only_a_missing_listed_version_lets_a_failed_replay_report_drift() {
     assert!(!super::resolve::no_locked_version(&CliError::Resolve(
         other
     )));
+}
+
+/// The lock a sync wrote holds when the file is its text, or that text with
+/// the CRLF line endings a sync keeps, and not other text that reads the
+/// same.
+#[test]
+fn a_written_lock_holds_as_written_or_with_crlf() {
+    let mut lock = Lockfile::new();
+    lock.platforms.push(empty_platform("linux", "x86_64"));
+    let text = lock.to_toml().unwrap();
+    assert!(super::holds_written(&lock, text.as_bytes()));
+    assert!(super::holds_written(
+        &lock,
+        text.replace('\n', "\r\n").as_bytes()
+    ));
+    let reread = format!("{text}# reviewed\n");
+    assert_eq!(Lockfile::from_toml(&reread).unwrap(), lock);
+    assert!(!super::holds_written(&lock, reread.as_bytes()));
 }

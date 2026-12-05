@@ -8,8 +8,8 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use rv_maven_model::{
-    ActivationContext, DEFAULT_PLUGIN_GROUP, Dependency, EffectivePlugins, HostInput, MappedMojo,
-    Plugin, Project, PropertyMap,
+    ActivationContext, DEFAULT_PLUGIN_GROUP, Dependency, EffectivePlugins, HostInput,
+    LifecycleMapping, Plugin, Project, PropertyMap,
 };
 use rv_maven_types::{BlobId, Version};
 use rv_repo::Repository;
@@ -262,7 +262,7 @@ fn path_coordinate(path: &Dependency) -> String {
         "{}:{}:{}",
         path.group_id,
         path.artifact_id,
-        path.type_.as_deref().unwrap_or("jar")
+        rv_maven_types::encode_coordinate_text(path.type_.as_deref().unwrap_or("jar"))
     );
     if let Some(classifier) = path.classifier.as_deref().filter(|value| !value.is_empty()) {
         let _ = write!(coordinate, ":{classifier}");
@@ -331,6 +331,7 @@ pub(super) type Planned = (
     Vec<PluginMetadata>,
     HashMap<String, ResolvedPluginSet>,
     BTreeSet<rv_lock::MetadataVersion>,
+    BTreeMap<String, bool>,
 );
 
 /// Plans the sets of each module in turn. Build extensions are resolved as
@@ -361,6 +362,9 @@ pub(super) struct Planner<'r> {
     pub(super) named: BTreeSet<String>,
     /// Plugin prefixes found, by prefix and candidate groups.
     pub(super) prefixes: HashMap<String, (String, String)>,
+    /// By plugin set key, whether every module that plans it declares the
+    /// plugin with no execution, no `<extensions>` and no packaging binding.
+    idle: BTreeMap<String, bool>,
     /// The plugin realms of Surefire and Failsafe read, by set key.
     realms: HashMap<String, BTreeMap<String, String>>,
     /// The parents and BOMs a graph pass reads, which the POMs read for
@@ -377,7 +381,7 @@ pub(crate) use crate::resolver::extension_types::ExtensionHandlers;
 #[derive(Debug, Clone, Default)]
 pub(super) struct ExtensionDescriptors {
     pub(super) exported: Vec<String>,
-    pub(super) mappings: Vec<(String, Vec<MappedMojo>)>,
+    pub(super) mappings: Vec<(String, LifecycleMapping)>,
     /// The extension's own jar and the handlers it defines.
     pub(super) handlers: Vec<ExtensionHandlers>,
 }
@@ -423,6 +427,7 @@ impl<'r> Planner<'r> {
                 .unwrap_or_default(),
             named: BTreeSet::new(),
             prefixes: HashMap::new(),
+            idle: BTreeMap::new(),
             realms: HashMap::new(),
             support_poms: None,
             models: ReadModels::default(),
@@ -435,6 +440,7 @@ impl<'r> Planner<'r> {
             self.metadata.into_iter().collect(),
             self.resolved,
             self.markers,
+            self.idle,
         )
     }
 
@@ -454,6 +460,55 @@ impl<'r> Planner<'r> {
                 && gav.artifact_id == artifact_id
                 && version.is_some_and(|version| gav.version == version)
         })
+    }
+
+    /// `model`, `project`'s plugins, under the lifecycle mapping its build
+    /// extensions give its packaging, with the key of each extension's set
+    /// and what their descriptors give.
+    pub(super) async fn with_extension_mapping(
+        &mut self,
+        pom_path: &str,
+        project: &Project,
+        mut model: EffectivePlugins,
+        repos: &[Repository],
+    ) -> Result<(EffectivePlugins, Vec<String>, ExtensionDescriptors)> {
+        let mut keys = Vec::new();
+        let mut found = ExtensionDescriptors::default();
+        for extension in model.build_extensions() {
+            let extension = self.extension_version(pom_path, extension, repos).await?;
+            let request = SetRequest {
+                module: pom_path.to_string(),
+                role: PluginRole::BuildExtension,
+                plugin: extension,
+                paths: Vec::new(),
+                repos: repos.to_vec(),
+                filtered: Vec::new(),
+                handlers: Vec::new(),
+                paths_by: PathResolution::default(),
+            };
+            let key = request.key(&self.resolver().ctx.config.project_root);
+            let mut descriptors = self.resolve_extension(key.clone(), request).await?;
+            found.exported.append(&mut descriptors.exported);
+            found.mappings.append(&mut descriptors.mappings);
+            found.handlers.append(&mut descriptors.handlers);
+            keys.push(key);
+        }
+        let release = &self.resolver().ctx.config.lock.maven.release;
+        let core_wins = model.lifecycle_mapped
+            && release.has(rv_maven_model::MavenChange::CoreMappingsBeatExtensions);
+        let mapping = (found.mappings.iter()).find(|(hint, _)| *hint == model.packaging);
+        if !core_wins && let Some((_, mapping)) = mapping {
+            let invalid = |error: rv_maven_model::PomError| {
+                let path = self.workspace.module_file(pom_path);
+                super::super::project_model_error(error.into(), &path)
+            };
+            model = (project.plugins_with_mapping(mapping).map_err(invalid)?).ok_or_else(|| {
+                ResolveError::InternalError("a plugins build keeps a plugin model".to_string())
+            })?;
+        } else {
+            model.host_reads.clear();
+        }
+        Ok((model, keys, found))
     }
 
     pub(super) async fn plan_module(
@@ -487,36 +542,15 @@ impl<'r> Planner<'r> {
         }
         self.named = own_versions(&model);
 
-        let mut exported = Vec::new();
-        let mut mappings = Vec::new();
-        let mut handlers = Vec::new();
-        for extension in model.build_extensions() {
-            let extension = self.extension_version(pom_path, extension, &repos).await?;
-            let request = SetRequest {
-                module: pom_path.to_string(),
-                role: PluginRole::BuildExtension,
-                plugin: extension,
-                paths: Vec::new(),
-                repos: repos.clone(),
-                filtered: Vec::new(),
-                handlers: Vec::new(),
-                paths_by: PathResolution::default(),
-            };
-            let key = request.key(&self.resolver().ctx.config.project_root);
-            let descriptors = self.resolve_extension(key.clone(), request).await?;
-            exported.extend(descriptors.exported);
-            mappings.extend(descriptors.mappings);
-            handlers.extend(descriptors.handlers);
-            planned.keys.push(key);
-        }
-        if !model.lifecycle_mapped
-            && let Some((_, mapping)) = (mappings.iter()).find(|(hint, _)| *hint == model.packaging)
-        {
-            model = (project.plugins_with_mapping(mapping).map_err(invalid)?).ok_or_else(|| {
-                ResolveError::InternalError("a plugins build keeps a plugin model".to_string())
-            })?;
-            host_reads.append(&mut model.host_reads);
-        }
+        let (mut model, keys, extensions) =
+            (self.with_extension_mapping(pom_path, project, model, &repos)).await?;
+        host_reads.append(&mut model.host_reads);
+        planned.keys.extend(keys);
+        let ExtensionDescriptors {
+            mut exported,
+            handlers,
+            ..
+        } = extensions;
         exported.sort();
         exported.dedup();
 
@@ -598,6 +632,9 @@ impl<'r> Planner<'r> {
                     }),
                 }
             }
+            // Lifecycle bindings and a goal's run are executions of the
+            // model's plugins.
+            let idle = plugin.executions.is_empty() && !plugin.is_extensions();
             let request = SetRequest {
                 module: pom_path.to_string(),
                 role: PluginRole::Plugin,
@@ -609,12 +646,39 @@ impl<'r> Planner<'r> {
                 paths_by: PathResolution::default(),
             };
             let key = request.key(&self.resolver().ctx.config.project_root);
+            *self.idle.entry(key.clone()).or_insert(true) &= idle;
             let providers = self
                 .test_providers(pom_path, &project.dependencies, &request, &project_repos)
                 .await?;
             self.requests.entry(key.clone()).or_insert(request);
             planned.keys.push(key);
             planned.keys.extend(providers);
+        }
+        // Maven gives each plugin that plugin management names without a
+        // version, and no build plugin names, the version the repositories'
+        // metadata leads to, reading its POM and jar to check it
+        // (`LifecyclePluginResolver.resolveMissingPluginVersions`).
+        for managed in &model.plugin_management {
+            if managed.version.is_some() || (model.plugins.iter()).any(|p| p.key() == managed.key())
+            {
+                continue;
+            }
+            let (group_id, artifact_id) = (&managed.group_id, &managed.artifact_id);
+            let version =
+                (self.metadata_version((pom_path, false), group_id, artifact_id, &repos)).await?;
+            let request = SetRequest {
+                module: pom_path.to_string(),
+                role: PluginRole::VersionCheck,
+                plugin: Plugin::new(group_id, artifact_id, Some(&version)),
+                paths: Vec::new(),
+                repos: repos.clone(),
+                filtered: Vec::new(),
+                handlers: Vec::new(),
+                paths_by: PathResolution::default(),
+            };
+            let key = request.key(&self.resolver().ctx.config.project_root);
+            self.requests.entry(key.clone()).or_insert(request);
+            planned.keys.push(key);
         }
         if compilers.is_empty() {
             compilers.push(CompilerRun::lifecycle());
@@ -725,7 +789,7 @@ impl<'r> Planner<'r> {
     /// before its own, then the model's, then those of Maven's request,
     /// each unless an earlier one has its id. A POM's is admitted as its
     /// `<repositories>` are; a refused one still holds its id.
-    fn plugin_repos(&self, model: &[rv_maven_model::Repository]) -> Vec<Repository> {
+    pub(super) fn plugin_repos(&self, model: &[rv_maven_model::Repository]) -> Vec<Repository> {
         let config = &self.resolver.ctx.config;
         let mut repos: Vec<Repository> = Vec::new();
         let settings = config.profile_plugin_repositories().iter();

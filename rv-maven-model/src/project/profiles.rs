@@ -112,6 +112,25 @@ pub(crate) fn interpolate_lineage_activations(
         }
         user_value
     };
+    let release = ctx.environment.maven_release();
+    let shared = crate::MavenChange::DuplicateProfileIdsShareActivation;
+    // It matters where one of them has an activation, which the others
+    // then share.
+    let mut seen = std::collections::HashMap::new();
+    if release.has(shared)
+        && let Some(profile) = pom.profiles.iter().find(|profile| {
+            let activated = profile.activation.is_some();
+            (seen.insert(profile.id.as_str(), activated)).is_some_and(|before| before || activated)
+        })
+    {
+        let construct = format!(
+            "the repeated profile id {}",
+            rv_maven_types::bounded(&profile.id)
+        );
+        return Err(PomError::Unlockable(release.unfollowed(&construct, shared)));
+    }
+    // Before Maven 3.9.7 only a `<file>` condition is interpolated.
+    let conditions_interpolated = release.has(crate::MavenChange::ActivationConditionsInterpolated);
     for profile in &mut pom.profiles {
         let Some(mut activation) = profile.activation.take() else {
             continue;
@@ -132,8 +151,8 @@ pub(crate) fn interpolate_lineage_activations(
         // went into, and count only where it is tested.
         let jdk_reads = ctx.environment.selection(&java_jdk);
         let (probed, probe) = jdk_reads.probed();
-        let with_changed_user_values = changed_user_values
-            .as_ref()
+        let with_changed_user_values = (changed_user_values.as_ref())
+            .filter(|_| conditions_interpolated)
             .map(|changed| {
                 interpolate_activation(activation.clone(), |value| {
                     changed.interpolate_str_exact(value, &probed.detached())
@@ -142,6 +161,9 @@ pub(crate) fn interpolate_lineage_activations(
             .transpose()?;
         let mut jdk_user_value = false;
         let mut interpolated = interpolate_activation(activation, |value| {
+            if !conditions_interpolated {
+                return Ok(value.to_string());
+            }
             jdk_user_value |= record_inputs(value, &probed, false);
             properties.interpolate_str_exact(value, &probed)
         })?;
@@ -158,7 +180,7 @@ pub(crate) fn interpolate_lineage_activations(
             PomError,
         > {
             let mut activated = property.clone();
-            if let Some(property) = &mut activated {
+            if let Some(property) = activated.as_mut().filter(|_| conditions_interpolated) {
                 for (is_name, value) in [(true, &mut property.name), (false, &mut property.value)] {
                     let Some(value) = value else { continue };
                     let recorder = if is_name {
@@ -181,8 +203,8 @@ pub(crate) fn interpolate_lineage_activations(
             Ok(activated)
         };
         interpolated.property = property_activation(&properties, true)?;
-        let changed_property = changed_user_values
-            .as_ref()
+        let changed_property = (changed_user_values.as_ref())
+            .filter(|_| conditions_interpolated)
             .map(|map| property_activation(map, false))
             .transpose()?;
         interpolated.property_name_from_input = property_name_user_value
@@ -233,6 +255,9 @@ pub(crate) fn interpolate_lineage_activations(
                 ..crate::Activation::default()
             },
             |value| {
+                if !conditions_interpolated {
+                    return Ok(value.to_string());
+                }
                 record_inputs(value, &os_reads, false);
                 properties.interpolate_str_exact(value, &os_reads)
             },
@@ -299,13 +324,7 @@ pub(crate) fn interpolate_lineage_activations(
                             .collect();
                         let public_name = |name: &str| {
                             let reads = |text: &str| {
-                                crate::properties::expression_names(text)
-                                    .into_iter()
-                                    .any(|read| {
-                                        ["", "project.properties.", "pom.properties."]
-                                            .into_iter()
-                                            .any(|prefix| read.strip_prefix(prefix) == Some(name))
-                                    })
+                                crate::properties::expression_names(text).contains(&name)
                             };
                             reads(&expression) || properties.values().any(|value| reads(value))
                         };

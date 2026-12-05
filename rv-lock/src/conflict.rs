@@ -325,9 +325,9 @@ mod tests {
             format!("{line}not toml\n"),
             format!("=======\n{line}"),
             format!("<<<<<<< ours\n{line}"),
-            format!("<<<<<<< ours\nschema_version = 10\n[[platforms]]\n=======\n{line}"),
+            format!("<<<<<<< ours\nschema_version = 11\n[[platforms]]\n=======\n{line}"),
             format!(
-                "<<<<<<< ours\nschema_version = 10\n[[platforms]]\nx = 1\n=======\n{line}{line}"
+                "<<<<<<< ours\nschema_version = 11\n[[platforms]]\nx = 1\n=======\n{line}{line}"
             ),
         ] {
             assert_eq!(super::newer_schema(&text), Some(newer), "{text:?}");
@@ -470,7 +470,7 @@ mod tests {
             (
                 unpinned(&ours),
                 "its rows do not read: invalid lockfile: artifact 'com.example:a:1.0:jar' has \
-                 no checksum",
+                 no sha256 checksum",
             ),
         ] {
             let err = recover_pins(&text).unwrap_err();
@@ -498,7 +498,7 @@ mod tests {
         );
         let versions = recover_pins(&both).unwrap();
         let (pin, _) = &versions[0].1.pinned_paths()["t/ext/2/ext-2.jar"];
-        assert_eq!(pin.hex(), "c".repeat(64));
+        assert_eq!(pin.as_str(), "c".repeat(64));
         let locks: Vec<_> = versions.iter().map(|(_, lock)| lock).collect();
         assert_eq!(disagreements(&locks)[0].path, "t/ext/2/ext-2.jar");
     }
@@ -516,15 +516,16 @@ mod tests {
                 second: (2, format!("sha256 {}", "b".repeat(64))),
             }]
         );
-        // Two rows of one lock, a SHA-1 pin and a POM recorded as missing.
+        // Two rows of one lock, a SHA-1 beside the pin and a POM recorded
+        // as missing.
         let mut both = good.clone();
         both.platforms.extend(other.platforms.clone());
         assert_eq!(disagreements(&[&both])[0].second.0, 0);
         let sha1 = |digest: char| {
             let mut lock = linux_lock("1.0", 'a');
-            lock.platforms[0].artifacts[0].checksums = vec![
+            lock.platforms[0].artifacts[0].checksums.push(
                 rv_maven_types::Digest::parse("sha1", &digest.to_string().repeat(40)).unwrap(),
-            ];
+            );
             lock
         };
         assert_eq!(disagreements(&[&sha1('d'), &sha1('e')])[0].path, path);

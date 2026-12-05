@@ -1,29 +1,24 @@
 //! Where one request goes: the mirror that serves a repository and the
 //! credentials sent to it, decided once per request.
 
-use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use rv_config::MirrorConfig;
 
 use crate::auth::{Auth, AuthStore};
 use crate::error::{RepoError, Result};
-use crate::mirror::{MirrorSelector, origins_differ};
+use crate::mirror::MirrorSelector;
 use crate::repository::{Repository, normalize_repo_url};
 
 /// The destination of one request. Nothing downstream re-runs mirror
 /// selection: running it again on an endpoint that is already a mirror URL
-/// matches that mirror as a self-reference and loses `cross_origin`, which
-/// would send the default credential to a foreign mirror.
+/// matches that mirror as a self-reference.
 pub(crate) struct Route<'a> {
     pub(crate) origin: String,
-    origin_id: Option<String>,
+    pub(crate) origin_id: Option<String>,
     pub(crate) endpoint: Repository,
     pub(crate) mirror: Option<MirrorConfig>,
-    /// The default (id-less) credential must not reach `endpoint`: a mirror
-    /// changed scheme, host or port, or `endpoint` is a configured mirror on
-    /// an origin no configured repository shares.
-    pub(crate) cross_origin: bool,
     /// `origin \x1f endpoint \x1f id=<endpoint id>`. Keys the metadata and
     /// POM cache, so a wildcard mirror cannot serve one origin's rows to
     /// another, a changed mirror does not reuse rows fetched through the old
@@ -39,6 +34,39 @@ pub(crate) struct Route<'a> {
 }
 
 impl Route<'_> {
+    /// The repository and mirror a pin mismatch names, with what the body
+    /// is in place of the file when a server answered it: a local file is
+    /// no answer of an access rule.
+    pub(crate) fn served(&self, unlike: Option<crate::Unlike>) -> Box<crate::Served> {
+        Box::new(crate::Served {
+            repo_id: self.origin_id.clone(),
+            repo_url: rv_config::redact_repository_url(&self.origin),
+            mirror: (self.mirror.as_ref()).map(|_| rv_config::redact_url(&self.endpoint.url)),
+            unlike: unlike.filter(|_| !self.endpoint.is_local()),
+        })
+    }
+
+    /// The refusal of a body no checksum vouches for, at `path`, when the
+    /// repository answered with something plainly not the file asked for.
+    /// The flag that accepts a missing checksum file accepts only the file.
+    pub(crate) fn refuse(&self, path: &str, unlike: Option<crate::Unlike>) -> Option<RepoError> {
+        let page = self.served(unlike);
+        page.unlike.is_some().then(|| RepoError::MissingChecksum {
+            path: path.to_string(),
+            page: Some(page),
+        })
+    }
+
+    /// The route as the store records the files it serves, keyed as
+    /// [`Self::scope`] is.
+    pub(crate) fn served_route(&self) -> rv_store::ServedRoute {
+        rv_store::ServedRoute {
+            repo_url: self.origin.clone(),
+            endpoint_url: self.endpoint.url.clone(),
+            endpoint_id: self.endpoint.id.clone().unwrap_or_default(),
+        }
+    }
+
     /// The credential for `endpoint`, looked up on first use. A request that
     /// a cache answers never reads the credential sources. Every request
     /// reads it first, so a blocked mirror refuses them here.
@@ -60,10 +88,20 @@ impl Route<'_> {
             return Ok(auth.as_ref());
         }
         let generation = self.auth_store.generation();
-        let auth = self
-            .auth_store
-            .for_repository_with_policy(&self.endpoint, self.cross_origin)?;
+        let auth = self.auth_store.for_repository(&self.endpoint)?;
         Ok(self.auth.get_or_init(|| (auth, generation)).0.as_ref())
+    }
+
+    /// The credential a request on this route sends: the one it picked,
+    /// once it has, though a project POM naming an origin since may give
+    /// another route to it more. One URL under one id may send one as
+    /// configured and none as a POM declares it, and a refusal or a
+    /// download under one is no answer for the other.
+    pub(crate) fn sends(&self) -> crate::auth::Sends {
+        match self.auth.get() {
+            Some((auth, _)) => crate::auth::Sends::of(auth.as_ref()),
+            None => self.auth_store.sends(&self.endpoint),
+        }
     }
 
     /// The credential generation a request that took `generation` before
@@ -76,7 +114,6 @@ impl Route<'_> {
         RouteInfo {
             endpoint: self.endpoint.clone(),
             mirror: self.mirror.clone(),
-            cross_origin: self.cross_origin,
         }
     }
 }
@@ -91,28 +128,43 @@ pub struct RouteInfo {
     pub endpoint: Repository,
     /// The configured mirror that replaced the repository, if one did.
     pub mirror: Option<MirrorConfig>,
-    /// Whether the default (id-less) credential is withheld from the
-    /// endpoint because it is on another origin than the repository, or is a
-    /// configured mirror on an origin no configured repository shares.
-    pub cross_origin: bool,
 }
 
 /// Mirror selection and credentials for every request of one client.
 #[derive(Clone, Debug)]
 pub(crate) struct Router {
     mirrors: MirrorSelector,
-    foreign_mirrors: ForeignMirrors,
     auth: AuthStore,
     maven_39: bool,
+    /// What [`Self::route`] decided for each repository, by what it reads
+    /// of one: its id, URL, URL as declared and layout.
+    decided: Arc<RwLock<HashMap<RouteKey, Decision>>>,
+}
+
+type RouteKey = (Option<String>, String, String, String);
+
+/// The parts of a [`Route`] that only the [`RouteKey`] of its repository
+/// decides.
+#[derive(Clone, Debug)]
+struct Decision {
+    endpoint_id: Option<String>,
+    endpoint_url: String,
+    endpoint_declared_url: String,
+    mirror: Option<MirrorConfig>,
+    /// Whether a mirror of the configuration took the repository.
+    redirected: bool,
+    host_changed: bool,
+    scope: String,
+    fails_build: bool,
 }
 
 impl Router {
     pub(crate) fn from_config(config: &rv_config::Config) -> Result<Self> {
         Ok(Self {
             mirrors: MirrorSelector::from_config(config),
-            foreign_mirrors: ForeignMirrors::from_config(config),
             auth: AuthStore::from_config(config)?,
-            maven_39: config.lock.maven.mode == rv_maven_types::MavenMode::Maven39,
+            maven_39: config.lock.maven.mode() == rv_maven_types::MavenMode::Maven39,
+            decided: Arc::default(),
         })
     }
 
@@ -120,16 +172,10 @@ impl Router {
     pub(crate) fn new(mirrors: MirrorSelector, auth: AuthStore) -> Self {
         Self {
             mirrors,
-            foreign_mirrors: ForeignMirrors::default(),
             auth,
             maven_39: false,
+            decided: Arc::default(),
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_foreign_mirrors(mut self, urls: &[&str]) -> Self {
-        self.foreign_mirrors.urls = urls.iter().map(|url| normalize_repo_url(url)).collect();
-        self
     }
 
     /// This router with the Maven 3.10 credential scope of `config`.
@@ -145,21 +191,75 @@ impl Router {
     /// Decide where requests for `repo` go. Mirror selection runs here and
     /// nowhere else.
     pub(crate) fn route(&self, repo: &Repository) -> Route<'_> {
-        let (mut endpoint, mirror, host_changed) = self.mirrors.select(repo);
-        endpoint.set_descriptor(repo.descriptor() && mirror.is_none());
-        let scope = cache_scope_key(rv_config::stored_repository(&repo.url), &endpoint);
-        let fails_build =
-            self.maven_39 && mirror.is_none() && crate::policy::backslash_in_port(&repo.url);
+        let key = (
+            repo.id.clone(),
+            repo.url.clone(),
+            repo.declared_url().to_string(),
+            repo.layout().to_string(),
+        );
+        let decided = (self.decided.read())
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&key)
+            .cloned();
+        let decision = match decided {
+            Some(decision) => {
+                if decision.redirected
+                    && let Some(mirror) = &decision.mirror
+                {
+                    crate::mirror::log_redirect(
+                        repo,
+                        mirror,
+                        &decision.endpoint_id,
+                        decision.host_changed,
+                    );
+                }
+                decision
+            }
+            None => {
+                let decision = self.decide(repo);
+                // A selection that may warn is made again for each request.
+                if self.mirrors.selects_quietly() {
+                    (self.decided.write())
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(key, decision.clone());
+                }
+                decision
+            }
+        };
+        let mut endpoint = repo.clone();
+        endpoint.set_endpoint(
+            decision.endpoint_id,
+            decision.endpoint_url,
+            decision.endpoint_declared_url,
+        );
+        endpoint.set_descriptor(repo.descriptor() && decision.mirror.is_none());
         Route {
             origin: repo.url.clone(),
             origin_id: repo.id.clone(),
-            cross_origin: host_changed || self.foreign_mirrors.contains(&endpoint.url),
             endpoint,
-            mirror,
-            scope,
-            fails_build,
+            mirror: decision.mirror,
+            scope: decision.scope,
+            fails_build: decision.fails_build,
             auth_store: &self.auth,
             auth: OnceLock::new(),
+        }
+    }
+
+    fn decide(&self, repo: &Repository) -> Decision {
+        let (endpoint, mirror, host_changed, redirected) = self.mirrors.select(repo);
+        let scope = cache_scope_key(rv_config::stored_repository(&repo.url), &endpoint);
+        let fails_build = self.maven_39
+            && mirror.is_none()
+            && crate::policy::backslash_in_port(repo.declared_url());
+        Decision {
+            redirected,
+            endpoint_declared_url: endpoint.declared_url().to_string(),
+            endpoint_id: endpoint.id,
+            endpoint_url: endpoint.url,
+            mirror,
+            host_changed,
+            scope,
+            fails_build,
         }
     }
 }
@@ -189,12 +289,11 @@ impl Router {
             true,
             false,
         ));
-        let same_endpoint =
-            twin.endpoint.url == route.endpoint.url && twin.cross_origin == route.cross_origin;
+        let same_endpoint = twin.endpoint.url == route.endpoint.url;
         let without_credential = || {
             [&twin, route]
                 .iter()
-                .all(|route| !(self.auth).has_credential(&route.endpoint, route.cross_origin))
+                .all(|route| !(self.auth).has_credential(&route.endpoint))
         };
         (twin.endpoint.id.is_some()
             && twin.endpoint.id == route.endpoint.id
@@ -209,6 +308,34 @@ impl Router {
 /// files, such as `raeva export-m2` writing the repository ids Maven checks.
 pub fn mirrored_repository(config: &rv_config::Config, repo: &Repository) -> Repository {
     crate::mirror::resolve_mirror(config.mirrors(), repo).0
+}
+
+/// [`crate::RepoClient::served_route`] under `config`'s mirrors, for callers
+/// without a client, with the endpoint URL normalized.
+pub fn mirrored_route(config: &rv_config::Config, repo: &Repository) -> rv_store::ServedRoute {
+    let endpoint = mirrored_repository(config, repo);
+    rv_store::ServedRoute {
+        repo_url: repo.url.clone(),
+        endpoint_url: normalize_repo_url(&endpoint.url),
+        endpoint_id: endpoint.id.unwrap_or_default(),
+    }
+}
+
+/// Whether the stored route `stored` is `current`, a route a request takes
+/// now: one id, and the repository and endpoint URLs each one repository
+/// as `origins` records it ([`rv_lock::LockOrigins::same_repository`]). Restore,
+/// export and the frozen check take a stored copy by this one rule.
+pub fn same_route(
+    origins: &rv_lock::LockOrigins,
+    stored: &rv_store::ServedRoute,
+    current: &rv_store::ServedRoute,
+) -> bool {
+    stored.endpoint_id == current.endpoint_id
+        && origins.same_repository(
+            rv_config::stored_repository(&stored.repo_url),
+            rv_config::stored_repository(&current.repo_url),
+        )
+        && origins.same_repository(&stored.endpoint_url, &current.endpoint_url)
 }
 
 /// Build the metadata and POM cache scope for an `(origin, endpoint)` pair.
@@ -270,41 +397,6 @@ pub fn map_scope_urls(scope: &str, map: impl Fn(&str) -> Option<String>) -> Opti
     Some(parts?.join("\u{1f}"))
 }
 
-/// Configured mirror URLs that must not receive the default (id-less)
-/// credential.
-///
-/// A repository whose own URL is a mirror's, such as one a POM declares
-/// with that URL, matches the mirror as a self-reference, so mirror
-/// selection reports no origin change. Knowing the mirror URLs keeps the
-/// decision a routed request gets: the mirror's own id-scoped entry, never
-/// the default.
-///
-/// A mirror on the origin of a configured repository is not foreign: the
-/// default credential already reaches that origin through the repository.
-#[derive(Debug, Clone, Default)]
-struct ForeignMirrors {
-    urls: HashSet<String>,
-}
-
-impl ForeignMirrors {
-    fn from_config(config: &rv_config::Config) -> Self {
-        Self {
-            urls: config
-                .mirrors()
-                .iter()
-                .filter(|mirror| {
-                    (config.all_repositories()).all(|repo| origins_differ(&repo.url, &mirror.url))
-                })
-                .map(|mirror| normalize_repo_url(&mirror.url))
-                .collect(),
-        }
-    }
-
-    fn contains(&self, url: &str) -> bool {
-        self.urls.contains(&normalize_repo_url(url))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     /// An id that reads as a URL is no URL to map.
@@ -362,7 +454,6 @@ mod tests {
             MirrorSelector::default(),
             AuthStore::from_auth_configs(auth).expect("auth"),
         )
-        .with_foreign_mirrors(&["https://cdn.example/maven"])
     }
 
     fn token(auth: Option<&Auth>) -> Option<String> {
@@ -416,46 +507,40 @@ mod tests {
             Some("mirror-token")
         );
         assert_eq!(route.endpoint.id.as_deref(), Some("mirror"));
-        assert!(!route.cross_origin);
         assert!(!route.endpoint.snapshots_enabled);
         assert!(route.mirror.is_some());
     }
 
     /// A repository declared with a mirror's own URL matches the mirror as
-    /// a self-reference, so mirror selection sees no origin change. The
-    /// default credential must still stay off that origin, though the
-    /// mirror's own id-scoped credential applies and a mirror on a
-    /// configured origin is not foreign.
+    /// a self-reference. An entry without an id that does not list it stays
+    /// off that origin, though the mirror's own id-scoped credential applies.
     #[test]
     fn a_foreign_mirror_url_gets_only_its_own_credential() {
-        let default = bearer(None, "corp-token");
+        let mut default = bearer(None, "corp-token");
+        default.urls = vec!["https://nexus.corp/".to_string()];
         let cdn = bearer(Some("cdn"), "cdn-token");
-        for (auth, id, url, cross_origin, expected) in [
+        for (auth, id, url, expected) in [
             (
                 vec![default.clone()],
                 "cdn",
                 "https://cdn.example/maven/",
-                true,
                 None,
             ),
             (
                 vec![cdn, default.clone()],
                 "cdn",
                 "https://cdn.example/maven/",
-                true,
                 Some("cdn-token"),
             ),
             (
                 vec![default],
                 "internal",
                 "https://nexus.corp/mirror/",
-                false,
                 Some("corp-token"),
             ),
         ] {
             let router = router(&auth);
             let route = router.route(&Repository::new(Some(id.to_string()), url, true, true));
-            assert_eq!(route.cross_origin, cross_origin, "{id} {url}");
             // A route looks up its credential once.
             for _ in 0..2 {
                 let found = token(route.auth().expect("lookup"));

@@ -1225,16 +1225,16 @@ fn a_parent_only_a_module_sorted_before_read_is_taken() {
     }
 }
 
-/// Maven 3.9 keeps the first build of an imported BOM in its session cache
+/// Maven keeps the first build of an imported BOM in its session cache
 /// for every later import of the coordinates. `bom` manages `lib` at
 /// `${lib.version}`, 1 in `bom` and 2 in `.mvn/maven.config`: `a`'s project
 /// build imports it with the user property, and `wrapper`, which `b`
 /// depends on, takes that build, so Maven 3.9.12 locks `lib:2` whichever
-/// module is listed first and 3.10.0, which builds the import again
-/// without user properties, `lib:1`. `pbom` manages `lib2` at 2 under a
-/// profile on the `pom` packaging: the pom-packaged `c` builds it first,
-/// so `d` takes `lib2:2` in Maven 3.9.12, and so does `e` through `d`'s
-/// model; 3.10.0 builds `d`'s own, `lib2:1`. The reactor BOM `rb` that
+/// module is listed first and 3.10.0, which reads the BOM without user
+/// properties, `lib:1`. `pbom` manages `lib2` at 2 under a profile on the
+/// `pom` packaging: the pom-packaged `c` builds it first, so `d` takes
+/// `lib2:2` in Maven 3.9.12, and so does `e` through `d`'s model; in
+/// 3.10.0 no BOM's profile sees the packaging, so `lib2:1`. The reactor BOM `rb` that
 /// `wrapper3` imports is read through an external POM, so an edit to it
 /// changes the record of `b2`, which depends on `wrapper3`.
 #[test]
@@ -1645,7 +1645,9 @@ debian</os.detection.classifierWithLikes></properties>";
     )
     .expect("write pom.xml");
     let nat = "<dependencies><dependency><groupId>t</groupId><artifactId>nat</artifactId>\
-<version>1</version><classifier>${os.detected.classifier}</classifier></dependency></dependencies>";
+<version>1</version><classifier>${os.detected.classifier}</classifier></dependency></dependencies>\
+<build><extensions><extension><groupId>kr.motd.maven</groupId><artifactId>os-maven-plugin</artifactId>\
+<version>1.7.1</version></extension></extensions></build>";
     fs::create_dir_all(root.join("m1")).expect("mkdir module");
     fs::write(
         root.join("m1/pom.xml"),

@@ -10,8 +10,7 @@ use rv_lock::Platform;
 use super::{Outcome, Row};
 use crate::output::WarningCode;
 
-/// Where the pages doctor points to are, for a binary install too.
-const DOCS: &str = "https://github.com/raeva-io/raeva/blob/main/docs/";
+use crate::DOCS;
 
 /// The POM file names of Maven Polyglot, besides `pom.xml`. A `Gemfile`
 /// or a `.gemspec`, which Polyglot Ruby also reads, is left out: alone it
@@ -96,7 +95,9 @@ pub(super) fn check(config: &Config, offline: bool) -> Preflight {
         read => Some(read),
     };
     let mut plugins = plugins_row(config.plugins.is_some(), lock.as_ref());
-    if let Some(Err(err)) = (config.plugin_trace()).map(|trace| trace.launcher(root)) {
+    if let Some(Err(err)) =
+        (config.plugin_launcher()).map(|mvn| rv_config::project_launcher(root, Some(mvn)))
+    {
         plugins = Row::new("plugins", err.to_string(), Outcome::Config);
     } else if plugins.outcome == Outcome::Ok
         && let Some(Ok(lock)) = &lock
@@ -167,9 +168,9 @@ fn plugins_row(wanted: bool, lock: Option<&LockRead>) -> Row {
             let details = format!(
                 "raeva.lock holds no plugin tables, so it pins no Maven plugins, and build \
                  extensions only for a module that resolves a dependency type Maven's core \
-                 does not define: \
-                 '[plugins] lock = true' in raeva.toml locks the plugins and build extensions, \
-                 and '[plugins] trace' the artifacts they fetch while they run \
+                 does not define: run 'raeva sync --build test' to lock them, which writes \
+                 [plugins] lock = true and the launcher's Maven release into raeva.toml, and \
+                 add --record to pin what the plugins fetch while they run \
                  ({DOCS}offline-builds.md)"
             );
             Row::new(CHECK, details, Outcome::Info).with_code(WarningCode::PluginsNotLocked)
@@ -179,7 +180,7 @@ fn plugins_row(wanted: bool, lock: Option<&LockRead>) -> Row {
 
 /// A warning when `raeva sync --frozen` refuses `lock`'s plugin tables
 /// without resolving, as it does tables from other inputs or a trace of
-/// another build, or, with `[plugins] trace`, an OS and architecture with
+/// another build, or, with `[plugins] record`, an OS and architecture with
 /// no trace of that build: this machine's first, then the others.
 fn trace_row(config: &Config, lock: &rv_lock::Lockfile) -> Option<Row> {
     let stale = |details: String| {
@@ -188,7 +189,12 @@ fn trace_row(config: &Config, lock: &rv_lock::Lockfile) -> Option<Row> {
     let platforms: Vec<Platform> = (lock.platforms.iter())
         .map(|entry| entry.platform.clone())
         .collect();
-    if let Err(err) = crate::commands::sync::check_plugin_tables(config, Some(lock), &platforms) {
+    let mut followed = config.clone();
+    let checked =
+        crate::commands::sync::follow_recorded_release(&mut followed, lock).and_then(|()| {
+            crate::commands::sync::check_plugin_tables(&followed, Some(lock), &platforms)
+        });
+    if let Err(err) = checked {
         let details = match err {
             crate::error::CliError::LockfileMismatch { details, .. } => details,
             err => err.to_string(),
@@ -206,7 +212,7 @@ fn trace_row(config: &Config, lock: &rv_lock::Lockfile) -> Option<Row> {
         |os_arch: &&String| !crate::commands::sync::traced_on(config, &lock.platforms, os_arch);
     if systems.get(&host).filter(untraced).is_some() {
         return Some(stale(format!(
-            "raeva.toml's [plugins] trace or mvn has no matching trace in raeva.lock for \
+            "raeva.toml's [plugins] record or mvn has no matching recording in raeva.lock for \
              {host}, so raeva sync --frozen fails; run raeva sync online"
         )));
     }
@@ -217,7 +223,7 @@ fn trace_row(config: &Config, lock: &rv_lock::Lockfile) -> Option<Row> {
         .collect();
     (!others.is_empty()).then(|| {
         stale(format!(
-            "raeva.lock has no trace for {} of the build [plugins] trace names, so raeva sync \
+            "raeva.lock has no recording for {} of the build [plugins] record names, so raeva sync \
              --frozen there fails until an online raeva sync runs on that OS",
             others.join(", ")
         ))
@@ -236,7 +242,10 @@ fn maven_mode_row(config: &Config) -> Row {
     };
     Row::new(
         CHECK,
-        format!("Maven {}, {source}", selection.mode),
+        match selection.exact {
+            true => format!("Maven {}, {source}", selection.release.version()),
+            false => format!("Maven {}, {source}", selection.mode()),
+        },
         Outcome::Info,
     )
 }
@@ -268,6 +277,16 @@ fn core_extensions(mvn: &Path) -> Result<Vec<String>, String> {
     Ok((extensions.iter())
         .map(|extension| format!("{}:{}", extension.group_id, extension.artifact_id))
         .collect())
+}
+
+/// The core extensions `.mvn/extensions.xml` loads that may make a model
+/// raeva does not read, which leaves out os-maven-plugin, whose properties
+/// raeva sets; none when the file cannot be read.
+pub(crate) fn model_extensions(mvn: &Path) -> Vec<String> {
+    (core_extensions(mvn).unwrap_or_default().into_iter())
+        .filter(|key| key != OS_MAVEN_PLUGIN)
+        .map(|key| rv_maven_types::bounded(&key).to_string())
+        .collect()
 }
 
 /// Maven Polyglot: a core extension of its group, or a polyglot POM where
@@ -567,7 +586,7 @@ fn git_root(root: &Path) -> Option<PathBuf> {
 }
 
 /// Whether a CI file at the git root runs `raeva sync --frozen`, or
-/// setup-raeva with `check: true`, which runs it.
+/// setup-raeva with `check: true`, which runs it, or `raeva mvn`.
 fn ci_check(root: &Path, git_root: &Path, found: &mut Preflight) {
     const CHECK: &str = "CI check";
     let mut files: Vec<PathBuf> = CI_FILES.iter().map(|file| git_root.join(file)).collect();
@@ -585,21 +604,40 @@ fn ci_check(root: &Path, git_root: &Path, found: &mut Preflight) {
         yaml.sort();
         files.extend(yaml);
     }
-    let mut checking = Vec::new();
+    const FROZEN: &str = "raeva sync --frozen";
+    const MVN: &str = "raeva mvn";
+    let mut checking: Vec<(&str, String)> = Vec::new();
     let mut unread = Vec::new();
     for path in &files {
         match rv_config::read_optional_project_input_string(path) {
-            Ok(Some(text)) if runs_frozen_sync(&text) => checking.push(shown_path(git_root, path)),
-            Ok(_) => {}
+            Ok(Some(text)) => {
+                for (command, runs) in [
+                    (FROZEN, runs_frozen_sync(&text)),
+                    (MVN, runs_raeva_mvn(&text)),
+                ] {
+                    if runs {
+                        checking.push((command, shown_path(git_root, path)));
+                    }
+                }
+            }
+            Ok(None) => {}
             Err(err) => unread.push(err.to_string()),
         }
     }
     if !checking.is_empty() {
-        found.rows.push(Row::new(
-            CHECK,
-            format!("raeva sync --frozen runs in {}", checking.join(", ")),
-            Outcome::Info,
-        ));
+        let runs: Vec<String> = [FROZEN, MVN]
+            .into_iter()
+            .filter_map(|command| {
+                let files: Vec<&str> = (checking.iter())
+                    .filter(|(found, _)| *found == command)
+                    .map(|(_, file)| file.as_str())
+                    .collect();
+                (!files.is_empty()).then(|| format!("{command} runs in {}", files.join(", ")))
+            })
+            .collect();
+        found
+            .rows
+            .push(Row::new(CHECK, runs.join("; "), Outcome::Info));
         return;
     }
     if !unread.is_empty() {
@@ -614,8 +652,8 @@ fn ci_check(root: &Path, git_root: &Path, found: &mut Preflight) {
         Row::new(
             CHECK,
             format!(
-                "no CI file runs raeva sync --frozen, so nothing checks raeva.lock against the \
-                 POMs; a job to add is below ({DOCS}ci.md)"
+                "no CI file runs raeva sync --frozen or raeva mvn, so nothing checks raeva.lock \
+                 against the POMs; a job to add is below ({DOCS}ci.md)"
             ),
             Outcome::Warn,
         )
@@ -660,23 +698,34 @@ fn runs_frozen_sync(text: &str) -> bool {
                 && has("check", |value| value.eq_ignore_ascii_case("true"))
         });
     setup_raeva
-        || (lines.iter())
-            .flat_map(|(_, line)| line.split([';', '&', '|']))
-            .any(|command| {
-                let words: Vec<&str> = (command
-                    .split(|c: char| c.is_whitespace() || "'\"`()".contains(c)))
-                .filter(|word| !word.is_empty())
-                .collect();
-                let raeva = words.iter().position(|word| {
-                    word.rsplit(['/', '\\'])
-                        .next()
-                        .is_some_and(|name| name == "raeva" || name == "raeva.exe")
-                });
-                raeva.is_some_and(|at| {
-                    let rest = &words[at + 1..];
-                    rest.contains(&"sync") && (rest.contains(&"--frozen") || rest.contains(&"-f"))
-                })
-            })
+        || runs_raeva(&lines, |rest| {
+            rest.contains(&"sync") && (rest.contains(&"--frozen") || rest.contains(&"-f"))
+        })
+}
+
+/// Whether `text` has a command that runs `raeva ... mvn`, which checks
+/// raeva.lock as `raeva sync --frozen` does before Maven starts.
+fn runs_raeva_mvn(text: &str) -> bool {
+    runs_raeva(&logical_lines(text), |rest| rest.contains(&"mvn"))
+}
+
+/// Whether one of `lines` has a command, also quoted or chained with `;`,
+/// `&&` or `|`, that runs raeva with the arguments `holds` takes.
+fn runs_raeva(lines: &[(usize, String)], holds: impl Fn(&[&str]) -> bool) -> bool {
+    (lines.iter())
+        .flat_map(|(_, line)| line.split([';', '&', '|']))
+        .any(|command| {
+            let words: Vec<&str> = (command
+                .split(|c: char| c.is_whitespace() || "'\"`()".contains(c)))
+            .filter(|word| !word.is_empty())
+            .collect();
+            let raeva = words.iter().position(|word| {
+                word.rsplit(['/', '\\'])
+                    .next()
+                    .is_some_and(|name| name == "raeva" || name == "raeva.exe")
+            });
+            raeva.is_some_and(|at| holds(&words[at + 1..]))
+        })
 }
 
 /// The lines of `text` with their indentation, without `#` comments and

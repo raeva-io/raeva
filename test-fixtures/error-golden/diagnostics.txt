@@ -32,11 +32,10 @@ STORE Failure
 artifact store error: integrity check failed: bad
 ----
 STORE Failure
-lock timeout acquiring lock
-
-Another raeva process holds the store lock. Wait for it to finish or terminate the holder process before retrying. Do NOT delete the lock file while a process may still be running: with advisory file locks, removing the file creates a new inode that a fresh process can lock independently of the existing holder, breaking mutual exclusion.
-
-Lock holder info: pid 7
+another raeva process (pid 7) still held the store lock /raeva/store/.lock after 60 seconds. Wait for that process to finish, or stop it, and retry. Do not delete the lock file while that process runs: a new process would lock a new file at the same path, and both would proceed at once.
+----
+STORE Failure
+other raeva commands were still using the store at /raeva/store after 60 seconds, so `raeva store gc` removed nothing; run it again once they have finished
 ----
 STORE Failure
 artifact store error: /raeva/index.sqlite was written by a newer raeva (schema generation 2, this raeva knows up to 1), so this one leaves it alone
@@ -98,14 +97,14 @@ Invalid repository metadata: invalid metadata: bad xml
 
 ----
 AUTH Config
-Authentication failed: auth error: no token
+Authentication failed: no token
 
   Suggestions:
     - Run 'raeva doctor' to diagnose repository connectivity
 
 ----
 PROXY_AUTH Config
-Authentication failed: auth error: 407 Proxy Authentication Required for https://repo.example/m2/a.pom - the proxy wants credentials: username and password (or token) in config.toml or settings.xml, or user:password@ in HTTPS_PROXY or HTTP_PROXY
+Authentication failed: 407 Proxy Authentication Required for https://repo.example/m2/a.pom - the proxy wants credentials: username and password (or token) in config.toml or settings.xml, or user:password@ in HTTPS_PROXY or HTTP_PROXY
 
   Suggestions:
     - Run 'raeva doctor' to diagnose repository connectivity
@@ -125,7 +124,7 @@ Authentication required for repository access
     - repository without an id at https://repo.example/m2/ (HTTP 403: no credentials were sent)
 
   Suggestions:
-    - Give the repository an id to configure its credentials in ~/.m2/settings.xml or the user config.toml
+    - Give the repository an id to configure its credentials in ~/.m2/settings.xml or the user config.toml, or list its URL in the urls of a config.toml [[auth]] entry without an id
     - Run 'raeva doctor' to diagnose repository connectivity
 
 ----
@@ -162,7 +161,8 @@ Authentication required for repository access
       password = "your-password"
 
       A registry token that stands in for a password goes in password; use
-      token = "..." only for HTTP Bearer authentication.
+      token = "..." only for HTTP Bearer authentication. An entry without an id
+      lists the URLs it may be sent to instead: urls = ["https://host/path/"].
 
     - Run 'raeva doctor' to diagnose repository connectivity
 
@@ -221,6 +221,28 @@ The repository refused the credentials raeva sent
     - Run 'raeva doctor' to diagnose repository connectivity
 
 ----
+LOCKFILE_MISMATCH LockMismatch
+While fetching g:a:1:
+
+Repository error: checksum mismatch for g/a/1/a-1.pom: expected sha256:ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb (the raeva.lock pin), got sha256:3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d
+
+  The repository 'corp' (https://repo.example/m2/) served these bytes.
+
+  Suggestions:
+    - Ask the publisher, or the operator of the mirror, why the bytes changed: a republished release, a mirror that rewrites files, and tampering look the same here. If the new bytes are intended, run 'raeva sync --update' and review the changes to raeva.lock before committing it
+
+----
+LOCKFILE_MISMATCH LockMismatch
+While fetching g:a:1:
+
+Repository error: checksum mismatch for g/a/1/a-1.pom: expected sha256:ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb (the raeva.lock pin), got sha256:3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d
+
+  The mirror https://gate.example/ of the repository 'corp' (https://repo.example/m2/) answered with an HTML page, not a POM.
+
+  Suggestions:
+    - A login page, a bot wall or a captive portal answers this way in place of the file, and raeva.lock is not at fault: run the command again later or from another network, or check the repository's access rules and the credentials raeva sends to it
+
+----
 NETWORK Network
 While fetching g:a:1:
 
@@ -263,14 +285,27 @@ Repository error: unexpected response: 500 Internal Server Error for https://rep
     - Run 'raeva doctor' to diagnose repository connectivity
 
 ----
+REPOSITORY_CONFIG Config
+While fetching g:a:1:
+
+Repository error: repository mavengems has no http, https or file URL. Maven reads such a URL only through a build extension, such as a wagon, which raeva does not run.
+
+  Searched:
+    - repository mavengems, not asked: no http, https or file URL
+    - https://repo.example/m2/ (404)
+
+  Suggestions:
+    - raeva cannot lock what only that repository serves: declare a repository with an http, https or file URL that serves it, or build without the module that needs it
+
+----
 INVALID_POM Resolution
 Parent POM not found: g:p:1-SNAPSHOT
 
   This parent POM could not be resolved.
 
   Suggestions:
-    - SNAPSHOT parents require a repository with snapshots = true
-    - If the parent is internal, add its repository to raeva.toml
+    - SNAPSHOT parents require a repository with snapshots enabled
+    - If the parent is internal, declare its repository where Maven looks for it too: in the POM's <repositories> (<pluginRepositories> for a plugin's parent), or in an active profile of settings.xml
     - raeva does not search a file: repository that a fetched POM, a dependency's or a plugin's, declares, even with allow_transitive_repositories
     - A local <relativePath> parent is read only inside the project directory, or one level above a single module; run raeva from a directory that contains it
 
@@ -455,7 +490,6 @@ Version conflict: g:a
 
   Suggestions:
     - Pin the version in pom.xml, with <dependencyManagement> or a direct dependency
-    - Run 'raeva tree' to locate conflicting requests
 
 ----
 IO Failure
@@ -523,6 +557,13 @@ export error: raeva.lock pins the POM for k to sha256 1, but the content store h
 
   Suggestions:
     - Run 'raeva sync' with network access to restore the locked POMs, then retry the export
+
+----
+LOCKFILE_MISMATCH LockMismatch
+export error: raeva.lock pins k to sha256 1, and the content store holds those bytes only as fetched through a repository, mirror or repository id that neither raeva.lock nor these settings name for it
+
+  Suggestions:
+    - Run 'raeva sync' once with these settings and network access, so raeva fetches the locked files through the repositories and mirrors they name, then retry the export
 
 ----
 LOCKFILE_INVALID Config
@@ -621,10 +662,70 @@ failed to download 12 artifact(s): Authentication required for repository access
       password = "your-password"
 
       A registry token that stands in for a password goes in password; use
-      token = "..." only for HTTP Bearer authentication.
+      token = "..." only for HTTP Bearer authentication. An entry without an id
+      lists the URLs it may be sent to instead: urls = ["https://host/path/"].
 
     - Run 'raeva doctor' to diagnose repository connectivity
 
+----
+NETWORK Network
+4 pinned files are in the store but were fetched as q07-mirror-b at https://old.example/m2/; these settings reach them as q07-mirror-c at https://old.example/m2/. raeva uses a stored file only through the route that fetched it, and could not reach old.example to fetch them again. Run once with network access, or restore the earlier mirror id.
+----
+NETWORK Network
+4 pinned files are in the store but were fetched as q07-mirror-a at https://old.example/m2/ (3 files) and q07-mirror-b at https://old.example/m2/ (1 file); these settings reach them as q07-mirror-c at https://old.example/m2/. raeva uses a stored file only through the route that fetched it, and could not reach old.example to fetch them again. Run once with network access, or restore the earlier mirror id.
+----
+NETWORK Network
+3 pinned files are in the store but were fetched as q07-mirror-b at https://old.example/m2/; these settings reach them as q07-mirror-c at https://old.example/m2/ (2 files) and q07-mirror-d at https://old.example/m2/ (1 file). raeva uses a stored file only through the route that fetched it, and could not reach old.example to fetch them again. Run once with network access, or restore the earlier mirror id.
+----
+NETWORK Network
+3 pinned files are in the store but were fetched as q07-mirror-b at https://old.example/m2/ (1 file) and m at https://old.example/m2/ (2 files); these settings reach them as q07-mirror-c at https://old.example/m2/ (1 file) and m at https://new.example/m2/ (2 files). raeva uses a stored file only through the route that fetched it, and could not reach old.example or new.example to fetch them again. Run once with network access, or restore the earlier settings.
+
+failed to download 1 artifact(s): Network error while accessing repositories
+
+  transfer failed: slow
+
+  Failed:
+    g:b:1:jar: transfer failed: slow
+
+  Suggestions:
+    - Run the command again later: when resolving, raeva does not fall back to another repository after a failure like this, on purpose, so raeva.lock does not depend on which repository answered
+    - Check your network connection and proxy settings
+    - If you are behind a proxy, set HTTPS_PROXY and HTTP_PROXY (NO_PROXY for hosts to reach directly), or configure one in config.toml or settings.xml
+    - Run 'raeva doctor' to diagnose repository connectivity
+
+----
+OFFLINE_NOT_CACHED Resolution
+3 pinned files are in the store but were fetched as q07-mirror-b at https://old.example/m2/ (1 file) and https://repo.example/m2/ (2 files); these settings reach them as q07-mirror-c at https://old.example/m2/ (1 file) and central at https://old.example/m2/ (2 files). raeva uses a stored file only through the route that fetched it. Run once without --offline, or restore the earlier settings.
+----
+OFFLINE_NOT_CACHED Resolution
+2 pinned files are in the store but were fetched as q07-mirror-b at https://old.example/m2/; these settings reach them as q07-mirror-c at https://old.example/m2/. raeva uses a stored file only through the route that fetched it. Run once without --offline, or restore the earlier mirror id.
+
+While fetching g:a:1:
+
+Repository error: offline mode: g/b/1/b-1.pom not available in local cache
+
+  Suggestions:
+    - --offline reads only what raeva already downloaded through the mirrors and repository ids these settings use; run 'raeva sync' without --offline once with them to download it
+
+----
+NETWORK Network
+2 pinned files are in the store but were fetched as m at https://old.example/m2/; these settings reach them as m at https://new.example/m2/. raeva uses a stored file only through the route that fetched it, and could not reach new.example to fetch them again. Run once with network access, or restore the earlier mirror.
+
+While fetching g:a:1:
+
+Network error while accessing repositories
+
+  transfer failed: slow
+
+  Suggestions:
+    - Run the command again later: when resolving, raeva does not fall back to another repository after a failure like this, on purpose, so raeva.lock does not depend on which repository answered
+    - Check your network connection and proxy settings
+    - If you are behind a proxy, set HTTPS_PROXY and HTTP_PROXY (NO_PROXY for hosts to reach directly), or configure one in config.toml or settings.xml
+    - Run 'raeva doctor' to diagnose repository connectivity
+
+----
+NETWORK Network
+4 pinned files are in the store but were fetched as q07-mirror-b at https://old.example/m2/; these settings reach them as q07-mirror-c at https://old.example/m2/. raeva uses a stored file only through the route that fetched it, and old.example answered 429 Too Many Requests when asked for them again. Try again later, or restore the earlier mirror id.
 ----
 PLATFORM_MISSING Config
 raeva.lock has no section for platform linux-x86_64; it records darwin-arm64
@@ -690,3 +791,19 @@ repositories a and b name different directories, which raeva.lock would record a
 ----
 DOCTOR_CHECKS_FAILED Partial
 1 check(s) failed
+----
+INVALID_PROJECT_INPUT Config
+invalid /p/pom.xml: child module `a` (a/pom.xml) declared by pom.xml does not exist
+
+  Suggestions:
+    - Maven loads the core extension org.eclipse.tycho:tycho-build from .mvn/extensions.xml. A core extension may make a module's model where there is no pom.xml, as Tycho's pomless build does, or set a value no POM gives, such as a version computed from git. raeva reads POM files only and runs no core extension, so it cannot lock what one makes
+
+----
+INVALID_POM Config
+Invalid pom.xml: invalid model: 'version' must be a constant version but is '${dynamic.version}'.
+
+  File: /p/pom.xml
+
+  Suggestions:
+    - Maven loads the core extension org.eclipse.tycho:tycho-build from .mvn/extensions.xml. A core extension may make a module's model where there is no pom.xml, as Tycho's pomless build does, or set a value no POM gives, such as a version computed from git. raeva reads POM files only and runs no core extension, so it cannot lock what one makes
+    - Run 'mvn validate' to check POM validity

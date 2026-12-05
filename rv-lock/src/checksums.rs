@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use rv_maven_types::Digest;
+use rv_maven_types::Sha256;
 
 use crate::lock::{LockPlatform, Lockfile};
 use crate::pinned::PinnedFile;
@@ -22,28 +22,27 @@ impl Lockfile {
         let carried = previous
             .map(Lockfile::missing_checksum_files)
             .unwrap_or_default();
-        let marked = |path: String, pin: Option<Digest>| match admitted.get(&path) {
+        let marked = |path: String, pin: Option<&Sha256>| match admitted.get(&path) {
             Some(verified) => !verified,
-            None => pin.is_some_and(|pin| carried.get(&path) == Some(&pin)),
+            None => pin.is_some_and(|pin| carried.get(&path) == Some(pin)),
         };
         for platform in &mut self.platforms {
             for artifact in &mut platform.artifacts {
-                artifact.missing_checksum =
-                    marked(artifact.repository_path(), artifact.pin().cloned());
-                artifact.pom_missing_checksum = (artifact.pom_sha256.clone())
-                    .is_some_and(|pom| marked(artifact.pom_path(), Some(Digest::Sha256(pom))));
+                artifact.missing_checksum = marked(artifact.repository_path(), artifact.sha256());
+                artifact.pom_missing_checksum = (artifact.pom_sha256.as_ref())
+                    .is_some_and(|pom| marked(artifact.pom_path(), Some(pom)));
             }
             for (coord, pin) in &mut platform.support_poms {
                 pin.missing_checksum = pin
                     .repository_path(coord)
-                    .is_some_and(|path| marked(path, Some(Digest::Sha256(pin.sha256.clone()))));
+                    .is_some_and(|path| marked(path, Some(&pin.sha256)));
             }
         }
     }
 
     /// The files a row marks as accepted without a checksum file, by
     /// repository path, with the pin of each.
-    pub fn missing_checksum_files(&self) -> BTreeMap<String, Digest> {
+    pub fn missing_checksum_files(&self) -> BTreeMap<String, Sha256> {
         (self.platforms.iter())
             .flat_map(LockPlatform::pinned_files)
             .filter(PinnedFile::missing_checksum)

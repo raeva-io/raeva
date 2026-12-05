@@ -54,6 +54,11 @@ pub(crate) struct Node {
     /// The repository whose metadata named this SNAPSHOT build. As in
     /// Maven, the build's files come from it alone.
     pub build_repo: Option<RepoRef>,
+    /// The build `coord` names when its version is one a `SNAPSHOT`
+    /// resolved to through its metadata, which may name a build Maven reads
+    /// as a release, such as JitPack's `main-0d99b1a098-1` of
+    /// `main-SNAPSHOT`.
+    pub snapshot: Option<rv_maven_types::SnapshotStamp>,
     /// Per-path admitted transitive repositories in effect at this node.
     pub repos: crate::context::RepoContext,
     pub checksum: Option<Sha256>,

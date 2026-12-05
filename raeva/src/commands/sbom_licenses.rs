@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 use rv_config::Config;
 use rv_lock::{LockModule, LockPlatform};
-use rv_maven_model::{ImportCoord, ModelSource, Parent, ParentLookup, Pom, PomError};
+use rv_maven_model::{Coordinate, ImportCoord, ModelSource, Parent, ParentLookup, Pom, PomError};
 use rv_maven_types::{BlobId, MavenMode, Sha256, Version};
 use rv_sbom::License;
 use rv_store::Store;
@@ -38,6 +38,9 @@ pub(crate) fn populate(
                     artifact_id: locked.gav.artifact.to_string(),
                     version: locked.gav.version().to_owned(),
                 },
+                // The lock does not say which POM wrote these, so they count
+                // as fetched.
+                Coordinate::ALL.to_vec(),
             ))
         })
         .collect();
@@ -181,7 +184,7 @@ fn effective_licenses(
     let source = PinnedModel {
         evidence,
         selections: selections.clone(),
-        mode: config.lock.maven.mode,
+        mode: config.lock.maven.mode(),
         dependency: reactor_module.is_none(),
     };
     let licenses = if let Some(module) = reactor_module {
@@ -303,17 +306,8 @@ impl PinnedPoms {
             Ok(())
         };
         for artifact in &platform.artifacts {
-            let pin = artifact.pom_sha256.as_ref().or_else(|| {
-                artifact
-                    .is_own_pom()
-                    .then(|| {
-                        artifact
-                            .checksums
-                            .iter()
-                            .find_map(rv_maven_types::Digest::as_sha256)
-                    })
-                    .flatten()
-            });
+            let pin = (artifact.pom_sha256.as_ref())
+                .or_else(|| artifact.is_own_pom().then(|| artifact.sha256()).flatten());
             if let Some(pin) = pin {
                 insert(artifact.coordinate.gav.to_string(), pin.clone())?;
                 insert(artifact.pom_gav().to_string(), pin.clone())?;

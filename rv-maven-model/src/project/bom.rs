@@ -41,6 +41,9 @@ type BomImportKey = (String, String, String, String, Option<String>);
 /// [`ModelSource::reuse_import`].
 pub struct ImportedBom {
     user_properties: HashMap<String, String>,
+    /// The importer's packaging, which a lookup the build records replays
+    /// with where no `-D` sets `packaging`.
+    default_packaging: Option<String>,
     system_properties: HashMap<String, String>,
     environment: ModelEnvironment,
     project_system_properties: HashMap<String, String>,
@@ -54,6 +57,9 @@ pub struct ImportedBom {
     height: usize,
     activation_reads: Arc<BTreeSet<HostInput>>,
     project_reads: Arc<BTreeSet<HostInput>>,
+    /// Whether the build was a project's, which fails on a property cycle
+    /// in a BOM where nothing reads the property.
+    cycles_checked: bool,
 }
 
 impl std::fmt::Debug for ImportedBom {
@@ -75,15 +81,18 @@ impl ImportedBom {
     }
 
     /// Whether a build in `ctx` and `project` at nesting level `depth`,
-    /// with `stack` open, would build this contribution again.
+    /// with `stack` open, would build this contribution again, a project's
+    /// build when `project_build`.
     fn rebuilds_alike(
         &self,
         ctx: &ActivationContext,
         project: &ProjectInfo,
         stack: &IndexSet<BomImportKey>,
-        depth: usize,
+        (depth, project_build): (usize, bool),
     ) -> bool {
-        self.user_properties == ctx.properties
+        (self.cycles_checked || !project_build)
+            && self.user_properties == ctx.properties
+            && self.default_packaging == ctx.default_packaging
             && self.system_properties == ctx.system_properties
             && self.environment == ctx.environment
             && self.project_system_properties == project.system_properties
@@ -247,7 +256,7 @@ pub(super) async fn resolve_bom_imports_blamed<S: ModelSource>(
         policy,
         &import_ctx,
         &mut stack,
-        0,
+        (0, policy.root),
         blame,
     );
     // Held so that what each BOM's build logs tells whether another
@@ -349,7 +358,7 @@ fn resolve_bom_imports_inner<'a, S: ModelSource>(
     policy: ModelPolicy,
     ctx: &'a ActivationContext,
     stack: &'a mut IndexSet<BomImportKey>,
-    depth: usize,
+    (depth, project_build): (usize, bool),
     blame: &'a (dyn Fn(PomError) -> PomError + Send + Sync),
 ) -> BomImportFuture<'a, S::Error> {
     Box::pin(async move {
@@ -460,7 +469,9 @@ fn resolve_bom_imports_inner<'a, S: ModelSource>(
                 type_: dep.type_.as_deref(),
                 classifier: dep.classifier.as_deref(),
             };
-            let usable = |kept: &ImportedBom| kept.rebuilds_alike(ctx, project, stack, depth);
+            let usable = |kept: &ImportedBom| {
+                kept.rebuilds_alike(ctx, project, stack, (depth, project_build))
+            };
             let fits = |kept: &ImportedBom| depth + kept.height < MAX_BOM_DEPTH;
             let kept = match source.cached_import(coord, &fits).await {
                 Some(kept) => Some(kept),
@@ -552,8 +563,9 @@ fn resolve_bom_imports_inner<'a, S: ModelSource>(
                 }
                 // User properties win over the BOM's own, as in any model.
                 for (key, value) in &ctx.properties {
-                    if !ctx.restricts_interpolation()
-                        || crate::activation::is_safe_external_property(key)
+                    if (!ctx.restricts_interpolation()
+                        || crate::activation::is_safe_external_property(key))
+                        && !ctx.passes_over(key, value)
                     {
                         bom_effective
                             .properties
@@ -577,6 +589,12 @@ fn resolve_bom_imports_inner<'a, S: ModelSource>(
                     Ok(bom_info) => bom_info,
                     Err(error) => break 'build Err(error),
                 };
+                if project_build
+                    && let Err(error) =
+                        (bom_effective.properties).check_cycles(&bom_info, &ctx.properties)
+                {
+                    break 'build Err(bom_own(error));
+                }
                 // As for a parent: a coordinate the BOM's lineage leaves
                 // unresolved is not one raeva knows is another.
                 let differs =
@@ -595,6 +613,7 @@ fn resolve_bom_imports_inner<'a, S: ModelSource>(
                     bom_effective.repositories.clone(),
                     &bom_effective.properties,
                     &bom_info,
+                    true,
                 ) && !repositories.is_empty()
                 {
                     source.observe_effective_repositories(&repositories)?;
@@ -607,7 +626,7 @@ fn resolve_bom_imports_inner<'a, S: ModelSource>(
                     policy,
                     ctx,
                     &mut *stack,
-                    depth + 1,
+                    (depth + 1, project_build),
                     &bom_own,
                 )
                 .await?;
@@ -638,6 +657,7 @@ fn resolve_bom_imports_inner<'a, S: ModelSource>(
                     policy,
                     Arc::new(ImportedBom {
                         user_properties: importer.properties.clone(),
+                        default_packaging: importer.default_packaging.clone(),
                         system_properties: importer.system_properties.clone(),
                         environment: importer.environment.clone(),
                         project_system_properties: project.system_properties.clone(),
@@ -647,6 +667,7 @@ fn resolve_bom_imports_inner<'a, S: ModelSource>(
                         height: bom_result.reached - depth,
                         activation_reads: activation_reads.take(),
                         project_reads: project_reads.take(),
+                        cycles_checked: project_build,
                     }),
                 );
                 imports_seen.extend(subtree);
@@ -898,9 +919,17 @@ mod tests {
         let mut ctx = ActivationContext::default();
         ctx.set_platform("macos", "aarch64");
         let root = bom("app", &import("bom", "1", "<type>pom</type>"));
-        let project = build(root, &source, &ctx).unwrap();
+        let project = build(root.clone(), &source, &ctx).unwrap();
         let native = &project.dependency_management.dependencies[0];
         assert_eq!(native.version.as_deref(), Some("1.0-aarch64"));
+        // Only a build that loads os-maven-plugin sets the classifier.
+        assert_eq!(
+            native.classifier.as_deref(),
+            Some("${os.detected.classifier}")
+        );
+        ctx.environment = (ctx.environment).with_os_detection(&crate::OsDetection::new(true));
+        let project = build(root, &source, &ctx).unwrap();
+        let native = &project.dependency_management.dependencies[0];
         assert_eq!(native.classifier.as_deref(), Some("osx-aarch_64"));
     }
 
@@ -1023,6 +1052,26 @@ mod tests {
         let reused = reads();
         assert_eq!(source.lookups(), ["jdk-bom"]);
         assert_eq!(reused, built);
+    }
+
+    /// A BOM a dependency's build kept is built again for a project, which
+    /// fails on a property cycle nothing reads in it or in a BOM it imports.
+    #[test]
+    fn a_kept_import_is_built_again_to_check_a_project_for_property_cycles() {
+        let source = Keeper::default().with("outer", &["inner"]);
+        let inner = Pom::parse(
+            "<project><groupId>com.example</groupId><artifactId>inner</artifactId>\
+             <version>1</version><packaging>pom</packaging><properties><a>${a}</a></properties>\
+             </project>",
+        )
+        .unwrap();
+        source.written.lock().unwrap().insert("inner".into(), inner);
+        let root = || bom("app", &import("outer", "1", "<type>pom</type>"));
+        let ctx = ActivationContext::default();
+        source.build("outer").unwrap();
+        let error = ready(Project::build(root(), &source, ModelPolicy::PROJECT, &ctx)).unwrap_err();
+        assert!(error.to_string().contains("property cycle"), "{error}");
+        assert_eq!(source.lookups(), ["outer", "inner", "outer", "inner"]);
     }
 
     /// A kept import is built again where reusing it would hide a cycle or

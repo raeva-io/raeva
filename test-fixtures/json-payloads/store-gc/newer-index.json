@@ -1,0 +1,15 @@
+{
+  "exit_code": 1,
+  "stdout": {
+    "code": "STORE",
+    "data": {
+      "warnings": []
+    },
+    "error": "artifact store error: <tmp>/home/store/index.sqlite was written by a newer raeva (schema generation 99, this raeva knows up to 4), so this one leaves it alone",
+    "exit_code": 1,
+    "hints": [
+      "Run the newer raeva, or give this one its own RAEVA_HOME"
+    ],
+    "success": false
+  }
+}

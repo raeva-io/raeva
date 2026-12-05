@@ -185,8 +185,8 @@ fn vuln_skips_dependencies_only_the_test_classpath_reaches() {
     let summary = &envelope["data"]["summary"];
     assert_eq!(summary["total_dependencies"], 7, "{summary}");
     assert_eq!(summary["test_only_dependencies"], 2, "{summary}");
-    assert_eq!(summary["total_vulnerabilities"], 1, "{summary}");
-    assert_eq!(summary["critical"], 1, "{summary}");
+    assert_eq!(summary["all_findings"]["total"], 1, "{summary}");
+    assert_eq!(summary["all_findings"]["critical"], 1, "{summary}");
     let sarif = sarif_vuln(project.path(), home.path(), &osv, &[]);
     assert_eq!(
         sarif["runs"][0]["results"].as_array().map(Vec::len),
@@ -223,8 +223,8 @@ fn vex_suppresses_per_module_before_the_modules_combine() {
     let (code, envelope) = json_vuln(project.path(), home.path(), &osv, &["--vex", api]);
     assert_eq!(code, 1, "{envelope}");
     let data = &envelope["data"];
-    assert_eq!(data["summary"]["suppressed"], 0);
-    assert_eq!(data["summary"]["findings_at_or_above_threshold"], 1);
+    assert_eq!(data["summary"]["all_findings"]["suppressed"], 0);
+    assert_eq!(data["summary"]["all_findings"]["at_or_above_threshold"], 1);
     let result = &data["results"][0];
     assert_eq!(result["purl"], UTIL);
     assert_eq!(
@@ -277,10 +277,10 @@ fn vex_suppresses_per_module_before_the_modules_combine() {
     let (code, envelope) = json_vuln(project.path(), home.path(), &osv, &both);
     assert_eq!(code, 0, "{envelope}");
     let summary = &envelope["data"]["summary"];
-    assert_eq!(summary["total_vulnerabilities"], 1);
-    assert_eq!(summary["suppressed"], 1);
-    assert_eq!(summary["critical"], 0);
-    assert_eq!(summary["findings_at_or_above_threshold"], 0);
+    assert_eq!(summary["all_findings"]["total"], 1);
+    assert_eq!(summary["all_findings"]["suppressed"], 1);
+    assert_eq!(summary["all_findings"]["critical"], 0);
+    assert_eq!(summary["all_findings"]["at_or_above_threshold"], 0);
     assert_eq!(envelope["data"]["threshold_exceeded"], false);
     assert_eq!(
         envelope["data"]["results"][0]["suppressed"],
@@ -334,7 +334,7 @@ fn vex_suppresses_per_module_before_the_modules_combine() {
     let (code, envelope) = json_vuln(project.path(), home.path(), &osv, &args);
     assert_eq!(code, 1, "{envelope}");
     assert_eq!(
-        envelope["data"]["summary"]["findings_at_or_above_threshold"],
+        envelope["data"]["summary"]["all_findings"]["at_or_above_threshold"],
         1
     );
     let table = vuln(
@@ -372,7 +372,7 @@ fn a_purl_with_the_default_jar_type_matches() {
     let vex = vex.to_str().expect("path");
     let (code, envelope) = json_vuln(project.path(), home.path(), &osv, &["--vex", vex]);
     assert_eq!(code, 0, "{envelope}");
-    assert_eq!(envelope["data"]["summary"]["suppressed"], 1);
+    assert_eq!(envelope["data"]["summary"]["all_findings"]["suppressed"], 1);
     server.stop();
 }
 
@@ -443,7 +443,7 @@ fn an_incomplete_scan_fails_even_when_vex_suppresses_its_findings() {
     );
     assert!(code > 1, "{envelope}");
     assert_eq!(envelope["data"]["complete"], false);
-    assert_eq!(envelope["data"]["summary"]["suppressed"], 1);
+    assert_eq!(envelope["data"]["summary"]["all_findings"]["suppressed"], 1);
     server.stop();
 }
 
@@ -495,7 +495,10 @@ fn unused_vex_statements_are_reported() {
         &osv,
         &["--vex", vex, "--module", "api/pom.xml"],
     );
-    assert_eq!(envelope["data"]["summary"]["suppressed"], 1, "{envelope}");
+    assert_eq!(
+        envelope["data"]["summary"]["all_findings"]["suppressed"], 1,
+        "{envelope}"
+    );
     assert_eq!(
         unused(&envelope),
         ["CVE-2099-0001", "CVE-2099-0002"],
@@ -642,7 +645,7 @@ fn triage_records_one_unambiguous_finding() {
 
     let (code, envelope) = json_vuln(project.path(), home.path(), &osv, &["--vex", vex]);
     assert_eq!(code, 0, "{envelope}");
-    assert_eq!(envelope["data"]["summary"]["suppressed"], 1);
+    assert_eq!(envelope["data"]["summary"]["all_findings"]["suppressed"], 1);
     server.stop();
 }
 
@@ -674,14 +677,14 @@ fn triage_takes_global_options_after_vuln() {
     assert_success(&output, "vuln --json triage");
     let envelope: Value = serde_json::from_slice(&output.stdout).expect("JSON envelope");
     assert_eq!(envelope["data"]["written"], true, "{envelope}");
-    let args = [&["vuln", "--json", "-P", "other"], &triage[..]].concat();
+    let args = [&["vuln", "--json", "-D", "util.version=9"], &triage[..]].concat();
     let output = vuln(project.path(), home.path(), &osv, &args);
-    assert_status(&output, 7, "vuln -P triage");
+    assert_status(&output, 7, "vuln -D triage");
     let envelope: Value = serde_json::from_slice(&output.stdout).expect("JSON envelope");
     assert!(
         envelope["error"]
             .as_str()
-            .is_some_and(|e| e.contains("-Pother")),
+            .is_some_and(|e| e.contains("-Dutil.version")),
         "{envelope}"
     );
     for scan in [

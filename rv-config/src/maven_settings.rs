@@ -1531,6 +1531,7 @@ impl ServerXml {
             // A bearer token is never Maven-encrypted, even when it is
             // brace-wrapped like a JWT.
             token: token.map(SecretString::from),
+            urls: Vec::new(),
             password_dropped,
         })
     }
@@ -1564,7 +1565,7 @@ impl ProxyXml {
                 "ignoring settings.xml <proxy> for {:?} with protocol {:?}; \
                  raeva supports http, https and all",
                 self.host.rsplit('@').next().unwrap_or_default(),
-                self.protocol.as_deref().unwrap_or_default()
+                crate::redact_urls_in(self.protocol.as_deref().unwrap_or_default())
             );
             return None;
         }
@@ -1760,7 +1761,7 @@ mod tests {
         let settings = MavenSettings::read(xml, &inputs, None).unwrap();
         let mirror = &settings.mirrors.unwrap()[0];
         assert_eq!(mirror.id.as_deref(), Some("m-Linux"));
-        assert_eq!(mirror.url, "file:///m/3.9.12/");
+        assert_eq!(mirror.url, "file:///m/3.9.16/");
         let profile = &settings.profiles.unwrap()[0];
         let property = |name: &str| profile.properties.get(name).map(String::as_str);
         assert_eq!(property("os"), Some("${os.name}"));
@@ -1795,7 +1796,7 @@ mod tests {
         let named = "<settings><activeProfiles><activeProfile>p-${user.name}-${maven.version}\
                      </activeProfile></activeProfiles></settings>";
         let settings = MavenSettings::read(named, &inputs, None).unwrap();
-        assert_eq!(settings.active_profiles.unwrap(), ["p-ci-3.9.12"]);
+        assert_eq!(settings.active_profiles.unwrap(), ["p-ci-3.9.16"]);
     }
 
     /// Of servers with one id Maven keeps the first, even one without

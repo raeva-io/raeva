@@ -22,13 +22,20 @@ pub enum NewFileAccess {
 /// replaces an existing file too.
 ///
 /// The parent directory must exist. A path without one is written in the
-/// current directory.
+/// current directory. A shared file it replaces keeps its mode.
 pub fn write_file_atomic(path: &Path, contents: &[u8], access: NewFileAccess) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let mut temp = temp_file_in(parent, access)?;
+    #[cfg(unix)]
+    if access == NewFileAccess::Shared
+        && let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.is_file()
+    {
+        temp.as_file().set_permissions(meta.permissions())?;
+    }
     temp.as_file_mut().write_all(contents)?;
     temp.as_file().sync_all()?;
     temp.persist(path).map_err(|err| err.error)?;
@@ -96,6 +103,9 @@ mod tests {
             let private = dir.path().join("private");
             write_file_atomic(&private, b"x", NewFileAccess::Private).unwrap();
             assert_eq!(mode(&private), 0o600);
+            std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o644)).unwrap();
+            write_file_atomic(&private, b"y", NewFileAccess::Private).unwrap();
+            assert_eq!(mode(&private), 0o600, "a private file is private again");
             let created = dir.path().join("created");
             std::fs::File::create(&created).unwrap();
             assert_eq!(mode(&path), mode(&created), "shared files follow the umask");

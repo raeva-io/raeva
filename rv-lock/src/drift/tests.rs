@@ -138,16 +138,16 @@ fn changed_snapshot_origins_are_drift_with_identical_bytes_and_builds() {
 /// build; a base SNAPSHOT file, or a pin that proves nothing, still is.
 #[test]
 fn another_repository_is_drift_only_without_a_matching_pin() {
-    let sha1 = || vec![Digest::parse("sha1", &"1".repeat(40)).expect("digest")];
+    let sha1 = || Digest::parse("sha1", &"1".repeat(40)).expect("digest");
     let moved = |version: &str, on_disk_sha1: bool, fresh_sha1: bool| {
         let mut on_disk = linux_lock(version, '1');
         if on_disk_sha1 {
-            on_disk.platforms[0].artifacts[0].checksums = sha1();
+            on_disk.platforms[0].artifacts[0].checksums.push(sha1());
         }
         let mut fresh = on_disk.clone();
         fresh.platforms[0].artifacts[0].repo_url = "https://other.example/".to_string();
         if fresh_sha1 {
-            fresh.platforms[0].artifacts[0].checksums = sha1();
+            fresh.platforms[0].artifacts[0].checksums.push(sha1());
         }
         let declared = on_disk.resolution_drift(&fresh, |_, _| true, |_, _, _| false);
         let undeclared = on_disk.resolution_drift(
@@ -171,6 +171,52 @@ fn another_repository_is_drift_only_without_a_matching_pin() {
         on_disk.resolution_drift(&fresh, |_, _| true, |_, _, _| false),
         None
     );
+}
+
+/// Origins compare by what they name, not how a row spells them: a POM
+/// listed apart under the repository the resolution now reads the jar
+/// from is where the resolution reads the POM too, and other origins that
+/// make the same set with the row's `repo_url` are the same origins.
+/// Origins that name another set are drift.
+#[test]
+fn origins_compare_by_what_they_name() {
+    const A: &str = "https://repo.example/";
+    const B: &str = "https://b.example/";
+    const C: &str = "https://c.example/";
+    let row = |repo_url: &str, others: &[&str], poms: &[&str]| {
+        let mut lock = linux_lock("1", '1');
+        let row = &mut lock.platforms[0].artifacts[0];
+        row.repo_url = repo_url.to_string();
+        row.other_repo_urls = others.iter().map(|url| url.to_string()).collect();
+        row.pom_repo_urls = poms.iter().map(|url| url.to_string()).collect();
+        lock
+    };
+    let drift = |on_disk: &Lockfile, fresh: &Lockfile| {
+        on_disk.resolution_drift(fresh, |_, _| true, |_, _, _| false)
+    };
+    let same = [
+        (row(B, &[], &[A]), row(A, &[], &[])),
+        (row(A, &[], &[]), row(B, &[], &[A])),
+        (row(A, &[B], &[]), row(B, &[A], &[])),
+        (row(A, &[C], &[B, C]), row(B, &[C], &[])),
+        (row(A, &[], &[A]), row(A, &[], &[])),
+        (row(A, &[], &[]), row(B, &[], &[B])),
+    ];
+    for (on_disk, fresh) in &same {
+        assert_eq!(drift(on_disk, fresh), None, "{on_disk:?}");
+    }
+    let other = [
+        (row(A, &[B], &[]), row(A, &[], &[])),
+        (row(A, &[], &[]), row(A, &[B], &[])),
+        (row(A, &[C], &[]), row(B, &[], &[])),
+        (row(B, &[], &[A]), row(A, &[], &[B])),
+        (row(A, &[], &[B]), row(A, &[], &[])),
+        (row(A, &[], &[A, B]), row(A, &[], &[])),
+        (row(A, &[C], &[B]), row(B, &[C], &[])),
+    ];
+    for (on_disk, fresh) in &other {
+        assert!(drift(on_disk, fresh).is_some(), "{on_disk:?}");
+    }
 }
 
 #[test]
@@ -371,10 +417,7 @@ fn resolution_compares_recorded_outputs_except_local_hashes() {
         .unwrap()
         .profiles
         .push("ci".into());
-    assert!(matches!(
-        drift(&fresh),
-        Some(ResolutionDrift::Profiles { .. })
-    ));
+    assert_eq!(drift(&fresh), None, "the active profiles are a record");
     fresh = on_disk.clone();
     fresh.platforms[0].modules[0].gav = Gav::new("com.example", "renamed", "1");
     assert!(matches!(
@@ -395,8 +438,8 @@ fn resolution_compares_recorded_outputs_except_local_hashes() {
         Some(ResolutionDrift::Artifact { .. })
     ));
     fresh = on_disk.clone();
-    fresh.platforms[0].artifacts[0].checksums =
-        vec![Digest::parse("sha1", &"1".repeat(40)).unwrap()];
+    (fresh.platforms[0].artifacts[0].checksums)
+        .push(Digest::parse("sha1", &"1".repeat(40)).unwrap());
     assert!(matches!(
         drift(&fresh),
         Some(ResolutionDrift::Artifact { .. })
@@ -466,33 +509,6 @@ fn only_a_fixed_file_with_other_bytes_is_repinned() {
     for snapshot in ["1-SNAPSHOT", "1SNAPSHOT", "SNAPSHOT"] {
         assert!(repinned(snapshot, snapshot).is_empty(), "{snapshot}");
     }
-    // A SHA-1 pin cannot be compared with a SHA-256 one, so it is listed
-    // for the caller to check the bytes against.
-    let mut sha1 = linux_lock("1", '1');
-    let sha1_pin = Digest::parse("sha1", &"1".repeat(40)).unwrap();
-    sha1.platforms[0].artifacts[0].checksums = vec![sha1_pin.clone()];
-    let fresh = linux_lock("1", '1');
-    let listed = sha1.repinned_releases(&fresh);
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].0, "com/example/a/1/a-1.jar");
-    assert_eq!(listed[0].1, sha1_pin);
-    assert!(linux_lock("1", '1').repinned_releases(&fresh).is_empty());
-}
-
-#[test]
-fn a_sha1_pin_is_listed_beside_a_sha256_pin_of_the_same_file() {
-    // One platform, or one side of a merge conflict, pins the jar by SHA-1
-    // alone and another by SHA-256: only the bytes can settle the SHA-1 one.
-    let mut lock = linux_lock("1", '1');
-    let mut sha1_platform = lock.platforms[0].clone();
-    sha1_platform.platform = platform("macos-aarch64");
-    let sha1_pin = Digest::parse("sha1", &"1".repeat(40)).unwrap();
-    sha1_platform.artifacts[0].checksums = vec![sha1_pin.clone()];
-    lock.platforms.push(sha1_platform);
-    let listed = lock.repinned_releases(&linux_lock("1", '1'));
-    assert_eq!(listed.len(), 1, "{listed:?}");
-    assert_eq!(listed[0].0, "com/example/a/1/a-1.jar");
-    assert_eq!(listed[0].1, sha1_pin);
 }
 
 /// An imported BOM's repositories serve only that BOM's parents and

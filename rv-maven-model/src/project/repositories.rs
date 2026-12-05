@@ -4,19 +4,38 @@ use crate::PomError;
 use crate::properties::{ProjectInfo, PropertyMap};
 use crate::repository::Repository;
 
+/// Warn that a repository the project declares, with the id `written` as
+/// written, has a fetched POM's trust.
+pub(crate) fn warn_lowered(written: Option<&str>) {
+    tracing::warn!(
+        sec_code = "PROJECT_REPO_URL_FROM_FETCHED_POM",
+        repository = %rv_maven_types::bounded(written.unwrap_or("")),
+        "the URL of a repository the project declares reads a value from a POM \
+         fetched from a repository, so raeva uses it with that POM's trust"
+    );
+}
+
+/// The repositories `repos`, interpolated. One the project declares whose
+/// URL reads a value a POM fetched from a repository has that POM's trust,
+/// which `used` repositories warn of.
 pub(crate) fn resolve_repositories(
     repos: Vec<Repository>,
     properties: &PropertyMap,
     project: &ProjectInfo,
+    used: bool,
 ) -> Result<Vec<Repository>, PomError> {
     repos
         .into_iter()
         .filter(|repo| !repo.url.is_empty())
         .map(|repo| {
-            let (url, reads) = properties.interpolate_str_reading(&repo.url, project)?;
+            let (url, reads, fetched) = properties.interpolate_str_reading(&repo.url, project)?;
+            // The warning names the id as written: an expression may read a
+            // secret.
+            let written_id = repo.id.clone();
             let (id, id_reads) = match repo.id.as_deref() {
                 Some(written) => {
-                    let (id, mut reads) = properties.interpolate_str_reading(written, project)?;
+                    let (id, mut reads, _) =
+                        properties.interpolate_str_reading(written, project)?;
                     // A model value such as `${project.artifactId}` reads no
                     // property, but the id takes an expression all the same.
                     if reads.is_empty() {
@@ -26,13 +45,29 @@ pub(crate) fn resolve_repositories(
                 }
                 None => (None, Default::default()),
             };
+            let lowered = repo.root_declared && fetched;
             let mut repo = Repository {
+                // The super POM's `central` reads `maven.repo.central`, which
+                // no POM writes there; a value that reads more counts as
+                // written, a model field too, which the reads hold only when
+                // its own text holds an expression.
+                written_url_expression: repo.written_url_expression
+                    || (reads.iter()).any(|name| {
+                        name != "maven.repo.central"
+                            || (properties.get(name)).is_some_and(|value| {
+                                !crate::properties::expression_names(value).is_empty()
+                            })
+                    }),
+                root_declared: repo.root_declared && !fetched,
                 id,
                 url,
                 url_reads: (repo.url_reads.into_iter()).chain(reads).collect(),
                 id_reads: (repo.id_reads.into_iter()).chain(id_reads).collect(),
                 ..repo
             };
+            if lowered && used {
+                warn_lowered(written_id.as_deref());
+            }
             repo.interpolate_policies(|text| properties.interpolate_str(text, project))?;
             let environment = &project.environment;
             if let Some(var) = hidden_policy_variable(&repo, environment) {

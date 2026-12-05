@@ -44,7 +44,9 @@ impl EnvironmentProxy {
                 name == "localhost" || name.ends_with(".localhost")
             }
             Some(Host::Ipv4(addr)) => addr.is_loopback(),
-            Some(Host::Ipv6(addr)) => addr.is_loopback(),
+            Some(Host::Ipv6(addr)) => {
+                addr.is_loopback() || addr.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
             None => false,
         };
         loopback || self.no_proxy.iter().any(|entry| entry.matches(url))
@@ -179,30 +181,35 @@ pub fn environment_proxies(
     Ok(proxies)
 }
 
+/// The forms a proxy variable takes, for a message. A `scheme://` before an
+/// `@` would read as a URL with credentials, which output hides.
+pub const PROXY_FORM: &str = "http://host:port, or user:password@host:port with credentials, \
+     special characters percent-encoded";
+
 fn parse_proxy(value: &str) -> Result<ProxyConfig, String> {
-    const FORM: &str = "use http://[user:password@]host:port";
+    let form = format!("use {PROXY_FORM}");
     let value = value.trim();
     let url = if value.contains("://") {
         Url::parse(value)
     } else {
         Url::parse(&format!("http://{value}"))
     }
-    .map_err(|_| format!("it is not a proxy URL; {FORM}"))?;
+    .map_err(|_| format!("it is not a proxy URL; {form}"))?;
     if url.scheme() != "http" {
         return Err(format!(
-            "raeva reaches a proxy over plain HTTP only, not {}; {FORM}",
+            "raeva reaches a proxy over plain HTTP only, not {}; {form}",
             quoted(url.scheme())
         ));
     }
     if !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
         return Err(format!(
-            "a proxy URL has no path, query or fragment; {FORM}"
+            "a proxy URL has no path, query or fragment; {form}"
         ));
     }
     let host = url
         .host_str()
         .filter(|host| !host.is_empty())
-        .ok_or_else(|| format!("it names no host; {FORM}"))?;
+        .ok_or_else(|| format!("it names no host; {form}"))?;
     let mut proxy = ProxyConfig::new(host, url.port_or_known_default().unwrap_or(80));
     let username = percent_decode(url.username())
         .ok_or_else(|| "its user name is not valid percent-encoded UTF-8".to_string())?;
@@ -213,7 +220,7 @@ fn parse_proxy(value: &str) -> Result<ProxyConfig, String> {
         })
         .transpose()?;
     match (username.is_empty(), password) {
-        (true, Some(_)) => return Err(format!("it has a password but no user name; {FORM}")),
+        (true, Some(_)) => return Err(format!("it has a password but no user name; {form}")),
         (true, None) => {}
         (false, password) => {
             proxy.username = Some(username);
@@ -397,6 +404,7 @@ mod tests {
             "https://localhost:8443/",
             "https://127.0.0.2/",
             "https://[::1]/",
+            "https://[::ffff:127.0.0.1]/",
         ] {
             assert!(direct(url), "{url}");
         }
@@ -405,6 +413,7 @@ mod tests {
             "https://ignored.example/",
             "https://11.0.0.1/",
             "https://[fd00::1]/",
+            "https://[::ffff:10.0.0.1]/",
             "https://nexus.example/",
         ] {
             assert!(!direct(url), "{url}");

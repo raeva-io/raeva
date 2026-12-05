@@ -34,8 +34,9 @@ pub enum ExportWarning {
         value: String,
     },
     /// raeva.lock records an origin for a coordinate that no configured
-    /// repository, mirror or project POM declares, so its classifier jars
-    /// were not fetched. `origin` is already redacted.
+    /// repository or mirror names and no project POM declares at a URL
+    /// raeva works out without reading a fetched parent, so its classifier
+    /// jars were not fetched. `origin` is already redacted.
     UntrustedClassifierOrigin {
         /// The row's group id.
         group_id: String,
@@ -113,7 +114,7 @@ impl fmt::Display for ExportWarning {
                 origin,
             } => write!(
                 f,
-                "skipping classifier jars for {group_id}:{artifact_id}:{version}: raeva.lock records the origin {origin}, which no configured repository, mirror or project POM declares"
+                "skipping classifier jars for {group_id}:{artifact_id}:{version}: raeva.lock records the origin {origin}, which no configured repository or mirror names and no project POM declares at a URL raeva works out without reading a fetched parent"
             ),
             Self::UnusableRepositoryIds { ids } => write!(
                 f,

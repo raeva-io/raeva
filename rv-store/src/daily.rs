@@ -110,6 +110,7 @@ mod tests {
 
     /// The same rows through `chrono::Local` and the system's time zone
     /// data: the test runs itself again with `TZ` set to each zone.
+    // `TZ` sets chrono's local zone only on Unix.
     #[cfg(unix)]
     #[test]
     fn daily_is_due_as_maven_decides_in_the_local_zone() {
@@ -145,6 +146,7 @@ mod tests {
     /// A check is due by the zone of the run that asks, not of the one that
     /// checked: made at 22:30 UTC on 2025-11-23, it is not due at 23:30 UTC
     /// in UTC, and due then in Oslo, where the next day began at 23:00 UTC.
+    // `TZ` sets chrono's local zone only on Unix.
     #[cfg(unix)]
     #[test]
     fn daily_is_due_by_the_zone_that_asks() {

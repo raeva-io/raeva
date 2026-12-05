@@ -28,14 +28,14 @@
           "check": "plugins",
           "class": null,
           "code": "PLUGINS_NOT_LOCKED",
-          "details": "raeva.lock holds no plugin tables, so it pins no Maven plugins, and build extensions only for a module that resolves a dependency type Maven's core does not define: '[plugins] lock = true' in raeva.toml locks the plugins and build extensions, and '[plugins] trace' the artifacts they fetch while they run (https://github.com/raeva-io/raeva/blob/main/docs/offline-builds.md)",
+          "details": "raeva.lock holds no plugin tables, so it pins no Maven plugins, and build extensions only for a module that resolves a dependency type Maven's core does not define: run 'raeva sync --build test' to lock them, which writes [plugins] lock = true and the launcher's Maven release into raeva.toml, and add --record to pin what the plugins fetch while they run (https://github.com/raeva-io/raeva/blob/v<raeva-version>/docs/offline-builds.md)",
           "status": "info"
         },
         {
           "check": "CI check",
           "class": null,
           "code": "CI_CHECK_MISSING",
-          "details": "no CI file runs raeva sync --frozen, so nothing checks raeva.lock against the POMs; a job to add is below (https://github.com/raeva-io/raeva/blob/main/docs/ci.md)",
+          "details": "no CI file runs raeva sync --frozen or raeva mvn, so nothing checks raeva.lock against the POMs; a job to add is below (https://github.com/raeva-io/raeva/blob/v<raeva-version>/docs/ci.md)",
           "status": "warn"
         },
         {
@@ -50,7 +50,7 @@
       "snippets": [
         {
           "file": "CI",
-          "text": "# With raeva <raeva-version> installed (https://github.com/raeva-io/raeva/blob/main/docs/ci.md); on GitHub Actions,\n# raeva-io/setup-raeva with `check: true` runs this.\nraeva -C project sync --frozen\n"
+          "text": "# With raeva <raeva-version> installed (https://github.com/raeva-io/raeva/blob/v<raeva-version>/docs/ci.md); on GitHub Actions,\n# raeva-io/setup-raeva with `check: true` runs this.\nraeva -C project sync --frozen\n"
         }
       ],
       "warnings": []

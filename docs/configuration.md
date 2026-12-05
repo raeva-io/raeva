@@ -35,7 +35,9 @@ an `&` in the project directory standing for the placeholder. Maven 3.9's
 the directory's name. raeva has `/bin/sh` source the mavenrc files
 `mvn` sources (on Windows `cmd` calls `mavenrc_pre.bat` and `.cmd`, as
 `mvn.cmd` does), in the project directory, where `mvn` runs, with this
-environment, and takes the variables as they leave them.
+environment, and takes the variables as they leave them. They run without
+`mvn`'s arguments, so a file that tests them, such as `$#` or `$1`, sets
+what it sets for a bare `mvn`.
 
 The sync fails (exit 3), naming where, when raeva cannot read what Maven
 takes exactly:
@@ -113,28 +115,61 @@ another `RAEVA_HOME` or `XDG_CACHE_HOME`, do not wait for each other and
 can overwrite each other's `raeva.lock`, so give concurrent syncs of one
 checkout the same cache directory.
 
-`metadata.db` only speeds up fetches, with one exception: without it, the
+`metadata.db` only speeds up fetches, with three exceptions: without it, the
 next sync fetches a non-unique `-SNAPSHOT` replaced in place again, POM
-and jar together. Delete it, with its `-wal` and `-shm` files, while no
-`raeva` is running.
+and jar together; a frozen check of unchanged inputs takes the
+listings and misses it holds however old, so the same lock can pass here
+and fail in a home without them, which asks the repositories again; and
+an offline check of the lock, as `raeva --offline sync --frozen` and
+`raeva --offline mvn` make, reads the dependencies' POMs from it, so in a
+home that has the store but not `metadata.db` it fails with exit 5. Cache
+`metadata.db` with the store when a later step checks or builds offline
+([Cache the store](ci.md#cache-the-store)).
+Delete it, with its `-wal` and `-shm` files, while no `raeva` is running.
 A raeva older than the one that last changed the schema of `metadata.db`,
 or of the store index, refuses to open that file rather than replace it.
 Run the newer raeva. For `metadata.db` alone, deleting it as above also
 works; the store index is not a cache, so do not delete it.
 
-`metadata.db` also records the POMs and `maven-metadata.xml` files a repository
-answered 404, 401 or 403 for, with an HMAC-SHA256 digest of the credential
-sent, and a later sync does not ask
+The store keeps each file a download wrote, for every project and version,
+until `raeva store gc` removes the files nothing needs. A file stays while
+the `raeva.lock` of a project that used this store pins it, however old,
+until the project's directory is gone; while a use within `--keep` days
+(default 30) recorded it; while it was written within `--keep` days; and
+while another hard link holds it. Syncs of every mode, `raeva mvn`,
+`export-m2`, `seed save` and `seed restore`, `lock verify` and recorded
+builds count as a use; `sbom`, `vuln`, `export-checksums` and the
+freshness check other commands run do not, so a checkout where only those
+ran keeps its files for the keep period alone, as do the sources and
+Javadoc jars an `export-m2` wrote, which a `--link symlink` export links
+to. `raeva store gc` removes nothing until 30 days, or `--keep` days when
+longer, after the store began recording uses; until then it prints the
+date it can start and exits 0.
+`--dry-run` lists what would go, by coordinate, and removes nothing. A
+`raeva.lock` that cannot be read, such as one with a merge conflict, keeps
+the files of its last recorded use, with a `GC_LOCK_UNREADABLE` warning.
+Other raeva commands wait while it runs, apart from a dry run; it waits a
+minute for those running and then exits 1. A store with no recorded use
+removes nothing.
+
+`metadata.db` also records the POMs, other artifact files and
+`maven-metadata.xml` files a repository answered 404, 401 or 403 for, with
+an HMAC-SHA256 digest of the credential sent, and a later sync does not ask
 for them again until the repository's update policy expires, as Maven does
-not ask again for a POM it holds. A sync that sends another credential asks
-again, and so does one whose `raeva.lock` records that repository as
-serving the file. The digest key is in `cache-key`, an owner-only file
+not ask again for a POM it holds; a frozen check of unchanged inputs first
+takes them however old, which can pass a lock that a fresh home fails
+([Recorded repositories](ci.md#recorded-repositories)). A sync that sends another credential asks again,
+and so does one whose `raeva.lock` records that repository as serving the
+file. The digest key is in `cache-key`, an owner-only file
 beside `metadata.db`. Keep it out of shared caches: with it, the digests
 in `metadata.db` let a guessed credential be checked. Without it, raeva
 makes a new key and the recorded misses no longer match.
 An online `raeva sync --update` fetches again what the project needs. A
 row dated after the current time, as a clock that ran ahead or a cache
-copied from one leaves it, counts as expired.
+copied from one leaves it, counts as expired wherever raeva checks a row's
+age. An offline run takes every row however old, and a frozen check of
+unchanged inputs first takes the listings and misses however old, so both
+take such a row too.
 
 ## `raeva.toml` and `config.toml`
 
@@ -170,6 +205,10 @@ id = "corp"
 username = "ci"
 password = "..." # or token = "..." for bearer
 
+[[auth]] # without an id, it lists where it may be sent
+token = "..."
+urls = ["https://nexus.example/maven/"]
+
 [[proxies]] # config.toml only
 host = "proxy.example"
 port = 3128
@@ -185,17 +224,21 @@ low_speed_time = 30
 
 [lock]
 jdks = ["17", "21"]
-maven = "3.9" # raeva.toml only: the Maven line to resolve as, "3.9" or "3.10"
+maven = "3.9" # raeva.toml only: "3.9", "3.10", or a release such as "3.9.16"
 
 [security]
 allow_env_substitution = ["BUILD_NUMBER"]
 transitive_repository_allowlist = ["https://repo.example/"]
 allow_transitive_repositories = false
 
+[cloud] # only raeva lock push reads it
+url = "https://cloud.example"
+org = "acme"
+
 [plugins] # raeva.toml only
 lock = true
 goals = ["spotless:check"]
-trace = ["verify"]
+record = ["clean", "package"]
 mvn = "./mvnw"
 ```
 
@@ -219,23 +262,120 @@ requests, nor do the repositories it matches. For `active_profiles`, `jdks`
 in `[lock]`, and each `[network]` key (`timeout`, `retries`, `concurrency`,
 `low_speed_limit`, `low_speed_time`), the first file that sets it wins.
 `active_profiles` adds to `settings.xml` `<activeProfiles>`, as `-P` does.
+An `[[auth]]` entry without an `id` lists in `urls` the URLs it may be
+sent to ([Authentication](authentication.md#precedence)).
+`[cloud]` names the raeva Cloud API (`url`) and org (`org`) that `raeva
+lock push` sends to, each key from the project file, else the user file; `--url` and `--org`,
+then `RAEVA_CLOUD_URL` and `RAEVA_CLOUD_ORG`, come first. It holds no
+token, and resolution and the configuration hash do not read it. An org in
+the raeva Cloud private beta gets its URL and org id by hand with its
+account ([CI](ci.md#send-the-inventory-to-raeva-cloud)).
 `inactive_profiles` is the union of both files (user ids first, then project
 ids not already listed); an empty list adds nothing. Only the
 `raeva.toml` at the reactor root applies.
 
-### Maven line
+### Maven line and release
 
-`maven` in `[lock]` names the Maven line `raeva` resolves as: `"3.9"` or
-`"3.10"`. Only the project `raeva.toml` may set it; in `config.toml` it is a
-configuration error (exit 3). Without it, the version that
+`maven` in `[lock]` names the Maven `raeva` resolves as: the line `"3.9"`
+or `"3.10"`, or an exact 3.9.x or 3.10.x release such as `"3.9.16"`. Only
+the project `raeva.toml` may set it; in `config.toml` it is a
+configuration error (exit 3). `raeva sync --build` sets it to the release
+of the Maven that the project's launcher runs, and `raeva mvn` refuses a
+launcher that runs another
+([Build offline](offline-builds.md#build-offline-with-the-maven-your-project-uses)).
+Without it, the version that
 `.mvn/wrapper/maven-wrapper.properties` downloads decides: `distributionUrl`
-naming `apache-maven-3.10.x` selects 3.10, Maven 3.0 to 3.9 and mvnd 1.x
-select 3.9. A wrapper that names another Maven, such as 4.0, an mvnd 2
+naming `apache-maven-3.9.x` or `apache-maven-3.10.x` selects that release,
+and Maven 3.0 to 3.8 and mvnd 1.x select the 3.9 line. A wrapper that names
+another Maven, such as 4.0, an mvnd 2
 distribution or a file `raeva` does not recognize, fails the commands that
 read the project's configuration, such as `raeva sync`, `doctor`,
 `export-m2` and `lock verify --download`, with exit 3 until `[lock] maven`
 chooses a line. Commands that only read `raeva.lock`, such as `tree`, `why`
 and `lock info`, ignore the wrapper. With neither, the line is 3.9.
+`raeva sync` never asks the `mvn` on `PATH`.
+
+Patch releases bind other plugin versions by default (Maven 3.9.12 binds
+maven-resources-plugin 3.3.1, 3.9.16 binds 3.4.0), so with
+`[plugins] lock = true` the release matters: see
+[Locked plugins](offline-builds.md#locked-plugins). A line alone resolves
+for the newest release of that line that `raeva` follows exactly, whose data
+it carries: 3.9.16 for `"3.9"` and 3.10.2 for `"3.10"`, unless `raeva.lock`
+records another release of that line. `raeva` locks the dependencies of
+Maven 3.9.0 but not its build: `sync --build` and `[plugins] lock = true`
+refuse it (exit 3), as 3.9.0 orders some versions and reads some `-D`
+values otherwise than later releases; 3.9.1 is the first release whose
+build it locks.
+
+For a new Maven release, `test-fixtures/maven-releases/qualify.sh`
+compares it with the newest followed release of its line. Each difference
+it reports becomes a `MavenChange` in `rv-maven-model/src/maven_release.rs`
+(followed, or refused on use) with its row in
+`test-fixtures/maven-releases/probe-changes.txt`, then the line's default
+moves to the new release: its files go into
+`rv-maven-model/maven-releases/`, and `MavenMode::version` names it.
+After any change to extension, lifecycle-mapping or packaging code, run
+`qualify.sh` with the candidate commit's raeva before a release measurement:
+its probes compare the plugins Maven executes with those raeva locks.
+
+Plugin resolution also follows how the selected release picks a plugin:
+
+- A plugin whose version comes from the repositories' metadata, as no POM,
+  plugin management or lifecycle binding gives one, takes the first version
+  whose prerequisites hold, in Maven's order: the metadata's `<release>`
+  (or `<latest>` without one), then the listed releases newest first, then
+  the snapshots. From 3.9.12 that includes the descriptor's
+  `requiredJavaVersion` for the JDK, and from 3.9.13 a Java 8 JDK meets a
+  range such as `[8,)` too. Before 3.9.12 Maven checks only the Maven
+  prerequisite, so that check reads nothing of the JDK.
+- A goal prefix such as `jacoco:report` is looked up in the project's
+  plugins first, then in the plugin groups' metadata, up to 3.9.11 and from
+  3.9.16; 3.9.12 to 3.9.15 ask the metadata first. From 3.9.16 the plugins
+  whose artifactId holds the prefix come first. From 3.9.12 the metadata of
+  the project plugins' own groups is searched too, so before 3.9.12 a prefix
+  only those groups list names no plugin.
+
+Model building and collection follow the release too:
+
+- Before 3.9.7 only a `<file>` profile condition is interpolated, and
+  before 3.9.5 it does not read `${project.basedir}`. Before 3.9.7 an
+  `<os>` condition reads the JVM's own `os.name`, `os.arch` and
+  `os.version`, which a `-D` of `mvn` does not change. 3.9.7 compares
+  `<os>` values without lowercasing them, and looks a `<family>` it does
+  not know up in `os.name` lowercased.
+- A build extension's lifecycle mapping replaces core's for a packaging
+  both map, such as `jar`, except in 3.10.1, where core's wins.
+- From 3.10.1 the breadth-first collector expands every node a range or
+  `[x]` asks for, even where another version of that artifact came first
+  (Maven Resolver 2.0.25). A dependency's POM activates its profiles without
+  its own properties, or as Maven 3.9 does under
+  `-Dmaven.model.dependencyInterpolation.full=true`. `${rootDirectory}`
+  reads a property of that name, no longer `${project.rootDirectory}`.
+- From 3.10.2 a parent's `<inherited>false</inherited>` plugin reaches a
+  child only through an execution marked inherited.
+
+Where a release builds models or graphs otherwise than 3.9.12 or 3.10.0,
+in the changes above, that is part of the lock's configuration hash: `raeva
+sync --frozen` refuses a lock resolved for a release that differs in them,
+and a plain sync resolves again. Those two stay the measure when a line's
+default moves, so a lock of the line is resolved again where the new
+default builds otherwise. Releases that differ only in picking plugins
+share it, unless a POM of the resolution reads `${maven.version}`
+or `${maven.build.version}`, in its text or a profile condition: then the
+exact release is part of the hash.
+
+`raeva sync` refuses what a release reads in a way raeva does not follow,
+naming it and the releases raeva does follow: a `-D`, `-P` or `-s` value
+with `${...}` under 3.9.0 and 3.9.1, which expand no option, text that is
+not ASCII in `.mvn/maven.config` before 3.9.12, which reads it in the JVM's
+default charset, an `<os>`
+`<version>` condition before 3.9.7, which plexus-utils decides, and
+profiles that share an id in one POM under 3.9.7, where one of them has an
+activation, which 3.9.7 gives them all.
+
+Other behaviour follows the line, as 3.9.16 and 3.10.2 do; see
+[Verification](verification.md) for what other patch releases do
+differently.
 
 `raeva.lock` records the line as the top-level `maven = "3.10"`, left out
 for 3.9. A sync under another line resolves again, and `raeva sync --frozen`
@@ -259,9 +399,8 @@ The 3.10 mode also reads what Maven 3.10 adds:
   From a POM or a settings profile, it is checked as a repository that POM
   declares, and one that a POM fetched from a repository sets is trusted
   only as that POM's own repositories are. A repository `central` in
-  `settings.xml`, `config.toml` or `raeva.toml` wins over it, and a Central
-  URL from `.mvn/` gets no `[[auth]]` entry without an id
-  ([Authentication](authentication.md)). `raeva doctor` names a Central
+  `settings.xml`, `config.toml` or `raeva.toml` wins over it. `raeva doctor`
+  names a Central
   URL from a `-D`, `MAVEN_REPO_CENTRAL` or `.mvn/jvm.config`, credentials
   hidden, and where it came from. It does not report one that a POM or a
   `settings.xml` profile sets. Raeva takes
@@ -279,10 +418,10 @@ The 3.10 mode also reads what Maven 3.10 adds:
   `aether.conflictResolver.versionSelector.selectionStrategy` (`nearest`),
   `aether.system.repositoryKeyFunction` (`nid_hurl`) and
   `aether.system.dependencyVisitor` (`levelOrder`).
-- `${project.rootDirectory}` (also `${pom.rootDirectory}` and
-  `${rootDirectory}`) is, in a reactor module's POM and in its file
+- `${project.rootDirectory}` is, in a reactor module's POM and in its file
   activation, the nearest directory from the module up that holds `.mvn`,
-  else the reactor root. Maven searches above the reactor root; raeva stops
+  else the reactor root. In the POM `${pom.rootDirectory}` is too, and in
+  Maven 3.10.0 `${rootDirectory}`. Maven searches above the reactor root; raeva stops
   there, so a value never names a directory outside the project.
 - Version and snapshot metadata that Maven 3.10 refuses is read as empty,
   with a `POM_PROBLEM` warning ([Warning codes](json-output.md#warning-codes)).
@@ -348,7 +487,11 @@ that runs `mvn -s ci-settings.xml -Pci -Dfoo=bar` can run
 - `-D NAME=VALUE` (`--define`) sets a user property; `-D NAME` sets it to
   `true`. Repeatable, and a later value wins.
 
-They can go before or after the command name, and count in the order given.
+They can go before or after the command name, and count in the order given,
+except for `raeva mvn`: there they go after `mvn`, among the Maven
+arguments, where raeva reads them as Maven does and passes them to Maven
+once, and one before `mvn` is refused (exit 2) with a hint to move it
+([`raeva mvn`](offline-builds.md#raeva-mvn)).
 A value with quotes that `mvn` reads one way in `-D"..."` and another in
 `-D "..."` is refused (exit 2).
 They merge with `.mvn/maven.config` as Maven 3.9 merges them: `-P` values
@@ -368,15 +511,14 @@ first `-s` of `MAVEN_ARGS` or the command line wins over it, the `-D`
 values of both expand it, and a relative path is taken from the directory
 raeva runs in, as `mvn` takes it from its own. That file brings its
 mirrors, proxies and credentials, so review a cloned project's before a
-sync. Since the project chose it, an `[[auth]]` entry without an id
-does not go to the repositories and mirrors it names, and `export-m2`
-does not write to its `<localRepository>`. Raeva reads no global settings file, so `-gs`
+sync. `export-m2` does not write to its `<localRepository>`. Raeva reads
+no global settings file, so `-gs`
 there fails the load (exit 3). It ignores the reactor selection there,
 `-pl`, `-am`, `-amd`, `-rf` and `-N`, with a `SETTING_IGNORED` warning,
 and locks the whole reactor, so a module the build skips can still fail
-the sync. With `[plugins] trace` set, a `raeva sync` that is neither
+the sync. With `[plugins] record` set, a `raeva sync` that is neither
 `--frozen` nor offline fails with one (exit 3), even when raeva.lock is up
-to date and no trace build runs, as that build would not build the whole
+to date and no recorded build runs, as that build would not build the whole
 reactor. On the command
 line they are a usage error (exit 2). `-f` (`--file`) in `.mvn/maven.config`, with
 which `mvn` builds another POM, fails the load (exit 3). `-itr`
@@ -400,7 +542,7 @@ and later), `.mvn/jvm.config`, `MAVEN_OPTS`, `MAVEN_DEBUG_OPTS`, then
 `_JAVA_OPTIONS`, each as `mvn` leaves it after the mavenrc files, with the
 `@` argument files and `-XX:VMOptionsFile` they name read in place, a
 relative one from the directory raeva runs in, as `mvn` reads it from its
-own. `[plugins] trace` runs `mvn` in the project directory, so there such a
+own. The recorded build starts `mvn` in the project directory, or in its clean copy, so there such a
 relative file, or a relative `-Duser.home`, fails the sync (exit 3) when
 raeva runs in another directory. `.mvn/jvm.config` is split at whitespace
 across all lines, `MAVEN_OPTS` and `MAVEN_DEBUG_OPTS` as the shell splits
@@ -685,11 +827,11 @@ a POM or `settings.xml` `<repository>` leaves out.
   passphrase, `<privateKey>` and master password of `settings.xml` and
   `settings-security.xml`, as written and decrypted, and of the value a
   secret-named input takes, a secret-named `-D` in `MAVEN_OPTS`,
-  `MAVEN_ARGS`, a JVM options variable, an argument file one names, a
-  mavenrc file or `[plugins] trace` included, unless that value is
+  `MAVEN_ARGS`, a JVM options variable, an argument file one names and a
+  mavenrc file included, unless that value is
   shorter than 4 characters, a version such as `1.2.3` or a word such as
   `true`. raeva does not show or keep the output of the build `[plugins]
-  trace` runs, so nothing that build prints reaches raeva's output or
+  record` runs, so nothing that build prints reaches raeva's output or
   files ([Locked plugins](offline-builds.md#locked-plugins)). With
   `-vv` or `-vvv`, the HTTP and TLS libraries log at info at most, as they
   log the hosts they connect to unmasked; `RUST_LOG` still sets any level.
@@ -768,10 +910,29 @@ a POM or `settings.xml` `<repository>` leaves out.
   declares fails the sync (exit 3): raeva.lock would record a repository
   the project does not declare. Declaring that repository in the project
   or a settings profile lets it lock.
-- A project repository URL taken from a fetched parent has that parent's
-  trust (`PROJECT_REPO_URL_FROM_FETCHED_POM`), including through a local model
-  field such as `${project.artifactId}` or `${project.packaging}` that reads
-  an inherited property.
+- A repository declared in the POM of the project being built or in one
+  of its local parents keeps the project's trust when every value raeva
+  reads to form its URL comes from the project's own POMs, from your own
+  input (`-D`, `.mvn/maven.config`, `.mvn/jvm.config`, `MAVEN_OPTS`,
+  `settings.xml` properties and active profiles, allowlisted environment
+  variables), or from Maven's built-in defaults. In that build, and in
+  the build of an imported BOM that is one of the project's modules or
+  inherits from one, a value a POM fetched from a repository gives, read
+  directly, through another property, through a model field such as
+  `${project.version}` or `${project.prerequisites.maven}`, or through a
+  value of your own that reads it, gives the repository that POM's trust
+  (`PROJECT_REPO_URL_FROM_FETCHED_POM`).
+  This trust, like the rules below, covers the repositories raeva itself
+  contacts, in `raeva sync` (`--frozen` too), a `--build` without
+  `--record`, `raeva mvn`, which runs Maven offline, `raeva lock verify
+  --download`, `raeva export-m2` and `raeva doctor`. Where these work
+  from raeva.lock and the local POMs without reading a fetched parent, a
+  repository keeps the project's trust only when its module's parents are
+  all local or its URL as written holds no `${...}` (for Maven 3.10's
+  `central`, the value of `maven.repo.central`); another has a fetched
+  POM's trust until a resolution has read those parents. A [recorded
+  build](offline-builds.md#locked-plugins) is a Maven build under Maven's
+  rules.
 - The project's `<pluginRepositories>` and Maven's `central`, which serve
   the plugins `[plugins] lock = true` locks, get credentials, private
   addresses and redirects by the rules of the project's `<repositories>`,
@@ -786,8 +947,9 @@ a POM or `settings.xml` `<repository>` leaves out.
 - Only an HTTPS repository your configuration or the project names may
   redirect to another origin, and only to HTTPS. The chain may cross
   origins again, over HTTPS, up to 5 redirects. A credential goes only to
-  the origin it was configured for, and never again once a redirect leaves
-  it. Userinfo in a redirect target, such as the token GitHub Packages puts
+  the origin it was configured for, and only within the `urls` its
+  `[[auth]]` entry lists, if any, and never again once a redirect leaves
+  either. Userinfo in a redirect target, such as the token GitHub Packages puts
   in its download URL, is sent as Basic auth to that target's origin alone,
   as Maven does, and appears in no output. If a
   target goes through a configured proxy, its hostname must name a configured
@@ -920,11 +1082,13 @@ These proxies take the same path as configured ones: the redirect and
 address rules above apply to what they carry. The hints of a network error
 or a proxy refusal name the proxy and its variable. A proxy that does not
 answer is retried, then fails the sync without the next repository standing
-in, like any other timeout. A refusal, a 407 or any other answer to the
-`CONNECT` of an `https:` URL but 200, is `PROXY_AUTH` and is not retried.
-After a 407 the next repository is tried, as in Maven; after another
-refused `CONNECT` it is not, since the proxy's answer may only have been
-misread.
+in, like any other timeout. A 407 to the `CONNECT` of an `https:` URL is
+`PROXY_AUTH` (exit 3), is not retried, and the next repository is tried, as
+in Maven. Any other answer but 200, and a connection the proxy closes, is
+`NETWORK` (exit 4): a 429, 502, 503 or 504 and a closed connection are
+retried, and the next repository is not tried, since the way out failed,
+not the repository. The error names the proxy by host and port and its
+answer.
 
 ### Security
 
@@ -935,8 +1099,11 @@ misread.
   guessed from a committed `raeva.lock`. List only variables whose values
   may be public, and set the same list on every machine that syncs the
   project. A POM that reads a set variable not listed here warns
-  `ENV_VAR_HIDDEN` with its name, never its value, since Maven would read it,
-  unless it is the host path `JAVA_HOME` or `PWD`. These uses fail the
+  `ENV_VAR_HIDDEN` with its name, never its value, and the POM's
+  coordinate, since Maven would read it, unless it is the host path
+  `JAVA_HOME` or `PWD`, or the POM tests it only in the activation of a
+  profile that changes nothing raeva resolves, as maven-parent's
+  `format-check` profile tests `CI`. These uses fail the
   sync (exit 3) instead, naming it: a
   repository's `<enabled>`, update or checksum policy or `<layout>` that
   reads it, and the `<activation>` of a profile that matters to resolution,
@@ -972,6 +1139,9 @@ misread.
 `[plugins]` decides what `raeva.lock` holds, so it belongs to the project:
 only the `raeva.toml` at the reactor root may set it, and a `config.toml`
 with `[plugins]` fails to load (exit 3).
+`raeva sync --build` writes `lock` and `goals` for the build it names,
+and with `--record` also `record`, keeping the file's comments and other
+settings.
 
 - `lock = true` has `raeva sync` lock the build's plugins and extensions in
   the plugin tables of `raeva.lock`, `--frozen` check them, and
@@ -983,20 +1153,33 @@ with `[plugins]` fails to load (exit 3).
   The compiler goals `compile` and `testCompile` lock the annotation
   processor paths of their execution, as Maven configures it:
   `default-cli`, or the id after `@`, as in `compiler:compile@generate`.
-- `trace` lists the Maven arguments of a build `raeva sync` runs once,
-  online, to pin what plugins fetch while they run. `--frozen`, `--offline`,
-  `raeva lock verify` and `raeva export-m2` never run it. raeva sets the
+- `record` lists the phases and goals, in order, of a build `raeva sync`
+  records: runs once, online, to pin what plugins fetch while they run.
+  It is a Maven build under Maven's rules, which runs the plugins of the
+  project and its parent POMs with your settings
+  ([Locked plugins](offline-builds.md#locked-plugins)).
+  `raeva sync <-D and -P options> --build <phases and goals> --record`
+  writes it, as in `record = ["clean", "package"]`. An entry that starts
+  with `-` fails the load (exit 3, `plugins.record entry N is an option`):
+  the build takes its `-D` and `-P` options from the command line and
+  `.mvn/maven.config`, as the static lock and `raeva mvn` do. `--frozen`,
+  `--offline`, `raeva lock verify` and `raeva export-m2` never run it, and
+  a plain `raeva sync` runs it only when `raeva.lock` holds no current
+  recording of it. raeva sets the
   build's local repository and sets `maven.repo.local.tail` and
   `maven.repo.local.head` empty, over a value from `.mvn/maven.config`,
   `settings.xml`, `MAVEN_OPTS` or a `-D` given to that sync, so the build
-  reads no other local repository. An argument that sets one of the three
-  is refused, as is one that starts with `"`, which Maven would join with
-  the arguments after it. An online `raeva sync` without `--frozen` also refuses (exit
+  reads no other local repository. An online `raeva sync` without `--frozen` also refuses (exit
   2), before it resolves, an `active_profiles` or `inactive_profiles` id
   that `-P` reads otherwise: empty, with a `,`, `$`, a control character
   or outer spaces, or starting with `!`, `-`, `+`, `?` or `"`.
-- `mvn` is the launcher of that build: a command name on `PATH` (default
-  `mvn`) or a relative path inside the project, such as `./mvnw`. A command
+- `mvn` is the launcher of that build and of `raeva mvn`, with or without
+  `record`: a command name on `PATH` or a
+  relative path inside the project, such as `./build/mvn`. Without it the
+  launcher is the Maven Wrapper `./mvnw` when the project has one, and
+  `mvn` on `PATH` otherwise. `raeva mvn` and `raeva sync --build` run the
+  same launcher. On Unix a `mvnw` without the execute bit runs through
+  `/bin/sh`. A command
   name holds only ASCII letters, digits, `.`, `_`, `+` and `-`, and is not
   `.` or `..`. A path separates its parts with `/`, holds no control
   characters, and must name a file that exists. Either is at most 1,024
@@ -1005,98 +1188,92 @@ with `[plugins]` fails to load (exit 3).
   of it is refused, by every sync. On Windows a launcher without an
   extension runs as its `.cmd`, such as `mvn.cmd` or `./mvnw.cmd`.
 
-The other keys need `lock = true`, and `mvn` needs `trace`. The tables record the goals among their
-inputs. The traced build gets raeva's `-P` and `-D` options and the
-`active_profiles` and `inactive_profiles` ids, and the trace is keyed by
-them, the `-P` and `-D` options of `.mvn/maven.config` and the `-D`
-options of `.mvn/jvm.config` and the argument and VM options files it
-names, which `mvn` reads itself, `trace` and `mvn`,
-so `--frozen` refuses a lock made with other settings or options.
-The `-D` options of `MAVEN_OPTS`, `MAVEN_DEBUG_OPTS`, `JAVA_TOOL_OPTIONS`,
-`JDK_JAVA_OPTIONS` and `_JAVA_OPTIONS`, and of the argument files they name,
-are in the key too, since plugins read them, except `user.home`, the local
-repository's, a name like a secret's,
-`aether.syncContext.named.factory`, and, unless the project reads the
-name, the names the JDK sets itself (`java.home`, `java.version`,
-`os.name`, `os.arch`, `os.version`, `user.name`, `user.dir`, `user.region`, `user.timezone`,
-`file.separator`, `path.separator`, `line.separator` and the `native`,
-`stdin`, `stdout` and `stderr` encodings) and those that tune the JVM,
-the transport or the console: the JDK's own (`jdk.`,
-`sun.`, `com.sun.`, `https.`, `ftp.`, `socks`; under `java.` the JDK's
-packages, such as `java.net.`, `java.security.` and `java.util.`, and
-names such as `java.io.tmpdir` and `java.vm.`; under `javax.` its
-packages, such as `javax.net.` and `javax.xml.parsers.`; the proxy,
-agent, keep-alive, authentication and connection names under `http.`;
-the locale's `user.language`, `user.country`, `user.script`,
-`user.variant` and `user.extensions`, and `file.encoding`),
-`maven.wagon.`, `aether.connector.`, `aether.transport.`,
-`maven.resolver.transport`, `maven.artifact.threads`, `org.slf4j.`,
-`style.` and `jansi.`. The project reads a name that a POM defines as a
-property, or that an element text or attribute value of a POM (the root
-`pom.xml`, its modules in any profile and their local parents) or
-`.mvn/extensions.xml`, with references and CDATA sections decoded,
-`.mvn/maven.config`, `.mvn/jvm.config`, the `-D` values or the trace's
-arguments holds anywhere, even inside a longer name, except as the name
-a `-D` option sets, which sets the property rather than reading it: for a
-forked JVM in an `argLine`, or for Maven's own JVM in `.mvn/jvm.config`,
-where a `MAVEN_OPTS` value for the same name wins and only keys the trace
-if a project file reads the name.
-So `<classifier>${user.language}</classifier>` or
-`${session.systemProperties(name)}` puts the name in the key, while
-surefire's `<java.awt.headless>true</java.awt.headless>`, an `argLine`
-of `-Dfile.encoding=UTF-8` or a comment does not, and
-`jdk.tls.client.protocols` is not in the key unless a project file names
-it.
-When raeva cannot list or read these files, every such name is in the
-key.
-Other names that start like the JDK's, such as
-os-maven-plugin's `os.detected.classifier`, a POM's `java.source.version`
-or `http.port`, are in the key. A tuning name that only a remote parent,
-an imported BOM or a plugin's own parameter default reads is not. Where
-raeva cannot read those POMs, as when a module an inactive profile lists
-is missing or written with `${...}`, or a POM does not parse, all those
-names are in the key, and `--frozen` names the file or module.
-So give the build the same such options where it is traced and where
-`--frozen` checks it, or pass them to raeva or put them in `.mvn/`. Their
-other options are not in the key. The
-`-D` and `-P` options of `MAVEN_ARGS` count as the command line's. The key holds the profile ids each `-P` selects or
-deselects as a set, as Maven reads them, so `-Pa,b` and `-Pa -Pb` are one
-trace, and the last value of each `-D` name, `true` when it has none, so
-`-Dx` and `-Dx=true` are too. A `-D` for one of the three local
-repository properties raeva sets is not in the key. Of `.mvn/jvm.config`
-only the `-D` options are, so a change to `-Xmx` keeps the trace. There
-`-Dx` sets an empty value, as the JVM does, and a name that a `-D` of the
-command line or `.mvn/maven.config` also sets is not in the key, as Maven
-sets that value over it. See [Locked
+The other keys need `lock = true`. The tables record the goals among their
+inputs. The recorded build gets the `-P` and `-D` options of the command
+line, `MAVEN_ARGS` and `.mvn/maven.config` and the `active_profiles` and
+`inactive_profiles` ids. The recording is keyed by `record`, `mvn` and the
+plugins the tables hold, not by options, so `--frozen` and `raeva mvn`
+take it with other `-D` and `-P` options as long as the static lock does;
+a file a plugin then misses fails the offline build, and `raeva mvn` gives
+the `--record` command with those options. See [Locked
 plugins](offline-builds.md#locked-plugins).
+
+### Policy
+
+`[policy]` is what `raeva lock diff --check` holds a pull request's lock to
+(see [Check a pull request](ci.md#check-a-pull-request)). The check reads
+it only from the file `--policy` names, which CI takes from the base
+revision, so a pull request cannot loosen the policy it is checked against
+by editing its own `raeva.toml`. Without `--policy`, every rule is on with
+no exception. No other command applies it, and it is no input of the lock:
+editing it leaves `raeva sync --frozen` passing, though a `[policy]` that is
+not valid fails any command that loads `raeva.toml` (exit 3). Only the project
+`raeva.toml` may hold it; a `config.toml` with `[policy]` fails to load
+(exit 3).
+
+```toml
+[policy]
+off = ["changed-origin"]
+allow_origins = ["https://repo.example/releases/"]
+
+[[policy.repinned]]
+coordinate = "org.example:lib:1.2.0:jar"
+sha256 = "9f2c...e1"   # all 64 hex digits
+reason = "the vendor rebuilt 1.2.0 and confirmed the new bytes"
+```
+
+A failing check prints the entry that accepts each violation, ready to
+merge here ([Check a pull request](ci.md#check-a-pull-request)).
+
+- `off` lists rule ids to switch off: `changed-release-bytes`,
+  `new-origin`, `changed-origin`. Any other id fails to load, and a rule a
+  later raeva adds is on until a policy names it here.
+- `allow_origins` lists repository origins a file may newly come from, so
+  `new-origin` passes for them. Each is spelled as `raeva.lock` records an
+  origin: an `http`, `https` or `file` URL without credentials, a query or
+  a fragment, with a trailing `/` added where it has none, or a
+  project-relative origin such as `./repo/` or `../shared/m2/`, ending in
+  `/`, with each directory name percent-encoded as `raeva.lock` writes it.
+  A repository id is not accepted, since a lock can give any URL any id.
+  Either of Maven Central's two names allows both, as the check compares
+  them as one origin.
+  `changed-origin` still fires for a file that moves to an allowed origin.
+- `repinned`, as `[[policy.repinned]]` tables, accepts other bytes for one
+  release file: `coordinate` as
+  `group:artifact:version:extension[:classifier]`, the `sha256` the new
+  lock pins, and a `reason`, all three required. A file
+  whose new digest is not the listed one still fails. The entry must reach
+  the base branch before the lock change that needs it, as the check reads
+  the base's policy.
 
 ## Environment variables
 
 | Variable | Effect |
 | --- | --- |
 | `RAEVA_HOME` | Root for the config, store, and cache ([File locations](#file-locations)). |
-| `RAEVA_TIMEOUT` | Seconds, 1 to 86400 (default 30). Bounds the wait for headers and between body chunks. Connect limit is 10 seconds. |
+| `RAEVA_TIMEOUT` | Seconds, 1 to 86400 (default 30). Bounds the wait for headers and between body chunks. Connect limit is 10 seconds. `raeva lock push` gives its whole request at least 150 seconds. |
 | `RAEVA_RETRIES` | Retries, at most 100 (default 3). |
 | `RAEVA_LOW_SPEED_LIMIT` | Minimum bytes per second (default 1024; 0 disables). |
 | `RAEVA_LOW_SPEED_TIME` | Seconds below the limit before a retry (default 30; must be positive). |
 | `RAEVA_MAX_ARTIFACT_SIZE` | Maximum bytes of one artifact (default 16 GiB). |
 | `RAEVA_WORKSPACE_STALL_TIMEOUT_SECS` | Seconds without progress before a sync stops (default 900; 0 disables). |
 | `RAEVA_EXPORT_M2_MAX_SUPPORT_POMS` | Maximum parent and BOM POMs `raeva export-m2` writes (default 10000). |
+| `RAEVA_CLOUD_URL`, `RAEVA_CLOUD_ORG`, `RAEVA_CLOUD_TOKEN` | The raeva Cloud API, org and API token `raeva lock push` uses ([CI](ci.md#send-the-inventory-to-raeva-cloud)). The token is read only from here and never printed. |
 | `RAEVA_OSV_BASE_URL` | OSV API base URL for `raeva vuln` (default `https://api.osv.dev/v1`). |
 | `HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY`, `http_proxy`, `NO_PROXY`, `no_proxy` | Proxies, when `config.toml` and `settings.xml` name none ([Proxies](#proxies)). |
 | `SSL_CERT_FILE`, `SSL_CERT_DIR` | PEM roots to trust instead of the OS store, when either is set, even if empty. |
 | `JAVA_HOME`, `JAVA_VERSION` | The JDK version POMs see ([The JDK version](#the-jdk-version)). The JDK's home is also `java.home` in profile activation, or its `jre` directory where `jre/lib` exists, as in a JDK 8. |
 | `PATH` | Where raeva looks for the `java` that `mvn` runs when `JAVA_HOME` is unset ([The JDK version](#the-jdk-version)). |
 | `MAVEN_SKIP_RC` | When set and not empty, `mvn` sources no mavenrc file, so raeva sources none ([The JDK version](#the-jdk-version)). |
-| `MAVEN_OPTS` | Passed on to the build `[plugins] trace` runs ([Java4Shell](ci.md#java4shell)). `raeva doctor` reads it for the Java4Shell check. Its last `-Duser.home` sets Maven's user home ([Configuration](#configuration)), and its other `-D` options are system properties ([Maven options](#maven-options)). |
-| `MAVEN_DEBUG_OPTS`, `_JAVA_OPTIONS` | Read by `raeva doctor` for the Java4Shell check, as options the JVM `mvn` starts gets after `MAVEN_OPTS`. The build `[plugins] trace` runs fails with exit 3 when they, or `.mvn/jvm.config` or `MAVEN_OPTS`, turn `UseBASE64Intrinsics` back on after its `JDK_JAVA_OPTIONS` ([Java4Shell](ci.md#java4shell)). Their `-D` options are system properties, and their last `-Duser.home` sets Maven's user home ([Configuration](#configuration)). |
-| `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS` | Their `-D` options are system properties, below `.mvn/jvm.config` and `MAVEN_OPTS`, and their last `-Duser.home` sets Maven's user home ([Configuration](#configuration)). The build `[plugins] trace` runs gets `-XX:-UseBASE64Intrinsics` after its `JDK_JAVA_OPTIONS`, as the mavenrc files leave it, when the `release` file of the JDK `mvn` runs names 11 or later and not OpenJ9; it runs again without it if its JVM refuses it ([Java4Shell](ci.md#java4shell)). |
+| `MAVEN_OPTS` | Passed on to the build `[plugins] record` runs ([Java4Shell](ci.md#java4shell)). `raeva doctor` reads it for the Java4Shell check. Its last `-Duser.home` sets Maven's user home ([Configuration](#configuration)), and its other `-D` options are system properties ([Maven options](#maven-options)). |
+| `MAVEN_DEBUG_OPTS`, `_JAVA_OPTIONS` | Read by `raeva doctor` for the Java4Shell check, as options the JVM `mvn` starts gets after `MAVEN_OPTS`. The build `[plugins] record` runs fails with exit 3 when they, or `.mvn/jvm.config` or `MAVEN_OPTS`, turn `UseBASE64Intrinsics` back on after its `JDK_JAVA_OPTIONS` ([Java4Shell](ci.md#java4shell)). Their `-D` options are system properties, and their last `-Duser.home` sets Maven's user home ([Configuration](#configuration)). |
+| `JAVA_TOOL_OPTIONS`, `JDK_JAVA_OPTIONS` | Their `-D` options are system properties, below `.mvn/jvm.config` and `MAVEN_OPTS`, and their last `-Duser.home` sets Maven's user home ([Configuration](#configuration)). The build `[plugins] record` runs gets `-XX:-UseBASE64Intrinsics` after its `JDK_JAVA_OPTIONS`, as the mavenrc files leave it, when the `release` file of the JDK `mvn` runs names 11 or later and not OpenJ9; it runs again without it if its JVM refuses it ([Java4Shell](ci.md#java4shell)). |
 | `CFFIXED_USER_HOME` | On macOS, replaces the passwd home as Maven's user home when not empty ([Configuration](#configuration)). |
 | `OPENJ9_JAVA_OPTIONS`, `IBM_JAVA_OPTIONS` | Read only to fail the sync when they mention `user.home` and the JDK `mvn` runs is OpenJ9 ([Configuration](#configuration)). |
 | `MAVEN_ARGS` | Its `-D`, `-P` and `-s` options, read as ones on the command line before raeva's own; a few others fail the load (exit 3) (below). |
 | `MAVEN_CONFIG` | Passed to Maven before its own arguments by a Maven Wrapper script of the `script` type (3.1.1 to 3.3.x), and by no `mvn` or `only-script` wrapper. When the project's `mvnw` or `mvnw.cmd`, or the `[plugins] mvn` launcher, passes it, one that holds an option `MAVEN_ARGS` would read, or refuse, fails the load (exit 3), but for the reactor selection (`-pl`, `-am`, `-amd`, `-rf`, `-N`), which is ignored as in `MAVEN_ARGS`; otherwise it is left out. |
 | `LC_ALL`, `LC_CTYPE`, `LANG` | On Linux and macOS, whether the JVM `mvn` starts reads a non-ASCII `user.home` as UTF-8 ([Configuration](#configuration)). |
-| `MAVEN_REPO_CENTRAL` | In the Maven 3.10 mode, the Maven Central URL, below `-D`, settings and POM values ([Maven line](#maven-line)). |
+| `MAVEN_REPO_CENTRAL` | In the Maven 3.10 mode, the Maven Central URL, below `-D`, settings and POM values ([Maven line](#maven-line-and-release)). |
 | `NO_COLOR` | No color on stderr. |
 | `RUST_LOG` | `tracing` `EnvFilter`, such as `rv_repo=trace`. Overrides `-v`, and logs under `--json` too. |
 | `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME` | The Linux and macOS directories above. `~/.m2` and `${user.home}` take `user.home`, which is `HOME` only for a user without a passwd home on JDK 18 and later ([Configuration](#configuration)). |
@@ -1118,9 +1295,9 @@ they are. The reactor selection, `-pl`, `-am`, `-amd`, `-rf` and `-N`
 (`--projects`, `--also-make`, `--also-make-dependents`, `--resume-from`,
 `--non-recursive`), is read with its values and ignored, as in
 `.mvn/maven.config`, with a `SETTING_IGNORED` warning: raeva locks the
-whole reactor. With `[plugins] trace` set, a `raeva sync` that is neither
+whole reactor. With `[plugins] record` set, a `raeva sync` that is neither
 `--frozen` nor offline fails with one (exit 3), naming it, even when
-raeva.lock is up to date and no trace build runs, as the trace build would
+raeva.lock is up to date and no recorded build runs, as the recorded build would
 not build the whole reactor.
 The load fails (exit 3), naming the option, for `-gs`, `-t`, `-gt`, `-f`,
 `-itr` and `-llr`, an option neither Maven 3.9 nor 3.10 knows, a quote that no word closes, which joins
@@ -1155,22 +1332,24 @@ JDK's `release` file, else the `JAVA_VERSION` variable, else 17, with a
 `JAVA_VERSION_DEFAULTED` warning when a POM reads it. Where that read
 changes what is locked (a `<jdk>` condition, a `java.version` or
 `java.specification.version` condition, or a `-D` value expanding one,
-that decides a profile), `sync` and `sync --frozen` fail (exit 3) instead,
-as does `export-m2` on a lock that reads it,
-since Maven reads the JDK it runs on: set `JAVA_HOME` or `JAVA_VERSION`,
+that decides a profile), `sync` and `sync --frozen` fail (exit 3,
+`JDK_VERSION_UNNAMED`) instead, without the warning, as does `export-m2` on a lock that reads it,
+since Maven reads the JDK it runs on. The error names the profile and its
+POM, such as `profile jdk9 of org.example:lib:1.0 (<jdk>[9,)</jdk>)`, or the
+condition raeva.lock records: set `JAVA_HOME` or `JAVA_VERSION`,
 or list the JDKs in `[lock] jdks`. `export-checksums`, `sbom` and `vuln`
 run where nothing names the version, as on a host without Java, and
 check such a lock against the stand-in 17:
-where 17 flips a recorded condition they exit 7, or exit 3 where the flip
-changes the model of the project's own POMs, which they then resolve
-again. `<jdk>` activation,
+where 17 flips a recorded condition they exit 7. Where they resolve
+again, as for a lock the POMs no longer match, and the resolution reads
+the version, they exit 3 as `sync` does. `<jdk>` activation,
 property conditions, `.mvn/maven.config`, and `${java.version}` see it, and
 `java.specification.version` is its feature release (`1.8` for
 `1.8.0_442`). A `<jdk>` range with a character that is not ASCII, such as
 `[２１,)`, fails the sync (exit 3): Maven parses its bounds with Java's
 `Integer.parseInt`, which takes the decimal digits of other scripts, and
-more of them on newer JDKs. `maven.version` and `maven.build.version` are those of Maven
-3.9.12, or 3.10.0 under `[lock] maven = "3.10"`. In the 3.10 mode
+more of them on newer JDKs. `maven.version` and `maven.build.version` are those of the selected
+release: 3.9.16, or 3.10.2 under `[lock] maven = "3.10"`. In the 3.10 mode
 `org.jline.terminal.exec.redirectPipeCreationMode` is `native,reflection`
 and `library.jline.path` is set, as 3.10.0's `mvn` passes them; in 3.9
 `library.jansi.path` is set instead. A value test of `library.jline.path`
@@ -1294,9 +1473,17 @@ files. One the editions answer differently fails the sync (exit 3) unless
 `-Dos.name` sets it.
 `${os.detected.name}`, `${os.detected.arch}`, and
 `${os.detected.classifier}` follow the os-maven-plugin (`macos-aarch64`
-gives `osx-aarch_64`). `-Dos.name`, `-Dos.arch`, or `-Dos.version` in
-`.mvn/maven.config` replace these values. Without `-Dos.version`, an
-`<os><version>` condition is inactive.
+gives `osx-aarch_64`) in a build that loads `kr.motd.maven:os-maven-plugin`:
+as a core extension in `.mvn/extensions.xml`, or as a build extension of
+any reactor module, declared or inherited, which sets them for every
+module and every dependency's POM. Without it, as in Maven, they stay as
+written, and a dependency whose coordinate keeps one fails the sync
+(exit 5), naming the dependency and the property. `-Dos.name`, `-Dos.arch`, or `-Dos.version` in
+`.mvn/maven.config` replace these values, for an `<os>` condition from
+Maven 3.9.7. Without `-Dos.version` raeva cannot answer an
+`<os><version>` condition, so the sync fails where one decides what the
+build resolves; before Maven 3.9.7 raeva refuses one
+([Maven line](#maven-line-and-release)).
 
 A `<file>` condition tests a file on the machine raeva runs on, for every
 platform it locks, as Maven on that machine would. On Windows a path that
@@ -1339,8 +1526,7 @@ Plugin differences: [verification](verification.md).
 repositories in order (URL, id, release and snapshot flags, update and
 checksum policies), the `settings.xml` plugin repositories, which serve
 build extensions, active and inactive profiles, `[lock] jdks`, the Maven
-line, `[security]`,
-effective `-P` selections from both option sources, and the definitions of
+line, `[security]`, and the definitions of
 `settings.xml` profiles that have an `<activation>`, and the content of
 each rule file an enabled remote repository filter reads, by file name.
 The filter properties in effect, but the basedirs, count as consulted
@@ -1348,12 +1534,16 @@ user properties whether or not a model reads them, and the values the
 requested `settings.xml` profiles give them are hashed too. Only consulted `-D`
 lookups count, including names without an override, which the lock lists;
 the values of those set are hashed. An unused `-DskipTests` does not make
-the lock stale. A later `-D` value for a consulted name does.
+the lock stale. A later `-D` value for a consulted name does. A `-P`
+counts by what the profiles it turns on or off change: one whose profiles
+add no dependency, plugin or repository and set no property the
+resolution reads keeps the lock, while one whose resolution differs makes
+it stale, naming the profile. The active profiles raeva.lock records are
+information and fail no check by themselves.
 
 A `-s` file counts by its content: its path is not hashed, so CI can keep
-it anywhere. `[resolution] command_line` lists consulted `-DNAME` overrides
-and explicit `-P` selections, from the command line or `.mvn/maven.config`,
-as `-PID` or `-P!ID`, however `-P` spells them, without values.
+it anywhere. `[resolution] command_line` lists consulted `-DNAME` overrides,
+from the command line or `.mvn/maven.config`, without values.
 `ambient_inputs` lists
 `user-property:NAME` even when no override was set, so later additions are
 checked, or `user-override:NAME` for a name the POM, an active settings
@@ -1382,7 +1572,10 @@ accepts that when the pinned release bytes agree, the ranges take the same
 versions, and the current configuration and POMs still declare the
 recorded repository; `raeva sync --update` records the right repository.
 A lock whose range version the current repositories no longer list fails
-with exit 7.
+once the check reads their current listing: exit 7, or exit 5 when no
+version they list fits the range. A check of unchanged inputs first reads
+the listing raeva cached, however old; only when that check does not pass
+does it read the listing again, under the repository's update policy.
 
 ### Values from the machine
 
@@ -1413,7 +1606,10 @@ what resolution read from the host, and the hash covers the outcome:
 
 Only a read that can change resolution is recorded. A profile counts when
 it declares dependencies, managed dependencies, repositories, or modules, or
-sets a property those read. A profile that only sets build properties, such
+sets a property those read; with `[plugins] lock = true`, also when it
+changes the plugins the build resolves, such as by managing a plugin
+without a version that nothing else gives one, or sets a property the
+default goal of the POM or of a profile that may be active reads. A profile that only sets build properties, such
 as `maven.compiler.release`, is left out. So is one in a dependency's POM
 that only adds test, provided or optional dependencies, which Maven leaves
 out of the graph, unless one can make that POM invalid. A `system`
@@ -1427,32 +1623,96 @@ Without `[lock] jdks`, `--frozen` evaluates the listed conditions again and
 exits 7 when an outcome flips, naming it, such as `jdk:[21,) was true, now
 false`.
 
+## Reading ahead
+
+A resolution reads the POMs of the dependencies a POM declares, and of
+theirs, up to three generations below it, before its walk reaches them, so
+a cold `raeva sync` waits for POMs a generation at a time rather than one
+after another. It reads nothing ahead below a POM whose parents declare
+repositories, nor while it checks `raeva.lock`, restores it, or runs
+offline, and it pauses while 256 of the POMs it read ahead are not yet read
+by the walk. A POM read ahead decides nothing: one the walk never reads,
+or a miss it met, is neither kept in the metadata cache nor locked, and
+`-v` prints how many POMs were read ahead and how many of them the walk
+never read. It is asked for once, as are its checksum files: a busy answer
+or a timeout it meets prints nothing, holds back no other request, counts
+toward no run of busy answers and leads to no other repository, and the
+walk asks for that POM, or that checksum file, itself. So is a jar the
+resolution fetches before the walk asks for it, and only from a repository
+the walk of the module that needs it would ask, with the same credential.
+
 ## Retries and slow downloads
 
 `raeva` retries a timeout, a lost connection, or 429, 502, 503, or 504, up
-to `retries` times, 3 by default as in Maven. After a timeout or a lost
-connection the backoff is exponential, from 0.5 s to 30 s, plus jitter.
-After a 429, 502, 503 or 504 it waits 5, 10, then 15 s, as Maven does, plus
-up to half that again of jitter, or longer when `Retry-After` asks, up to
-300 s as in Maven; the other requests to that host wait out the same window
-rather than spend their own retries on it. A `Retry-After` over 300 s fails
+to `retries` times, 3 by default as in Maven. A GET or HEAD whose connection
+failed before the answer began is sent once more at once, on a new
+connection, and this does not count as a retry. A timeout, a failure while
+connecting, and a TLS failure that would happen again, such as an untrusted
+or expired certificate or a client certificate the server refuses, are not
+sent again this way. This applies to HTTP/1.1 connections only: a request
+whose HTTP/2 connection fails is retried as above.
+After a timeout or a lost connection the backoff is exponential, from 0.5 s
+to 30 s, plus jitter.
+A 429, 502, 503 or 504 counts for the host that answered it: the target
+of a redirect, and the proxy for a 429 or 503 to a `CONNECT`. A lone one
+without `Retry-After` is asked again after 0.25 s, plus up to half that
+again of jitter, and holds back nothing else. Once they repeat, a second
+from the host with no other answer from it between or a second from it to
+one request, the waits are 5, 10, then 15 s, as Maven waits, plus up to
+half that again of jitter, and the other requests to that host wait out
+the same window rather than spend their own retries on it. A
+`Retry-After` is the wait, and holds back every request to that host as
+long as it asks, up to 300 s as in Maven. The requests a wait held back go
+out spread over up to 2 s after it, and are not held back again before
+they are sent. A proxy that refuses a `CONNECT` is asked for its answer by
+the next attempt, after its wait, or at once when `retries` is 0. A
+`Retry-After` over 300 s fails
 the request at once, since asking sooner than the server said cannot
 succeed, and the other requests to that host fail with it, unsent, until
 that time is up. One request's waits after timeouts and lost connections
-add up to at most one `timeout` per attempt, plus 5 seconds. Each wait prints a line on stderr
+add up to at most one `timeout` per attempt, plus 5 seconds. A file a
+restore fetches ahead of the read that needs it gets one
+request's attempts when the host takes them and never answers: the read
+fails with that timeout, as it fails with a 404, a refusal or a busy
+answer the fetch ahead met. After a reset connection or a body that
+stalls, the read asks once more. A failed check of an unchanged lock, as
+`sync --frozen` and `lock verify` make, is made once more from scratch and
+asks again for a file the host never answered, unless every attempt to
+connect to that host timed out: such a host stays out of the rest of the
+pass, that second check included (see below). A file the check fetched
+ahead and was still waiting on when it ended is asked again by the
+restore `sync --frozen` makes after a failed check.
+Each wait prints a line on stderr
 (not with `--quiet` or `--json`), and an error after retries says how many
 attempts were made. A host name that does not resolve is looked up once
 more, after the same backoff as a timeout, unless its last lookup failed
 too; after two failed lookups in a row, the host gets no second lookup
-until a request to it gets past the lookup. A refused connection or no
-route is not retried. Neither failure stops the search as the retried ones
-below do: it goes on at the next repository. When the retries run out, the
-sync fails with a network error (exit 4) rather than take the file, version
-list or SNAPSHOT build from the next repository, so `raeva.lock` and
-`--frozen` never depend on a passing failure. Maven moves on to the next
-repository instead. A restore fails the same way, but when a repository
+until a request to it gets past the lookup. A refused connection, no
+route, or a connection the system denies (a firewall rule or a sandbox) is
+not retried. A connection that times out is retried, but once a request's
+attempts all timed out connecting, raeva says so and sends nothing more to
+that host for the rest of that pass unless a request already under way
+there connects, and the other files fail with that request's error. Each
+pass of a command tries the host again: the selection of the Maven
+release, the resolution, and the closing check of `sync --build`. A request that has waited 3 s for a host that has not
+answered in the run says so, naming the host and the repositories the run
+asked of it by their ids, and `REPOSITORY_FALLBACK` gives the time the run
+spent waiting for it, once for all the repositories on that host. Maven tries the host again for every file,
+at 10 s each. With the defaults, a dead repository costs each pass about
+46 s; `RAEVA_RETRIES=0` gives it one timeout instead (on a demo project
+behind a blackholed first repository, `raeva mvn` took 11 s instead of
+46 s, `sync --build` 38 s instead of 107 s). With a `timeout` under 10 s, a
+host that does not answer meets that deadline first, which is retried and
+ends the search as a server that does not answer does. None of these failures stops the
+search as the retried ones below do: no server answered, and the search
+goes on at the next repository, as Maven's does. After a failure from a
+server that answered, when the retries run out, the sync fails with a
+network error (exit 4) rather than take the file, version list or SNAPSHOT
+build from the next repository, so `raeva.lock` and `--frozen` never depend
+on a passing failure. Maven moves on to the next repository instead. A restore fails the same way, but when a repository
 lacks or refuses a pinned file, it may fetch the file from another, since
-the pin checks it. `raeva vuln` retries OSV the same way.
+the pin checks it. `raeva vuln` retries OSV the same way, but retries
+each connection that times out.
 The search continues at the next repository after any other failed
 download, except one whose bytes fail or lack a checksum, or a redirect to
 plain `http:`.
@@ -1461,9 +1721,11 @@ not asked for that file again in the run; if the next one serves the file,
 `AUTH_FALLBACK` warns once per refusing and serving repository pair with an
 example coordinate and the number of further files affected. A version
 range, `RELEASE` or `LATEST` lists the versions of every repository that
-answers. `REPOSITORY_FALLBACK` reports the same when a host name did not
-resolve, the connection or TLS handshake failed, or a repository answered a
-5xx error that raeva does not retry. It names the reason and asks you to
+answers. `REPOSITORY_FALLBACK` reports the same after any other failure
+the search passed over: a host name that did not resolve, a connection or
+TLS handshake that failed or timed out, a status other than 401, 403 and
+404 that raeva does not retry (such as 400, 410 or 500), an answer too
+large, or a refused redirect or address. It names the reason and asks you to
 check the connection, such as a VPN, or the repository before committing
 `raeva.lock`. Both warnings apply to artifacts, POMs, version listings and
 restoration, and neither fails `sync --frozen`. Restoring a file that
@@ -1473,8 +1735,9 @@ version listing that left out another failure reports
 `LISTING_REPO_SKIPPED`. Version strings are limited to 255 bytes. Longer
 entries in a repository's version listing are ignored.
 
-A download below `low_speed_limit` for `low_speed_time` seconds is retried
-on a new connection, up to `retries` times.
+A download below `low_speed_limit` for `low_speed_time` seconds is retried,
+up to `retries` times. The retry is not forced onto a new connection: it
+can go out on another connection already open to that host.
 
 ## Checksum policy
 

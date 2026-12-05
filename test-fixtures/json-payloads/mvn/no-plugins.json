@@ -1,0 +1,15 @@
+{
+  "exit_code": 7,
+  "stdout": {
+    "code": "LOCKFILE_MISMATCH",
+    "data": {
+      "warnings": []
+    },
+    "error": "raeva.lock locks the dependencies but not the build's plugins ([plugins] lock is not set in raeva.toml), so Maven cannot build offline from it",
+    "exit_code": 7,
+    "hints": [
+      "Run 'raeva sync --build test' to lock the plugins of the build, and commit raeva.toml and raeva.lock"
+    ],
+    "success": false
+  }
+}

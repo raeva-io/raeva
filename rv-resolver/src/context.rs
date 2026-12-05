@@ -22,7 +22,7 @@ use crate::graph::ExactCoord;
 use crate::parent_resolver::LocalParentCache;
 use crate::parsed_pom_cache::ParsedPomCache;
 use crate::resolver::pom_source::{PomSource, RepoPomSource};
-use crate::resolver::prefetch::Prefetcher;
+use crate::resolver::prefetch::{Prefetcher, Speculation};
 use crate::util::{lock, read_lock, write_lock};
 
 /// 10k entries covers the transitive set of any realistic project.
@@ -179,6 +179,8 @@ pub(crate) struct ResolveState {
     /// `std::sync::Mutex` because every op is a single LRU `get`/`put` with
     /// no awaits.
     missing_parents: Mutex<LruCache<MissingParentKey, Instant>>,
+    /// The POMs read ahead of the walk in this resolution.
+    speculation: Arc<Speculation>,
 }
 
 impl ResolveState {
@@ -194,11 +196,14 @@ impl ResolveState {
     }
 
     /// A state with nothing read yet, keeping the plugin sections as this
-    /// one does.
+    /// one does, and counting the POMs read ahead with this one's.
     pub(crate) fn emptied(&self) -> Arc<Self> {
         let parsed_poms = Arc::new(self.parsed_poms.emptied());
         let local_parents = Arc::new(LocalParentCache::new(Arc::clone(&parsed_poms)));
-        Arc::new(Self::with_parsed_poms(parsed_poms, local_parents))
+        Arc::new(Self {
+            speculation: Arc::clone(&self.speculation),
+            ..Self::with_parsed_poms(parsed_poms, local_parents)
+        })
     }
 
     fn with_parsed_poms(
@@ -211,8 +216,21 @@ impl ResolveState {
             metadata: RwLock::new(new_lru()),
             projects: RwLock::new(new_lru()),
             missing_parents: Mutex::new(new_lru()),
+            speculation: Arc::default(),
         }
     }
+}
+
+/// How far a pass is from knowing whether the build loads os-maven-plugin,
+/// which it finds out only once a model looks up `os.detected.*`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OsProbe {
+    /// No pass found out yet.
+    Unknown,
+    /// This pass finds out, and resolves nothing.
+    Probing,
+    /// A pass found out.
+    Known,
 }
 
 /// Bounded, but allocated as entries arrive: every module of a reactor has
@@ -249,6 +267,12 @@ pub(crate) struct ResolveContext {
     /// os-maven-plugin's `os.detection.classifierWithLikes` for the
     /// reactor; see [`rv_maven_model::ModelEnvironment::with_classifier_likes`].
     classifier_likes: Option<rv_maven_model::ClassifierLikes>,
+    /// Whether the build loads os-maven-plugin; see
+    /// [`rv_maven_model::OsDetection`].
+    os_detection: rv_maven_model::OsDetection,
+    /// Where the pass stands on finding out whether the build loads
+    /// os-maven-plugin.
+    os_probe: OsProbe,
     state: Arc<ResolveState>,
     /// Set when a graph of the pass depends on the reactor in a way no
     /// module's declarations show. Every module of the pass shares it.
@@ -352,12 +376,15 @@ fn prefetcher_for(
     if client.is_some_and(RepoClient::is_offline) {
         return None;
     }
+    let ahead =
+        (client.is_some_and(RepoClient::reads_ahead)).then(|| Arc::clone(&state.speculation));
     source.map(|source| {
-        Arc::new(Prefetcher::new(
+        Arc::new(Prefetcher::reading_ahead(
             Arc::clone(source),
             Arc::clone(&state.parsed_poms),
             client.map(|client| (client.clone(), Arc::clone(store))),
             config.network.fetch_concurrency(),
+            ahead,
         ))
     })
 }
@@ -427,6 +454,7 @@ impl ResolveContext {
                 self.platform.jdk(),
             )
             .with_classifier_likes(self.classifier_likes.as_ref())
+            .with_os_detection(&self.os_detection)
     }
 
     /// Record `reads` as read by this context's builds; see
@@ -521,6 +549,44 @@ impl ResolveContext {
             ))
     }
 
+    /// Whether the build loads os-maven-plugin, and whether a model looked
+    /// up `os.detected.*`.
+    pub(crate) fn os_detection(&self) -> &rv_maven_model::OsDetection {
+        &self.os_detection
+    }
+
+    /// Where the pass stands on finding out whether the build loads
+    /// os-maven-plugin.
+    pub(crate) fn os_probe(&self) -> OsProbe {
+        self.os_probe
+    }
+
+    /// This context for a pass that only finds out whether the build loads
+    /// os-maven-plugin, with nothing read yet.
+    pub(crate) fn probing_os(&self) -> Self {
+        Self {
+            os_probe: OsProbe::Probing,
+            ..self.reading_first(BTreeSet::clone(&self.read_first))
+        }
+    }
+
+    /// This context for a build that loads os-maven-plugin or not, as
+    /// `loaded` says: one that does starts the pass again with nothing read
+    /// yet.
+    pub(crate) fn knowing_os(&self, loaded: bool) -> Self {
+        let ctx = match loaded {
+            true => Self {
+                os_detection: rv_maven_model::OsDetection::new(true),
+                ..self.reading_first(BTreeSet::clone(&self.read_first))
+            },
+            false => self.clone(),
+        };
+        Self {
+            os_probe: OsProbe::Known,
+            ..ctx
+        }
+    }
+
     /// This context with `likes` as the reactor's classifier likes.
     pub(crate) fn with_classifier_likes(
         mut self,
@@ -580,6 +646,8 @@ impl ResolveContext {
             pom_source,
             client,
             classifier_likes: None,
+            os_detection: rv_maven_model::OsDetection::default(),
+            os_probe: OsProbe::Unknown,
             reactor_admissions: Arc::default(),
             reactor_through_dependencies: Arc::default(),
             reads: None,

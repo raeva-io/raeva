@@ -43,6 +43,11 @@ pub struct Repository {
     pub url_reads: Vec<String>,
     /// [`Self::url_reads`] for the id.
     pub id_reads: Vec<String>,
+    /// Whether the URL as written holds an expression, a POM's value of
+    /// another property or a model field, which a POM fetched from a
+    /// repository may decide. Maven's own `${maven.repo.central}` in the
+    /// super POM's `central` does not count unless its value reads more.
+    pub written_url_expression: bool,
     /// The `<layout>`, trimmed and once interpolated; `None` when absent,
     /// which Maven reads as `default`.
     pub layout: Option<String>,
@@ -71,6 +76,7 @@ impl Repository {
             declared_url: None,
             url_reads: Vec::new(),
             id_reads: Vec::new(),
+            written_url_expression: !crate::properties::expression_names(url).is_empty(),
             layout: None,
             written_layout: None,
         }
@@ -226,6 +232,8 @@ impl<'de> Deserialize<'de> for Repository {
         Ok(Repository {
             root_declared: false,
             id: xml.id,
+            written_url_expression: (xml.url.as_deref())
+                .is_some_and(|url| !crate::properties::expression_names(url).is_empty()),
             url: xml.url.unwrap_or_default(),
             releases_enabled,
             snapshots_enabled,
@@ -285,5 +293,26 @@ mod tests {
         assert!(!repo.snapshots_enabled);
         assert_eq!(repo.snapshots_checksum_policy.as_deref(), Some("fail"));
         assert!(!repo.has_expression());
+    }
+
+    /// A URL holds an expression as written only where the interpolator
+    /// reads one: an unclosed `${` and `${}` stay as written.
+    #[test]
+    fn a_url_holds_an_expression_only_where_one_is_read() {
+        for (url, expected) in [
+            ("https://example.com/${repo.dir}/", true),
+            ("https://example.com/build-${", false),
+            ("https://example.com/${}/", false),
+            ("https://example.com/", false),
+        ] {
+            let xml = format!("<repository><url>{url}</url></repository>");
+            let repo: Repository = quick_xml::de::from_str(&xml).unwrap();
+            assert_eq!(repo.written_url_expression, expected, "{url}");
+            assert_eq!(
+                Repository::new(None, url).written_url_expression,
+                expected,
+                "{url}"
+            );
+        }
     }
 }

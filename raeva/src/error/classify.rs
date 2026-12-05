@@ -14,7 +14,8 @@ pub(crate) enum ErrorClass {
     ProxyAuth,
     /// The network failed: a timeout, a connection failure, a host that did
     /// not resolve, a broken-off transfer, a status the fetch retries (429,
-    /// 502, 503, 504), or a TLS failure that is not permanent.
+    /// 502, 503, 504), a proxy that refused the tunnel other than with a
+    /// 407, or a TLS failure that is not permanent.
     Network,
     /// TLS refused the server, such as an untrusted certificate. Retrying
     /// does not help; the trust roots or the URL have to change.
@@ -44,6 +45,7 @@ impl ErrorClass {
             RepoClass::Tls { permanent: true } => Self::Tls,
             RepoClass::Tls { permanent: false }
             | RepoClass::Unreachable
+            | RepoClass::Proxy
             | RepoClass::Transport { retried: true }
             | RepoClass::Status { retried: true, .. } => Self::Network,
             // A 500 is the server's own failure, not the network's, and the
@@ -96,6 +98,7 @@ mod tests {
             expected: Digest::of_bytes(HashAlgorithm::Sha256, b"a"),
             actual: Digest::of_bytes(HashAlgorithm::Sha256, b"b"),
             check,
+            served: None,
         };
         let sidecar = || mismatch("org/example/lib/1.0/lib-1.0.jar", IntegritySource::Sidecar);
         assert_eq!(

@@ -36,10 +36,27 @@ fn mirror(id: &str, url: &str, of: &str) -> MirrorConfig {
     mirror
 }
 
-fn token_auth(token: &str) -> AuthStore {
+/// An entry without an id that lists `url`.
+fn token_auth(token: &str, url: &str) -> AuthStore {
     let mut auth = rv_config::AuthConfig::new(None);
     auth.token = Some(SecretString::from(token.to_string()));
+    auth.urls = vec![url.to_string()];
     AuthStore::from_auth_configs(&[auth]).expect("auth")
+}
+
+/// An entry for the id `corp` that lists only `https://nexus.corp/maven/`,
+/// and a repository `corp` on `server`, which it is withheld from.
+fn unlisted_corp(server: &StubServer) -> (AuthStore, Repository) {
+    let mut auth = rv_config::AuthConfig::new(Some("corp"));
+    auth.token = Some(SecretString::from("t".to_string()));
+    auth.urls = vec!["https://nexus.corp/maven/".to_string()];
+    let repo = Repository::new(
+        Some("corp".to_string()),
+        format!("http://{}/", server.addr()),
+        true,
+        true,
+    );
+    (AuthStore::from_auth_configs(&[auth]).expect("auth"), repo)
 }
 
 fn router(mirrors: Vec<MirrorConfig>, auth: AuthStore) -> Router {
@@ -131,56 +148,6 @@ fn coord(raw: &str) -> Coord {
     raw.parse().unwrap()
 }
 
-/// A cached POM without a checksum file that matches a SHA-1 lock pin is
-/// verified by it, offline too, as one that matches a SHA-256 pin is.
-#[tokio::test]
-async fn a_cached_pom_matching_a_sha1_pin_needs_no_checksum_file() {
-    let server = model_stub(Arc::new(AtomicBool::new(false)));
-    let (mut client, _tmp) = test_client();
-    let repo = http_repo(&server);
-    let req = ArtifactRequest::new("test", "demo", "1.0");
-    let bytes = (client.clone().with_allow_missing_checksums(true))
-        .fetch_pom(&repo, &req)
-        .await
-        .unwrap();
-    let pin = rv_maven_types::Digest::of_bytes(HashAlgorithm::Sha1, &bytes);
-    client.lock_pins = unserved_pins([(req.pom().to_path(), pin)]);
-    let offline = client.with_offline(true);
-    assert_eq!(offline.fetch_pom(&repo, &req).await.unwrap(), bytes);
-}
-
-/// A SHA-1 lock pin decides a fetched POM before its checksum file does: it
-/// needs none, and other bytes are refused as differing from the pin even
-/// when the repository's checksum file matches them.
-#[tokio::test]
-async fn a_sha1_pin_decides_a_fetched_pom_before_its_checksum_file() {
-    for checksums in [false, true] {
-        let server = model_stub(Arc::new(AtomicBool::new(checksums)));
-        let repo = http_repo(&server);
-        let req = ArtifactRequest::new("test", "demo", "1.0");
-        let (lenient, _lenient_home) = test_client();
-        let bytes = (lenient.with_allow_missing_checksums(true))
-            .fetch_pom(&repo, &req)
-            .await
-            .unwrap();
-        let pin = rv_maven_types::Digest::of_bytes(HashAlgorithm::Sha1, &bytes);
-        let (mut client, _home) = test_client();
-        client.lock_pins = unserved_pins([(req.pom().to_path(), pin)]);
-        assert_eq!(client.fetch_pom(&repo, &req).await.unwrap(), bytes);
-
-        let other = rv_maven_types::Digest::of_bytes(HashAlgorithm::Sha1, b"other");
-        let (mut client, _home) = test_client();
-        client.lock_pins = unserved_pins([(req.pom().to_path(), other)]);
-        assert!(matches!(
-            client.fetch_pom(&repo, &req).await,
-            Err(RepoError::ChecksumMismatch {
-                check: IntegritySource::LockPin,
-                ..
-            })
-        ));
-    }
-}
-
 /// Metadata without a sidecar from a repository whose checksum policy is
 /// `fail` names that policy, with or without `--allow-missing-checksums`,
 /// since the flag cannot lift it; a POM there is a plain missing checksum.
@@ -208,7 +175,7 @@ async fn a_fail_policy_on_metadata_without_a_sidecar_names_the_policy() {
     }
     let req = ArtifactRequest::new("test", "demo", "1.0");
     let err = client.fetch_pom(&repo, &req).await.unwrap_err();
-    assert!(matches!(err, RepoError::MissingChecksum(_)), "{err}");
+    assert!(matches!(err, RepoError::MissingChecksum { .. }), "{err}");
 }
 
 /// A POM or `maven-metadata.xml` cached under `--allow-missing-checksums`
@@ -255,11 +222,11 @@ async fn a_strict_run_does_not_trust_an_unverified_cache_row() {
 
     assert!(matches!(
         client.fetch_pom(&repo, &req).await,
-        Err(RepoError::MissingChecksum(_))
+        Err(RepoError::MissingChecksum { .. })
     ));
     assert!(matches!(
         client.fetch_metadata(&repo, &release).await,
-        Err(RepoError::MissingChecksum(_))
+        Err(RepoError::MissingChecksum { .. })
     ));
 
     let offline = client.clone().with_offline(true);
@@ -593,7 +560,7 @@ async fn a_pin_does_not_count_as_a_repository_checksum() {
     let store_dir = tempfile::tempdir().unwrap();
     let store = store_in(&store_dir);
     let (client, _cache) = test_client();
-    let pin = rv_maven_types::Digest::Sha256(rv_maven_types::BlobId::from_bytes(b"pinned jar"));
+    let pin = rv_maven_types::BlobId::from_bytes(b"pinned jar");
     let fetched = client
         .fetch_artifact(
             &repo,
@@ -609,14 +576,14 @@ async fn a_pin_does_not_count_as_a_repository_checksum() {
     assert!(!fetched.checksum_verified);
     assert_eq!(
         store
-            .lookup_artifact_from(&key, &repo.url, &repo.url, false, false)
+            .lookup_artifact_from(&key, &client.served_route(&repo), false, false)
             .await
             .unwrap(),
         None
     );
     assert_eq!(
         store
-            .lookup_artifact_from(&key, &repo.url, &repo.url, true, false)
+            .lookup_artifact_from(&key, &client.served_route(&repo), true, false)
             .await
             .unwrap(),
         Some(fetched.blob)
@@ -689,6 +656,7 @@ async fn a_blocked_mirror_answers_nothing_from_the_store() {
     let origin_row = rv_store::Origin {
         repo_url: origin.url.clone(),
         endpoint_url: mirror_url.to_string(),
+        endpoint_id: "corp".into(),
         checksum_verified: true,
         served: true,
     };
@@ -775,6 +743,7 @@ async fn a_filtered_repository_is_not_asked_for_what_its_rules_leave_out() {
     let row = rv_store::Origin {
         repo_url: url.clone(),
         endpoint_url: url.clone(),
+        endpoint_id: "r1".into(),
         checksum_verified: true,
         served: true,
     };
@@ -1369,6 +1338,7 @@ async fn every_read_of_a_failed_late_check_keeps_its_class() {
         expected: rv_maven_types::Digest::of_bytes(HashAlgorithm::Sha256, b"a"),
         actual: rv_maven_types::Digest::of_bytes(HashAlgorithm::Sha256, b"b"),
         check: IntegritySource::Sidecar,
+        served: None,
     };
     let retried = RepoError::Retried {
         attempts: 3,
@@ -1486,6 +1456,7 @@ async fn a_needed_sidecar_whose_early_refusal_is_over_is_asked_again() {
             status: StatusCode::TOO_MANY_REQUESTS,
             retry_after: Duration::from_secs(301),
             answered: tokio::time::Instant::now(),
+            server: "https://repo.example".to_string(),
         };
         let error = RepoError::HttpStatus {
             status: StatusCode::TOO_MANY_REQUESTS,
@@ -1503,9 +1474,12 @@ async fn a_needed_sidecar_whose_early_refusal_is_over_is_asked_again() {
     );
     assert!(fetch.cooldowns.of(&url).refusal().is_some());
     let other = url.join("b-1.pom").unwrap();
-    let held = fetch
-        .refusers
-        .refused(&other, StatusCode::SERVICE_UNAVAILABLE, Duration::ZERO);
+    let held = fetch.refusers.refused(
+        "https://repo.example",
+        &other,
+        StatusCode::SERVICE_UNAVAILABLE,
+        Duration::ZERO,
+    );
     assert!(
         matches!(&held, RepoError::HttpStatus { status, url: named, .. }
             if status.as_u16() == 429 && *named == url.to_string()),
@@ -1830,7 +1804,8 @@ fn a_check_another_client_relies_on_outlives_the_client_that_started_it() {
 #[test]
 fn a_client_made_during_a_retry_wait_hears_of_it() {
     let server = late_server(|artifact, sidecar| {
-        (artifact == "busy" && sidecar == ".sha256").then(|| Response::new(503, ""))
+        (artifact == "busy" && sidecar == ".sha256")
+            .then(|| Response::new(503, "").header("Retry-After", "2"))
     });
     let (late, repo, _tmp, runtime) = late_client(&server);
     let quiet = Arc::new(std::sync::Mutex::new(std::time::Duration::ZERO));
@@ -2018,6 +1993,57 @@ async fn centrals_two_names_under_one_id_fetch_a_file_once() {
     }
 }
 
+/// A jar an earlier run stored for `central` at repo1 stands for `central`
+/// at repo.maven.apache.org where raeva.lock pins those bytes. Without the
+/// pin, with another pin, or under another mirror id it does not.
+#[tokio::test]
+async fn a_stored_jar_under_centrals_other_name_stands_in_for_its_pin() {
+    let body = b"jar";
+    let (_, server) = body_stub(body);
+    let url = format!("http://{}/", server.addr());
+    let mirrors = vec![
+        mirror("stub", &url, "central"),
+        mirror("other", &url, "other"),
+    ];
+    let (client, _tmp) = mirrored_client(mirrors);
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_in(&dir);
+    let central = |id: &str, url: &str| Repository::new(Some(id.into()), url, true, false);
+    let (repo1, rma) = (
+        "https://repo1.maven.org/maven2/",
+        "https://repo.maven.apache.org/maven2/",
+    );
+    let req = ArtifactRequest::new("com.example", "lib", "1.0.0");
+    let key = ArtifactCoord::new("com.example", "lib", "1.0.0", "jar", None);
+    let pin = rv_maven_types::Sha256::from_bytes(body);
+    let options = FetchArtifact {
+        pin: Some(&pin),
+        index: Some(&key),
+    };
+    let first = central("central", repo1);
+    let fetched = client.fetch_artifact(&first, &req, &store, options);
+    assert_eq!(fetched.await.unwrap().blob, pin);
+    let path = "com/example/lib/1.0.0/lib-1.0.0.jar".to_string();
+    let pinned = |sha: &rv_maven_types::Sha256| {
+        let mut later = client.clone();
+        later.lock_pins = unserved_pins([(path.clone(), sha.clone())]);
+        later
+    };
+    let other_pin = rv_maven_types::Sha256::from_bytes(b"other");
+    for (client, repo, found) in [
+        (pinned(&pin), central("central", rma), Some(pin.clone())),
+        (client.clone(), central("central", rma), None),
+        (pinned(&other_pin), central("central", rma), None),
+        (pinned(&pin), central("other", rma), None),
+    ] {
+        let stored = client.stored_artifact(&store, &repo, &key).await.unwrap();
+        assert_eq!(stored, found, "{:?} {}", repo.id, repo.url);
+        // Only a hint: no repository under the other name served the bytes.
+        let served = client.served_artifact(&store, &repo, &key).await.unwrap();
+        assert_eq!(served, None, "{:?} {}", repo.id, repo.url);
+    }
+}
+
 /// A pinned POM fetched as a file is taken from the POM cache a model read
 /// filled for the same repository, or for Central's other name under one
 /// id, not asked for again. Under another mirror id it is.
@@ -2030,7 +2056,7 @@ async fn a_pinned_pom_fetched_as_a_file_reads_the_pom_cache() {
         "https://repo.maven.apache.org/maven2/",
     );
     let req = ArtifactRequest::new("com.example", "lib", "1.0.0").pom();
-    let pin = rv_maven_types::Digest::of_bytes(HashAlgorithm::Sha256, body);
+    let pin = rv_maven_types::Sha256::from_bytes(body);
     let options = FetchArtifact {
         pin: Some(&pin),
         index: None,
@@ -2054,7 +2080,7 @@ async fn a_pinned_pom_fetched_as_a_file_reads_the_pom_cache() {
             (central("other", rma), 2),
         ] {
             let fetched = client.fetch_artifact(&repo, &req, &store, options).await;
-            assert_eq!(fetched.unwrap().blob, *pin.as_sha256().unwrap());
+            assert_eq!(fetched.unwrap().blob, pin);
             let asked = (server.requests().iter())
                 .filter(|request| request.path.ends_with("lib-1.0.0.pom"))
                 .count();
@@ -2101,6 +2127,99 @@ async fn a_kept_busy_answer_keeps_its_retries() {
         "{kept:?}"
     );
     assert_eq!(kept.to_string(), busy.to_string());
+}
+
+/// A POM or file a prefetch asked for that the host read and never
+/// answered is not asked for again by the read that joins it: the two
+/// fail with the one timeout. Each read starts once the host has the
+/// prefetch's request, so the host sees exactly one.
+#[tokio::test]
+async fn a_read_that_joins_a_prefetch_the_host_never_answered_asks_nothing() {
+    let arrived = Arc::new(tokio::sync::Notify::new());
+    let heard = Arc::clone(&arrived);
+    let server = StubServer::start(move |_| {
+        heard.notify_one();
+        Response::new(200, "").delayed(Duration::from_secs(30))
+    });
+    let repo = http_repo(&server);
+    let (mut client, _tmp) = test_client();
+    client.fetch.retries = 0;
+    client.fetch.timeout = Duration::from_secs(5);
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_in(&dir);
+    let asked = |file: &str| {
+        let requests = server.requests();
+        requests.iter().filter(|r| r.path.ends_with(file)).count()
+    };
+    // A prefetch that ended before the host had its request leaves the
+    // read nothing to join.
+    let parent = ArtifactRequest::new("com.example", "parent", "1.0.0");
+    let mut prefetch = std::pin::pin!(client.prefetch_pom(&repo, &parent));
+    tokio::select! {
+        () = arrived.notified() => {}
+        _ = &mut prefetch => panic!("the prefetch ended before the host had its request"),
+    }
+    let (prefetched, read) = tokio::join!(prefetch, client.fetch_pom(&repo, &parent));
+    let (prefetched, read) = (prefetched.unwrap_err(), read.unwrap_err());
+    assert!(
+        prefetched.to_string().contains("timed out"),
+        "{prefetched:?}"
+    );
+    assert_eq!(read.to_string(), prefetched.to_string());
+    assert_eq!(asked("/parent-1.0.0.pom"), 1);
+    let lib = ArtifactRequest::new("com.example", "lib", "1.0.0");
+    let mut prefetch = std::pin::pin!(client.prefetch_artifact(&repo, &lib, &store, ()));
+    tokio::select! {
+        () = arrived.notified() => {}
+        () = &mut prefetch => panic!("the prefetch ended before the host had its request"),
+    }
+    let ((), read) = tokio::join!(
+        prefetch,
+        client.fetch_artifact(&repo, &lib, &store, FetchArtifact::default())
+    );
+    assert!(read.unwrap_err().to_string().contains("timed out"));
+    assert_eq!(asked("/lib-1.0.0.jar"), 1);
+}
+
+/// A request that met the connect limit, here in a TLS handshake the host
+/// never answers, is not kept for the run: the origin write-off decides
+/// whether the host is asked again. The CLI meets the limit first only
+/// with a RAEVA_TIMEOUT over 10 s; a shorter one ends the handshake as a
+/// request timeout, which is kept.
+#[tokio::test]
+async fn a_connection_that_met_the_connect_limit_is_not_kept_as_unanswered() {
+    let mute = rv_test_support::net::MutePort::bind();
+    let http = rv_http::client_builder()
+        .no_proxy()
+        .connect_timeout(Duration::from_millis(200))
+        .build()
+        .unwrap();
+    let path = "com/example/parent/1.0.0/parent-1.0.0.pom";
+    let url = format!("https://{}/{path}", mute.addr());
+    let err = http.get(&url).send().await.unwrap_err();
+    assert!(err.is_connect() && err.is_timeout(), "{err:?}");
+    let kept = super::models::share_unanswered(RepoError::Http(err), path);
+    assert!(matches!(kept, RepoError::Http(_)), "{kept:?}");
+}
+
+/// A POM whose body stalls after its head arrived is asked for again by
+/// the read that joins the prefetch: the host answered.
+#[tokio::test]
+async fn a_read_that_joins_a_prefetch_whose_body_stalled_asks_again() {
+    let server = StubServer::start(|_| Response::new(200, "").header("Content-Length", "64"));
+    let repo = http_repo(&server);
+    let (mut client, _tmp) = test_client();
+    client.fetch.retries = 0;
+    client.fetch.timeout = Duration::from_millis(500);
+    let parent = ArtifactRequest::new("com.example", "parent", "1.0.0");
+    let (prefetched, read) = tokio::join!(
+        client.prefetch_pom(&repo, &parent),
+        client.fetch_pom(&repo, &parent)
+    );
+    assert!(prefetched.is_err() && read.is_err());
+    let requests = server.requests();
+    let pom = "/com/example/parent/1.0.0/parent-1.0.0.pom";
+    assert_eq!(requests.iter().filter(|r| r.path == pom).count(), 2);
 }
 
 /// After a `Retry-After` longer than raeva waits, the other requests to
@@ -2163,7 +2282,7 @@ async fn missing_sidecars_refuse_poms_and_artifacts_without_storing_them() {
     let dir = tempfile::tempdir().unwrap();
     let store = store_in(&dir);
     let jar = ArtifactRequest::new("com.example", "demo", "1.0.0");
-    let missing = |result: Result<_>| matches!(result, Err(RepoError::MissingChecksum(_)));
+    let missing = |result: Result<_>| matches!(result, Err(RepoError::MissingChecksum { .. }));
     assert!(missing(client.fetch_pom(&repo, &jar).await.map(|_| ())));
     assert!(missing(
         client
@@ -2318,31 +2437,19 @@ async fn an_origin_that_mostly_misses_is_asked_for_the_file_first() {
         matches!(jar, Err(RepoError::ChecksumMismatch { .. })),
         "{jar:?}"
     );
-    // A pin that is not a SHA-256 checks the bytes beside their checksum
-    // file, which is still asked for.
-    let sha1 = rv_maven_types::Digest::of_bytes(HashAlgorithm::Sha1, POM.as_bytes());
-    let pinned = FetchArtifact {
-        pin: Some(&sha1),
-        index: None,
-    };
-    let jar = (client.fetch_artifact(
-        &repo,
-        &ArtifactRequest::new("g", "served", "4"),
-        &store,
-        pinned,
-    ))
-    .await;
-    assert!(
-        matches!(jar, Err(RepoError::ChecksumMismatch { .. })),
-        "{jar:?}"
-    );
     let unchecked = ArtifactRequest::new("g", "served", "3");
     let pom = client.fetch_pom(&repo, &unchecked).await;
-    assert!(matches!(pom, Err(RepoError::MissingChecksum(_))), "{pom:?}");
+    assert!(
+        matches!(pom, Err(RepoError::MissingChecksum { .. })),
+        "{pom:?}"
+    );
     let jar = client
         .fetch_artifact(&repo, &unchecked, &store, FetchArtifact::default())
         .await;
-    assert!(matches!(jar, Err(RepoError::MissingChecksum(_))), "{jar:?}");
+    assert!(
+        matches!(jar, Err(RepoError::MissingChecksum { .. })),
+        "{jar:?}"
+    );
 }
 
 /// Once an origin lacks a `.sha256`, the `.sha1` is asked for together with
@@ -2421,9 +2528,10 @@ async fn a_release_that_serves_sha256_is_not_asked_for_sha1_beside_it() {
     assert_eq!(asked("/g/new/lone/2/lone-2.jar.sha1"), 1);
 }
 
-/// A wildcard mirror on another host does not receive the default (no-id)
-/// credential, on any request of a snapshot POM fetch, including the
-/// metadata sub-fetch, or of a release POM.
+/// A wildcard mirror on another host does not receive a credential without
+/// an id that lists the repository it replaces, on any request of a
+/// snapshot POM fetch, including the metadata sub-fetch, or of a release
+/// POM.
 #[tokio::test]
 async fn cross_host_mirror_never_receives_the_default_credential() {
     let server = StubServer::start(|request| {
@@ -2445,9 +2553,9 @@ async fn cross_host_mirror_never_receives_the_default_credential() {
         &format!("http://{}/", server.addr()),
         "*",
     )];
-    let (client, _tmp) = client_for(router(mirrors, token_auth("hostile-cdn-token")));
+    let auth = token_auth("cdn-token", "https://repo.example/maven2/");
+    let (client, _tmp) = client_for(router(mirrors, auth));
     let repo = Repository::new(None, "https://repo.example/maven2/", true, true);
-    assert!(client.router.route(&repo).cross_origin);
     for version in ["1.0-SNAPSHOT", "1.0"] {
         let req = ArtifactRequest::new("com.example", "demo", version);
         client.fetch_pom(&repo, &req).await.unwrap();
@@ -2746,13 +2854,12 @@ fn a_prefetch_leaves_its_credential_warning_to_the_read() {
         "/g/a/1/a-1.pom.sha1" => Response::new(200, hex::encode(sha1::Sha1::digest(POM))),
         _ => Response::new(404, ""),
     });
-    let repo = http_repo(&server);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     for (artifact, found) in [("a", true), ("missing", false)] {
-        let auth = token_auth("t").with_configured_urls(&["https://nexus.corp/maven/"]);
+        let (auth, repo) = unlisted_corp(&server);
         let (client, _cache) = client_for(router(Vec::new(), auth));
         let req = ArtifactRequest::new("g", artifact, "1");
         let prefetch_log = rv_test_support::capture_warnings(|| {
@@ -2762,7 +2869,7 @@ fn a_prefetch_leaves_its_credential_warning_to_the_read() {
             });
         });
         assert!(
-            !prefetch_log.contains("DEFAULT_CREDENTIAL_WITHHELD"),
+            !prefetch_log.contains("ID_CREDENTIAL_WITHHELD"),
             "{artifact}: {prefetch_log}"
         );
         let read_log = rv_test_support::capture_warnings(|| {
@@ -2774,7 +2881,7 @@ fn a_prefetch_leaves_its_credential_warning_to_the_read() {
             });
         });
         assert_eq!(
-            read_log.matches("DEFAULT_CREDENTIAL_WITHHELD").count(),
+            read_log.matches("ID_CREDENTIAL_WITHHELD").count(),
             1,
             "{artifact}: {read_log}"
         );
@@ -2793,12 +2900,11 @@ fn a_prefetch_warning_shown_into_a_dropped_hold_is_given_again() {
         }
         _ => Response::new(404, ""),
     });
-    let repo = http_repo(&server);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let auth = token_auth("t").with_configured_urls(&["https://nexus.corp/maven/"]);
+    let (auth, repo) = unlisted_corp(&server);
     let (client, _cache) = client_for(router(Vec::new(), auth));
     let (a, b) = (
         ArtifactRequest::new("g", "a", "1"),
@@ -2814,11 +2920,7 @@ fn a_prefetch_warning_shown_into_a_dropped_hold_is_given_again() {
             client.fetch_pom(&repo, &b).await.unwrap();
         });
     });
-    assert_eq!(
-        log.matches("DEFAULT_CREDENTIAL_WITHHELD").count(),
-        1,
-        "{log}"
-    );
+    assert_eq!(log.matches("ID_CREDENTIAL_WITHHELD").count(), 1, "{log}");
 }
 
 /// A `-SNAPSHOT` POM is prefetched through its `maven-metadata.xml`, both
@@ -3164,8 +3266,7 @@ fn prefetches_are_checked_and_logged_by_their_reads() {
         assert_eq!(row.is_some(), cached, "{path}");
     }
 
-    let wrong_pin =
-        rv_maven_types::Digest::of_bytes(rv_maven_types::HashAlgorithm::Sha256, b"other bytes");
+    let wrong_pin = rv_maven_types::Sha256::from_bytes(b"other bytes");
     let mut fetched = None;
     let fetch_log = rv_test_support::capture_warnings(|| {
         runtime.block_on(async {
@@ -3384,7 +3485,7 @@ async fn rows_dated_in_the_future_are_fetched_again() {
     read_all(client).await;
     for update in [true, false] {
         let conn = rusqlite::Connection::open(&db).expect("metadata.db");
-        for table in ["pom_cache_v5", "version_list_cache_v4"] {
+        for table in ["pom_cache", "version_list_cache"] {
             let sql = format!("UPDATE {table} SET fetched_at = unixepoch() + 3600");
             conn.execute(&sql, []).expect("date rows ahead");
         }
@@ -3472,7 +3573,7 @@ async fn a_miss_is_kept_across_runs(status: u16) {
     let asked = || server.requests().len();
     let mut repo = http_repo(&server);
     let pom_path = "g/a/1/a-1.pom".to_string();
-    let pin = rv_maven_types::Digest::Sha256(rv_maven_types::Sha256::from_bytes(POM));
+    let pin = rv_maven_types::Sha256::from_bytes(POM);
 
     let live = read(anonymous(), repo.clone(), "a").await;
     assert!(live.iter().all(|answer| answer != "ok"), "{live:?}");
@@ -3502,7 +3603,7 @@ async fn a_miss_is_kept_across_runs(status: u16) {
 
     let refused = || async {
         let request = ArtifactRequest::new("g", "a", "1");
-        run(token_auth("bad"))
+        run(token_auth("bad", &repo.url))
             .fetch_pom(&repo, &request)
             .await
             .unwrap_err()
@@ -3529,7 +3630,7 @@ async fn a_miss_is_kept_across_runs(status: u16) {
     let before = asked();
     refused().await;
     assert_eq!(asked(), before, "{status}: the new key keeps the miss");
-    let found = read(run(token_auth("good")), repo.clone(), "a").await;
+    let found = read(run(token_auth("good", &repo.url)), repo.clone(), "a").await;
     assert_eq!(found, ["ok", "ok"]);
 
     repo.releases_update_policy = UpdatePolicy::Always;
@@ -3597,7 +3698,7 @@ async fn a_run_resolves_from_the_metadata_it_fetched_when_another_process_replac
         let replaced = rusqlite::Connection::open(tmp.path().join("metadata.db"))
             .unwrap()
             .execute(
-                "UPDATE version_list_cache_v4 SET content = ?1, sha256 = ?2 WHERE path = ?3",
+                "UPDATE version_list_cache SET content = ?1, sha256 = ?2 WHERE path = ?3",
                 rusqlite::params![
                     older.as_bytes(),
                     sha256_hex(&older),
@@ -3665,10 +3766,13 @@ async fn a_run_keeps_the_metadata_it_read_when_the_row_expires_meanwhile() {
     };
     let first = ("1.0-20260101.120001-1".to_string(), vec!["1".to_string()]);
     assert_eq!(read(run()).await, first, "an earlier run caches build 1");
+    // In whole seconds: `+ 1` at the end of a second expired the rows
+    // before the first read. `+ 2` leaves it more than a second, and the
+    // wait below passes the expiry whenever in its second the update ran.
     rusqlite::Connection::open(tmp.path().join("metadata.db"))
         .unwrap()
         .execute(
-            "UPDATE version_list_cache_v4 SET expires_at = unixepoch() + 1",
+            "UPDATE version_list_cache SET expires_at = unixepoch() + 2",
             [],
         )
         .unwrap();
@@ -3770,59 +3874,24 @@ async fn a_timestamped_snapshot_spelled_without_a_hyphen_is_read_from_its_build(
 /// held to the pin whichever repository serves them.
 #[tokio::test]
 async fn a_cached_pom_that_differs_from_the_pin_is_fetched_again() {
-    for pin in [
-        rv_maven_types::Digest::Sha256(rv_maven_types::Sha256::from_bytes(b"other")),
-        rv_maven_types::Digest::of_bytes(HashAlgorithm::Sha1, b"other"),
-    ] {
-        let server = model_stub(Arc::new(AtomicBool::new(true)));
-        let (mut client, _tmp) = test_client();
-        let repo = http_repo(&server);
-        let req = ArtifactRequest::new("test", "demo", "1.0");
-        client.fetch_pom(&repo, &req).await.unwrap();
-        let answered = server.answered();
-        client.lock_pins = unserved_pins([(req.pom().to_path(), pin.clone())]);
-        client.pom_memo = Arc::default();
-        let err = client.fetch_pom(&repo, &req).await.unwrap_err();
-        assert!(
-            matches!(err, RepoError::ChecksumMismatch { .. }),
-            "{pin}: {err:?}"
-        );
-        assert!(
-            server.answered() > answered,
-            "{pin}: the differing row is not served"
-        );
-    }
-}
-
-/// A repeat fetch with a SHA-1 pin reuses the stored file that matches it.
-#[tokio::test]
-async fn a_sha1_pinned_file_is_downloaded_once() {
-    const JAR: &[u8] = b"sha1 pinned jar";
-    let server = StubServer::start(move |request| match request.path.as_str() {
-        "/g/a/1/a-1.jar" => Response::new(200, JAR),
-        _ => Response::new(404, "missing"),
-    });
+    let pin = rv_maven_types::Sha256::from_bytes(b"other");
+    let server = model_stub(Arc::new(AtomicBool::new(true)));
+    let (mut client, _tmp) = test_client();
     let repo = http_repo(&server);
-    let store_dir = tempfile::tempdir().unwrap();
-    let store = store_in(&store_dir);
-    let (client, _cache) = test_client();
-    let pin = rv_maven_types::Digest::of_bytes(rv_maven_types::HashAlgorithm::Sha1, JAR);
-    let options = FetchArtifact {
-        pin: Some(&pin),
-        index: None,
-    };
-    let a = ArtifactRequest::new("g", "a", "1");
-    for _ in 0..2 {
-        let fetched = client.fetch_artifact(&repo, &a, &store, options).await;
-        assert_eq!(
-            fetched.unwrap().blob,
-            rv_maven_types::BlobId::from_bytes(JAR)
-        );
-    }
-    let jars = (server.requests().iter())
-        .filter(|r| r.path == "/g/a/1/a-1.jar")
-        .count();
-    assert_eq!(jars, 1);
+    let req = ArtifactRequest::new("test", "demo", "1.0");
+    client.fetch_pom(&repo, &req).await.unwrap();
+    let answered = server.answered();
+    client.lock_pins = unserved_pins([(req.pom().to_path(), pin.clone())]);
+    client.pom_memo = Arc::default();
+    let err = client.fetch_pom(&repo, &req).await.unwrap_err();
+    assert!(
+        matches!(err, RepoError::ChecksumMismatch { .. }),
+        "{pin}: {err:?}"
+    );
+    assert!(
+        server.answered() > answered,
+        "{pin}: the differing row is not served"
+    );
 }
 
 /// A file raeva.lock pins is checked against the pin alone: its sidecars are
@@ -3834,7 +3903,8 @@ async fn a_sha1_pinned_file_is_downloaded_once() {
 async fn pins_skip_sidecars_and_stored_files_are_not_downloaded_again() {
     const JAR: &[u8] = b"pinned jar";
     const POM: &[u8] = b"<project><version>1</version></project>";
-    const OTHER: &[u8] = b"other jar";
+    // An empty zip archive: its end record alone.
+    const OTHER: &[u8] = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
     let server = StubServer::start(move |request| match request.path.as_str() {
         "/g/a/1/a-1.jar" => Response::new(200, JAR),
         "/g/a/1/a-1.pom" => Response::new(200, POM),
@@ -3847,8 +3917,7 @@ async fn pins_skip_sidecars_and_stored_files_are_not_downloaded_again() {
     let store_dir = tempfile::tempdir().unwrap();
     let store = store_in(&store_dir);
     let (mut client, _cache) = test_client();
-    let pin =
-        |bytes: &[u8]| rv_maven_types::Digest::Sha256(rv_maven_types::BlobId::from_bytes(bytes));
+    let pin = |bytes: &[u8]| rv_maven_types::BlobId::from_bytes(bytes);
     client.lock_pins = unserved_pins([
         ("g/a/1/a-1.pom".to_string(), pin(POM)),
         ("g/b/1/b-1.jar".to_string(), pin(b"stale pin")),
@@ -3873,7 +3942,7 @@ async fn pins_skip_sidecars_and_stored_files_are_not_downloaded_again() {
     // a checksum for it.
     let unpinned = client.fetch_artifact_to_store(&repo, &a, &store).await;
     assert!(
-        matches!(unpinned, Err(RepoError::MissingChecksum(_))),
+        matches!(unpinned, Err(RepoError::MissingChecksum { .. })),
         "{unpinned:?}"
     );
     assert_eq!(
@@ -4169,7 +4238,7 @@ async fn a_retried_sidecar_failure_decides_the_probe() {
         let mut pinned = client.clone();
         pinned.lock_pins = unserved_pins([(
             req.pom().to_path(),
-            rv_maven_types::Digest::Sha256(rv_maven_types::BlobId::from_bytes(b"<project/>")),
+            rv_maven_types::BlobId::from_bytes(b"<project/>"),
         )]);
         pinned.fetch_pom(&repo, &req).await.unwrap();
     }
@@ -4307,8 +4376,8 @@ async fn a_refused_file_reports_its_status_before_its_sidecars() {
 
 /// Lock pins for `files`, with no origin recorded as serving them.
 fn unserved_pins<const N: usize>(
-    files: [(String, rv_maven_types::Digest); N],
-) -> Arc<HashMap<String, (rv_maven_types::Digest, std::collections::BTreeSet<String>)>> {
+    files: [(String, rv_maven_types::Sha256); N],
+) -> Arc<HashMap<String, (rv_maven_types::Sha256, std::collections::BTreeSet<String>)>> {
     Arc::new(
         files
             .into_iter()
@@ -4320,7 +4389,7 @@ fn unserved_pins<const N: usize>(
 #[test]
 fn release_file_pins_include_timestamped_snapshots() {
     let (mut client, _tmp) = test_client();
-    let pin = rv_maven_types::Digest::of_bytes(HashAlgorithm::Sha256, b"pinned");
+    let pin = rv_maven_types::Sha256::from_bytes(b"pinned");
     for (version, fixed) in [
         ("1", true),
         ("1-20260101.010101-1", true),
@@ -4356,6 +4425,7 @@ async fn stored_fixed_files_must_match_lock_pins_under_update_too() {
         let origin = rv_store::Origin {
             repo_url: repo.url.clone(),
             endpoint_url: repo.url.clone(),
+            endpoint_id: String::new(),
             checksum_verified: true,
             served: true,
         };
@@ -4365,27 +4435,25 @@ async fn stored_fixed_files_must_match_lock_pins_under_update_too() {
             .unwrap();
         for update in [false, true] {
             for bytes in [b"stored".as_slice(), b"other"] {
-                for algorithm in [HashAlgorithm::Sha256, HashAlgorithm::Sha1] {
-                    let (mut client, _tmp) = test_client();
-                    let pin = rv_maven_types::Digest::of_bytes(algorithm, bytes);
-                    client.lock_pins = unserved_pins([(file_path(&key), pin)]);
-                    let client = client.with_freshness(if update {
-                        Freshness::update_from_now()
-                    } else {
-                        Freshness::Policy
-                    });
-                    let accepted = !fixed || bytes == b"stored";
-                    assert_eq!(
-                        client.stored_artifact(&store, &repo, &key).await.unwrap(),
-                        accepted.then(|| blob.clone()),
-                        "{version}, update={update}, {algorithm:?}"
-                    );
-                    assert_eq!(
-                        client.served_artifact(&store, &repo, &key).await.unwrap(),
-                        accepted.then(|| (blob.clone(), true)),
-                        "{version}, update={update}, {algorithm:?}"
-                    );
-                }
+                let (mut client, _tmp) = test_client();
+                let pin = rv_maven_types::Sha256::from_bytes(bytes);
+                client.lock_pins = unserved_pins([(file_path(&key), pin)]);
+                let client = client.with_freshness(if update {
+                    Freshness::update_from_now()
+                } else {
+                    Freshness::Policy
+                });
+                let accepted = !fixed || bytes == b"stored";
+                assert_eq!(
+                    client.stored_artifact(&store, &repo, &key).await.unwrap(),
+                    accepted.then(|| blob.clone()),
+                    "{version}, update={update}"
+                );
+                assert_eq!(
+                    client.served_artifact(&store, &repo, &key).await.unwrap(),
+                    accepted.then(|| (blob.clone(), true)),
+                    "{version}, update={update}"
+                );
             }
         }
     }
@@ -4395,49 +4463,47 @@ async fn stored_fixed_files_must_match_lock_pins_under_update_too() {
 async fn explicit_pom_pins_filter_cached_bytes() {
     const POM: &[u8] = b"<project/>";
     for version in ["1", "1-20260101.010101-1"] {
-        for algorithm in [HashAlgorithm::Sha256, HashAlgorithm::Sha1] {
-            let (client, _tmp) = test_client();
-            let repo = Repository::new(None, "https://repo.example/", true, true);
-            let request = ArtifactRequest::new("g", "a", version);
-            let path = request
-                .pom()
-                .to_path_with_versions(&super::models::resolved_directory(version), version);
-            let scope = client.router.route(&repo).scope;
-            client
-                .cache
-                .insert(
-                    CacheTable::Pom,
-                    &scope,
-                    &path,
-                    POM,
-                    rv_store::metadata_cache::Expiry::NEVER,
-                    true,
-                )
-                .unwrap();
-            let client = client.with_offline(true);
-            assert_eq!(
-                client.fetch_pom(&repo, &request).await.unwrap().as_ref(),
-                POM
-            );
-            let wrong = rv_maven_types::Digest::of_bytes(algorithm, b"other pom");
-            let result = client
-                .fetch_pinned_pom_with_path(&repo, &request, &wrong)
-                .await;
-            assert!(
-                matches!(result, Err(RepoError::OfflineNotCached(_))),
-                "{result:?}"
-            );
-            let correct = rv_maven_types::Digest::of_bytes(algorithm, POM);
-            assert_eq!(
-                client
-                    .fetch_pinned_pom_with_path(&repo, &request, &correct)
-                    .await
-                    .unwrap()
-                    .0
-                    .as_ref(),
+        let (client, _tmp) = test_client();
+        let repo = Repository::new(None, "https://repo.example/", true, true);
+        let request = ArtifactRequest::new("g", "a", version);
+        let path = request
+            .pom()
+            .to_path_with_versions(&super::models::resolved_directory(version), version);
+        let scope = client.router.route(&repo).scope;
+        client
+            .cache
+            .insert(
+                CacheTable::Pom,
+                &scope,
+                &path,
                 POM,
-            );
-        }
+                rv_store::metadata_cache::Expiry::NEVER,
+                true,
+            )
+            .unwrap();
+        let client = client.with_offline(true);
+        assert_eq!(
+            client.fetch_pom(&repo, &request).await.unwrap().as_ref(),
+            POM
+        );
+        let wrong = rv_maven_types::Sha256::from_bytes(b"other pom");
+        let result = client
+            .fetch_pinned_pom_with_path(&repo, &request, &wrong)
+            .await;
+        assert!(
+            matches!(result, Err(RepoError::OfflineNotCached(_))),
+            "{result:?}"
+        );
+        let correct = rv_maven_types::Sha256::from_bytes(POM);
+        assert_eq!(
+            client
+                .fetch_pinned_pom_with_path(&repo, &request, &correct)
+                .await
+                .unwrap()
+                .0
+                .as_ref(),
+            POM,
+        );
     }
 }
 
@@ -4446,62 +4512,61 @@ async fn mismatching_explicit_pom_pins_are_not_cached() {
     const POM: &[u8] = b"<project/>";
     const OTHER: &[u8] = b"<project><!-- changed --></project>";
     for version in ["1", "1-20260101.010101-1"] {
-        for algorithm in [HashAlgorithm::Sha256, HashAlgorithm::Sha1] {
-            let tampered = Arc::new(AtomicBool::new(true));
-            let serving = Arc::clone(&tampered);
-            let server = StubServer::start(move |request| {
-                let body = if serving.load(Ordering::SeqCst) {
-                    OTHER
-                } else {
-                    POM
-                };
-                if request.path.ends_with(".sha256") {
-                    Response::new(200, sha256_hex(body))
-                } else {
-                    Response::new(200, body)
-                }
-            });
-            let repo = http_repo(&server);
-            let (client, _tmp) = test_client();
-            assert!(client.lock_pins.is_empty());
-            let request = ArtifactRequest::new("g", "a", version);
-            let pin = rv_maven_types::Digest::of_bytes(algorithm, POM);
-            let result = client
+        let tampered = Arc::new(AtomicBool::new(true));
+        let serving = Arc::clone(&tampered);
+        let server = StubServer::start(move |request| {
+            let body = if serving.load(Ordering::SeqCst) {
+                OTHER
+            } else {
+                POM
+            };
+            if request.path.ends_with(".sha256") {
+                Response::new(200, sha256_hex(body))
+            } else {
+                Response::new(200, body)
+            }
+        });
+        let repo = http_repo(&server);
+        let (client, _tmp) = test_client();
+        assert!(client.lock_pins.is_empty());
+        let request = ArtifactRequest::new("g", "a", version);
+        let pin = rv_maven_types::Sha256::from_bytes(POM);
+        let result = client
+            .fetch_pinned_pom_with_path(&repo, &request, &pin)
+            .await;
+        assert!(matches!(result, Err(RepoError::ChecksumMismatch {
+            check: IntegritySource::LockPin, expected, actual, ..
+        }) if expected == rv_maven_types::Digest::Sha256(pin.clone())
+                && actual == rv_maven_types::Digest::Sha256(rv_maven_types::Sha256::from_bytes(OTHER))));
+        let path = request
+            .pom()
+            .to_path_with_versions(&super::models::resolved_directory(version), version);
+        let scope = client.router.route(&repo).scope;
+        assert!(
+            client
+                .cache
+                .get(CacheTable::Pom, &scope, &path)
+                .unwrap()
+                .is_none()
+        );
+        tampered.store(false, Ordering::SeqCst);
+        assert_eq!(
+            client
                 .fetch_pinned_pom_with_path(&repo, &request, &pin)
-                .await;
-            assert!(matches!(result, Err(RepoError::ChecksumMismatch {
-                check: IntegritySource::LockPin, expected, actual, ..
-            }) if expected == pin && actual == rv_maven_types::Digest::of_bytes(algorithm, OTHER)));
-            let path = request
-                .pom()
-                .to_path_with_versions(&super::models::resolved_directory(version), version);
-            let scope = client.router.route(&repo).scope;
-            assert!(
-                client
-                    .cache
-                    .get(CacheTable::Pom, &scope, &path)
-                    .unwrap()
-                    .is_none()
-            );
-            tampered.store(false, Ordering::SeqCst);
-            assert_eq!(
-                client
-                    .fetch_pinned_pom_with_path(&repo, &request, &pin)
-                    .await
-                    .unwrap()
-                    .0
-                    .as_ref(),
-                POM,
-            );
-            assert_eq!(
-                server
-                    .requests()
-                    .iter()
-                    .filter(|r| r.path == format!("/{path}"))
-                    .count(),
-                2
-            );
-        }
+                .await
+                .unwrap()
+                .0
+                .as_ref(),
+            POM,
+        );
+        assert_eq!(
+            server
+                .requests()
+                .iter()
+                .filter(|r| r.path == format!("/{path}"))
+                .count(),
+            2
+        );
     }
 }
 
@@ -4510,45 +4575,44 @@ async fn explicit_pom_pins_check_local_bytes() {
     const POM: &[u8] = b"<project/>";
     const OTHER: &[u8] = b"<project><!-- changed --></project>";
     for version in ["1", "1-20260101.010101-1"] {
-        for algorithm in [HashAlgorithm::Sha256, HashAlgorithm::Sha1] {
-            let repository = tempfile::tempdir().unwrap();
-            let repo = file_repo(repository.path());
-            let (client, _tmp) = test_client();
-            let request = ArtifactRequest::new("g", "a", version);
-            let path = request
-                .pom()
-                .to_path_with_versions(&super::models::resolved_directory(version), version);
-            let file = repository.path().join(&path);
-            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-            std::fs::write(&file, OTHER).unwrap();
-            std::fs::write(
-                repository.path().join(format!("{path}.sha256")),
-                sha256_hex(OTHER),
-            )
-            .unwrap();
-            let pin = rv_maven_types::Digest::of_bytes(algorithm, POM);
-            let result = client
+        let repository = tempfile::tempdir().unwrap();
+        let repo = file_repo(repository.path());
+        let (client, _tmp) = test_client();
+        let request = ArtifactRequest::new("g", "a", version);
+        let path = request
+            .pom()
+            .to_path_with_versions(&super::models::resolved_directory(version), version);
+        let file = repository.path().join(&path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, OTHER).unwrap();
+        std::fs::write(
+            repository.path().join(format!("{path}.sha256")),
+            sha256_hex(OTHER),
+        )
+        .unwrap();
+        let pin = rv_maven_types::Sha256::from_bytes(POM);
+        let result = client
+            .fetch_pinned_pom_with_path(&repo, &request, &pin)
+            .await;
+        assert!(matches!(result, Err(RepoError::ChecksumMismatch {
+            check: IntegritySource::LockPin, expected, actual, ..
+        }) if expected == rv_maven_types::Digest::Sha256(pin.clone())
+                && actual == rv_maven_types::Digest::Sha256(rv_maven_types::Sha256::from_bytes(OTHER))));
+        std::fs::write(&file, POM).unwrap();
+        std::fs::write(
+            repository.path().join(format!("{path}.sha256")),
+            sha256_hex(POM),
+        )
+        .unwrap();
+        assert_eq!(
+            client
                 .fetch_pinned_pom_with_path(&repo, &request, &pin)
-                .await;
-            assert!(matches!(result, Err(RepoError::ChecksumMismatch {
-                check: IntegritySource::LockPin, expected, actual, ..
-            }) if expected == pin && actual == rv_maven_types::Digest::of_bytes(algorithm, OTHER)));
-            std::fs::write(&file, POM).unwrap();
-            std::fs::write(
-                repository.path().join(format!("{path}.sha256")),
-                sha256_hex(POM),
-            )
-            .unwrap();
-            assert_eq!(
-                client
-                    .fetch_pinned_pom_with_path(&repo, &request, &pin)
-                    .await
-                    .unwrap()
-                    .0
-                    .as_ref(),
-                POM,
-            );
-        }
+                .await
+                .unwrap()
+                .0
+                .as_ref(),
+            POM,
+        );
     }
 }
 
@@ -4655,9 +4719,512 @@ fn a_refusal_without_the_routes_credential_is_not_kept() {
             url: format!("https://repo.example/{path}"),
             redirected_to: None,
             sent: sent.map(Box::new),
+            kept: false,
         };
         super::models::Miss::of(&refusal, path).and_then(|miss| miss.kept_status(&route, path))
     };
     assert_eq!(kept(Some(configured)), Some(401));
     assert_eq!(kept(None), None);
+}
+
+/// A refusal the metadata cache does not keep, one without the route's
+/// credential, is noted as a move a later search may not make.
+#[tokio::test]
+async fn a_refusal_the_cache_does_not_keep_is_noted_as_unrepeated() {
+    let mut auth = rv_config::AuthConfig::new(Some("corp"));
+    auth.token = Some(SecretString::from("dummy-token".to_string()));
+    let auth = AuthStore::from_auth_configs(&[auth])
+        .expect("auth")
+        .with_configured_urls(&[]);
+    let (client, _cache) = client_for(router(Vec::new(), auth));
+    let repo = Repository::new(
+        Some("corp".into()),
+        "https://repo.example/".to_string(),
+        true,
+        true,
+    );
+    let route = client.router.route(&repo);
+    let path = "g/a/1/a-1.pom";
+    let refusal = RepoError::Unauthorized {
+        status: reqwest::StatusCode::UNAUTHORIZED,
+        url: format!("https://repo.example/{path}"),
+        redirected_to: None,
+        sent: None,
+        kept: false,
+    };
+    let before = crate::unrepeated_moves();
+    let scope = client.miss_scope(&route, "1", route.auth().unwrap());
+    (client.keep_miss(&route, path, "1", scope.as_deref(), &refusal)).await;
+    assert!(crate::unrepeated_moves() > before);
+}
+
+/// Under the lock's choices a prefetch asks for no POM or artifact the
+/// lock does not pin: a read takes only what it pins.
+#[tokio::test]
+async fn a_prefetch_under_the_lock_s_choices_asks_for_nothing_unpinned() {
+    let server = StubServer::start(|_| Response::new(404, ""));
+    let repo = Repository::new(None, format!("http://{}/", server.addr()), true, false);
+    let (client, _tmp) = test_client();
+    let client = (client.with_lock_pins(&rv_lock::Lockfile::new())).holding_lock_choices();
+    let req = ArtifactRequest::new("org.test", "bom", "1");
+    assert!(client.prefetch_pom(&repo, &req).await.unwrap().is_none());
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(&temp.path().join("store")).unwrap();
+    let jar = ArtifactRequest::new("org.test", "lib", "1");
+    client.prefetch_artifact(&repo, &jar, &store, ()).await;
+    assert_eq!(server.requests().len(), 0, "{:?}", server.requests());
+}
+
+/// Under the lock's choices a read takes a 404 kept for a jar, however old,
+/// without asking, unless raeva.lock records the repository as serving the
+/// jar; other runs ask.
+#[tokio::test]
+async fn a_kept_jar_miss_stands_under_the_lock_s_choices() {
+    let repo = Repository::new(Some("a".to_string()), "https://a.invalid/", true, false);
+    let (client, _tmp) = test_client();
+    let jar = ArtifactRequest::new("org.test", "lib", "1").to_path();
+    let route = client.router.route(&repo);
+    let scope = client.miss_scope(&route, "1", None).unwrap();
+    client
+        .cache
+        .insert_fetched_at(
+            CacheTable::Miss,
+            &scope,
+            &jar,
+            b"404",
+            rv_store::metadata_cache::Expiry::After(60),
+            1,
+            true,
+        )
+        .unwrap();
+    assert!(client.kept_absent(&route, &jar).await.is_none());
+    let mut held = client.clone().holding_lock_choices();
+    assert!(held.kept_absent(&route, &jar).await.is_some());
+    let pin = rv_maven_types::Sha256::from_bytes(b"jar");
+    let origins = std::collections::BTreeSet::from([repo.url.clone()]);
+    held.lock_pins = Arc::new([(jar.clone(), (pin, origins))].into());
+    assert!(held.kept_absent(&route, &jar).await.is_none());
+}
+
+/// A 404 for a jar is kept in the metadata cache when the prefetch met it
+/// first, so a later run that holds the lock's choices does not ask again.
+#[tokio::test]
+async fn a_jar_miss_a_prefetch_met_is_kept() {
+    let server = StubServer::start(|_| Response::new(404, ""));
+    let repo = Repository::new(
+        Some("a".to_string()),
+        format!("http://{}/", server.addr()),
+        true,
+        false,
+    );
+    let (client, _tmp) = test_client();
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(&temp.path().join("store")).unwrap();
+    let req = ArtifactRequest::new("org.test", "lib", "1");
+    // The prefetch drops its checksum file probe once the jar's 404 is in,
+    // and the server may log a probe sent by then later; the stub logs the
+    // jar's request before it answers.
+    let jar = || {
+        (server.requests().iter())
+            .filter(|request| request.path == "/org/test/lib/1/lib-1.jar")
+            .count()
+    };
+    client.prefetch_artifact(&repo, &req, &store, ()).await;
+    assert_eq!(jar(), 1);
+    let fetched = client
+        .fetch_artifact(&repo, &req, &store, FetchArtifact::default())
+        .await;
+    assert!(
+        matches!(fetched, Err(RepoError::NotFound(_))),
+        "{fetched:?}"
+    );
+    assert_eq!(jar(), 1, "the fetch met the prefetch's miss");
+    let held = client.with_fresh_memory().holding_lock_choices();
+    let route = held.router.route(&repo);
+    assert!(held.kept_absent(&route, &req.to_path()).await.is_some());
+}
+
+/// A repository on this file system reached through a link stands for its
+/// stored copy under the path the link leads to, as the lock records one
+/// origin for both, and so does a file: mirror: but only for the bytes
+/// raeva.lock pins, and only while they are that path's latest answer.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stored_copy_from_another_spelling_of_a_directory_stands_for_its_pin_only() {
+    let base = tempfile::tempdir().unwrap();
+    let base = base.path().canonicalize().unwrap();
+    std::fs::create_dir_all(base.join("real/proj")).unwrap();
+    std::os::unix::fs::symlink("real", base.join("via")).unwrap();
+    let url = |path: &str| {
+        Url::from_directory_path(base.join(path))
+            .unwrap()
+            .to_string()
+    };
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = store_in(&store_dir);
+    let key = ArtifactCoord::new("t", "lib", "1", "jar", None);
+    let blob = |bytes: &[u8]| rv_maven_types::BlobId::from_bytes(bytes);
+    let (stored, other, newer) = (blob(b"stored"), blob(b"other"), blob(b"newer"));
+    let serve = async |repo: &str, endpoint: &str, id: &str, blob: &rv_maven_types::BlobId| {
+        let row = rv_store::Origin {
+            repo_url: repo.to_string(),
+            endpoint_url: endpoint.to_string(),
+            endpoint_id: id.into(),
+            checksum_verified: true,
+            served: true,
+        };
+        (store
+            .record_origins(vec![(key.clone(), blob.clone(), row)])
+            .await)
+            .unwrap();
+    };
+    let path = ArtifactRequest::from(&key).to_path();
+    let pinned = |client: &mut RepoClient, pin: &rv_maven_types::BlobId, origin: &str| {
+        client.origins = Arc::new(rv_lock::LockOrigins::for_root(&base.join("via/proj")));
+        let origins = std::collections::BTreeSet::from([origin.to_string()]);
+        client.lock_pins = Arc::new([(path.clone(), (pin.clone(), origins))].into());
+    };
+
+    let shared = |at: &str| Repository::new(Some("shared".into()), url(at), true, false);
+    serve(&url("real/shared"), &url("real/shared"), "shared", &stored).await;
+    let (mut client, _cache) = test_client();
+    for (pin, found) in [(&other, None), (&stored, Some(stored.clone()))] {
+        pinned(&mut client, pin, "../shared/");
+        let taken = client
+            .stored_artifact(&store, &shared("via/shared"), &key)
+            .await;
+        assert_eq!(taken.unwrap(), found, "pinned to {pin}");
+    }
+    // A later answer of that path is its answer, under either spelling.
+    serve(&url("real/shared"), &url("real/shared"), "shared", &newer).await;
+    for at in ["via/shared", "real/shared"] {
+        let taken = client.stored_artifact(&store, &shared(at), &key).await;
+        assert_eq!(taken.unwrap(), None, "{at}");
+    }
+
+    let central = "https://repo.invalid/";
+    serve(central, &url("real/mirror"), "m", &stored).await;
+    let mirrors = vec![mirror("m", &url("via/mirror"), "central")];
+    let (mut client, _cache) = client_for(router(mirrors, AuthStore::default()));
+    pinned(&mut client, &stored, central);
+    let repo = Repository::new(Some("central".into()), central, true, false);
+    let taken = client.stored_artifact(&store, &repo, &key).await.unwrap();
+    assert_eq!(taken, Some(stored));
+}
+
+/// An `AuthStore` of the Maven 3.10 mode with the settings.xml server
+/// `corp`, whose credential a repository a dependency's POM declares does
+/// not get.
+fn maven_310_corp_auth() -> AuthStore {
+    let home = tempfile::tempdir().expect("home");
+    let project = home.path().join("project");
+    let raeva_home = home.path().join("raeva");
+    for dir in [&project, &home.path().join(".m2"), &raeva_home] {
+        std::fs::create_dir_all(dir).expect("dir");
+    }
+    std::fs::write(
+        home.path().join(".m2/settings.xml"),
+        "<settings><servers><server><id>corp</id><username>ci</username>\
+         <password>made-up-password</password></server></servers></settings>",
+    )
+    .expect("settings.xml");
+    std::fs::write(project.join("raeva.toml"), "[lock]\nmaven = '3.10'\n").expect("raeva.toml");
+    let home = home.path().to_string_lossy().into_owned();
+    let raeva_home = raeva_home.to_string_lossy().into_owned();
+    temp_env::with_vars(
+        [
+            ("HOME", Some(home.as_str())),
+            ("USERPROFILE", Some(home.as_str())),
+            (rv_config::MAVEN_USER_HOME_TEST_ENV, Some(home.as_str())),
+            ("RAEVA_HOME", Some(raeva_home.as_str())),
+        ],
+        || {
+            let config = rv_config::Config::load(&project).expect("config");
+            AuthStore::from_config(&config).expect("auth")
+        },
+    )
+}
+
+/// Under Maven 3.10, `corp` as configured gets the settings.xml credential
+/// and the same repository, at the same URL and under the same id, as a
+/// dependency's POM declares it does not, and is refused the jar. Whichever
+/// asks first, by a fetch or a fetch ahead, the other sends its own
+/// request, with its own credential or none, and ends as that request
+/// does: neither takes the other's refusal or download. A jar stored from
+/// one is the resolver's to look up for the other.
+#[tokio::test]
+async fn a_jar_fetched_ahead_is_kept_from_another_credential() {
+    const JAR: &[u8] = b"jar";
+    let server = StubServer::start(|request| {
+        let body: &[u8] = match request.path.as_str() {
+            "/g/a/1/a-1.jar" => JAR,
+            "/g/a/1/a-1.jar.sha256" => return Response::new(200, sha256_hex(JAR)),
+            _ => return Response::new(404, ""),
+        };
+        match request.header("authorization") {
+            Some(_) => Response::new(200, body),
+            None => Response::new(401, ""),
+        }
+    });
+    let url = format!("http://{}/", server.addr());
+    let configured = Repository::new(Some("corp".into()), url.clone(), true, true);
+    let mut declared = configured.clone();
+    declared.set_provenance(crate::Provenance::FetchedPom);
+    declared.set_descriptor(true);
+    let req = ArtifactRequest::new("g", "a", "1");
+    let jar_sent = |from: usize| -> Vec<bool> {
+        (server.requests()[from..].iter())
+            .filter(|r| r.path == "/g/a/1/a-1.jar")
+            .map(|r| r.header("authorization").is_some())
+            .collect()
+    };
+    let auth = maven_310_corp_auth();
+    for (first, then, end) in [
+        (&declared, &configured, (true, vec![true])),
+        (&configured, &declared, (false, vec![false])),
+    ] {
+        for ahead in [false, true] {
+            let (client, _cache) = client_for(router(Vec::new(), auth.clone()));
+            let store_dir = tempfile::tempdir().unwrap();
+            let store = store_in(&store_dir);
+            match ahead {
+                true => client.prefetch_artifact(first, &req, &store, ()).await,
+                false => drop(client.fetch_artifact_to_store(first, &req, &store).await),
+            }
+            let from = server.requests().len();
+            let got = client.fetch_artifact_to_store(then, &req, &store).await;
+            let what = format!("descriptor first: {}, ahead: {ahead}", first.descriptor());
+            assert_eq!((got.is_ok(), jar_sent(from)), end, "{what}");
+        }
+    }
+}
+
+/// A jar fetched ahead as a guess that is answered 429 with a
+/// `Retry-After` holds back no other request to that host: the fetch of
+/// another jar there goes out at once. The fetch of the jar itself asks
+/// for it again and gets it.
+#[tokio::test]
+async fn a_busy_answer_to_a_jar_fetched_ahead_holds_back_nothing() {
+    const JAR: &[u8] = b"jar";
+    let busy = AtomicU32::new(0);
+    let server = StubServer::start(move |request| match request.path.as_str() {
+        "/g/a/1/a-1.jar" if busy.fetch_add(1, Ordering::SeqCst) == 0 => {
+            Response::new(429, "").header("Retry-After", "3")
+        }
+        path if path.ends_with(".sha256") => Response::new(200, sha256_hex(JAR)),
+        _ => Response::new(200, JAR),
+    });
+    let repo = http_repo(&server);
+    let (a, b) = (
+        ArtifactRequest::new("g", "a", "1"),
+        ArtifactRequest::new("g", "b", "1"),
+    );
+    let (client, _cache) = test_client();
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = store_in(&store_dir);
+    let asked_a = || {
+        (server.requests().iter())
+            .filter(|r| r.path == "/g/a/1/a-1.jar")
+            .count()
+    };
+    let other = async {
+        while asked_a() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let started = std::time::Instant::now();
+        let got = client.fetch_artifact_to_store(&repo, &b, &store).await;
+        (got.is_ok(), started.elapsed())
+    };
+    let ((), (got, waited)) = tokio::join!(
+        crate::fetch::guessing(true, client.prefetch_artifact(&repo, &a, &store, ())),
+        other
+    );
+    assert!(got, "the other jar");
+    assert!(waited < std::time::Duration::from_secs(2), "{waited:?}");
+    let got = client.fetch_artifact_to_store(&repo, &a, &store).await;
+    assert_eq!(got.unwrap(), rv_maven_types::BlobId::from_bytes(JAR));
+    assert_eq!(asked_a(), 2);
+}
+
+/// A dependency's route and a plugin's route to one jar, which neither
+/// sends a credential, share one request for it: `central` configured and
+/// as the super POM declares it, under one URL and id, whether the two
+/// fetch it at once or one fetched it ahead; and Central under its two
+/// names behind one mirror, one after the other.
+#[tokio::test]
+async fn routes_that_send_no_credential_share_one_request_for_a_jar() {
+    const JAR: &[u8] = b"jar";
+    let server = StubServer::start(|request| match request.path.as_str() {
+        "/g/a/1/a-1.jar" => Response::new(200, JAR).delayed(std::time::Duration::from_millis(300)),
+        "/g/a/1/a-1.jar.sha256" => Response::new(200, sha256_hex(JAR)),
+        _ => Response::new(404, ""),
+    });
+    let url = format!("http://{}/", server.addr());
+    let at = |url: &str, provenance| {
+        let mut repo = Repository::new(Some("central".into()), url, true, false);
+        repo.set_provenance(provenance);
+        repo
+    };
+    let req = ArtifactRequest::new("g", "a", "1");
+    let asked = || {
+        (server.requests().iter())
+            .filter(|r| r.path == "/g/a/1/a-1.jar")
+            .count()
+    };
+    let (dependency, plugin) = (
+        at(&url, crate::Provenance::Configured),
+        at(&url, crate::Provenance::LocalPom),
+    );
+    for ahead in [false, true] {
+        let before = asked();
+        let (client, _cache) = test_client();
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = store_in(&store_dir);
+        let first = async {
+            match ahead {
+                true => {
+                    client
+                        .prefetch_artifact(&dependency, &req, &store, ())
+                        .await
+                }
+                false => drop(
+                    client
+                        .fetch_artifact_to_store(&dependency, &req, &store)
+                        .await,
+                ),
+            }
+        };
+        let then = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            client.fetch_artifact_to_store(&plugin, &req, &store).await
+        };
+        let ((), got) = tokio::join!(first, then);
+        assert!(got.is_ok(), "ahead: {ahead}");
+        assert_eq!(asked() - before, 1, "ahead: {ahead}");
+    }
+
+    let mut mirror = MirrorConfig::new(Some("m"), url.as_str());
+    mirror.mirror_of = vec!["*".to_string()];
+    let (client, _cache) = client_for(router(vec![mirror], AuthStore::default()));
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = store_in(&store_dir);
+    let before = asked();
+    let dependency = at(
+        "https://repo1.maven.org/maven2/",
+        crate::Provenance::Configured,
+    );
+    let plugin = at(
+        "https://repo.maven.apache.org/maven2/",
+        crate::Provenance::LocalPom,
+    );
+    for repo in [&dependency, &plugin] {
+        let got = client.fetch_artifact_to_store(repo, &req, &store).await;
+        assert!(got.is_ok(), "{}", repo.url);
+    }
+    assert_eq!(asked() - before, 1, "Central's two names");
+}
+
+/// A route takes only answers to requests that send what it sends, as it
+/// picked that: `corp` as a fetched POM declares it, on an origin nothing
+/// names, picks no credential when it reads a snapshot's metadata. While
+/// that metadata is on its way, a project POM names the origin, and `corp`
+/// as configured fetches the timestamped jar ahead with the credential.
+/// The first route asks for that jar itself, without the credential, and
+/// is refused, as its request is.
+#[tokio::test]
+async fn a_route_keeps_the_credential_it_picked_for_what_it_shares() {
+    const JAR: &[u8] = b"jar";
+    const BUILD: &str = "/g/a/1.0-SNAPSHOT/a-1.0-20240101.010101-1.jar";
+    let metadata = "<metadata><versioning><snapshotVersions><snapshotVersion><extension>jar\
+         </extension><value>1.0-20240101.010101-1</value></snapshotVersion></snapshotVersions>\
+         </versioning></metadata>";
+    let server = StubServer::start(move |request| {
+        let authorized = request.header("authorization").is_some();
+        match request.path.as_str() {
+            "/g/a/1.0-SNAPSHOT/maven-metadata.xml" => {
+                Response::new(200, metadata).delayed(std::time::Duration::from_millis(400))
+            }
+            "/g/a/1.0-SNAPSHOT/maven-metadata.xml.sha256" => {
+                Response::new(200, sha256_hex(metadata))
+            }
+            BUILD if authorized => Response::new(200, JAR),
+            path if path == format!("{BUILD}.sha256") && authorized => {
+                Response::new(200, sha256_hex(JAR))
+            }
+            BUILD => Response::new(401, ""),
+            _ => Response::new(404, ""),
+        }
+    });
+    let url = format!("http://{}/", server.addr());
+    let mut auth = rv_config::AuthConfig::new(Some("corp"));
+    auth.token = Some(SecretString::from("dummy-token".to_string()));
+    let auth = AuthStore::from_auth_configs(&[auth])
+        .expect("auth")
+        .with_configured_urls(&[]);
+    let (client, _cache) = client_for(router(Vec::new(), auth));
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = store_in(&store_dir);
+    let configured = Repository::new(Some("corp".into()), url.clone(), true, true);
+    let mut fetched = configured.clone();
+    fetched.set_provenance(crate::Provenance::FetchedPom);
+    let other = async {
+        while !(server.requests().iter()).any(|r| r.path.ends_with("maven-metadata.xml")) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        (client.policy()).admit([configured.clone()], crate::Declaration::LocalPom);
+        let build = ArtifactRequest::new("g", "a", "1.0-20240101.010101-1");
+        client
+            .prefetch_artifact(&configured, &build, &store, ())
+            .await;
+    };
+    let snapshot = ArtifactRequest::new("g", "a", "1.0-SNAPSHOT");
+    let (got, ()) = tokio::join!(
+        client.fetch_artifact_to_store(&fetched, &snapshot, &store),
+        other
+    );
+    let sent: Vec<bool> = (server.requests().iter())
+        .filter(|r| r.path == BUILD)
+        .map(|r| r.header("authorization").is_some())
+        .collect();
+    assert_eq!(sent, [true, false]);
+    assert!(got.is_err());
+}
+
+/// An `[[auth]]` entry for `corp` with a username alone, listing another
+/// URL, is kept from `corp` as a fetched POM declares it on an origin
+/// nothing names, which fetches the jar without it; `corp` as configured
+/// still fails on the incomplete entry rather than take that jar.
+#[tokio::test]
+async fn an_incomplete_credential_fails_a_route_another_route_fetched_for() {
+    const JAR: &[u8] = b"jar";
+    let server = StubServer::start(|request| match request.path.as_str() {
+        "/g/a/1/a-1.jar" => Response::new(200, JAR),
+        "/g/a/1/a-1.jar.sha256" => Response::new(200, sha256_hex(JAR)),
+        _ => Response::new(404, ""),
+    });
+    let url = format!("http://{}/", server.addr());
+    let mut auth = rv_config::AuthConfig::new(Some("corp"));
+    auth.username = Some("ci".to_string());
+    auth.urls = vec!["https://elsewhere.example/".to_string()];
+    let auth = AuthStore::from_auth_configs(&[auth])
+        .expect("auth")
+        .with_configured_urls(&[]);
+    let (client, _cache) = client_for(router(Vec::new(), auth));
+    let store_dir = tempfile::tempdir().unwrap();
+    let store = store_in(&store_dir);
+    let configured = Repository::new(Some("corp".into()), url.clone(), true, true);
+    let mut fetched = configured.clone();
+    fetched.set_provenance(crate::Provenance::FetchedPom);
+    let req = ArtifactRequest::new("g", "a", "1");
+    assert!(
+        client
+            .fetch_artifact_to_store(&fetched, &req, &store)
+            .await
+            .is_ok()
+    );
+    let got = client
+        .fetch_artifact_to_store(&configured, &req, &store)
+        .await;
+    assert!(matches!(got, Err(RepoError::AuthSetup(_))), "{got:?}");
 }

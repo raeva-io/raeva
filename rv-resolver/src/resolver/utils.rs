@@ -90,6 +90,7 @@ pub(super) async fn fetch_artifact_from_repos(
                 let origin = rv_store::Origin {
                     repo_url: repo.url.clone(),
                     endpoint_url: fetched.served_by,
+                    endpoint_id: endpoint.id.clone().unwrap_or_default(),
                     checksum_verified: fetched.checksum_verified,
                     served: true,
                 };
@@ -140,8 +141,9 @@ pub(super) async fn stored_in_first(
             .iter()
             .filter(|repo| repo.allows_version(key.version()))
         {
-            if client.fetch_pom(repo, &pom).await.is_ok() {
-                break;
+            match client.fetch_pom(repo, &pom).await {
+                Ok(_) => break,
+                Err(error) => rv_repo::moved_on(&error),
             }
         }
     }
@@ -175,9 +177,11 @@ async fn served_before(
     {
         return Ok(None);
     }
+    let route = client.served_route(repo);
     let origin = rv_store::Origin {
         repo_url: repo.url.clone(),
-        endpoint_url: client.effective_repository(repo).url,
+        endpoint_url: route.endpoint_url,
+        endpoint_id: route.endpoint_id,
         checksum_verified,
         served: true,
     };
@@ -269,10 +273,15 @@ pub(super) fn build_lock_data(
     let mut packages = Vec::with_capacity(nodes.len());
     for (idx, node) in nodes.iter() {
         let version = node.coord.version.to_string();
+        let snapshot = (node.snapshot.clone()).or_else(|| SnapshotStamp::of_version(&version));
+        let requested = (snapshot.as_ref())
+            .and_then(|stamp| stamp.requested_version(&version))
+            .or_else(|| rv_maven_types::snapshot_base_version(&version))
+            .unwrap_or_else(|| version.clone());
         let coordinate = ArtifactCoord::new(
             node.coord.group_id.as_str(),
             node.coord.artifact_id.as_str(),
-            &rv_maven_types::snapshot_base_version(&version).unwrap_or_else(|| version.clone()),
+            &requested,
             node.coord.packaging.as_deref().unwrap_or("jar"),
             node.coord.classifier.as_deref(),
         );
@@ -325,14 +334,11 @@ pub(super) fn build_lock_data(
                 ))
             })?;
         ensure_pom_packaging_identity(&node.coord, &blob, companion_pom.as_ref())?;
-        let snapshot = match rv_maven_types::TimestampedSnapshot::parse(&version) {
-            Some(_) => Some(SnapshotStamp::of_version(&version).ok_or_else(|| {
-                ResolveError::UnrecordableSnapshotBuild {
-                    coord: resolved_coord(&node.coord),
-                }
-            })?),
-            None => None,
-        };
+        if snapshot.is_none() && rv_maven_types::TimestampedSnapshot::parse(&version).is_some() {
+            return Err(ResolveError::UnrecordableSnapshotBuild {
+                coord: resolved_coord(&node.coord),
+            });
+        }
         let pom_base = pom_origin.base && snapshot.is_some();
         packages.push(ResolvedPackage {
             coordinate,
@@ -528,6 +534,7 @@ mod tests {
             url: "https://private.example/".to_string(),
             redirected_to: None,
             sent: None,
+            kept: false,
         };
         for auth_first in [true, false] {
             let hard = RepoError::HttpStatus {
@@ -580,6 +587,7 @@ mod tests {
             optional: false,
             repo_url: Some(std::sync::Arc::from("https://central.example/")),
             build_repo: None,
+            snapshot: None,
             repos: crate::context::RepoContext::default(),
             checksum: Some("a".repeat(64).parse().unwrap()),
             workspace_module: None,

@@ -99,7 +99,7 @@ fn api_built_lock() -> Lockfile {
             let mut legacy = artifact(
                 coordinate("legacy", "0.1", None),
                 "https://repo.example/maven2/",
-                vec![sha1('a')],
+                vec![sha256('a')],
             );
             legacy.other_repo_urls = vec!["./repository/".to_string()];
             legacy

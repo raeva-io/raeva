@@ -466,7 +466,9 @@ pub(crate) fn build_activation_context(
     // `--platforms macos-aarch64` pass on Linux activates the macOS ones.
     let environment = match target_platform {
         Some(target) => config.model_environment(target.os(), target.arch(), target.jdk()),
-        None => (config.host().host_environment()).with_maven_mode(config.lock.maven.mode),
+        None => {
+            (config.host().host_environment()).with_maven_release(config.lock.maven.release.clone())
+        }
     };
     let settings_properties = config.settings_profile_properties_for(&environment);
     let settings_repositories = config.settings_model_repositories_for(&environment);

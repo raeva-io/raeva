@@ -73,6 +73,7 @@ impl Fixture {
         let origin = rv_store::Origin {
             repo_url: repo.into(),
             endpoint_url: repo.into(),
+            endpoint_id: String::new(),
             checksum_verified: true,
             served: true,
         };
@@ -131,6 +132,7 @@ impl Fixture {
             link_strategy: LinkStrategy::Copy,
             m2_path: self.m2(),
             shared: false,
+            private: false,
         }
     }
 
@@ -295,6 +297,63 @@ async fn a_release_exports_with_sidecars_markers_and_metadata() {
         .await
         .expect("overwrite");
     assert_eq!(f.read(&jar_path), "jar");
+}
+
+/// A private repository's copies, sidecars and markers are written at their
+/// names, and it holds what a staged export writes, with the same modes and
+/// copy times.
+#[tokio::test]
+async fn a_private_export_writes_what_a_staged_one_does() {
+    let mut f = Fixture::new();
+    f.lock.repo_ids.insert(
+        rv_lock::recorded_key(REPO).to_string(),
+        ["corp".to_string()].into(),
+    );
+    f.row(jar("com.example", "demo", "1.0.0"), b"jar", b"<project/>")
+        .await;
+    f.ranged("com.example:demo:1.0.0", REPO);
+    f.export().await.expect("staged export");
+    // An empty directory is as new as a missing one.
+    let private_m2 = f.m2_dir.path().join("private");
+    fs::create_dir_all(&private_m2).unwrap();
+    let private = ExportOptions {
+        m2_path: private_m2.clone(),
+        private: true,
+        ..f.options()
+    };
+    f.export_with(&private).await.expect("private export");
+    let relative = |m2: &Path| -> Vec<(PathBuf, String)> {
+        (tree(m2).into_iter())
+            .map(|(path, text)| (path.strip_prefix(m2).unwrap().to_path_buf(), text))
+            .collect()
+    };
+    assert_eq!(relative(&private_m2), relative(&f.m2()));
+    for (path, _) in relative(&f.m2()) {
+        let (staged, written) = (
+            fs::metadata(f.m2().join(&path)).unwrap(),
+            fs::metadata(private_m2.join(&path)).unwrap(),
+        );
+        assert_eq!(staged.permissions(), written.permissions(), "{path:?}");
+        if path
+            .extension()
+            .is_some_and(|ext| ext == "jar" || ext == "pom")
+        {
+            assert_eq!(staged.modified().unwrap(), written.modified().unwrap());
+        }
+    }
+
+    // Into a directory that holds anything, it writes no file of the export.
+    let used = f.m2_dir.path().join("used");
+    fs::create_dir_all(&used).unwrap();
+    fs::write(used.join("other"), "x").unwrap();
+    let into_used = ExportOptions {
+        m2_path: used.clone(),
+        ..private
+    };
+    f.export_with(&into_used)
+        .await
+        .expect_err("a used directory");
+    assert!(!used.join("com").exists());
 }
 
 /// Maven labels a file with every repository it was resolved from: a jar
@@ -1539,6 +1598,7 @@ async fn a_snapshot_update_replaces_the_plain_copy() {
     }
 }
 
+// Inode numbers show no file was replaced; std has no stable Windows file id.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_repeated_export_writes_nothing() {
@@ -1655,12 +1715,16 @@ async fn a_blob_changed_after_its_hash_is_not_written() {
             }
             _ => &["rewritten", "replaced"],
         };
-        for &change in changes {
+        for (&change, private) in changes
+            .iter()
+            .flat_map(|change| [(change, false), (change, true)])
+        {
             let mut f = Fixture::new();
             f.row(jar("com.example", "demo", "1.0.0"), b"jar", b"<project/>")
                 .await;
             let mut options = f.options();
             options.link_strategy = strategy;
+            options.private = private;
             let key = ArtifactCoord::new("com.example", "demo", "1.0.0", "jar", None);
             let blob = BlobId::from_bytes(b"jar");
             let judged = judge_blocking(&f.store, &options, Replace::Never, &key, &blob, false)
@@ -1696,12 +1760,44 @@ async fn a_blob_changed_after_its_hash_is_not_written() {
             .expect("a changed blob is refused");
             assert!(
                 matches!(error, ExportError::CorruptBlob { .. }),
-                "{strategy} {change}: {error}"
+                "{strategy} {change} {private}: {error}"
             );
             let jar_path = f.m2().join("com/example/demo/1.0.0/demo-1.0.0.jar");
-            assert!(!jar_path.exists(), "{strategy} {change}");
+            assert!(
+                fs::symlink_metadata(&jar_path).is_err(),
+                "{strategy} {change} {private}"
+            );
         }
     }
+}
+
+/// A file that appears in a private repository after the judgement is
+/// another writer's: the export fails and leaves it as it is.
+#[tokio::test]
+async fn a_file_that_appears_in_a_private_repository_is_not_written() {
+    let mut f = Fixture::new();
+    f.row(jar("com.example", "demo", "1.0.0"), b"jar", b"<project/>")
+        .await;
+    let mut options = f.options();
+    options.private = true;
+    let key = ArtifactCoord::new("com.example", "demo", "1.0.0", "jar", None);
+    let blob = BlobId::from_bytes(b"jar");
+    let judged = judge_blocking(&f.store, &options, Replace::Never, &key, &blob, false)
+        .unwrap_or_else(|err| panic!("{err}"));
+    let jar_path = f.m2().join("com/example/demo/1.0.0/demo-1.0.0.jar");
+    fs::create_dir_all(jar_path.parent().unwrap()).unwrap();
+    fs::write(&jar_path, b"other").unwrap();
+    write_blocking(
+        &f.store,
+        judged,
+        &options,
+        Replace::Never,
+        &key.to_string(),
+        &blob,
+    )
+    .err()
+    .expect("another writer's file is refused");
+    assert_eq!(fs::read(&jar_path).unwrap(), b"other");
 }
 
 /// A store blob replaced by a pipe after its hash fails the link's check
@@ -2053,6 +2149,7 @@ async fn pins_that_disagree_or_are_missing_fail_before_writing() {
     let origin = rv_store::Origin {
         repo_url: REPO.into(),
         endpoint_url: REPO.into(),
+        endpoint_id: String::new(),
         checksum_verified: true,
         served: true,
     };
@@ -2066,19 +2163,10 @@ async fn pins_that_disagree_or_are_missing_fail_before_writing() {
     assert_eq!(f.read("com/example/demo/1.0.0/demo-1.0.0.jar"), "jar");
 
     // Another project sharing the store indexed other bytes for the row.
-    for (algorithm, digest) in [
-        ("sha256", BlobId::from_bytes(b"other").to_string()),
-        ("sha1", hex::encode(Sha1::digest(b"other"))),
-    ] {
-        let mut f = demo().await;
-        f.lock.platforms[0].artifacts[0].checksums =
-            vec![Digest::parse(algorithm, &digest).unwrap()];
-        let err = f.refused().await;
-        assert!(
-            matches!(&err, ExportError::PinMismatch { algorithm: a, .. } if a == algorithm),
-            "{err}"
-        );
-    }
+    let mut f = demo().await;
+    f.lock.platforms[0].artifacts[0].checksums = vec![Digest::Sha256(BlobId::from_bytes(b"other"))];
+    let err = f.refused().await;
+    assert!(matches!(&err, ExportError::PinMismatch { .. }), "{err}");
 
     // Nor do bytes only a repository neither configured nor recorded for the
     // row served, as another project's may have, though the index names them.
@@ -2089,6 +2177,7 @@ async fn pins_that_disagree_or_are_missing_fail_before_writing() {
     let origin = rv_store::Origin {
         repo_url: "https://foreign.example/".into(),
         endpoint_url: "https://foreign.example/".into(),
+        endpoint_id: String::new(),
         checksum_verified: true,
         served: true,
     };
@@ -2096,7 +2185,7 @@ async fn pins_that_disagree_or_are_missing_fail_before_writing() {
     f.store.record_origins(served).await.unwrap();
     f.lock.platforms[0].artifacts[0].checksums = vec![Digest::Sha256(foreign)];
     let err = f.refused().await;
-    assert!(matches!(err, ExportError::MissingBlob { .. }), "{err}");
+    assert!(matches!(err, ExportError::FetchedElsewhere { .. }), "{err}");
 
     // So for a companion POM and a support POM: a pin edited to name a
     // POM only another project's repository served, its graph digests
@@ -2105,6 +2194,7 @@ async fn pins_that_disagree_or_are_missing_fail_before_writing() {
         let origin = rv_store::Origin {
             repo_url: "https://foreign.example/".into(),
             endpoint_url: "https://foreign.example/".into(),
+            endpoint_id: String::new(),
             checksum_verified: true,
             served: true,
         };
@@ -2123,7 +2213,7 @@ async fn pins_that_disagree_or_are_missing_fail_before_writing() {
     let pom = foreign_pom(&f.store, ArtifactCoord::of(row.pom_gav(), "pom", None)).await;
     f.lock.platforms[0].artifacts[0].pom_sha256 = Some(pom);
     let err = f.refused().await;
-    assert!(matches!(err, ExportError::MissingPinnedPom { .. }), "{err}");
+    assert!(matches!(err, ExportError::FetchedElsewhere { .. }), "{err}");
     let mut f = Fixture::new();
     let pom = pom_text("demo", Some("parent"));
     f.row(jar("com.example", "demo", "1.0.0"), b"jar", &pom)
@@ -2157,18 +2247,12 @@ async fn pins_that_disagree_or_are_missing_fail_before_writing() {
         .get_mut("com.example:parent:1");
     support.unwrap().sha256 = pom;
     let err = f.refused().await;
-    assert!(matches!(err, ExportError::MissingPinnedPom { .. }), "{err}");
+    assert!(matches!(err, ExportError::FetchedElsewhere { .. }), "{err}");
 
-    // Without an indexed blob, only a SHA-256 pin can address one.
+    // Without an indexed blob, an absent pin is a missing blob.
     let mut f = demo().await;
     let row = &mut f.lock.platforms[0].artifacts[0];
     row.coordinate = ArtifactCoord::new("com.example", "unindexed", "1.0.0", "jar", None);
-    row.checksums = vec![Digest::parse("sha1", &hex::encode(Sha1::digest(b"jar"))).unwrap()];
-    let err = f.refused().await;
-    assert!(
-        matches!(err, ExportError::UnsupportedChecksum { .. }),
-        "{err}"
-    );
     f.lock.platforms[0].artifacts[0].checksums =
         vec![Digest::parse("sha256", absent.as_str()).unwrap()];
     let err = f.refused().await;

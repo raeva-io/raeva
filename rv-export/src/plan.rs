@@ -1,3 +1,4 @@
+use rv_store::ServedRoute;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
@@ -5,7 +6,7 @@ use std::path::PathBuf;
 use rv_lock::{
     LockArtifact, LockPlatform, Lockfile, MetadataVersion, MetadataVersionKind, Platform,
 };
-use rv_maven_types::{ArtifactCoord, BlobId, Digest, Gav, MavenMode, SnapshotStamp, VersionReq};
+use rv_maven_types::{ArtifactCoord, BlobId, Gav, MavenMode, SnapshotStamp, VersionReq};
 use rv_repo::Repository;
 
 use crate::error::{ExportError, Result};
@@ -68,9 +69,9 @@ pub struct ExportPlan {
     /// The lock keys of the repositories the configuration or the project's
     /// POMs declare.
     declared: HashSet<String>,
-    /// By lock key, the endpoints that serve a repository the configuration
-    /// or the project's POMs declare there, after mirrors.
-    endpoints: HashMap<String, HashSet<String>>,
+    /// By lock key, the route of each repository the configuration or the
+    /// project's POMs declare there, after mirrors.
+    endpoints: HashMap<String, Vec<ServedRoute>>,
     /// The ranges the modules' resolutions listed and lost: see
     /// [`evicted_ranges`].
     pub(crate) evicted_ranges: Vec<EvictedListing>,
@@ -177,11 +178,14 @@ impl ExportPlan {
             }
         }
         let repo_ids = marker_ids(config, &declared);
-        let mut endpoints: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut endpoints: HashMap<String, Vec<ServedRoute>> = HashMap::new();
         for repo in &trusted {
-            let endpoint = rv_repo::mirrored_repository(config, repo).url;
+            let route = rv_repo::mirrored_route(config, repo);
             if let Some(key) = origins.key(&repo.url) {
-                (endpoints.entry(key).or_default()).insert(rv_lock::normalize_repo_url(&endpoint));
+                let known = endpoints.entry(key).or_default();
+                if !known.contains(&route) {
+                    known.push(route);
+                }
             }
         }
         let trusted_keys = (trusted.iter())
@@ -251,17 +255,17 @@ impl ExportPlan {
         self
     }
 
-    /// Whether a stored file that the repositories `served_by` names served,
-    /// each through an endpoint, may stand in for `artifact`: a repository
-    /// the row records served it, or for a SHA-256 pin, as restore falls
-    /// back, one the project declares, directly or through a mirror
-    /// `endpoints` holds for it. Projects share the store, and another
-    /// project's repository or mirror may serve other bytes for the
-    /// coordinate.
-    pub(crate) fn admits(&self, artifact: &LockArtifact, served_by: &[(String, String)]) -> bool {
+    /// Whether a stored file that the routes `served_by` names served may
+    /// stand in for `artifact`: a repository the row records served it, or
+    /// for a pinned row, as restore falls back, one the project declares,
+    /// through a route `endpoints` holds for it, at its endpoint and under
+    /// its id. A recorded repository the project does not declare counts
+    /// for the bytes it served directly. Projects share the store, and
+    /// another project's repository, mirror or credential may serve other
+    /// bytes for the coordinate.
+    pub(crate) fn admits(&self, artifact: &LockArtifact, served_by: &[ServedRoute]) -> bool {
         let recorded: HashSet<_> = artifact.file_origins().map(rv_lock::recorded_key).collect();
-        let fallback = matches!(artifact.pin(), Some(Digest::Sha256(_)));
-        self.served_for(&recorded, fallback, served_by)
+        self.served_for(&recorded, artifact.sha256().is_some(), served_by)
     }
 
     /// [`Self::admits`] for the companion POM `gav`, under the repositories
@@ -269,7 +273,7 @@ impl ExportPlan {
     pub(crate) fn admits_pom(
         &self,
         gav: &(String, String, String),
-        served_by: &[(String, String)],
+        served_by: &[ServedRoute],
     ) -> bool {
         let recorded = self.pom_origins.get(gav).cloned().unwrap_or_default();
         self.served_for(&recorded, true, served_by)
@@ -280,7 +284,7 @@ impl ExportPlan {
     pub(crate) fn admits_support_pom(
         &self,
         pin: &SupportPomPin,
-        served_by: &[(String, String)],
+        served_by: &[ServedRoute],
     ) -> bool {
         self.served_for(&pin.origins, true, served_by)
     }
@@ -289,15 +293,19 @@ impl ExportPlan {
         &self,
         recorded: &HashSet<String>,
         fallback: bool,
-        served_by: &[(String, String)],
+        served_by: &[ServedRoute],
     ) -> bool {
-        served_by.iter().any(|(repo, endpoint)| {
-            let endpoint = rv_lock::normalize_repo_url(endpoint);
-            self.origins.key(repo).is_some_and(|key| {
+        served_by.iter().any(|route| {
+            self.origins.key(&route.repo_url).is_some_and(|key| {
                 (recorded.contains(&key) || (fallback && self.declared.contains(&key)))
-                    && (rv_lock::normalize_repo_url(repo) == endpoint
-                        || (self.endpoints.get(&key))
-                            .is_some_and(|known| known.contains(&endpoint)))
+                    && match self.endpoints.get(&key) {
+                        Some(known) => (known.iter())
+                            .any(|current| rv_repo::same_route(&self.origins, route, current)),
+                        None => {
+                            rv_lock::normalize_repo_url(&route.repo_url)
+                                == rv_lock::normalize_repo_url(&route.endpoint_url)
+                        }
+                    }
             })
         })
     }
@@ -420,6 +428,14 @@ fn external_artifacts(lock: &Lockfile) -> Vec<LockArtifact> {
                 // different repository on each; its markers name every one.
                 Entry::Occupied(mut entry) => {
                     let kept = entry.get_mut();
+                    // A build asked for by its own version and as the
+                    // SNAPSHOT that resolves to it is one file; `mvn -o`
+                    // reads the SNAPSHOT's metadata too.
+                    if kept.snapshot.is_none() && artifact.snapshot.is_some() {
+                        kept.coordinate = artifact.coordinate.clone();
+                        kept.snapshot.clone_from(&artifact.snapshot);
+                        kept.pom_snapshot.clone_from(&artifact.pom_snapshot);
+                    }
                     if !kept.pom_repo_urls.is_empty()
                         || !artifact.pom_repo_urls.is_empty()
                         || without.is_some()
@@ -431,7 +447,7 @@ fn external_artifacts(lock: &Lockfile) -> Vec<LockArtifact> {
                     }
                     let origins: BTreeSet<String> =
                         (kept.other_repo_urls.iter().map(String::as_str))
-                            .chain(artifact.origins())
+                            .chain(artifact.file_origins())
                             .chain(read)
                             .filter(|url| *url != kept.repo_url)
                             .map(str::to_string)
@@ -941,14 +957,22 @@ fn lock_support_poms(
         .iter()
         .flat_map(|platform| &platform.support_poms)
     {
-        (origins.entry(coord).or_default()).insert(rv_lock::recorded_key(&pin.repo_url));
+        (origins.entry(coord).or_default()).extend(pin.origins().map(rv_lock::recorded_key));
+    }
+    for platform in &lock.platforms {
+        for (coord, read) in (platform.plugins.iter()).flat_map(|tables| &tables.shared_pom_origins)
+        {
+            (origins.entry(coord).or_default())
+                .extend(read.iter().map(|o| rv_lock::recorded_key(o)));
+        }
     }
     lock.support_poms()
         .into_iter()
         .map(|(coord, pin)| {
             let origins = origins.remove(coord.as_str()).unwrap_or_default();
             // The first pin's ids, then those of the repositories other
-            // platforms read the same bytes from: each build reads its own.
+            // modules, plugins and platforms read the same bytes from: each
+            // reads its own.
             let first = rv_lock::recorded_key(&pin.repo_url);
             let mut others: Vec<&String> = origins.iter().filter(|key| **key != first).collect();
             others.sort();
@@ -976,6 +1000,7 @@ fn lock_support_poms(
                     sha256: pin.sha256,
                     repo_url: pin.repo_url,
                     build,
+                    snapshot: pin.snapshot,
                 },
             )
         })
@@ -996,7 +1021,7 @@ fn lock_poms(lock: &Lockfile) -> Result<(HashMap<PomKey, BlobId>, PomOrigins)> {
     let mut digests: HashMap<PomKey, BlobId> = HashMap::new();
     let mut origins = PomOrigins::new();
     for file in lock.platforms.iter().flat_map(LockPlatform::pinned_files) {
-        let (rv_lock::PinnedRow::Pom(_), Digest::Sha256(digest)) = (file.row, &file.pin) else {
+        let (rv_lock::PinnedRow::Pom(_), digest) = (file.row, &file.pin) else {
             continue;
         };
         let pom = &file.key;

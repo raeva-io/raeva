@@ -32,21 +32,26 @@ pub enum PluginRole {
     Plugin,
     /// The compiler plugin's `annotationProcessorPaths` of a module.
     ProcessorPath,
+    /// What the build `raeva sync` records read while it ran.
+    Record,
     /// A piece of the test framework provider Surefire or Failsafe resolves
     /// while it runs.
     TestProvider,
-    /// What the build `raeva sync` traces read while it ran.
-    Trace,
+    /// What Maven reads to check the version it takes for a plugin that
+    /// only plugin management names, without a version: the plugin's POM,
+    /// with its parents and BOMs, and its jar.
+    VersionCheck,
 }
 
 impl PluginRole {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::BuildExtension,
         Self::CoreExtension,
         Self::Plugin,
         Self::ProcessorPath,
+        Self::Record,
         Self::TestProvider,
-        Self::Trace,
+        Self::VersionCheck,
     ];
 
     /// The name raeva.lock writes.
@@ -57,7 +62,8 @@ impl PluginRole {
             Self::CoreExtension => "core-extension",
             Self::ProcessorPath => "processor-path",
             Self::TestProvider => "test-provider",
-            Self::Trace => "trace",
+            Self::Record => "record",
+            Self::VersionCheck => "version-check",
         }
     }
 }
@@ -104,6 +110,10 @@ pub struct PluginTables {
     /// the POM the row pins, as Maven 3.10 reads it there: the export labels
     /// the file with them, and the POM only with the row's origins.
     pub shared_without_pom: BTreeMap<ArtifactCoord, BTreeSet<String>>,
+    /// For a support POM the modules also read, by `group:artifact:version`,
+    /// the origins the sets read it from that its row does not record, as
+    /// `shared_origins` for a file.
+    pub shared_pom_origins: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// One plugin, extension, processor path or traced build.
@@ -250,7 +260,9 @@ pub fn read_difference(readers: &[PomReader<'_>]) -> Option<DescriptorReads> {
                     return Some(DescriptorReads {
                         coord: file.cloned().unwrap_or_else(|| gav.to_string()),
                         first: first.name.to_string(),
+                        first_pom: other.clone(),
                         second: second.name.to_string(),
+                        second_pom: pom.clone(),
                     });
                 }
             }
@@ -307,8 +319,12 @@ pub struct DescriptorReads {
     pub coord: String,
     /// The reader that read it one way.
     pub first: String,
+    /// The POM the first read, by its SHA-256, `None` for none.
+    pub first_pom: Option<Sha256>,
     /// The reader that read it the other way.
     pub second: String,
+    /// The POM the second read.
+    pub second_pom: Option<Sha256>,
 }
 
 impl PluginFiles {
@@ -325,6 +341,7 @@ impl PluginFiles {
                 range_versions: Vec::new(),
                 shared_origins: BTreeMap::new(),
                 shared_without_pom: BTreeMap::new(),
+                shared_pom_origins: BTreeMap::new(),
             },
             artifacts: Vec::new(),
             poms: BTreeMap::new(),
@@ -373,13 +390,21 @@ impl PluginTables {
                 "an origin in plugins.shared_origins".to_string(),
             )
         });
+        let shared_poms = (self.shared_pom_origins.values().flatten()).map(|origin| {
+            (
+                origin.as_str(),
+                "an origin in plugins.shared_pom_origins".to_string(),
+            )
+        });
         let ranges = (self.range_versions.iter()).map(|read| {
             (
                 read.origin.as_str(),
                 "an origin in plugins.range_versions".to_string(),
             )
         });
-        sets.chain(prefixes).chain(ids).chain(shared).chain(ranges)
+        (sets.chain(prefixes).chain(ids).chain(shared))
+            .chain(shared_poms)
+            .chain(ranges)
     }
 }
 
@@ -407,6 +432,13 @@ impl PluginFiles {
             kept
         });
         (self.tables.shared_without_pom).retain(|coordinate, _| named.contains(coordinate));
+        (self.tables.shared_pom_origins).retain(|coordinate, origins| {
+            let kept = poms.contains(coordinate);
+            if !kept {
+                dropped.extend(origins.iter().cloned());
+            }
+            kept
+        });
         self.artifacts.retain(|artifact| {
             let kept = named.contains(&artifact.coordinate);
             if !kept {
@@ -417,14 +449,14 @@ impl PluginFiles {
         self.poms.retain(|coordinate, pom| {
             let kept = poms.contains(coordinate);
             if !kept {
-                dropped.insert(pom.repo_url.clone());
+                dropped.extend(pom.origins().map(str::to_string));
             }
             kept
         });
         // The export labels the files of an origin with its ids, so an id
         // only a dropped row's origin had labels nothing now.
         let origins: BTreeSet<&str> = (self.artifacts.iter().flat_map(LockArtifact::origins))
-            .chain(self.poms.values().map(|pom| pom.repo_url.as_str()))
+            .chain(self.poms.values().flat_map(SupportPom::origins))
             .chain(
                 sets.iter()
                     .flat_map(|set| set.repo_urls.iter().map(String::as_str)),
@@ -436,6 +468,7 @@ impl PluginFiles {
                     .map(|prefix| prefix.repo_url.as_str()),
             )
             .chain((self.tables.shared_origins.values().flatten()).map(String::as_str))
+            .chain((self.tables.shared_pom_origins.values().flatten()).map(String::as_str))
             .chain((self.tables.range_versions.iter()).map(|read| read.origin.as_str()))
             .collect();
         (self.tables.repo_ids)
@@ -490,7 +523,7 @@ impl PluginFiles {
             .map(|artifact| (&artifact.coordinate, artifact.pom_sha256.as_ref()))
             .collect();
         let mut found = Vec::new();
-        for set in (self.tables.sets.iter()).filter(|set| set.role != PluginRole::Trace) {
+        for set in (self.tables.sets.iter()).filter(|set| set.role != PluginRole::Record) {
             let name = format!("{} {}", set.role.as_str(), set.coordinates.join(", "));
             let any = maven39 && set.role != PluginRole::CoreExtension;
             let read = (set.artifacts.iter())
@@ -506,7 +539,11 @@ impl PluginFiles {
                     found.push(DescriptorReads {
                         coord: file.map_or(key, ToString::to_string),
                         first: format!("the reactor module {module}"),
+                        // The module's model is its pom.xml, no repository
+                        // POM, so neither is named.
+                        first_pom: None,
                         second: name.clone(),
+                        second_pom: None,
                     });
                     continue;
                 }
@@ -523,16 +560,56 @@ impl PluginFiles {
                 };
                 let differs = (modules.get(&key).into_iter().flatten())
                     .find(|(other, read, _)| *read != pom && (any || one_pom_short(*other, *read)));
-                if let Some((other, _, module)) = differs {
+                if let Some((other, read, module)) = differs {
                     found.push(DescriptorReads {
                         coord: file.or(*other).map_or(key, ToString::to_string),
                         first: format!("module {module}"),
+                        first_pom: read.cloned(),
                         second: name.clone(),
+                        second_pom: pom.cloned(),
                     });
                 }
             }
         }
         found
+    }
+
+    /// The first file, by coordinate, beside a row `platform`'s modules pin
+    /// with a POM, of which raeva.lock cannot record which builds read the
+    /// POM: the sets read the file without that POM from a repository the
+    /// row lacks, which the export labels with the row's POM too, or read
+    /// the POM from one the export does not label it with. `row_ids` are
+    /// the ids of the rows' origins. A file the sets read without the row's
+    /// POM is recorded by [`LockPlatform::set_plugins`] in
+    /// `shared_without_pom`, as Maven 3.10 reads it.
+    pub fn unlabelled_row_pom(&self, platform: &LockPlatform, row_ids: &RepoIds) -> Option<String> {
+        let used = platform.module_rows();
+        let read_ids = &self.tables.repo_ids;
+        self.artifacts.iter().find_map(|artifact| {
+            let row = (platform.artifacts.iter())
+                .find(|row| row.coordinate == artifact.coordinate)
+                .filter(|row| used.contains(&row.coordinate) && row.pom_sha256.is_some())?;
+            // The export labels the row's POM with the row's POM origins and
+            // the file origins the sets add.
+            let unrecorded: Vec<&str> =
+                unrecorded_origins(row, artifact, row_ids, read_ids).collect();
+            if artifact.pom_sha256.is_none() && !unrecorded.is_empty() {
+                return None;
+            }
+            let poms: Vec<&str> = match artifact.pom_sha256 {
+                Some(_) => artifact.pom_origins().collect(),
+                None => Vec::new(),
+            };
+            let labelled = |url: &str| {
+                (row.pom_origins().chain(unrecorded.iter().copied()))
+                    .any(|at| same_or_central(at, url))
+            };
+            (unrecorded
+                .iter()
+                .any(|url| !poms.iter().any(|pom| same_or_central(pom, url)))
+                || poms.iter().any(|url| !labelled(url)))
+            .then(|| artifact.coordinate.to_string())
+        })
     }
 
     /// Pin as a support POM the companion POM the sets read for a row
@@ -545,19 +622,9 @@ impl PluginFiles {
     /// which builds read its POM: the sets read the POM from repositories
     /// none of which each of them searches, by URL or id, as a support POM
     /// records one, or a support POM of its coordinate the modules or
-    /// other sets pin is under one they do not search; or, beside a row
-    /// the modules pin with a POM, the sets read the file without that POM
-    /// from a repository the row lacks, which the export labels with the
-    /// row's POM too, or read the POM from one the export does not label
-    /// it with. `row_ids` are the ids of the rows' origins. A file the sets
-    /// read without the row's POM is recorded by
-    /// [`LockPlatform::set_plugins`] in `shared_without_pom`, as Maven 3.10
-    /// reads it.
-    pub fn pin_poms_rows_lack(
-        &mut self,
-        platform: &LockPlatform,
-        row_ids: &RepoIds,
-    ) -> Result<(), String> {
+    /// other sets pin is under one they do not search. A file beside a row
+    /// the modules pin with a POM is [`Self::unlabelled_row_pom`]'s.
+    pub fn pin_poms_rows_lack(&mut self, platform: &LockPlatform) -> Result<(), String> {
         let used = platform.module_rows();
         let read_ids = &self.tables.repo_ids;
         let ids = |url: &str| -> BTreeSet<&String> {
@@ -573,14 +640,6 @@ impl PluginFiles {
                 normalize_repo_url(read) == normalize_repo_url(url) || !ids(read).is_disjoint(&held)
             })
         };
-        let central = |url: &str| {
-            let url = normalize_repo_url(url).to_ascii_lowercase();
-            url == "https://repo1.maven.org/maven2/"
-                || url == "https://repo.maven.apache.org/maven2/"
-        };
-        let same = |a: &str, b: &str| {
-            normalize_repo_url(a) == normalize_repo_url(b) || (central(a) && central(b))
-        };
         let mut added: BTreeMap<String, SupportPom> = BTreeMap::new();
         let mut pinned = Vec::new();
         for (at, artifact) in self.artifacts.iter().enumerate() {
@@ -591,27 +650,6 @@ impl PluginFiles {
                 continue;
             };
             if row.pom_sha256.is_some() {
-                // The export labels the row's POM with the row's POM
-                // origins and the file origins the sets add.
-                let unrecorded: Vec<&str> =
-                    unrecorded_origins(row, artifact, row_ids, read_ids).collect();
-                if artifact.pom_sha256.is_none() && !unrecorded.is_empty() {
-                    continue;
-                }
-                let poms: Vec<&str> = match artifact.pom_sha256 {
-                    Some(_) => artifact.pom_origins().collect(),
-                    None => Vec::new(),
-                };
-                let labelled = |url: &str| {
-                    (row.pom_origins().chain(unrecorded.iter().copied())).any(|at| same(at, url))
-                };
-                if unrecorded
-                    .iter()
-                    .any(|url| !poms.iter().any(|pom| same(pom, url)))
-                    || poms.iter().any(|url| !labelled(url))
-                {
-                    return Err(artifact.coordinate.to_string());
-                }
                 continue;
             }
             let Some(sha256) = artifact.pom_sha256.clone() else {
@@ -634,7 +672,7 @@ impl PluginFiles {
                     .collect();
             }
             let serves = |url: &str| match along {
-                true => poms.iter().any(|pom| same(pom, url)),
+                true => poms.iter().any(|pom| same_or_central(pom, url)),
                 false => (readers.iter()).all(|at| searches(&self.tables.sets[*at], url)),
             };
             let coordinate = &artifact.coordinate;
@@ -721,26 +759,19 @@ impl PluginFiles {
             for origin in (artifact.other_repo_urls.iter_mut()).chain(&mut artifact.pom_repo_urls) {
                 or_none(origin);
             }
-            let own = artifact.repo_url.clone();
-            artifact.other_repo_urls.retain(|origin| *origin != own);
-            artifact.other_repo_urls.sort();
-            artifact.other_repo_urls.dedup();
-            artifact.pom_repo_urls.sort();
-            artifact.pom_repo_urls.dedup();
         }
-        self.poms
-            .values_mut()
-            .for_each(|pom| or_none(&mut pom.repo_url));
+        for pom in self.poms.values_mut() {
+            or_none(&mut pom.repo_url);
+            pom.other_repo_urls.iter_mut().for_each(or_none);
+        }
         let tables = &mut self.tables;
         for set in &mut tables.sets {
-            // In the order the set searched them.
             set.repo_urls.iter_mut().for_each(or_none);
-            let mut seen = BTreeSet::new();
-            set.repo_urls.retain(|origin| seen.insert(origin.clone()));
         }
         (tables.prefixes.iter_mut()).for_each(|prefix| or_none(&mut prefix.repo_url));
-        for shared in
-            (tables.shared_origins.values_mut()).chain(tables.shared_without_pom.values_mut())
+        for shared in (tables.shared_origins.values_mut())
+            .chain(tables.shared_without_pom.values_mut())
+            .chain(tables.shared_pom_origins.values_mut())
         {
             *shared = std::mem::take(shared)
                 .into_iter()
@@ -762,11 +793,16 @@ impl PluginFiles {
         });
         let tables = &self.tables;
         let mut all = artifact_origins
-            .chain(self.poms.values().map(|pom| &pom.repo_url))
+            .chain(
+                self.poms
+                    .values()
+                    .flat_map(|pom| std::iter::once(&pom.repo_url).chain(&pom.other_repo_urls)),
+            )
             .chain(tables.sets.iter().flat_map(|set| &set.repo_urls))
             .chain(tables.prefixes.iter().map(|prefix| &prefix.repo_url))
             .chain(tables.shared_origins.values().flatten())
             .chain(tables.shared_without_pom.values().flatten())
+            .chain(tables.shared_pom_origins.values().flatten())
             .chain(tables.range_versions.iter().map(|read| &read.origin));
         if all.any(|origin| refused(origin)) {
             return Err(unrecordable_plugin_origin());
@@ -779,24 +815,45 @@ impl PluginFiles {
     /// [`crate::Lockfile::relativize_origins`] does for the lock's rows.
     pub fn relativize_origins(&mut self, origins: &LockOrigins) -> Result<(), LockError> {
         self.refuse_origins(|origin| !origins.is_recordable(origin))?;
+        // A recorded origin sorts apart from the URL it stands for, and two
+        // spellings of one directory, as through a link and not, are one.
         for artifact in &mut self.artifacts {
             artifact.repo_url = origins.recorded(&artifact.repo_url)?;
             for origin in (artifact.other_repo_urls.iter_mut()).chain(&mut artifact.pom_repo_urls) {
                 *origin = origins.recorded(origin)?;
             }
+            let own = artifact.repo_url.clone();
+            artifact.other_repo_urls.retain(|origin| *origin != own);
+            artifact.other_repo_urls.sort();
+            artifact.other_repo_urls.dedup();
+            artifact.pom_repo_urls.sort();
+            artifact.pom_repo_urls.dedup();
         }
         for pom in self.poms.values_mut() {
             pom.repo_url = origins.recorded(&pom.repo_url)?;
+            for origin in &mut pom.other_repo_urls {
+                *origin = origins.recorded(origin)?;
+            }
+            let own = pom.repo_url.clone();
+            pom.other_repo_urls.retain(|origin| *origin != own);
+            pom.other_repo_urls.sort();
+            pom.other_repo_urls.dedup();
         }
         let tables = &mut self.tables;
-        for url in tables.sets.iter_mut().flat_map(|set| &mut set.repo_urls) {
-            *url = origins.recorded(url)?;
+        for set in &mut tables.sets {
+            for url in &mut set.repo_urls {
+                *url = origins.recorded(url)?;
+            }
+            // In the order the set searched them.
+            let mut seen = BTreeSet::new();
+            set.repo_urls.retain(|origin| seen.insert(origin.clone()));
         }
         for prefix in &mut tables.prefixes {
             prefix.repo_url = origins.recorded(&prefix.repo_url)?;
         }
-        for shared in
-            (tables.shared_origins.values_mut()).chain(tables.shared_without_pom.values_mut())
+        for shared in (tables.shared_origins.values_mut())
+            .chain(tables.shared_without_pom.values_mut())
+            .chain(tables.shared_pom_origins.values_mut())
         {
             *shared = (shared.iter())
                 .map(|origin| origins.recorded(origin))
@@ -822,6 +879,7 @@ impl crate::Lockfile {
         lock.platforms
             .iter_mut()
             .for_each(LockPlatform::remove_plugins);
+        lock.maven_release = None;
         std::borrow::Cow::Owned(lock)
     }
 }
@@ -882,7 +940,7 @@ impl LockPlatform {
         // A trace records no POM reads, so only a resolved set's read
         // without the POM says the repository lacks it.
         let resolved: BTreeSet<ArtifactCoord> = (tables.sets.iter())
-            .filter(|set| set.role != PluginRole::Trace)
+            .filter(|set| set.role != PluginRole::Record)
             .flat_map(|set| set.artifacts.iter().cloned())
             .collect();
         let mut held: HashMap<ArtifactCoord, usize> = (self.artifacts.iter().enumerate())
@@ -926,13 +984,30 @@ impl LockPlatform {
         }
         self.artifacts
             .sort_by(|a, b| a.coordinate.cmp(&b.coordinate));
+        let mut shared_poms = std::mem::take(&mut tables.shared_pom_origins);
         for (coordinate, pom) in files.poms {
             match self.support_poms.get(&coordinate) {
                 Some(held) if held.sha256 != pom.sha256 || held.snapshot != pom.snapshot => {
                     return Err(pin_conflict(&coordinate));
                 }
-                Some(_) => {}
+                Some(held) => {
+                    let read = shared_poms.remove(&coordinate).unwrap_or_default();
+                    let origins: BTreeSet<String> = (pom.origins().map(str::to_string))
+                        .chain(read)
+                        .filter(|origin| {
+                            let origin = normalize_repo_url(origin);
+                            held.origins().all(|own| normalize_repo_url(own) != origin)
+                        })
+                        .collect();
+                    if !origins.is_empty() {
+                        tables.shared_pom_origins.insert(coordinate, origins);
+                    }
+                }
                 None => {
+                    let mut pom = pom;
+                    for origin in shared_poms.remove(&coordinate).into_iter().flatten() {
+                        pom.add_origin(&origin);
+                    }
                     self.support_poms.insert(coordinate, pom);
                 }
             }
@@ -988,28 +1063,41 @@ pub fn unrecorded_origins<'a>(
     (read.file_origins()).filter(move |origin| !records(row, origin, row_ids, read_ids))
 }
 
+/// One URL, or Maven Central's two names.
+fn same_or_central(a: &str, b: &str) -> bool {
+    normalize_repo_url(a) == normalize_repo_url(b) || central(a) && central(b)
+}
+
+fn central(url: &str) -> bool {
+    let url = normalize_repo_url(url).to_ascii_lowercase();
+    [
+        "https://repo1.maven.org/maven2/",
+        "https://repo.maven.apache.org/maven2/",
+    ]
+    .contains(&url.as_str())
+}
+
 fn records(row: &LockArtifact, origin: &str, row_ids: &RepoIds, read_ids: &RepoIds) -> bool {
+    (row.file_origins()).any(|held| same_origin(held, origin, row_ids, read_ids))
+}
+
+/// Whether `read`, an origin `read_ids` names, is `held`, one `held_ids`
+/// names: one URL, or Maven Central's two names, raeva's default and Maven
+/// 3.9's super POM's, where the ids of `read` are among those of `held`,
+/// so `mvn -o` reads a file `held` labels under an id `read` is searched
+/// with.
+pub fn same_origin(held: &str, read: &str, held_ids: &RepoIds, read_ids: &RepoIds) -> bool {
     let ids = |all: &'_ RepoIds, url: &str| {
         let url = normalize_repo_url(url);
         (all.iter())
             .find(|(known, _)| normalize_repo_url(known) == url)
             .map(|(_, ids)| ids.clone())
     };
-    let central = |url: &str| {
-        let url = normalize_repo_url(url).to_ascii_lowercase();
-        [
-            "https://repo1.maven.org/maven2/",
-            "https://repo.maven.apache.org/maven2/",
-        ]
-        .contains(&url.as_str())
-    };
-    let read = ids(read_ids, origin).filter(|read| !read.is_empty());
-    (row.file_origins()).any(|held| {
-        normalize_repo_url(held) == normalize_repo_url(origin)
-            || (central(held) && central(origin))
-                && (read.as_ref())
-                    .is_some_and(|read| ids(row_ids, held).is_some_and(|ids| read.is_subset(&ids)))
-    })
+    normalize_repo_url(held) == normalize_repo_url(read)
+        || central(held)
+            && central(read)
+            && (ids(read_ids, read).filter(|read| !read.is_empty()))
+                .is_some_and(|read| ids(held_ids, held).is_some_and(|ids| read.is_subset(&ids)))
 }
 
 fn pin_conflict(coordinate: &str) -> LockError {
@@ -1059,18 +1147,25 @@ pub(crate) fn check(
             return Err(invalid(format!("{} is listed twice", name())));
         }
         // A trace records only what the build read.
-        if set.role == PluginRole::Trace
+        if set.role == PluginRole::Record
             && !(set.coordinates.is_empty() && set.repo_urls.is_empty() && set.modules.is_empty())
         {
             return Err(invalid(format!(
-                "{} is a trace, which names no coordinates, repo_urls or modules",
+                "{} is a recording, which names no coordinates, repo_urls or modules",
                 name()
             )));
         }
-        for coordinate in &set.coordinates {
-            if coordinate.is_empty() || !rv_maven_types::is_terminal_safe(coordinate) {
-                return Err(invalid(format!("{} has an unreadable coordinate", name())));
-            }
+        if !(set.coordinates.iter()).all(|coordinate| is_set_coordinate(&set.role, coordinate)) {
+            let shape = match set.role {
+                PluginRole::ProcessorPath | PluginRole::TestProvider => {
+                    "group:artifact:type[:classifier]:version"
+                }
+                _ => "group:artifact:version",
+            };
+            return Err(invalid(format!(
+                "{} has a coordinate that is not {shape}",
+                name()
+            )));
         }
         for artifact in &set.artifacts {
             let Some(index) = rows.get(artifact) else {
@@ -1136,6 +1231,24 @@ pub(crate) fn check(
             )));
         }
     }
+    let read: BTreeSet<&String> = (platform.modules.iter())
+        .flat_map(|module| &module.support_poms)
+        .collect();
+    let set_poms: BTreeSet<&String> = (tables.sets.iter()).flat_map(|set| &set.poms).collect();
+    for (coordinate, origins) in &tables.shared_pom_origins {
+        let row = platform.support_poms.get(coordinate);
+        if !set_poms.contains(coordinate)
+            || !read.contains(coordinate)
+            || origins.is_empty()
+            || row.is_none_or(|row| row.origins().any(|own| origins.contains(own)))
+        {
+            return Err(invalid(format!(
+                "plugins.shared_pom_origins {on} lists '{}', which no set and module both read, \
+                 or an origin its row records",
+                printable(coordinate)
+            )));
+        }
+    }
     for (coordinate, origins) in &tables.shared_without_pom {
         let row = (rows.get(coordinate)).map(|index| &platform.artifacts[*index]);
         if origins.is_empty()
@@ -1161,6 +1274,38 @@ pub(crate) fn check(
         }
     }
     Ok(used)
+}
+
+/// Whether `coordinate` is one the writer records for a set of `role`:
+/// `group:artifact:version` for a plugin or extension, and
+/// `group:artifact:type[:classifier]:version` for a processor path or test
+/// provider entry. The version follows the rule of a reactor module's,
+/// which such an entry may name.
+fn is_set_coordinate(role: &PluginRole, coordinate: &str) -> bool {
+    let parts: Vec<&str> = coordinate.split(':').collect();
+    let paths = matches!(role, PluginRole::ProcessorPath | PluginRole::TestProvider);
+    // A path's type is any text a build extension's handler takes, `a:b`
+    // too, as Maven does, spelled by `encode_coordinate_text`.
+    let (group, artifact, type_, classifier, version) = match (paths, parts.as_slice()) {
+        (false, [group, artifact, version]) => (group, artifact, None, None, version),
+        (true, [group, artifact, type_, version]) => (group, artifact, Some(type_), None, version),
+        (true, [group, artifact, type_, classifier, version]) => {
+            (group, artifact, Some(type_), Some(classifier), version)
+        }
+        _ => return false,
+    };
+    let text = |text: &str| rv_maven_types::validate_reactor_version(text).is_ok();
+    validate_coordinate_component(CoordinateField::Group, group).is_ok()
+        && validate_coordinate_component(CoordinateField::Artifact, artifact).is_ok()
+        && type_.is_none_or(|type_| {
+            rv_maven_types::decode_lock_text(type_).is_some_and(|decoded| {
+                text(&decoded) && rv_maven_types::encode_coordinate_text(&decoded) == **type_
+            })
+        })
+        && classifier.is_none_or(|classifier| {
+            validate_coordinate_component(CoordinateField::Classifier, classifier).is_ok()
+        })
+        && text(version)
 }
 
 fn is_set_key(key: &str) -> bool {
@@ -1194,6 +1339,9 @@ pub(crate) struct RawPlugins {
     /// As `shared_origins`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     shared_without_pom: String,
+    /// One origin per line: a `group:artifact:version`, a tab and the origin.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    shared_pom_origins: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sets: Vec<RawSet>,
 }
@@ -1227,6 +1375,7 @@ pub(crate) const PLUGINS_SHAPE: &[&str] = &[
     "range_versions?",
     "shared_origins?",
     "shared_without_pom?",
+    "shared_pom_origins?",
     "sets?",
 ];
 pub(crate) const SET_SHAPE: &[&str] = &[
@@ -1260,6 +1409,7 @@ pub(crate) fn encode(tables: &PluginTables) -> Result<RawPlugins, LockError> {
         range_versions: crate::codec::encode_range_versions(&tables.range_versions),
         shared_origins: encode_shared_origins(&tables.shared_origins),
         shared_without_pom: encode_shared_origins(&tables.shared_without_pom),
+        shared_pom_origins: encode_shared_pom_origins(&tables.shared_pom_origins),
         sets: (tables.sets.iter())
             .map(|set| RawSet {
                 key: set.key.clone(),
@@ -1303,6 +1453,42 @@ fn decode_shared_origins(
         )));
     }
     Ok(shared)
+}
+
+fn decode_shared_pom_origins(
+    raw: &str,
+    on: &str,
+) -> Result<BTreeMap<String, BTreeSet<String>>, LockError> {
+    let mut shared: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for line in (!raw.is_empty())
+        .then(|| raw.split('\n'))
+        .into_iter()
+        .flatten()
+    {
+        let Some((coordinate, origin)) = line.split_once('\t') else {
+            return Err(invalid(format!(
+                "invalid plugins.shared_pom_origins line {:?} {on}",
+                printable(line)
+            )));
+        };
+        (shared.entry(coordinate.to_string()).or_default()).insert(origin.to_string());
+    }
+    if encode_shared_pom_origins(&shared) != raw {
+        return Err(invalid(format!(
+            "plugins.shared_pom_origins {on} is not in the order raeva writes, or lists a line \
+             twice"
+        )));
+    }
+    Ok(shared)
+}
+
+fn encode_shared_pom_origins(shared: &BTreeMap<String, BTreeSet<String>>) -> String {
+    (shared.iter())
+        .flat_map(|(coordinate, origins)| {
+            (origins.iter()).map(move |origin| format!("{coordinate}\t{origin}"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn encode_shared_origins(shared: &BTreeMap<ArtifactCoord, BTreeSet<String>>) -> String {
@@ -1424,6 +1610,7 @@ pub(crate) fn decode(raw: RawPlugins, on: &str) -> Result<PluginTables, LockErro
             "shared_without_pom",
             on,
         )?,
+        shared_pom_origins: decode_shared_pom_origins(&raw.shared_pom_origins, on)?,
         inputs,
         sets,
         prefixes,
@@ -1498,6 +1685,43 @@ mod tests {
         assert_eq!(
             files.tables.sets[0].repo_urls,
             ["https://z.example/", "", "https://a.example/"]
+        );
+    }
+
+    /// A directory read through a link and as the path it leads to is one
+    /// origin once recorded: a set searches it once, and a file or POM it
+    /// served does not name it again as another.
+    #[cfg(unix)]
+    #[test]
+    fn two_spellings_of_one_directory_are_one_read_origin() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dir = dunce::canonicalize(dir.path()).unwrap();
+        let root = dir.join("p");
+        std::fs::create_dir_all(root.join("repository")).unwrap();
+        std::os::unix::fs::symlink(&dir, dir.join("via")).unwrap();
+        let resolved = format!("file://{}/repository/", root.display());
+        let linked = format!("file://{}/via/p/repository/", dir.display());
+        let mut files = files();
+        files.tables.sets[0].repo_urls = vec![linked.clone(), resolved.clone()];
+        let mut artifact = files.artifacts[0].clone();
+        artifact.repo_url = resolved.clone();
+        artifact.other_repo_urls = vec![linked.clone()];
+        artifact.pom_repo_urls = vec![linked.clone(), resolved.clone()];
+        files.artifacts = vec![artifact];
+        let mut pom = SupportPom::new(&linked, Sha256::from_bytes(b"pom"));
+        pom.other_repo_urls = vec![resolved];
+        files.poms.insert("g:parent:1".to_string(), pom);
+        files
+            .relativize_read_origins(&LockOrigins::for_root(&dir.join("via/p")))
+            .unwrap();
+        assert_eq!(files.tables.sets[0].repo_urls, ["./repository/"]);
+        let artifact = &files.artifacts[0];
+        assert!(artifact.other_repo_urls.is_empty());
+        assert_eq!(artifact.pom_repo_urls, ["./repository/"]);
+        let pom = &files.poms["g:parent:1"];
+        assert_eq!(
+            (pom.repo_url.as_str(), pom.other_repo_urls.len()),
+            ("./repository/", 0)
         );
     }
 
@@ -1616,6 +1840,26 @@ mod tests {
         lock.check_origins(&LockOrigins::for_root(&root)).unwrap();
     }
 
+    /// Origins inside and beside the project sort apart once recorded,
+    /// `./a/` after `../z/`, and the lock reads back what it wrote.
+    #[test]
+    fn recorded_origins_are_written_in_the_order_the_lock_reads() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dir = dunce::canonicalize(dir.path()).unwrap();
+        let root = dir.join("p");
+        std::fs::create_dir_all(&root).unwrap();
+        let inside = format!("file://{}/a/", root.display());
+        let beside = format!("file://{}/z/", dir.display());
+        let mut files = files();
+        let pom = files.poms.get_mut("g:parent:1").unwrap();
+        pom.other_repo_urls = vec![inside.clone(), beside.clone()];
+        files.artifacts[0].other_repo_urls = vec![inside, beside];
+        let origins = LockOrigins::for_root(&root);
+        files.relativize_origins(&origins).unwrap();
+        assert_eq!(files.poms["g:parent:1"].other_repo_urls, ["../z/", "./a/"]);
+        assert_eq!(files.artifacts[0].other_repo_urls, ["../z/", "./a/"]);
+    }
+
     /// A set dropped from the tables takes the rows only it named along, so
     /// the platform holds no orphan row, and the ids of an origin only they
     /// named. An id of an origin no row names stays.
@@ -1627,7 +1871,7 @@ mod tests {
             files
         };
         let mut files = base();
-        let mut trace = PluginSet::new(&format!("sha256:{}", "b".repeat(64)), PluginRole::Trace);
+        let mut trace = PluginSet::new(&format!("sha256:{}", "b".repeat(64)), PluginRole::Record);
         let coordinate = ArtifactCoord::new("g", "t", "1", "jar", None);
         trace.artifacts = vec![coordinate.clone(), files.artifacts[0].coordinate.clone()];
         trace.poms = vec!["g:tparent:1".to_string()];
@@ -1642,7 +1886,7 @@ mod tests {
         );
         let mut lock = lock_with(files);
         let mut files = lock.platforms[0].plugin_files().unwrap();
-        files.retain_sets(|set| set.role != PluginRole::Trace);
+        files.retain_sets(|set| set.role != PluginRole::Record);
         assert_eq!(files, base());
         lock.platforms[0]
             .set_plugins(files, &RepoIds::new())
@@ -1662,16 +1906,70 @@ mod tests {
         for edit in edits {
             let mut files = files();
             let mut trace =
-                PluginSet::new(&format!("sha256:{}", "b".repeat(64)), PluginRole::Trace);
+                PluginSet::new(&format!("sha256:{}", "b".repeat(64)), PluginRole::Record);
             trace.artifacts = vec![files.artifacts[0].coordinate.clone()];
             edit(&mut trace);
             files.tables.sets.push(trace);
             let lock = lock_with(files);
             let read = (lock.to_toml()).and_then(|text| Lockfile::from_toml(&text));
             assert!(
-                read.is_err_and(|error| error.to_string().contains("is a trace")),
+                read.is_err_and(|error| error.to_string().contains("is a recording")),
                 "{lock:?}"
             );
+        }
+    }
+
+    /// A set's coordinates have the shape the writer gives its role, a path's
+    /// type any printable text, as Maven takes it, spelled as the writer
+    /// spells it; a URL, which may carry a credential, is refused without
+    /// being shown.
+    #[test]
+    fn a_set_coordinate_of_another_shape_is_refused() {
+        let read = |role, coordinates: &[&str]| {
+            let mut files = files();
+            files.tables.sets[0].role = role;
+            files.tables.sets[0].coordinates =
+                (coordinates.iter()).map(|c| c.to_string()).collect();
+            lock_with(files)
+                .to_toml()
+                .and_then(|text| Lockfile::from_toml(&text))
+        };
+        for (role, coordinates) in [
+            (PluginRole::Plugin, &["g:p:1.0"][..]),
+            (PluginRole::BuildExtension, &["g:p:1.0-SNAPSHOT"]),
+            (PluginRole::ProcessorPath, &["g:a:jar:1", "g:b:jar:tests:2"]),
+            (
+                PluginRole::ProcessorPath,
+                &["g:a:50%25:1", "g:a:a%20b:1", "g:a:a%3Ab:c:1", "g:a:j/ar:1"],
+            ),
+            (PluginRole::TestProvider, &["g:a:jar:1"]),
+        ] {
+            read(role, coordinates).expect("the shape the writer records");
+        }
+        for (role, coordinate) in [
+            (PluginRole::Plugin, "https://ci:s3cret@repo.example/m2/"),
+            (
+                PluginRole::ProcessorPath,
+                "https://ci:s3cret@repo.example/m2/",
+            ),
+            (PluginRole::Plugin, "g:p"),
+            (PluginRole::Plugin, "g:p:jar:1"),
+            (PluginRole::ProcessorPath, "g:a:1"),
+            (PluginRole::ProcessorPath, "g:a:j\u{7}ar:1"),
+            (PluginRole::ProcessorPath, "g:a::1"),
+            (PluginRole::ProcessorPath, "g:a:50%:1"),
+            (PluginRole::ProcessorPath, "g:a:a b:1"),
+            (PluginRole::ProcessorPath, "g:a:%6Aar:1"),
+            (PluginRole::ProcessorPath, "g:a:jar:t/s:1"),
+            (PluginRole::Plugin, "g:p:"),
+            (PluginRole::Plugin, ""),
+        ] {
+            let error = read(role, &[coordinate]).expect_err(coordinate).to_string();
+            assert!(
+                error.contains("has a coordinate that is not group:artifact:"),
+                "{error}"
+            );
+            assert!(!error.contains("s3cret"), "{error}");
         }
     }
 
@@ -1815,9 +2113,7 @@ mod tests {
                 key.clone(),
                 SupportPom::new(parent, Sha256::from_bytes(b"pom")),
             );
-            files
-                .pin_poms_rows_lack(&platform, &RepoIds::new())
-                .map(|()| files)
+            files.pin_poms_rows_lack(&platform).map(|()| files)
         };
         assert_eq!(
             pinned("https://b.example/").err(),
@@ -1851,9 +2147,7 @@ mod tests {
         read.pom_sha256 = Some(Sha256::from_bytes(b"pom"));
         read.pom_snapshot = Some(stamp(1));
         files.artifacts.push(read);
-        files
-            .pin_poms_rows_lack(&platform, &RepoIds::new())
-            .unwrap();
+        files.pin_poms_rows_lack(&platform).unwrap();
         assert_eq!(files.poms[&key].snapshot, Some(stamp(1)));
 
         let mut lock = crate::test_lock::linux_lock("1", 'a');
@@ -1912,7 +2206,11 @@ mod tests {
             let mut set = PluginSet::new(&format!("sha256:{}", "a".repeat(64)), PluginRole::Plugin);
             set.artifacts.push(row.coordinate.clone());
             files.tables.sets.push(set);
-            (files.pin_poms_rows_lack(&platform, &RepoIds::new()), files)
+            let pinned = match files.unlabelled_row_pom(&platform, &RepoIds::new()) {
+                Some(coordinate) => Err(coordinate),
+                None => files.pin_poms_rows_lack(&platform),
+            };
+            (pinned, files)
         };
         assert_eq!(read(&[], true).0, Ok(()));
         assert_eq!(
@@ -1970,7 +2268,9 @@ mod tests {
         let refused = vec![DescriptorReads {
             coord: row.coordinate.to_string(),
             first: format!("module {}", platform.modules[0].path),
+            first_pom: platform.artifacts[0].pom_sha256.clone(),
             second: "build-extension g:plugin:1".to_string(),
+            second_pom: None,
         }];
         assert_eq!(
             read_by(&platform, PluginRole::BuildExtension, None),
@@ -2057,6 +2357,8 @@ mod tests {
             read[0].first,
             format!("the reactor module {}", reactor.modules[0].path)
         );
+        // The module has no repository POM to name beside the set's.
+        assert_eq!((&read[0].first_pom, &read[0].second_pom), (&None, &None));
         assert_eq!(files.descriptor_differences(&reactor, false, false), []);
     }
 
@@ -2163,9 +2465,7 @@ mod tests {
                 files.tables.sets.push(set);
                 files.artifacts.push(read);
             }
-            files
-                .pin_poms_rows_lack(platform, &RepoIds::new())
-                .map(|()| files)
+            files.pin_poms_rows_lack(platform).map(|()| files)
         };
         assert!(pinned(&platform, &["https://b.example/"]).is_err());
         let both = ["https://b.example/", "https://a.example/"];
@@ -2196,9 +2496,7 @@ mod tests {
         read.pom_repo_urls = vec!["https://added.example/".to_string()];
         files.tables.sets.push(set);
         files.artifacts.push(read);
-        files
-            .pin_poms_rows_lack(&platform, &RepoIds::new())
-            .unwrap();
+        files.pin_poms_rows_lack(&platform).unwrap();
         assert_eq!(files.poms[&key].repo_url, "https://added.example/");
         assert_eq!(files.tables.sets[0].poms, std::slice::from_ref(&key));
     }
@@ -2218,10 +2516,10 @@ mod tests {
             let mut read = row.clone();
             read.pom_repo_urls = vec![pom.to_string()];
             files.artifacts.push(read);
-            files.pin_poms_rows_lack(&platform, &RepoIds::new())
+            files.unlabelled_row_pom(&platform, &RepoIds::new())
         };
-        assert_eq!(read("https://c.example/"), Ok(()));
-        assert_eq!(read("https://b.example/"), Err(row.coordinate.to_string()));
+        assert_eq!(read("https://c.example/"), None);
+        assert_eq!(read("https://b.example/"), Some(row.coordinate.to_string()));
     }
 
     /// Text from a checkout is held to raeva.lock's rules.

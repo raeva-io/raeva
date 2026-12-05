@@ -67,7 +67,9 @@ fn warning_entry(warning: &ExportWarning) -> Warning {
             origin,
         } => Warning::new(
             WarningCode::UntrustedClassifierOrigin,
-            "skipping classifier jars: raeva.lock records an origin that no configured repository, mirror or project POM declares",
+            "skipping classifier jars: raeva.lock records an origin that no configured repository or \
+             mirror names and no project POM declares at a URL raeva works out without reading a \
+             fetched parent",
         )
         .with_context(json!({
             "coordinate": format!("{group_id}:{artifact_id}:{version}"),

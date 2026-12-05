@@ -19,6 +19,7 @@
           "old": null,
           "old_version": "1.0-20240101.010101-7",
           "platform": "<host-platform>",
+          "purl": "pkg:maven/org.golden/snap@1.0-SNAPSHOT",
           "via": [
             [
               "org.golden:snap:1.0-SNAPSHOT:jar"
@@ -29,6 +30,7 @@
       ],
       "checksum_markers": [],
       "edge_changes": [],
+      "maven_release": null,
       "module_changes": [],
       "new": "<tmp>/project/raeva.lock",
       "old": "<tmp>/project/old.lock",

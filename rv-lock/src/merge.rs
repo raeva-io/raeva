@@ -80,7 +80,7 @@ impl fmt::Display for DropReason {
             ),
             Self::ModelChanged => f.write_str("reactor model changed"),
             Self::PluginsChanged => f.write_str(
-                "it has no plugin tables or holds tables of other inputs or another trace",
+                "it has no plugin tables or holds tables of other inputs or another recording",
             ),
             Self::SystemFileChanged { path } => {
                 write!(f, "the system-scoped file {path} changed or cannot be read")

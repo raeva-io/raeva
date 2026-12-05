@@ -151,7 +151,15 @@ pub(crate) fn run(args: &SbomArgs, session: &Session) -> Result<Report> {
     let Some(path) = &args.output else {
         return Ok(Report::document(document));
     };
-    crate::commands::write_atomic(path, format!("{document}\n").as_bytes())?;
+    // A link the user names as the output is written at the file it
+    // names, as a shell's `>` would; the rename would replace the link.
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => {
+            std::fs::canonicalize(path).map_err(crate::error::CliError::io_at(path))?
+        }
+        _ => path.clone(),
+    };
+    crate::commands::write_atomic(&target, format!("{document}\n").as_bytes())?;
     Ok(Report::data(SbomWritten {
         path: path.clone(),
         targets,

@@ -490,7 +490,7 @@ impl Shell {
         shell
     }
 
-    /// The shell the traced build's wrapper ([`TracedLaunch::Sourced`])
+    /// The shell the recorded build's wrapper ([`TracedLaunch::Sourced`])
     /// sourced `files` in from the environment `before`, as its dump
     /// `vars` gives it.
     pub fn traced(
@@ -537,7 +537,7 @@ impl Shell {
             .filter_map(|(name, value)| Some((name.as_str(), value.as_deref()?)))
     }
 
-    /// A variable this shell, the traced build's, gives `mvn` or its JVM
+    /// A variable this shell, the recorded build's, gives `mvn` or its JVM
     /// another value than `first`, raeva's own sourcing of the same files
     /// from the same environment did: one they take anew each time, such as
     /// a token, so the build would not run with the value raeva resolved
@@ -829,7 +829,7 @@ pub fn parse_dump(data: &[u8]) -> Option<Vec<(OsString, OsString)>> {
     }
 }
 
-/// The variables of the traced build's shell raeva reads besides
+/// The variables of the recorded build's shell raeva reads besides
 /// [`LAUNCHER_SHELL_VARIABLES`]: the one that has the launcher skip the
 /// files, and the java launcher's own, which raeva adds to.
 pub const TRACE_SHELL_VARIABLES: [&str; 2] = ["MAVEN_SKIP_RC", "JDK_JAVA_OPTIONS"];
@@ -867,7 +867,7 @@ const SHORT_RC_BLOCK: [&str; 8] = [
 /// The largest launcher raeva reads to tell whether it sources the files.
 const MAX_LAUNCHER: u64 = 1024 * 1024;
 
-/// How the build `[plugins] trace` names starts its launcher.
+/// How the build `[plugins] record` names starts its launcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TracedLaunch {
     /// The launcher itself, as no mavenrc file runs.
@@ -904,7 +904,7 @@ pub enum TracedLaunch {
     },
 }
 
-/// Why the traced build cannot source the mavenrc files once.
+/// Why the recorded build cannot source the mavenrc files once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsourcedLauncher {
     /// The mavenrc files that exist.
@@ -913,7 +913,7 @@ pub struct UnsourcedLauncher {
     pub launcher: PathBuf,
 }
 
-/// How to start the traced build's `launcher`, a command name on `PATH`
+/// How to start the recorded build's `launcher`, a command name on `PATH`
 /// or a path, so that the mavenrc files run once, in a shell raeva reads
 /// back, with `option` added to `JDK_JAVA_OPTIONS` only after them.
 ///
@@ -947,7 +947,9 @@ pub fn traced_launch(launcher: &Path, option: &str) -> Result<TracedLaunch, Unso
         // Not found, so it does not run at all.
         return Ok(TracedLaunch::Direct);
     };
-    if !executable(&path) {
+    // A script without the execute bit runs through `sh`, as a `mvnw`
+    // checked in with mode 644 does.
+    if !path.is_file() {
         return Ok(TracedLaunch::Direct);
     }
     let mut text = Vec::new();
@@ -987,9 +989,10 @@ pub fn traced_launch(launcher: &Path, option: &str) -> Result<TracedLaunch, Unso
         .replace("@OPTION@", option)
         .replace(
             "@LAUNCH@",
-            match exec {
-                true => EXEC_LAUNCHER,
-                false => SOURCE_LAUNCHER,
+            match (exec, executable(&path)) {
+                (true, true) => EXEC_LAUNCHER,
+                (true, false) => EXEC_SH_LAUNCHER,
+                (false, _) => SOURCE_LAUNCHER,
             },
         );
     Ok(TracedLaunch::Sourced {
@@ -1117,6 +1120,11 @@ const EXEC_LAUNCHER: &str = r#"MAVEN_SKIP_RC=${MAVEN_SKIP_RC:-1}
 export MAVEN_SKIP_RC
 exec "$0" "$@""#;
 
+/// [`EXEC_LAUNCHER`] for a launcher without the execute bit.
+const EXEC_SH_LAUNCHER: &str = r#"MAVEN_SKIP_RC=${MAVEN_SKIP_RC:-1}
+export MAVEN_SKIP_RC
+exec /bin/sh "$0" "$@""#;
+
 /// The variables a `bin/mvn` that a launcher of [`TracedLaunch::Sourced`]
 /// with `exec` starts reads from its own shell, which no longer holds what
 /// the mavenrc files set without exporting it, and the JVM's
@@ -1143,7 +1151,7 @@ pub const EXEC_WRAPPER_VARIABLES: [&str; 5] = [
     "MAVEN_USER_HOME",
 ];
 
-/// The variable the traced build's shell takes the dump program from.
+/// The variable the recorded build's shell takes the dump program from.
 pub const TRACE_DUMP_PROGRAM: &str = DUMP_PROGRAM;
 
 /// Whether `name` is a variable raeva's shells export for themselves,

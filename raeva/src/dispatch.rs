@@ -100,13 +100,18 @@ struct MavenArgs {
     defines: Vec<String>,
 }
 
+/// `command` and its subcommands with [`MavenArgs`], but for `mvn`, after
+/// which every argument is Maven's.
 fn with_maven_args(command: clap::Command) -> clap::Command {
-    MavenArgs::augment_args(command).mut_subcommands(with_maven_args)
+    match command.get_name() {
+        "mvn" => command,
+        _ => MavenArgs::augment_args(command).mut_subcommands(with_maven_args),
+    }
 }
 
 /// The `-D`, `-P` and `-s` values of every command level, outermost first,
 /// which is the order they were given in.
-fn maven_options(matches: &ArgMatches) -> Result<CommandLine> {
+pub(crate) fn maven_options(matches: &ArgMatches) -> Result<CommandLine> {
     let mut options = MavenArgs {
         settings: Vec::new(),
         profiles: Vec::new(),
@@ -119,7 +124,9 @@ fn maven_options(matches: &ArgMatches) -> Result<CommandLine> {
             options.profiles.extend(args.profiles);
             options.defines.extend(args.defines);
         }
-        level = matches.subcommand().map(|(_, matches)| matches);
+        level = (matches.subcommand())
+            .filter(|(name, _)| *name != "mvn")
+            .map(|(_, matches)| matches);
     }
     CommandLine::new(options.defines, options.profiles, options.settings)
         .map_err(|err| crate::error::CliError::Usage(format!("invalid -D, -P or -s option: {err}")))
@@ -139,6 +146,8 @@ pub(crate) enum Commands {
     Doctor(commands::DoctorArgs),
     /// Inspect, compare or verify raeva.lock
     Lock(commands::LockArgs),
+    /// Check raeva.lock, then run the project's Maven offline from it
+    Mvn(commands::MvnArgs),
     /// Export the locked checksums to .mvn/checksums/ for Maven's Trusted Checksums
     ExportChecksums(commands::ExportChecksumsArgs),
     /// Scan locked dependencies for known vulnerabilities
@@ -147,38 +156,36 @@ pub(crate) enum Commands {
     Sbom(commands::SbomArgs),
     /// Save the locked files for a CI cache, or restore them checked against their pins
     Seed(commands::SeedArgs),
+    /// Manage the store of downloaded files that projects share
+    Store(commands::StoreArgs),
 }
 
 pub(crate) fn command() -> clap::Command {
-    with_maven_args(Cli::command()).long_about(
-        "Raeva reads your existing pom.xml and writes raeva.lock, which pins every artifact, POM, \
+    with_maven_args(Cli::command())
+        .long_about([LONG_ABOUT, crate::DOCS, "offline-builds.md"].concat())
+}
+
+const LONG_ABOUT: &str = "Raeva reads your existing pom.xml and writes raeva.lock, which pins every artifact, POM, \
          parent and BOM by SHA-256. Maven still runs the build.\n\n\
          Quick start:\n  \
-         raeva sync           Resolve dependencies and write raeva.lock\n  \
-         raeva sync --frozen  Fail when raeva.lock is out of date, as in CI\n  \
-         raeva doctor         Check the platforms, the CI check and the plugins\n\n\
-         Plugin locking is opt-in. With this in raeva.toml, raeva sync also locks Maven's \
-         plugins and extensions, and what they download while they run, so one export holds \
-         an offline build (POSIX shell):\n  \
-         [plugins]\n  \
-         lock = true\n  \
-         trace = [\"verify\"]\n\n  \
-         raeva sync\n  \
-         offline=\"$(mktemp -d \"${TMPDIR:-/tmp}/raeva-offline.XXXXXX\")\"\n  \
-         raeva export-m2 --m2-path \"$offline/m2\"\n  \
-         mvn -o \"-Dmaven.repo.local=$offline/m2\" verify\n\n\
-         Without [plugins], export the locked dependencies to a repository of their own and \
-         fill another with Maven's plugins:\n  \
+         raeva sync --build test  Lock the dependencies and the plugins every lifecycle phase binds\n  \
+         raeva mvn test           Check raeva.lock, then run Maven offline from it\n  \
+         raeva sync               Resolve dependencies and write raeva.lock, without --build\n  \
+         raeva sync --frozen      Fail when raeva.lock is out of date, as in CI\n  \
+         raeva doctor             Check the platforms, the CI check and the plugins\n\n\
+         What plugins download while they run, such as a formatter's own jars, needs a \
+         recording: raeva runs the build once, online, and pins what it downloaded:\n  \
+         raeva sync -DskipTests --build package --record\n  \
+         raeva mvn -DskipTests package\n\n\
+         Without plugin locking, export the locked dependencies to a repository of their own \
+         and fill another with Maven's plugins:\n  \
          offline=\"$(mktemp -d \"${TMPDIR:-/tmp}/raeva-offline.XXXXXX\")\"\n  \
          raeva export-m2 --m2-path \"$offline/deps\"\n  \
          mvn \"-Dmaven.repo.local=$offline/plugins\" -DskipTests package\n  \
          mvn -o \"-Dmaven.repo.local=$offline/deps\" \
          \"-Dmaven.repo.local.tail=$offline/plugins\" -DskipTests package\n\n\
          Run them at the project root. Keep the repositories outside the checkout, which build \
-         checks may scan, and use them for this checkout alone. PowerShell and CI: \
-         https://github.com/raeva-io/raeva/blob/main/docs/offline-builds.md",
-    )
-}
+         checks may scan, and use them for this checkout alone. PowerShell and CI: ";
 
 /// Maven's reactor selection reaches clap as an unknown `-p` or `-a`, so
 /// the error gets a tip that says why raeva takes none.
@@ -213,17 +220,144 @@ fn with_reactor_selection_tip(mut err: clap::Error) -> clap::Error {
     err
 }
 
+/// Maven's options after `sync --build` reach clap, which refuses them
+/// before `--build` reads them, so the error of a command line `args` that
+/// refuses such an option, or `--build` left without a value, gets a tip
+/// that says where they go.
+fn with_build_tip(mut err: clap::Error, args: &[std::ffi::OsString]) -> clap::Error {
+    use clap::error::{ContextKind, ContextValue, ErrorKind};
+    let args: Vec<_> = args.iter().map(|arg| arg.to_string_lossy()).collect();
+    let Some(build) = args
+        .iter()
+        .position(|arg| *arg == "--build" || arg.starts_with("--build="))
+    else {
+        return err;
+    };
+    let refused = match (err.kind(), err.get(ContextKind::InvalidArg)) {
+        // The argument clap refused is one after --build, not one before
+        // it; for a cluster such as `-fae` clap names one letter of it.
+        (ErrorKind::UnknownArgument, Some(ContextValue::String(refused))) => {
+            let names = |arg: &std::borrow::Cow<'_, str>| {
+                // A cluster of flags, not -D, -P or -s, which take a value.
+                let cluster = arg.strip_prefix('-').filter(|rest| {
+                    !rest.starts_with(['-', 'D', 'P', 's'])
+                        && rest.bytes().all(|b| b.is_ascii_alphabetic())
+                });
+                arg.starts_with(refused.as_str())
+                    || (refused.len() == 2
+                        && refused.starts_with('-')
+                        && cluster.is_some_and(|rest| rest.contains(&refused[1..])))
+            };
+            !args[..build].iter().any(names) && args[build + 1..].iter().any(names)
+        }
+        (ErrorKind::InvalidValue, Some(ContextValue::String(arg))) => arg.starts_with("--build"),
+        _ => false,
+    };
+    if !args[..build].iter().any(|arg| *arg == "sync") || !refused {
+        return err;
+    }
+    let mut tips = match err.get(ContextKind::Suggested) {
+        Some(ContextValue::StyledStrs(tips)) => tips.clone(),
+        _ => Vec::new(),
+    };
+    tips.push(
+        "--build takes phases and plugin goals only: give -P, -D and -s to raeva itself, as in \
+         'raeva sync -Pci --build test', and Maven's other options to 'raeva mvn'"
+            .into(),
+    );
+    err.insert(ContextKind::Suggested, ContextValue::StyledStrs(tips));
+    err
+}
+
+/// The command line split at `mvn`: what clap reads, then what goes to
+/// Maven, every argument after `mvn` but a lone `-h` or `--help`, which
+/// asks for raeva's help.
+fn split_at_mvn(
+    args: Vec<std::ffi::OsString>,
+) -> (Vec<std::ffi::OsString>, Option<Vec<std::ffi::OsString>>) {
+    let mut command = command();
+    command.build();
+    let takes_value = |found: &dyn Fn(&clap::Arg) -> bool| {
+        (command.get_arguments())
+            .find(|arg| found(arg))
+            .is_some_and(|arg| arg.get_action().takes_values())
+    };
+    // How many tokens `token` takes: an option and its value apart, or one
+    // that holds it, as `--name=value`, `-Cdir` or the clustered `-qC dir`.
+    let width = |token: &str| -> usize {
+        if let Some(long) = token.strip_prefix("--") {
+            let takes = takes_value(&|arg| arg.get_long() == Some(long));
+            return match takes && !long.contains('=') {
+                true => 2,
+                false => 1,
+            };
+        }
+        let shorts: Vec<char> = token.chars().skip(1).collect();
+        for (at, &short) in shorts.iter().enumerate() {
+            if takes_value(&|arg| arg.get_short() == Some(short)) {
+                return match at + 1 == shorts.len() {
+                    true => 2,
+                    false => 1,
+                };
+            }
+        }
+        1
+    };
+    let mut index = 1;
+    while let Some(arg) = args.get(index) {
+        let Some(token) = arg.to_str() else { break };
+        if token == "--" {
+            break;
+        }
+        if token.starts_with('-') && token.len() > 1 {
+            index += width(token);
+            continue;
+        }
+        if token != "mvn" {
+            break;
+        }
+        let mut tail = args[index + 1..].to_vec();
+        let mut head = args[..=index].to_vec();
+        if tail.len() == 1 && ["-h", "--help"].iter().any(|help| tail[0] == *help) {
+            head.append(&mut tail);
+        }
+        return (head, Some(tail));
+    }
+    (args, None)
+}
+
+/// Exit with clap's `err`, which quotes what was typed before any command
+/// runs: an argument may be the raeva Cloud token or a URL with a password.
+/// Help and version, which quote nothing typed, print as they are.
+fn exit_masked(err: clap::Error) -> ! {
+    use clap::error::ErrorKind;
+    if !err.use_stderr() || err.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+        err.exit()
+    }
+    commands::lock_push::token_from_env();
+    let text = err.render().to_string();
+    if let std::borrow::Cow::Owned(masked) = crate::output::secrets::redact_secrets(&text) {
+        use std::io::Write;
+        let _ = std::io::stderr().write_all(masked.as_bytes());
+        std::process::exit(err.exit_code());
+    }
+    err.exit()
+}
+
 pub(crate) async fn raeva() -> (Result<Report>, Output, Option<Session>) {
+    let (args, maven_tail) = split_at_mvn(std::env::args_os().collect());
     let mut matches = command()
-        .try_get_matches()
-        .unwrap_or_else(|err| with_reactor_selection_tip(err).exit());
+        .try_get_matches_from(&args)
+        .unwrap_or_else(|err| exit_masked(with_build_tip(with_reactor_selection_tip(err), &args)));
     if let Err(err) = commands::vuln::refuse_scan_options(&matches) {
         let mut command = command();
         command.build();
-        err.format(command.find_subcommand_mut("vuln").expect("vuln"))
-            .exit();
+        exit_masked(err.format(command.find_subcommand_mut("vuln").expect("vuln")));
     }
-    let maven_options = maven_options(&matches);
+    let maven_options = match &maven_tail {
+        Some(tail) => commands::mvn::maven_options(&matches, tail),
+        None => maven_options(&matches),
+    };
     let default_root =
         matches.value_source("project_root") == Some(clap::parser::ValueSource::DefaultValue);
     let subcommand = matches
@@ -233,8 +367,13 @@ pub(crate) async fn raeva() -> (Result<Report>, Output, Option<Session>) {
             None => name.to_string(),
         })
         .unwrap_or_default();
-    let cli = Cli::from_arg_matches_mut(&mut matches)
-        .unwrap_or_else(|err| err.format(&mut command()).exit());
+    let mut cli = Cli::from_arg_matches_mut(&mut matches)
+        .unwrap_or_else(|err| exit_masked(err.format(&mut command())));
+    if let (Commands::Mvn(args), Some(tail)) = (&mut cli.command, maven_tail) {
+        args.args = (tail.into_iter())
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+    }
     let output = Output::new(
         if cli.json {
             Mode::Json
@@ -245,6 +384,15 @@ pub(crate) async fn raeva() -> (Result<Report>, Output, Option<Session>) {
         cli.verbose > 0,
     );
     init_tracing(cli.verbose, &output);
+    {
+        let output = output.clone();
+        rv_store::on_gc_wait(move |store| {
+            output.step(&format!(
+                "Waiting for 'raeva store gc' to finish with the store at {}...",
+                store.display()
+            ));
+        });
+    }
 
     let session = match maven_options.and_then(|maven_options| {
         Session::with_options(
@@ -299,6 +447,7 @@ async fn run_command(command: Commands, session: &Session) -> Result<Report> {
         Commands::Why(args) => blocking(session, "why", args, commands::why::run).await,
         Commands::Doctor(args) => commands::doctor::run(&args, session).await,
         Commands::Lock(args) => commands::lock_verify::run(&args, session).await,
+        Commands::Mvn(args) => commands::mvn::run(&args, session).await,
         Commands::ExportChecksums(args) => {
             blocking(
                 session,
@@ -311,6 +460,7 @@ async fn run_command(command: Commands, session: &Session) -> Result<Report> {
         Commands::Vuln(args) => commands::vuln::run(&args, session).await,
         Commands::Sbom(args) => blocking(session, "sbom", args, commands::sbom::run).await,
         Commands::Seed(args) => commands::seed::run(&args, session).await,
+        Commands::Store(args) => commands::store_gc::run(&args, session).await,
     }
 }
 

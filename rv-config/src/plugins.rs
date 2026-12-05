@@ -1,6 +1,6 @@
 //! The `[plugins]` table of the project's `raeva.toml`: whether
 //! `raeva.lock` locks the build's plugins, the goals they are for, and the
-//! build `raeva sync` traces.
+//! build `raeva sync` records.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -17,25 +17,32 @@ pub struct PluginsConfig {
     /// Goals the build is run with, such as `spotless:check`, whose plugins
     /// the tables add to those the POMs bind.
     pub goals: Vec<String>,
-    /// The build `raeva sync` runs once to pin what plugins fetch while
-    /// they run.
-    pub trace: Option<PluginTrace>,
-}
-
-/// The build `[plugins] trace` names.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct PluginTrace {
-    /// Its Maven arguments, at least one.
-    pub args: Vec<String>,
-    /// The launcher it runs with, as written.
+    /// The build `raeva sync` records: runs once, online, to pin what
+    /// plugins fetch while they run.
+    pub record: Option<PluginTrace>,
+    /// The launcher of `raeva mvn`, `raeva sync --build` and the recorded
+    /// build, as written.
     pub mvn: Option<String>,
 }
 
+/// The build `[plugins] record` names.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PluginTrace {
+    /// Its phases and goals, in order, at least one. Its `-D` and `-P`
+    /// options are those of the command line.
+    pub args: Vec<String>,
+}
+
 impl crate::Config {
-    /// The build `[plugins] trace` names, when the plugins are locked.
+    /// The build `[plugins] record` names, when the plugins are locked.
     pub fn plugin_trace(&self) -> Option<&PluginTrace> {
-        self.plugins.as_ref()?.trace.as_ref()
+        self.plugins.as_ref()?.record.as_ref()
+    }
+
+    /// `[plugins] mvn`, the launcher [`project_launcher`] takes.
+    pub fn plugin_launcher(&self) -> Option<&str> {
+        self.plugins.as_ref()?.mvn.as_deref()
     }
 }
 
@@ -45,55 +52,98 @@ impl crate::Config {
 pub(crate) struct PluginsConfigToml {
     pub lock: Option<bool>,
     pub goals: Option<Vec<String>>,
-    pub trace: Option<Vec<String>>,
+    pub record: Option<Vec<String>>,
     pub mvn: Option<String>,
 }
 
 const MAX_ENTRIES: usize = 64;
 const MAX_ENTRY_LEN: usize = 1024;
 
-impl PluginTrace {
-    /// The launcher of the traced build: `mvn`, a command name looked up on
-    /// `PATH`, or a file inside `project_root`. The name was checked as
-    /// written when the configuration loaded; a file is also refused when a
-    /// link leads it out of the project.
-    ///
-    /// # Errors
-    ///
-    /// [`ConfigError::Invalid`] for a path that resolves outside the
-    /// project or to no file.
-    pub fn launcher(&self, project_root: &Path) -> Result<PathBuf, ConfigError> {
-        self.launcher_on(project_root, cfg!(windows))
-    }
+/// The launcher of a build of the project at `project_root`: `mvn`, as
+/// `[plugins] mvn` names it, else the Maven Wrapper `./mvnw` when the
+/// project has one, else `mvn` on `PATH`. A command name is left to `PATH`;
+/// a path names a file inside the project. The name was checked as written
+/// when the configuration loaded; a file is also refused when a link leads
+/// it out of the project.
+///
+/// # Errors
+///
+/// [`ConfigError::Invalid`] for a path that resolves outside the project or
+/// to no file.
+pub fn project_launcher(project_root: &Path, mvn: Option<&str>) -> Result<PathBuf, ConfigError> {
+    launcher_on(project_root, mvn, cfg!(windows))
+}
 
-    /// Windows appends `.exe` to a launcher without an extension and runs a
-    /// batch file only by its own, so there the launcher is the `.cmd` that
-    /// Maven and its wrapper ship beside the script.
-    fn launcher_on(&self, project_root: &Path, windows: bool) -> Result<PathBuf, ConfigError> {
-        let mut mvn = self.mvn.clone().unwrap_or_else(|| "mvn".to_string());
-        if windows && Path::new(&mvn).extension().is_none() {
-            mvn.push_str(".cmd");
-        }
-        let mvn = mvn.as_str();
-        if !is_project_path(mvn) {
-            return Ok(PathBuf::from(mvn));
-        }
-        let invalid = |message: String| ConfigError::Invalid {
-            origin: ConfigOrigin::ProjectConfig(project_root.join("raeva.toml")),
-            message,
-        };
-        let path = project_root.join(mvn);
-        let inside = canonical(project_root)
-            .and_then(|root| Ok((canonical(&path)?, root)))
-            .map(|(file, root)| file.starts_with(root).then_some(file));
-        match inside {
-            Ok(Some(file)) if file.is_file() => Ok(file),
-            Ok(Some(_)) => Err(invalid(format!("plugins.mvn {mvn:?} is not a file"))),
-            Ok(None) => Err(invalid(format!(
-                "plugins.mvn {mvn:?} leads out of the project directory"
-            ))),
-            Err(error) => Err(invalid(format!("plugins.mvn {mvn:?}: {error}"))),
-        }
+/// [`project_launcher`] as raeva.toml spells it, or `./mvnw` or `mvn`.
+#[must_use]
+pub fn project_launcher_name(project_root: &Path, mvn: Option<&str>) -> String {
+    launcher_name_on(project_root, mvn, cfg!(windows))
+}
+
+/// [`project_launcher`] as a user runs it in the project directory: as
+/// [`project_launcher_name`] has it, and on Windows as `.\mvnw.cmd` or
+/// `mvn.cmd`, which `cmd` and PowerShell both run.
+#[must_use]
+pub fn project_launcher_shown(project_root: &Path, mvn: Option<&str>) -> String {
+    shown_on(project_root, mvn, cfg!(windows))
+}
+
+fn shown_on(project_root: &Path, mvn: Option<&str>, windows: bool) -> String {
+    let name = launcher_name_on(project_root, mvn, windows);
+    match windows {
+        true => with_cmd(name).replace('/', "\\"),
+        false => name,
+    }
+}
+
+/// `mvn` with `.cmd` added where it has no extension.
+fn with_cmd(mut mvn: String) -> String {
+    if Path::new(&mvn).extension().is_none() {
+        mvn.push_str(".cmd");
+    }
+    mvn
+}
+
+fn launcher_name_on(project_root: &Path, mvn: Option<&str>, windows: bool) -> String {
+    let wrapper = project_root.join(if windows { "mvnw.cmd" } else { "mvnw" });
+    match mvn {
+        Some(mvn) => mvn.to_string(),
+        None if wrapper.is_file() => "./mvnw".to_string(),
+        None => "mvn".to_string(),
+    }
+}
+
+/// Windows appends `.exe` to a launcher without an extension and runs a
+/// batch file only by its own, so there the launcher is the `.cmd` that
+/// Maven and its wrapper ship beside the script.
+fn launcher_on(
+    project_root: &Path,
+    mvn: Option<&str>,
+    windows: bool,
+) -> Result<PathBuf, ConfigError> {
+    let mut mvn = launcher_name_on(project_root, mvn, windows);
+    if windows {
+        mvn = with_cmd(mvn);
+    }
+    let mvn = mvn.as_str();
+    if !is_project_path(mvn) {
+        return Ok(PathBuf::from(mvn));
+    }
+    let invalid = |message: String| ConfigError::Invalid {
+        origin: ConfigOrigin::ProjectConfig(project_root.join("raeva.toml")),
+        message,
+    };
+    let path = project_root.join(mvn);
+    let inside = canonical(project_root)
+        .and_then(|root| Ok((canonical(&path)?, root)))
+        .map(|(file, root)| file.starts_with(root).then_some(file));
+    match inside {
+        Ok(Some(file)) if file.is_file() => Ok(file),
+        Ok(Some(_)) => Err(invalid(format!("plugins.mvn {mvn:?} is not a file"))),
+        Ok(None) => Err(invalid(format!(
+            "plugins.mvn {mvn:?} leads out of the project directory"
+        ))),
+        Err(error) => Err(invalid(format!("plugins.mvn {mvn:?}: {error}"))),
     }
 }
 
@@ -168,7 +218,7 @@ pub(crate) fn merge_plugins(
     let lock = project.lock.unwrap_or(false);
     for (key, set) in [
         ("goals", project.goals.is_some()),
-        ("trace", project.trace.is_some()),
+        ("record", project.record.is_some()),
         ("mvn", project.mvn.is_some()),
     ] {
         if set && !lock {
@@ -183,71 +233,37 @@ pub(crate) fn merge_plugins(
         goal.chars().any(|c| c.is_whitespace() || c.is_control())
     })
     .map_err(invalid)?;
-    let trace = match project.trace {
-        Some(args) if args.is_empty() => {
-            return Err(invalid("plugins.trace names no Maven argument".to_string()));
+    let trace = match project.record {
+        Some(targets) if targets.is_empty() => {
+            return Err(invalid("plugins.record names no phase or goal".to_string()));
         }
-        Some(args) => {
-            // Maven's quote cleaning joins an argument that starts with `"`
-            // with those after it, raeva's local repository among them.
-            check_entries("trace", &args, |arg| {
-                arg.starts_with('"') || arg.chars().any(char::is_control)
+        Some(targets) => {
+            check_entries("record", &targets, |target| {
+                target
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || c == '"')
             })
             .map_err(invalid)?;
-            if let Some(index) = sets_local_repository(&args) {
+            if let Some(index) = targets.iter().position(|target| target.starts_with('-')) {
                 return Err(invalid(format!(
-                    "plugins.trace entry {} sets maven.repo.local or its tail or head; the \
-                     traced build takes its local repository from raeva, which reads what it \
-                     downloads there",
+                    "plugins.record entry {} is an option; it names the phases and goals of the \
+                     recorded build, which takes its -D and -P options from the command line, \
+                     as in 'raeva sync -DskipTests --build package --record'",
                     index + 1
                 )));
             }
-            if let Some(problem) = project.mvn.as_deref().and_then(launcher_problem) {
-                return Err(invalid(format!("plugins.mvn {problem}")));
-            }
-            Some(PluginTrace {
-                args,
-                mvn: project.mvn,
-            })
-        }
-        None if project.mvn.is_some() => {
-            return Err(invalid("plugins.mvn needs plugins.trace".to_string()));
+            Some(PluginTrace { args: targets })
         }
         None => None,
     };
-    Ok(Some(PluginsConfig { goals, trace }))
-}
-
-/// The place of the first Maven argument that defines `maven.repo.local` or
-/// a `maven.repo.local.tail` or `maven.repo.local.head` property. The traced
-/// build would download into that repository, or read from it, instead of
-/// the one raeva watches.
-fn sets_local_repository(args: &[String]) -> Option<usize> {
-    let mut args = args.iter().enumerate().peekable();
-    while let Some((index, arg)) = args.next() {
-        // commons-cli reads `-D=a=b` as `-D a=b`.
-        let define = match arg.as_str() {
-            "-D" | "--define" => args.peek().map(|(_, next)| next.as_str()),
-            arg => (arg.strip_prefix("--define=")).or_else(|| {
-                let define = arg.strip_prefix("-D")?;
-                Some(define.strip_prefix('=').unwrap_or(define))
-            }),
-        };
-        // MavenCli trims the name as String.trim does.
-        let name = define.map(|define| {
-            let name = define.split_once('=').map_or(define, |(name, _)| name);
-            name.trim_matches(|c: char| c <= ' ')
-        });
-        if name.is_some_and(|name| {
-            name == "maven.repo.local"
-                || ["maven.repo.local.tail", "maven.repo.local.head"]
-                    .iter()
-                    .any(|chained| name.starts_with(chained))
-        }) {
-            return Some(index);
-        }
+    if let Some(problem) = project.mvn.as_deref().and_then(launcher_problem) {
+        return Err(invalid(format!("plugins.mvn {problem}")));
     }
-    None
+    Ok(Some(PluginsConfig {
+        goals,
+        record: trace,
+        mvn: project.mvn,
+    }))
 }
 
 /// Refuse more than [`MAX_ENTRIES`] entries, and an entry that is empty,
@@ -299,23 +315,22 @@ mod tests {
             Some(PluginsConfig::default())
         );
         let config = parse(
-            "[plugins]\nlock = true\ngoals = ['spotless:check']\ntrace = ['verify', \
-             '-DskipTests']\nmvn = './mvnw'\n",
+            "[plugins]\nlock = true\ngoals = ['spotless:check']\nrecord = ['clean', \
+             'verify']\nmvn = './mvnw'\n",
         )
         .unwrap()
         .unwrap();
         assert_eq!(config.goals, ["spotless:check"]);
-        let trace = config.trace.unwrap();
-        assert_eq!(trace.args, ["verify", "-DskipTests"]);
-        assert_eq!(trace.mvn.as_deref(), Some("./mvnw"));
+        assert_eq!(config.mvn.as_deref(), Some("./mvnw"));
+        assert_eq!(config.record.unwrap().args, ["clean", "verify"]);
     }
 
     #[test]
     fn refuses_what_a_project_may_not_set() {
         for (text, expected) in [
             (
-                "[plugins]\ntrace = ['verify']\n",
-                "plugins.trace needs plugins.lock = true",
+                "[plugins]\nrecord = ['verify']\n",
+                "plugins.record needs plugins.lock = true",
             ),
             (
                 "[plugins]\nlock = false\ngoals = ['a:b']\n",
@@ -326,83 +341,58 @@ mod tests {
                 "plugins.goals entry 1",
             ),
             (
-                "[plugins]\nlock = true\ntrace = []\n",
-                "names no Maven argument",
+                "[plugins]\nlock = true\nrecord = ['verify', \"a\\nb\"]\n",
+                "plugins.record entry 2",
             ),
             (
-                "[plugins]\nlock = true\ntrace = ['verify', \"a\\nb\"]\n",
-                "plugins.trace entry 2",
-            ),
-            (
-                "[plugins]\nlock = true\ntrace = ['verify']\nmvn = '/usr/bin/mvn'\n",
+                "[plugins]\nlock = true\nrecord = ['verify']\nmvn = '/usr/bin/mvn'\n",
                 "relative to the project",
             ),
             (
-                "[plugins]\nlock = true\ntrace = ['verify']\nmvn = '../mvnw'\n",
+                "[plugins]\nlock = true\nrecord = ['verify']\nmvn = '../mvnw'\n",
                 "leads out of the project",
             ),
             (
-                "[plugins]\nlock = true\ntrace = ['verify']\nmvn = 'bin/../../mvnw'\n",
+                "[plugins]\nlock = true\nrecord = ['verify']\nmvn = 'bin/../../mvnw'\n",
                 "leads out of the project",
             ),
             (
-                "[plugins]\nlock = true\ntrace = ['verify']\nmvn = 'bin/..'\n",
+                "[plugins]\nlock = true\nrecord = ['verify']\nmvn = 'bin/..'\n",
                 "must name a file",
             ),
             (
-                "[plugins]\nlock = true\ntrace = ['verify']\nmvn = 'mvn; rm'\n",
+                "[plugins]\nlock = true\nrecord = ['verify']\nmvn = 'mvn; rm'\n",
                 "must be a command name",
             ),
             (
-                "[plugins]\nlock = true\ntrace = ['verify']\nmvn = '.\\\\mvnw.cmd'\n",
+                "[plugins]\nlock = true\nrecord = ['verify']\nmvn = '.\\\\mvnw.cmd'\n",
                 "with '/'",
             ),
             (
-                "[plugins]\nlock = true\nmvn = 'mvnd'\n",
-                "plugins.mvn needs plugins.trace",
+                "[plugins]\nlock = true\nrecord = ['verify', '-DskipTests']\n",
+                "plugins.record entry 2 is an option",
             ),
             (
-                "[plugins]\nlock = true\ntrace = ['-Dmaven.repo.local=/r', 'verify']\n",
-                "plugins.trace entry 1 sets maven.repo.local",
+                "[plugins]\nlock = true\nrecord = ['validate', '\"-Dx=1']\n",
+                "plugins.record entry 2",
             ),
             (
-                "[plugins]\nlock = true\ntrace = ['verify', '-D', 'maven.repo.local=r']\n",
-                "plugins.trace entry 2 sets maven.repo.local",
-            ),
-            (
-                "[plugins]\nlock = true\ntrace = ['verify', '--define=maven.repo.local.tail=r']\n",
-                "plugins.trace entry 2 sets maven.repo.local",
-            ),
-            (
-                "[plugins]\nlock = true\ntrace = ['--define', 'maven.repo.local']\n",
-                "plugins.trace entry 1 sets maven.repo.local",
-            ),
-            (
-                "[plugins]\nlock = true\ntrace = ['verify', '-D maven.repo.local.head=r']\n",
-                "plugins.trace entry 2 sets maven.repo.local",
-            ),
-            (
-                "[plugins]\nlock = true\ntrace = ['verify', '-D=maven.repo.local.tail=r']\n",
-                "plugins.trace entry 2 sets maven.repo.local",
-            ),
-            (
-                "[plugins]\nlock = true\ntrace = ['validate', '\"-Dx=1']\n",
-                "plugins.trace entry 2 is empty",
+                "[plugins]\nlock = true\nrecord = []\n",
+                "names no phase or goal",
             ),
             ("[plugins]\nlock = true\nextra = 1\n", "unknown field"),
         ] {
             let error = parse(text).unwrap_err();
             assert!(error.contains(expected), "{text}: {error}");
         }
-        assert!(parse("[plugins]\nlock = true\ntrace = ['verify']\nmvn = 'sub/../mvnw'\n").is_ok());
-        assert!(parse("[plugins]\nlock = true\ntrace = ['verify']\nmvn = 'mvnd'\n").is_ok());
         assert!(
-            parse(
-                "[plugins]\nlock = true\ntrace = ['verify', '-Dmaven.repo.local.recordReverseTree=true', \
-                 '-Dmaven.repo.localx=1', '-D', 'x=maven.repo.local']\n"
-            )
-            .is_ok()
+            parse("[plugins]\nlock = true\nrecord = ['verify']\nmvn = 'sub/../mvnw'\n").is_ok()
         );
+        assert!(parse("[plugins]\nlock = true\nrecord = ['verify']\nmvn = 'mvnd'\n").is_ok());
+        // `raeva mvn` and `raeva sync --build` run it without a recording.
+        let plugins = parse("[plugins]\nlock = true\nmvn = './build/mvn'\n").unwrap();
+        assert_eq!(plugins.unwrap().mvn.as_deref(), Some("./build/mvn"));
+        assert!(parse("[plugins]\nlock = true\nmvn = '../mvnw'\n").is_err());
     }
 
     #[test]
@@ -427,12 +417,12 @@ mod tests {
         std::fs::create_dir(&project).unwrap();
         std::fs::write(project.join("mvnw"), "").unwrap();
         std::fs::write(root.join("outside"), "").unwrap();
-        let with = |mvn: Option<&str>| PluginTrace {
-            mvn: mvn.map(str::to_string),
-            ..PluginTrace::default()
-        };
-        let unix = |mvn| with(mvn).launcher_on(&project, false);
-        assert_eq!(unix(None).unwrap(), PathBuf::from("mvn"));
+        let unix = |mvn: Option<&str>| launcher_on(&project, mvn, false);
+        assert_eq!(unix(None).unwrap(), project.join("mvnw"));
+        assert_eq!(
+            launcher_on(&root, None, false).unwrap(),
+            PathBuf::from("mvn")
+        );
         assert_eq!(unix(Some("./mvnw")).unwrap(), project.join("mvnw"));
         assert!(unix(Some("./missing")).is_err());
         std::fs::create_dir(project.join(".mvn")).unwrap();
@@ -455,19 +445,34 @@ mod tests {
         let project = tempfile::TempDir::new().unwrap();
         let project = canonical(project.path()).unwrap();
         std::fs::write(project.join("mvnw.cmd"), "").unwrap();
-        let windows = |mvn: Option<&str>| {
-            PluginTrace {
-                mvn: mvn.map(str::to_string),
-                ..PluginTrace::default()
-            }
-            .launcher_on(&project, true)
-        };
-        assert_eq!(windows(None).unwrap(), PathBuf::from("mvn.cmd"));
+        let windows = |mvn: Option<&str>| launcher_on(&project, mvn, true);
+        assert_eq!(windows(None).unwrap(), project.join("mvnw.cmd"));
+        assert_eq!(
+            launcher_on(project.parent().unwrap(), None, true).unwrap(),
+            PathBuf::from("mvn.cmd")
+        );
         assert_eq!(windows(Some("./mvnw")).unwrap(), project.join("mvnw.cmd"));
         assert_eq!(
             windows(Some("./mvnw.cmd")).unwrap(),
             project.join("mvnw.cmd")
         );
         assert_eq!(windows(Some("mvn.bat")).unwrap(), PathBuf::from("mvn.bat"));
+    }
+
+    /// Messages show the launcher as a user runs it on the platform: on
+    /// Windows the `.cmd` with backslashes, which `cmd` runs too.
+    #[test]
+    fn a_launcher_is_shown_as_the_platform_runs_it() {
+        let project = tempfile::TempDir::new().unwrap();
+        let project = canonical(project.path()).unwrap();
+        std::fs::write(project.join("mvnw.cmd"), "").unwrap();
+        std::fs::write(project.join("mvnw"), "").unwrap();
+        let shown = |mvn: Option<&str>, windows: bool| shown_on(&project, mvn, windows);
+        assert_eq!(shown(None, true), ".\\mvnw.cmd");
+        assert_eq!(shown(None, false), "./mvnw");
+        assert_eq!(shown(Some("./build/mvnw"), true), ".\\build\\mvnw.cmd");
+        assert_eq!(shown(Some("mvn"), true), "mvn.cmd");
+        assert_eq!(shown(Some("mvn.bat"), true), "mvn.bat");
+        assert_eq!(shown_on(project.parent().unwrap(), None, true), "mvn.cmd");
     }
 }

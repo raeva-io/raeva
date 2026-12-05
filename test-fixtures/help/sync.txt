@@ -15,6 +15,12 @@ Options:
       --allow-missing-checksums
           Accept files that have no server-published checksum sidecar and that raeva.lock does not pin (SUPPLY-CHAIN RISK: a hostile or misconfigured mirror could serve unverified bytes; off by default)
 
+      --build <PHASE_OR_GOAL>...
+          Also lock the build's plugins, for the Maven the project's launcher runs: write [plugins] lock = true, which locks what every lifecycle phase binds, and that Maven's release into raeva.toml, and add each plugin goal given to [plugins] goals (e.g., --build test, or --build verify spotless:check)
+
+      --record
+          Also record the build --build names: run it once, online, in a clean copy of the project, and pin what its plugins download while they run, writing [plugins] record into raeva.toml (e.g., --build package --record)
+
   -h, --help
           Print help (see a summary with '-h')
 
@@ -49,5 +55,7 @@ Examples:
   raeva sync                          # Resolve and lock dependencies
   raeva sync --frozen                 # CI mode: resolve again and fail on any difference
   raeva sync --update                 # Force fresh resolution
+  raeva sync --build test             # Also lock the plugins every lifecycle phase binds, for the Maven the launcher runs
+  raeva sync -DskipTests --build package --record # Also record what the plugins of that build download while they run
   raeva sync --offline                # Use cached data and file repositories
   raeva sync --platforms linux-x86_64,macos-aarch64

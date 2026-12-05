@@ -10,6 +10,12 @@ Arguments:
           New lockfile (defaults to the project raeva.lock)
 
 Options:
+      --check
+          Fail when NEW changes the bytes of a release file OLD pins, or takes a file from another or a new repository origin
+
+      --policy <FILE>
+          The raeva.toml whose [policy] the check applies, from the same trusted revision as OLD; the working tree's [policy] is never used. Without it, every rule is on with no exception
+
   -h, --help
           Print help (see a summary with '-h')
 
@@ -44,4 +50,5 @@ Examples:
   raeva lock diff old.lock            # old.lock against the project's raeva.lock
   raeva lock diff old.lock new.lock
   raeva -v lock diff old.lock         # also list each support POM added or removed
+  raeva lock diff --check --policy base.toml base.lock raeva.lock # fail on changed release bytes or repository origins
   git show main:raeva.lock > "${TMPDIR:-/tmp}/main.lock" && raeva lock diff "${TMPDIR:-/tmp}/main.lock"

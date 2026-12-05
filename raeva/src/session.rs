@@ -94,7 +94,7 @@ impl Session {
         if self.offline() {
             let by = match self.0.offline {
                 true => "--offline",
-                false => "offline mode set in settings.xml or .mvn/maven.config",
+                false => "offline mode set in settings.xml, .mvn/maven.config or MAVEN_ARGS",
             };
             return Err(CliError::Usage(format!(
                 "{} {what} and cannot run with {by}",

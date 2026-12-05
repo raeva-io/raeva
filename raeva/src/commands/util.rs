@@ -250,6 +250,29 @@ pub(crate) fn join_and(items: impl IntoIterator<Item = String>) -> String {
     }
 }
 
+/// Record in `store` that the project of `config` used its raeva.lock, as
+/// `lock` reads, now, with `also`, the files the command wrote beside those
+/// the lock pins, so `raeva store gc` keeps them. A failure fails the
+/// command: the store could otherwise lose the files of a lock in use.
+pub(crate) async fn record_use(
+    config: &rv_config::Config,
+    store: &rv_store::Store,
+    lock: &rv_lock::Lockfile,
+    also: impl IntoIterator<Item = rv_store::BlobId>,
+) -> crate::error::Result<()> {
+    let project = &config.project_root;
+    let project = dunce::canonicalize(project).unwrap_or_else(|_| project.clone());
+    let name = (config.lock_path.file_name()).map_or_else(
+        || "raeva.lock".into(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let mut blobs: std::collections::BTreeSet<_> = (lock.store_pins().into_iter())
+        .map(|(_, pin)| pin)
+        .collect();
+    blobs.extend(also);
+    Ok(store.record_use(&project, &name, blobs).await?)
+}
+
 pub(crate) fn read_lockfile(config: &rv_config::Config) -> crate::error::Result<rv_lock::Lockfile> {
     read_lockfile_at(&config.lock_path)
 }
@@ -372,7 +395,7 @@ type DeclaredRepositories = Vec<(String, Vec<rv_repo::Repository>, Vec<rv_repo::
 /// Discovery reads local files only.
 pub(crate) fn project_declared_repositories(
     config: &rv_config::Config,
-) -> Result<Vec<DeclaredRepositories>, rv_resolver::WorkspaceError> {
+) -> Result<Vec<(Option<rv_lock::Platform>, DeclaredRepositories)>, rv_resolver::WorkspaceError> {
     let base = rv_lock::Platform::current().ok();
     let targets: Vec<Option<rv_lock::Platform>> = match (&base, config.lock.jdks.is_empty()) {
         (Some(platform), false) => config
@@ -387,24 +410,38 @@ pub(crate) fn project_declared_repositories(
         .iter()
         .map(|target| {
             let workspace = rv_resolver::Workspace::discover_project(config, target.as_ref())?;
-            Ok(workspace
+            let declared = workspace
                 .modules()
                 .iter()
                 .map(|module| {
-                    let declared = |repositories: &[rv_maven_model::Repository]| {
+                    // One the project's POMs declare but do not vouch for
+                    // has a fetched POM's standing until a resolution reads
+                    // the module's lineage.
+                    let declared = |plugins: bool, repositories: &[rv_maven_model::Repository]| {
+                        let vouched: Vec<_> = module.vouched_repositories(plugins).collect();
                         (repositories.iter())
                             .filter(|declared| declared.root_declared)
-                            .map(rv_repo::Repository::from)
+                            .map(|declared| {
+                                let mut repo = declared.clone();
+                                repo.root_declared =
+                                    vouched.iter().any(|&own| std::ptr::eq(own, declared));
+                                rv_repo::Repository::from(repo)
+                            })
                             .collect()
                     };
                     let descriptor = &module.descriptor;
                     (
                         module.pom_path.clone(),
-                        declared(&descriptor.repositories),
-                        declared(&descriptor.plugin_repositories),
+                        declared(false, &descriptor.repositories),
+                        declared(true, &descriptor.plugin_repositories),
                     )
                 })
-                .collect())
+                .collect();
+            // A `[lock] jdks` target is probed as a sync there reaches it.
+            let platform = (!config.lock.jdks.is_empty())
+                .then(|| target.clone())
+                .flatten();
+            Ok((platform, declared))
         })
         .collect()
 }
@@ -520,7 +557,7 @@ pub(crate) fn select_platform<'a>(
     })
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     #[test]
     fn a_newer_schema_is_read_only_from_top_level_lines() {
@@ -550,11 +587,8 @@ mod tests {
         assert_eq!(scan(nested), None);
     }
 
-    use super::{read_lockfile, write_atomic};
-
     /// A reactor module another module depends on and a system file are not
-    /// resolved, so the count is the external artifacts `raeva lock info`
-    /// gives.
+    /// resolved, so the count leaves them out.
     #[test]
     fn reactor_modules_are_not_counted_as_dependencies() {
         use rv_lock::{LockArtifact, LockModulePackage, LockPlatform, Lockfile, Platform, Scope};
@@ -576,51 +610,62 @@ mod tests {
         lock.platforms.push(platform);
         assert_eq!(super::count_dependencies(&lock.platforms), 1);
     }
-    use crate::error::CliError;
-    use rv_config::{Config, ResolvedPaths};
-    use tempfile::TempDir;
 
-    fn config_for(project_root: &std::path::Path) -> Config {
-        let raeva_home = project_root.join(".raeva");
-        let paths = ResolvedPaths::from_raeva_home(&raeva_home);
-        Config::for_testing_with_repos(project_root.to_path_buf(), paths, Vec::new())
-    }
+    /// Links and file modes, which have no Windows counterpart here.
+    #[cfg(unix)]
+    mod unix {
+        use super::super::{read_lockfile, write_atomic};
+        use crate::error::CliError;
+        use rv_config::{Config, ResolvedPaths};
+        use tempfile::TempDir;
 
-    #[test]
-    fn read_lockfile_follows_symlinks_and_reports_dangling_ones_as_missing() {
-        let tmp = TempDir::new().expect("tempdir");
-        let config = config_for(tmp.path());
-        std::os::unix::fs::symlink(tmp.path().join("gone.lock"), &config.lock_path)
-            .expect("dangling symlink");
-        let err = read_lockfile(&config).expect_err("expected LockfileMissing");
-        assert!(matches!(err, CliError::LockfileMissing { .. }), "{err:?}");
+        fn config_for(project_root: &std::path::Path) -> Config {
+            let raeva_home = project_root.join(".raeva");
+            let paths = ResolvedPaths::from_raeva_home(&raeva_home);
+            Config::for_testing_with_repos(project_root.to_path_buf(), paths, Vec::new())
+        }
 
-        std::fs::remove_file(&config.lock_path).expect("remove symlink");
-        std::fs::create_dir(tmp.path().join("dir.lock")).expect("mkdir");
-        std::os::unix::fs::symlink(tmp.path().join("dir.lock"), &config.lock_path)
-            .expect("directory symlink");
-        let err = read_lockfile(&config).expect_err("expected LockfileNotAFile");
-        assert!(matches!(err, CliError::LockfileNotAFile { .. }), "{err:?}");
-    }
+        #[test]
+        fn read_lockfile_follows_symlinks_and_reports_dangling_ones_as_missing() {
+            let tmp = TempDir::new().expect("tempdir");
+            let config = config_for(tmp.path());
+            std::os::unix::fs::symlink(tmp.path().join("gone.lock"), &config.lock_path)
+                .expect("dangling symlink");
+            let err = read_lockfile(&config).expect_err("expected LockfileMissing");
+            assert!(matches!(err, CliError::LockfileMissing { .. }), "{err:?}");
 
-    #[test]
-    fn write_atomic_creates_files_with_the_umask_mode() {
-        use std::os::unix::fs::PermissionsExt;
+            std::fs::remove_file(&config.lock_path).expect("remove symlink");
+            std::fs::create_dir(tmp.path().join("dir.lock")).expect("mkdir");
+            std::os::unix::fs::symlink(tmp.path().join("dir.lock"), &config.lock_path)
+                .expect("directory symlink");
+            let err = read_lockfile(&config).expect_err("expected LockfileNotAFile");
+            assert!(matches!(err, CliError::LockfileNotAFile { .. }), "{err:?}");
+        }
 
-        let tmp = TempDir::new().expect("tempdir");
-        let plain = tmp.path().join("plain");
-        std::fs::File::create(&plain).expect("create plain file");
-        let path = tmp.path().join("bom.json");
-        write_atomic(&path, b"{}").expect("atomic write");
+        #[test]
+        fn write_atomic_creates_files_with_the_umask_mode() {
+            use std::os::unix::fs::PermissionsExt;
 
-        let mode = |path: &std::path::Path| {
-            std::fs::metadata(path)
-                .expect("metadata")
-                .permissions()
-                .mode()
-                & 0o777
-        };
-        assert_eq!(mode(&path), mode(&plain));
+            let tmp = TempDir::new().expect("tempdir");
+            let plain = tmp.path().join("plain");
+            std::fs::File::create(&plain).expect("create plain file");
+            let path = tmp.path().join("bom.json");
+            write_atomic(&path, b"{}").expect("atomic write");
+
+            let mode = |path: &std::path::Path| {
+                std::fs::metadata(path)
+                    .expect("metadata")
+                    .permissions()
+                    .mode()
+                    & 0o777
+            };
+            assert_eq!(mode(&path), mode(&plain));
+
+            // A file written again keeps its mode.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).expect("chmod");
+            write_atomic(&path, b"{ }").expect("atomic rewrite");
+            assert_eq!(mode(&path), 0o640);
+        }
     }
 }
 

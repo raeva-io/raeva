@@ -49,11 +49,12 @@ pub use jvm_options::{
 };
 mod limited_read;
 pub mod maven_config;
+mod maven_home;
 mod maven_mode;
 mod maven_settings;
 mod paths;
 mod plugins;
-mod pom_mentions;
+mod policy;
 mod prime;
 mod proxy_env;
 mod redact;
@@ -64,8 +65,9 @@ mod test_warnings;
 mod user_home;
 
 pub use config::{
-    AuthConfigLayers, Config, LockConfig, MAX_ARTIFACT_SIZE_ENV, NetworkConfig, PropertyInput,
-    PropertyInputs, SecurityConfig, is_valid_jdk, jdk_matches_target,
+    AuthConfigLayers, CloudConfig, Config, LockConfig, MAX_ARTIFACT_SIZE_ENV, NetworkConfig,
+    PropertyInput, PropertyInputs, SecurityConfig, is_valid_jdk, jdk_matches_target,
+    path_encodes_a_separator, url_under,
 };
 pub use credential_scope::CredentialScope;
 pub use error::{ConfigError, ConfigOrigin};
@@ -73,21 +75,30 @@ pub use limited_read::{
     MAX_PROJECT_INPUT_SIZE, read_optional_project_input, read_optional_project_input_string,
     read_project_input, read_project_input_string,
 };
-pub use maven_mode::{MavenModeSource, MavenSelection};
+pub use maven_home::{
+    LauncherMavenError, file_sha256, maven_home_fingerprint, maven_home_jars,
+    verify_launcher_matches_lock,
+};
+pub use maven_mode::{MavenModeSource, MavenSelection, wrapper_release};
 pub use maven_settings::{expand_local_repository, unset_env_references};
 #[cfg(any(test, feature = "testing"))]
 pub use paths::{MAVEN_USER_HOME_TEST_ENV, PASSWD_HOME_TEST_ENV, REAL_HOME_GUARD_TEST_ENV};
 pub use paths::{ResolvedPaths, UNKNOWN_USER_HOME, is_unknown_user_home};
-pub use plugins::{PluginTrace, PluginsConfig};
+pub use plugins::{
+    PluginTrace, PluginsConfig, project_launcher, project_launcher_name, project_launcher_shown,
+};
+pub use policy::{
+    LockPolicy, PolicyRule, Repinned, is_allowed_origin, is_repinned_coordinate, load_policy,
+};
 pub use prime::prime_secrets;
-pub use proxy_env::{EnvironmentProxy, NoProxy, environment_proxies, percent_decode};
+pub use proxy_env::{EnvironmentProxy, NoProxy, PROXY_FORM, environment_proxies, percent_decode};
 pub use redact::{
     Redactor, UNPARSABLE_URL, UNRECORDED_REPOSITORY, UNRECORDED_URL, redact_repository_url,
-    redact_secrets, redact_secrets_in_json, redact_url, redacted_url, register_named_secret,
-    register_option_secrets, register_secret, register_stored_name, restored_urls,
-    secret_input_in_path, secret_named, secret_part_refusal, secret_read, secret_url_part,
-    stored_repository, stored_urls, url_holds_secret, url_path_holds, url_refusal,
-    without_secret_values,
+    redact_secrets, redact_secrets_in_json, redact_url, redact_urls_in, redacted_url,
+    register_literal_secret, register_named_secret, register_option_secrets, register_secret,
+    register_stored_name, restored_urls, secret_input_in_path, secret_named, secret_part_refusal,
+    secret_read, secret_url_part, serde_found_type, stored_repository, stored_urls,
+    url_holds_secret, url_path_holds, url_refusal, without_secret_values,
 };
 pub use repository_filters::RepositoryFilters;
 pub use settings::{

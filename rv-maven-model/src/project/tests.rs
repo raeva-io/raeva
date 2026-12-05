@@ -65,6 +65,17 @@ fn summary(dependencies: &[Dependency]) -> Vec<String> {
         .collect()
 }
 
+/// What `work` returns, failing the test when it takes more than a
+/// minute: for an input whose cost a bound keeps far below that.
+fn within<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(work());
+    });
+    (receiver.recv_timeout(std::time::Duration::from_secs(60)))
+        .expect("the work is bounded, so it ends within a minute")
+}
+
 fn model_error(error: MemorySourceError) -> String {
     match error {
         MemorySourceError::Model(error) => error.to_string(),
@@ -712,6 +723,424 @@ fn user_properties_win_over_injected_profile_properties() {
         Some("on")
     );
     assert_eq!(project.modules, ["core", "tools"]);
+}
+
+/// `<packaging>${packaging}</packaging>` reads the `packaging` property, as
+/// streamthoughts/jikkou's cli module does: Maven 3.9 passes over the user
+/// property it adds from the written `${packaging}`. A `-D` value still
+/// wins.
+#[test]
+fn packaging_reads_a_property_of_its_own_name() {
+    let project = |properties: &str, user: &[(&str, &str)]| {
+        let mut ctx = ActivationContext::default();
+        for (name, value) in user {
+            ctx.properties.insert(name.to_string(), value.to_string());
+        }
+        build(
+            pom(&format!(
+                "<project><groupId>g</groupId><artifactId>cli</artifactId><version>1</version>\
+                 <packaging>${{packaging}}</packaging>{properties}<profiles><profile>\
+                 <id>native</id><activation><property><name>native</name></property>\
+                 </activation><properties><packaging>native-image</packaging></properties>\
+                 </profile></profiles></project>"
+            )),
+            MemorySource::new(),
+            &ctx,
+        )
+    };
+    let declared = "<properties><packaging>jar</packaging></properties>";
+    for (user, packaging) in [
+        (&[][..], "jar"),
+        (&[("native", "true")], "native-image"),
+        (&[("packaging", "war")], "war"),
+    ] {
+        assert_eq!(
+            project(declared, user).unwrap().packaging,
+            packaging,
+            "{user:?}"
+        );
+    }
+    // With neither, the packaging reads itself back and is empty, where
+    // Maven fails; the lock refuses an empty packaging.
+    assert_eq!(project("", &[]).unwrap().packaging, "");
+}
+
+/// A packaging read back while it is expanded reads nothing, as before the
+/// pass-over: through `${project.packaging}`, or through a property that
+/// reads it back. Maven 3.9.16 and 3.10.2 fail on each but a
+/// `project.packaging` property, which they read (`war`); the lock refuses
+/// a project's empty packaging. A property that reads `${packaging}` back
+/// from `<packaging>${foo}</packaging>` is a cycle, in a repository model
+/// in the Maven 3.10 mode too.
+#[test]
+fn a_packaging_read_back_while_expanded_is_empty() {
+    let built = |packaging: &str, properties: &str, ctx: &ActivationContext| {
+        build(
+            project_pom(
+                "app",
+                &format!("<packaging>{packaging}</packaging><properties>{properties}</properties>"),
+            ),
+            MemorySource::new(),
+            ctx,
+        )
+        .map(|project| project.packaging)
+    };
+    let ctx = ActivationContext::default();
+    for (packaging, properties) in [
+        ("${project.packaging}", ""),
+        (
+            "${project.packaging}",
+            "<project.packaging>war</project.packaging>",
+        ),
+        (
+            "${packaging}",
+            "<packaging>${project.packaging}</packaging>",
+        ),
+        ("${foo}", "<foo>${project.packaging}</foo>"),
+    ] {
+        assert_eq!(
+            built(packaging, properties, &ctx).unwrap(),
+            "",
+            "{packaging} {properties}"
+        );
+    }
+    let repository = ActivationContext::new(
+        crate::ModelEnvironment::default().with_maven_mode(rv_maven_types::MavenMode::Maven310),
+    );
+    for ctx in [&ctx, &repository] {
+        assert!(built("${foo}", "<foo>${packaging}</foo>", ctx).is_err());
+    }
+}
+
+/// A property cycle fails a project build where nothing reads the
+/// property: in the project, its parent, an active profile or an imported
+/// BOM or an active settings.xml profile, not in an inactive profile, nor
+/// where a user property stands in. A dependency's model is not checked.
+/// So Maven 3.9.12 and 3.10.0 build them ("Detected the following
+/// recursive expression cycle in 'a'", exit 1; BUILD SUCCESS for the
+/// inactive profile and for `-Da=1`).
+#[test]
+fn a_property_cycle_nothing_reads_fails_a_project() {
+    let properties = "<properties><a>${b}</a><b>x${a}</b></properties>";
+    let parent = pom(&format!(
+        "<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version>\
+         <packaging>pom</packaging>{properties}</project>"
+    ));
+    let bom = project_pom("bom", &format!("<packaging>pom</packaging>{properties}"));
+    let source = || {
+        MemorySource::new()
+            .with_parent("g", "parent", "1", parent.clone())
+            .with_import("g", "bom", "1", bom.clone())
+    };
+    let profile = |activation: &str| {
+        format!(
+            "<profiles><profile><id>p</id><activation>{activation}</activation>\
+             {properties}</profile></profiles>"
+        )
+    };
+    let user = |name: &str| {
+        let mut ctx = ActivationContext::default();
+        ctx.properties.insert(name.into(), "1".into());
+        ctx
+    };
+    let plain = ActivationContext::default();
+    let mut settings = ActivationContext::default();
+    settings.settings_properties.insert("a", "${b}");
+    settings.settings_properties.insert("b", "${a}");
+    let mut settings_self = ActivationContext::default();
+    settings_self
+        .settings_properties
+        .insert("version", "${version}");
+    let reading = format!(
+        "<dependencies>{}</dependencies>",
+        dep("g", "d", "<version>${version}</version>")
+    );
+    let parented = "<parent><groupId>g</groupId><artifactId>parent</artifactId>\
+                    <version>1</version></parent>";
+    let imported = format!(
+        "<dependencyManagement><dependencies>{}</dependencies></dependencyManagement>",
+        import("bom", "1")
+    );
+    let active = profile("<activeByDefault>true</activeByDefault>");
+    let inactive = profile("<property><name>nope</name></property>");
+    for (body, ctx, cycle) in [
+        (properties, &plain, true),
+        (parented, &plain, true),
+        (active.as_str(), &plain, true),
+        (imported.as_str(), &plain, true),
+        (inactive.as_str(), &plain, false),
+        (properties, &user("a"), false),
+        ("<properties><a>${a}</a></properties>", &user("a"), false),
+        ("<properties><a>${a}</a></properties>", &plain, true),
+        ("", &settings, true),
+        (reading.as_str(), &settings_self, false),
+        ("", &settings_self, false),
+    ] {
+        let built = |policy| build_with(project_pom("app", body), &source(), policy, ctx);
+        match built(ModelPolicy::PROJECT) {
+            Err(error) if cycle => {
+                assert!(
+                    error.to_string().contains("property cycle"),
+                    "{body}: {error}"
+                )
+            }
+            result => assert!(result.is_ok() && !cycle, "{body}: {:?}", result.err()),
+        }
+        assert!(built(ModelPolicy::DEPENDENCY).is_ok(), "{body}");
+    }
+}
+
+/// A coordinate read before its own turn reads its POM text interpolated
+/// there, so `org.${project.version}` with `<version>${revision}</version>`
+/// and `-Drevision=1` is `org.1`, as Maven 3.9.12 and 3.10.0 build it (the
+/// `pom.` and bare names, an artifactId and a property alike). A cycle
+/// through two coordinates fails, and an expression left unresolved stays.
+#[test]
+fn a_coordinate_read_before_its_turn_reads_its_interpolated_text() {
+    let mut ctx = ActivationContext::default();
+    ctx.properties.insert("revision".into(), "1".into());
+    // Each row is the groupId, artifactId and version, then the properties.
+    let coordinates = |fields: &str, properties: &str| {
+        let [group, artifact, version] = fields.split(' ').collect::<Vec<_>>()[..] else {
+            panic!("{fields}");
+        };
+        let xml = format!(
+            "<project><groupId>{group}</groupId><artifactId>{artifact}</artifactId>\
+             <version>{version}</version><properties>{properties}</properties></project>"
+        );
+        let project = build_with(pom(&xml), &MemorySource::new(), ModelPolicy::PROJECT, &ctx)
+            .map_err(model_error)?;
+        Ok::<_, String>([project.group_id, project.artifact_id, project.version].join(":"))
+    };
+    for (fields, properties, built) in [
+        (
+            "org.${project.version} demo ${revision}",
+            "",
+            "org.1:demo:1",
+        ),
+        ("org.${pom.version} demo ${revision}", "", "org.1:demo:1"),
+        ("org.${version} demo ${revision}", "", "org.1:demo:1"),
+        (
+            "org demo-${project.version} ${revision}",
+            "",
+            "org:demo-1:1",
+        ),
+        (
+            "org.${project.artifactId} demo-${revision} 1",
+            "",
+            "org.demo-1:demo-1:1",
+        ),
+        (
+            "${g} demo ${revision}",
+            "<g>org.${project.version}</g>",
+            "org.1:demo:1",
+        ),
+        (
+            "org.${project.version} demo ${v}",
+            "<v>2</v>",
+            "org.2:demo:2",
+        ),
+    ] {
+        assert_eq!(coordinates(fields, properties).unwrap(), built, "{fields}");
+    }
+    // Coordinates that read only earlier ones, accepted before, keep theirs.
+    for (fields, built) in [
+        ("g a ${project.artifactId}-1", "g:a:a-1"),
+        (
+            "g ${project.groupId}-a ${project.groupId}.${artifactId}",
+            "g:g-a:g.g-a",
+        ),
+    ] {
+        assert_eq!(coordinates(fields, "").unwrap(), built, "{fields}");
+    }
+    // A text that names its own coordinate passes to the property of that
+    // name: Maven 3.9.12 and 3.10.0 build `org.1:demo:1` here.
+    assert_eq!(
+        coordinates(
+            "org.${project.version} demo ${project.version}",
+            "<project.version>1</project.version>"
+        )
+        .unwrap(),
+        "org.1:demo:1"
+    );
+    // The coordinate check then refuses the group, as Maven does ("'groupId'
+    // with value 'org.${nope}' does not match a valid id pattern").
+    assert_eq!(
+        coordinates("org.${project.version} demo ${nope}", "").unwrap(),
+        "org.${nope}:demo:${nope}"
+    );
+    // Maven reads the group being expanded as its text there, and takes
+    // `${version}` for `${project.version}`, so these are cycles with any
+    // property ("recursive expression cycle in 'project.version'", and in
+    // 'version', on both).
+    for (fields, properties) in [
+        ("org.${project.version} demo ${project.groupId}", ""),
+        (
+            "org.${project.version} a ${project.groupId}",
+            "<project.groupId>g</project.groupId>",
+        ),
+        (
+            "org.${project.version} a ${version}",
+            "<version>1</version>",
+        ),
+    ] {
+        let error = coordinates(fields, properties).unwrap_err();
+        assert!(error.contains("cycle"), "{fields}: {error}");
+    }
+    // A long coordinate text read many times is expanded once, not copied
+    // at each read.
+    let wide = within(|| {
+        let name = "p".repeat(200_000);
+        let xml = format!(
+            "<project><groupId>g{}</groupId><artifactId>a</artifactId>\
+             <version>${{{name}}}</version><properties><{name}>1</{name}></properties></project>",
+            "${project.version}".repeat(200_000)
+        );
+        let ctx = ActivationContext::default();
+        let project = build_with(pom(&xml), &MemorySource::new(), ModelPolicy::PROJECT, &ctx)
+            .map_err(model_error)?;
+        Ok::<_, String>(project.group_id.len())
+    });
+    assert_eq!(wide, Ok(200_001));
+}
+
+/// A value that holds its own `${name}` is passed over for the next source
+/// in Maven's order, as plexus-interpolation does, with what Maven 3.9.16
+/// and 3.10.2 gave each: a system property, then the model's own field;
+/// the `packaging` user property Maven adds ranks above a `packaging`
+/// property; and a parent's property stands in for the child's.
+#[test]
+fn a_value_holding_its_own_name_passes_to_the_next_source() {
+    let version = |extra: &str, version: &str, system: &[(&str, &str)]| {
+        let mut ctx = ActivationContext::default();
+        for (name, value) in system {
+            ctx.system_properties
+                .insert(name.to_string(), value.to_string());
+        }
+        let project = build(
+            project_pom(
+                "app",
+                &format!(
+                    "{extra}<dependencies>{}</dependencies>",
+                    dep("g", "d", &format!("<version>{version}</version>"))
+                ),
+            ),
+            MemorySource::new(),
+            &ctx,
+        )
+        .unwrap();
+        project.dependencies[0].version.clone().unwrap_or_default()
+    };
+    for (extra, expression, system, expected) in [
+        (
+            "<properties><foo>${foo}</foo></properties>",
+            "${foo}",
+            &[("foo", "sys")][..],
+            "sys",
+        ),
+        (
+            "<properties><version>${version}</version></properties>",
+            "${version}",
+            &[],
+            "1",
+        ),
+        (
+            "<packaging>pom</packaging><properties><packaging>jar</packaging></properties>",
+            "${packaging}",
+            &[],
+            "pom",
+        ),
+    ] {
+        assert_eq!(version(extra, expression, system), expected, "{extra}");
+    }
+    let parent = project_pom(
+        "parent",
+        "<packaging>pom</packaging><properties><packaging>jar</packaging></properties>",
+    );
+    let child = pom(
+        "<project><parent><groupId>g</groupId><artifactId>parent</artifactId>\
+         <version>1</version></parent><artifactId>child</artifactId>\
+         <packaging>${packaging}</packaging></project>",
+    );
+    let source = MemorySource::new().with_parent("g", "parent", "1", parent);
+    let project = build(child, source, &ActivationContext::default()).unwrap();
+    assert_eq!(project.packaging, "jar");
+    // A `-D` value that holds itself is no such source: Maven fails on it.
+    let mut ctx = ActivationContext::default();
+    (ctx.properties).insert("revision".to_string(), "${revision}".to_string());
+    let declared = project_pom(
+        "app",
+        &format!(
+            "<properties><revision>1.0</revision></properties><dependencies>{}</dependencies>",
+            dep("g", "d", "<version>${revision}</version>")
+        ),
+    );
+    assert!(build(declared, MemorySource::new(), &ctx).is_err());
+    // Nor for a name Maven reads its own property for (`2`): raeva refuses
+    // rather than read the model's version.
+    let mut ctx = ActivationContext::default();
+    (ctx.properties).insert("version".to_string(), "${version}".to_string());
+    let declared = project_pom(
+        "app",
+        &format!(
+            "<properties><version>2</version></properties><dependencies>{}</dependencies>",
+            dep("g", "d", "<version>${version}</version>")
+        ),
+    );
+    assert!(build(declared, MemorySource::new(), &ctx).is_err());
+}
+
+/// A chain of system properties, as `.mvn/jvm.config` gives, in which
+/// each value reads the one below twice expands each name once, as
+/// Maven's interpolator caches its answers: Maven 3.9.12 and 3.10.0 build
+/// `-Ds0= -Ds1=${s0}${s0} ... -Ds24=${s23}${s23}` with
+/// `<version>1${s24}</version>` as version 1 in 0.6 s. A value that grows
+/// meets the bound a POM property's does.
+#[test]
+fn a_system_property_chain_expands_each_name_once() {
+    let version = |first: &'static str| {
+        within(move || {
+            let mut ctx = ActivationContext::default();
+            ctx.system_properties
+                .insert("s0".to_string(), first.to_string());
+            for level in 1..=64 {
+                ctx.system_properties.insert(
+                    format!("s{level}"),
+                    format!("${{s{0}}}${{s{0}}}", level - 1),
+                );
+            }
+            let declared = project_pom(
+                "app",
+                &format!(
+                    "<dependencies>{}</dependencies>",
+                    dep("g", "d", "<version>1${s64}</version>")
+                ),
+            );
+            build(declared, MemorySource::new(), &ctx)
+                .map(|project| project.dependencies[0].version.clone())
+                .map_err(model_error)
+        })
+    };
+    assert_eq!(version(""), Ok(Some("1".to_string())));
+    assert_eq!(
+        version("x"),
+        Err("invalid model: property interpolation too large".to_string())
+    );
+    // A long value read many times is looked up, not copied, each time.
+    let wide = within(|| {
+        let mut ctx = ActivationContext::default();
+        ctx.system_properties.insert("e".to_string(), String::new());
+        (ctx.system_properties).insert("s".to_string(), "${e}".repeat(200_000));
+        let version = format!("<version>1{}</version>", "${s}".repeat(200_000));
+        let declared = project_pom(
+            "app",
+            &format!("<dependencies>{}</dependencies>", dep("g", "d", &version)),
+        );
+        build(declared, MemorySource::new(), &ctx)
+            .map(|project| project.dependencies[0].version.clone())
+            .map_err(model_error)
+    });
+    assert_eq!(wide, Ok(Some("1".to_string())));
 }
 
 /// Aggregation is not inherited: a parent's profile modules stay the

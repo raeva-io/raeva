@@ -39,6 +39,8 @@ pub(crate) struct RawLockfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     maven: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    maven_release: Option<RawMavenRelease>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     resolution: Option<RawResolution>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     platforms: Vec<RawPlatform>,
@@ -46,6 +48,14 @@ pub(crate) struct RawLockfile {
     inputs: Vec<RawInputs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) metadata: Option<RawMetadata>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMavenRelease {
+    version: String,
+    maven_core_sha256: String,
+    maven_model_builder_sha256: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -114,11 +124,16 @@ fn target_name(platform: &Platform) -> String {
     }
 }
 
-fn parse_target(name: &str) -> Result<Platform, LockError> {
-    let (name, jdk) = name
+fn parse_target(target: &str) -> Result<Platform, LockError> {
+    let (name, jdk) = target
         .split_once('@')
-        .map_or((name, None), |(p, j)| (p, Some(j)));
-    let platform = Platform::from_str(name).map_err(|err| LockError::Invalid(err.to_string()))?;
+        .map_or((target, None), |(p, j)| (p, Some(j)));
+    let platform = Platform::from_str(name).map_err(|_| {
+        LockError::Invalid(format!(
+            "invalid platform in lock target '{}'",
+            printable(target)
+        ))
+    })?;
     match jdk {
         Some(jdk) if rv_config::is_valid_jdk(jdk) => Ok(platform.with_jdk(jdk)),
         Some(_) => Err(LockError::Invalid("invalid jdk in lock target".to_string())),
@@ -155,6 +170,8 @@ struct RawArtifact {
 struct RawSupportPom {
     coordinate: String,
     repo_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    other_repo_urls: Vec<String>,
     sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     snapshot: Option<RawSnapshot>,
@@ -332,9 +349,9 @@ pub(crate) fn decode_pins(contents: &str) -> Result<Vec<LockPlatform>, LockError
                     Ok(pins)
                 })
                 .collect::<Result<_, LockError>>()?;
-            if let Some(row) = (decoded.artifacts.iter()).find(|row| row.checksums.is_empty()) {
+            if let Some(row) = (decoded.artifacts.iter()).find(|row| row.sha256().is_none()) {
                 return Err(LockError::Invalid(format!(
-                    "artifact '{}' has no checksum",
+                    "artifact '{}' has no sha256 checksum",
                     printable(&row.coordinate.to_string())
                 )));
             }
@@ -346,7 +363,13 @@ pub(crate) fn decode_pins(contents: &str) -> Result<Vec<LockPlatform>, LockError
 /// `err` at its line and column in `contents`, noting a file that ends
 /// there, as a cut-off copy or write does.
 fn toml_error(path: &Path, err: &toml::de::Error, contents: &str) -> LockError {
-    let mut message = printable(err.message());
+    let mut message = printable(&match err.message().rsplit_once(", expected ") {
+        Some((found, expected)) => format!(
+            "{}, expected {expected}",
+            rv_config::serde_found_type(found)
+        ),
+        None => rv_config::serde_found_type(err.message()).to_string(),
+    });
     if let Some(before) = err.span().and_then(|span| contents.get(..span.start)) {
         let line = before.matches('\n').count() + 1;
         let column = before
@@ -503,9 +526,19 @@ impl TryFrom<RawLockfile> for Lockfile {
                 )));
             }
         };
+        let maven_release = match raw.maven_release {
+            None => None,
+            Some(raw) => Some(decode_maven_release(raw, maven)?),
+        };
+        if maven_release.is_some() && platforms.iter().all(|entry| entry.plugins.is_none()) {
+            return Err(LockError::Invalid(
+                "maven_release is written only with plugin tables".to_string(),
+            ));
+        }
         let lock = Lockfile {
             config_hash: raw.config_hash,
             maven,
+            maven_release,
             resolution,
             platforms,
             repo_ids: decode_repo_id_lines(metadata.repo_ids.as_deref().unwrap_or_default())?,
@@ -590,7 +623,7 @@ fn decode_resolution(raw: RawResolution) -> Result<LockResolution, LockError> {
     for option in &raw.command_line {
         if !is_command_line_name(option) {
             return Err(LockError::Invalid(format!(
-                "command-line option {:?} in [resolution] is not -DNAME or -PID",
+                "command-line option {:?} in [resolution] is not -DNAME",
                 printable(option)
             )));
         }
@@ -607,13 +640,10 @@ fn decode_resolution(raw: RawResolution) -> Result<LockResolution, LockError> {
     })
 }
 
-/// A `[resolution] command_line` entry: `-D` or `-P`, then a name of 1 to
-/// 256 printable ASCII characters other than `=` and space.
+/// A `[resolution] command_line` entry: `-D`, then a name of 1 to 256
+/// printable ASCII characters other than `=` and space.
 pub fn is_command_line_name(option: &str) -> bool {
-    (option
-        .strip_prefix("-D")
-        .or_else(|| option.strip_prefix("-P")))
-    .is_some_and(is_option_name)
+    option.strip_prefix("-D").is_some_and(is_option_name)
 }
 
 /// The name of an [`is_command_line_name`] entry.
@@ -645,8 +675,17 @@ fn decode_platform(raw: RawPlatform, platform: Platform) -> Result<LockPlatform,
             .snapshot
             .map(|snapshot| decode_snapshot(snapshot, || format!("support POM '{coord}' on {on}")))
             .transpose()?;
+        if !pom.other_repo_urls.is_sorted_by(|left, right| left < right)
+            || pom.other_repo_urls.contains(&pom.repo_url)
+        {
+            return Err(LockError::Invalid(format!(
+                "other_repo_urls of support POM '{coord}' on {on} must be sorted distinct \
+                 origins other than repo_url"
+            )));
+        }
         let pin = SupportPom {
             repo_url: pom.repo_url,
+            other_repo_urls: pom.other_repo_urls,
             sha256,
             snapshot,
             missing_checksum: only_true(pom.missing_checksum, || {
@@ -689,7 +728,7 @@ fn decode_snapshot(
     })?;
     SnapshotStamp::new(&snapshot.timestamp, build).ok_or_else(|| {
         LockError::Invalid(format!(
-            "snapshot timestamp {:?} for {} must use YYYYMMDD.HHMMSS",
+            "snapshot timestamp {:?} for {} must be text a version may hold",
             snapshot.timestamp,
             row()
         ))
@@ -1388,6 +1427,26 @@ pub(crate) fn encode(lock: &Lockfile) -> Result<RawLockfile, LockError> {
         schema_version: crate::lock::LOCKFILE_SCHEMA_VERSION,
         config_hash: lock.config_hash.clone(),
         maven: (lock.maven != MavenMode::Maven39).then(|| lock.maven.as_str().to_string()),
+        maven_release: (lock.maven_release.as_ref())
+            .filter(|_| lock.platforms.iter().any(|entry| entry.plugins.is_some()))
+            .map(|release| {
+                let raw = RawMavenRelease {
+                    version: release.version.clone(),
+                    maven_core_sha256: release.maven_core_sha256.clone(),
+                    maven_model_builder_sha256: release.maven_model_builder_sha256.clone(),
+                };
+                // What is written reads back.
+                decode_maven_release(
+                    RawMavenRelease {
+                        version: raw.version.clone(),
+                        maven_core_sha256: raw.maven_core_sha256.clone(),
+                        maven_model_builder_sha256: raw.maven_model_builder_sha256.clone(),
+                    },
+                    lock.maven,
+                )
+                .map(|_| raw)
+            })
+            .transpose()?,
         resolution: (lock.resolution != LockResolution::default()).then(|| RawResolution {
             ambient_inputs: lock
                 .resolution
@@ -1509,6 +1568,7 @@ fn encode_platform(platform: &LockPlatform) -> Result<RawPlatform, LockError> {
             .map(|(coord, pin)| RawSupportPom {
                 coordinate: coord.clone(),
                 repo_url: pin.repo_url.clone(),
+                other_repo_urls: pin.other_repo_urls.clone(),
                 sha256: pin.sha256.to_string(),
                 snapshot: pin.snapshot.as_ref().map(encode_snapshot),
                 missing_checksum: pin.missing_checksum.then_some(true),
@@ -1527,6 +1587,39 @@ fn lowercase_sha256(value: &str) -> Option<Sha256> {
 }
 
 /// True for a canonical SHA-256 digest: 64 lowercase hex characters.
+/// The `[maven_release]` table: a 3.9.x or 3.10.x release of the lock's
+/// line, and two SHA-256 values.
+fn decode_maven_release(
+    raw: RawMavenRelease,
+    line: MavenMode,
+) -> Result<rv_maven_types::MavenFingerprint, LockError> {
+    let version = raw.version;
+    if MavenMode::of_exact_release(&version) != Some(line) {
+        return Err(LockError::Invalid(format!(
+            "maven_release version {:?} must be a Maven {line} release",
+            printable(&version)
+        )));
+    }
+    for (name, value) in [
+        ("maven_core_sha256", &raw.maven_core_sha256),
+        (
+            "maven_model_builder_sha256",
+            &raw.maven_model_builder_sha256,
+        ),
+    ] {
+        if !is_sha256_hex(value) {
+            return Err(LockError::Invalid(format!(
+                "maven_release {name} must be 64 lower-case hex digits"
+            )));
+        }
+    }
+    Ok(rv_maven_types::MavenFingerprint {
+        version,
+        maven_core_sha256: raw.maven_core_sha256,
+        maven_model_builder_sha256: raw.maven_model_builder_sha256,
+    })
+}
+
 pub(crate) fn is_sha256_hex(value: &str) -> bool {
     value.len() == 64
         && value
@@ -1540,12 +1633,14 @@ const TOP: &Shape = &[
     "schema_version",
     "config_hash?",
     "maven?",
+    "maven_release?",
     "resolution?",
     "platforms?",
     "inputs?",
     "metadata?",
 ];
 const RESOLUTION: &Shape = &["ambient_inputs?", "command_line?"];
+const MAVEN_RELEASE: &Shape = &["version", "maven_core_sha256", "maven_model_builder_sha256"];
 const METADATA: &Shape = &["repo_ids?"];
 const PLATFORM: &Shape = &[
     "targets",
@@ -1567,6 +1662,7 @@ const POM_INPUT: &Shape = &["path", "sha256", "graph?", "ambient_inputs?"];
 const SUPPORT_POM: &Shape = &[
     "coordinate",
     "repo_url",
+    "other_repo_urls?",
     "sha256",
     "snapshot?",
     "missing_checksum?",
@@ -1658,7 +1754,11 @@ fn check_shape(doc: &toml::Table) -> Result<(), LockError> {
     if let Some(problem) = shape_problem(doc, TOP) {
         return invalid(problem, "the top level".to_string());
     }
-    for (key, shape) in [("resolution", RESOLUTION), ("metadata", METADATA)] {
+    for (key, shape) in [
+        ("maven_release", MAVEN_RELEASE),
+        ("resolution", RESOLUTION),
+        ("metadata", METADATA),
+    ] {
         if let Some(table) = doc.get(key).and_then(toml::Value::as_table)
             && let Some(problem) = shape_problem(table, shape)
         {

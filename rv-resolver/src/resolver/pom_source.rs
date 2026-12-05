@@ -220,6 +220,7 @@ mod memory {
                         url,
                         redirected_to: None,
                         sent: None,
+                        kept: false,
                     },
                     _ => RepoError::HttpStatus {
                         status,

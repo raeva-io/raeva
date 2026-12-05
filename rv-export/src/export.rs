@@ -1,6 +1,8 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
@@ -11,10 +13,10 @@ use tokio::task::spawn_blocking;
 
 use rv_lock::LockArtifact;
 use rv_maven_types::{
-    ArtifactCoord, CoordinateField, Digest, Gav, MavenMode, TimestampedSnapshot, Version,
+    ArtifactCoord, CoordinateField, Gav, MavenMode, SnapshotStamp, TimestampedSnapshot, Version,
     VersionReq, layout, validate_coordinate_component,
 };
-use rv_store::{BlobId, PinCheck, Store};
+use rv_store::{BlobId, PinCheck, ServedRoute, Store};
 
 use super::error::{ExportError, ExportFailure, LinkError, Result};
 use super::link::{LinkStrategy, link_with_fallback};
@@ -24,7 +26,7 @@ use super::metadata::{
     VersionedMetadata, compact_updated, later_stamp, merge_snapshot_entries,
     read_existing_metadata, read_existing_prefixes, render_artifact_metadata,
     render_empty_metadata, render_group_metadata, render_versioned_metadata,
-    write_atomic as write_metadata_atomic,
+    write_atomic as write_metadata_atomic, write_new,
 };
 use crate::plan::{ExportPlan, GroupPrefixes, Reactor};
 use crate::warning::ExportWarning;
@@ -55,6 +57,14 @@ pub struct ExportOptions {
     /// `-SNAPSHOT` file there is replaced without [`Self::overwrite`] only
     /// when its `.sha256` sidecar names its bytes, as an export leaves it.
     pub shared: bool,
+    /// `m2_path` is a new directory that no one else reads before this
+    /// export ends and that goes away if it fails, as `raeva mvn` makes for
+    /// one build. Each file, sidecar and `_remote.repositories` is written
+    /// as a new file at its own name, without a temp file and rename, as
+    /// nothing can see one half written; an entry already at the name fails
+    /// the export. So does a directory that holds anything but the export
+    /// lock.
+    pub private: bool,
 }
 
 /// What an export would write into an empty local repository: see
@@ -165,6 +175,8 @@ pub(crate) struct SupportPomPin {
     pub(crate) sha256: BlobId,
     /// The timestamped version of the build a `-SNAPSHOT` POM was pinned to.
     pub(crate) build: Option<String>,
+    /// That build's stamp.
+    pub(crate) snapshot: Option<SnapshotStamp>,
 }
 
 /// Which pass of the queueing phase produced a unit. Two passes can name the
@@ -430,10 +442,7 @@ impl<'a> Exporter<'a> {
         for item in items {
             self.optional_destinations
                 .push((item.coord(), self.repo_ids_for(item)));
-            if item.snapshot.is_some()
-                && rv_maven_types::is_snapshot_version(item.coordinate.version())
-                && TimestampedSnapshot::parse(item.coordinate.version()).is_none()
-            {
+            if has_plain_snapshot_copy(item) {
                 self.optional_destinations
                     .push((item.coordinate.clone(), Vec::new()));
             }
@@ -501,7 +510,7 @@ impl<'a> Exporter<'a> {
                 error: match failure.error {
                     error @ (ExportError::MissingBlob { .. }
                     | ExportError::MissingPinnedPom { .. }
-                    | ExportError::UnsupportedChecksum { .. }
+                    | ExportError::FetchedElsewhere { .. }
                     | ExportError::CorruptBlob { .. }) => ExportError::NotStored(Box::new(error)),
                     ExportError::CaseCollision {
                         first,
@@ -626,7 +635,7 @@ impl<'a> Exporter<'a> {
             .collect();
         let mut others = HashSet::new();
         for (artifact, _) in &items {
-            if let Some(Digest::Sha256(blob)) = artifact.pin() {
+            if let Some(blob) = artifact.sha256() {
                 if artifact.coordinate.extension() == "pom" {
                     poms.insert(blob.clone());
                 } else {
@@ -672,18 +681,35 @@ impl<'a> Exporter<'a> {
                     version.clone(),
                 ));
             }
-            let base = rv_maven_types::snapshot_base_version(file_version);
-            for repo_id in &pin.repo_ids {
-                let listing_id = version_list_repo_id(repo_id);
-                if let (Some(snapshot), Some(base)) =
-                    (TimestampedSnapshot::parse(file_version), &base)
-                    && (pin.build.is_some()
-                        || plain_support_pom_copy(
+            // The build's metadata is in the directory of the version asked
+            // for, which need not be the file's own: JitPack's
+            // `main-0d99b1a098-1` of `main-SNAPSHOT` is read as a release.
+            let build = match &pin.snapshot {
+                Some(stamp) => Some((
+                    stamp.timestamp().to_string(),
+                    Some(stamp.build()),
+                    version.clone(),
+                )),
+                None => TimestampedSnapshot::parse(file_version)
+                    .zip(rv_maven_types::snapshot_base_version(file_version))
+                    .filter(|_| {
+                        plain_support_pom_copy(
                             self.plan.support_poms.keys().map(String::as_str),
                             coord,
                         )
-                        .is_some())
-                {
+                        .is_some()
+                    })
+                    .map(|(snapshot, base)| {
+                        (
+                            snapshot.timestamp().to_string(),
+                            snapshot.build_number(),
+                            base,
+                        )
+                    }),
+            };
+            for repo_id in &pin.repo_ids {
+                let listing_id = version_list_repo_id(repo_id);
+                if let Some((timestamp, build_number, base)) = &build {
                     // A SNAPSHOT pinned to a build, or a relocated SNAPSHOT
                     // dependency recorded by its build. `mvn -o` takes the build
                     // these lists name over the plain file, so one an earlier run
@@ -698,9 +724,9 @@ impl<'a> Exporter<'a> {
                             repo_id: listing_id.clone(),
                         })
                         .or_default();
-                    let updated = compact_updated(snapshot.timestamp())
-                        .unwrap_or_else(|| "00000000000000".to_string());
-                    state.name_build(snapshot.timestamp(), snapshot.build_number());
+                    let updated =
+                        compact_updated(timestamp).unwrap_or_else(|| "00000000000000".to_string());
+                    state.name_build(timestamp, *build_number);
                     push_snapshot_entry(
                         &mut state.entries,
                         SnapshotVersionEntry {
@@ -922,6 +948,10 @@ impl<'a> Exporter<'a> {
         )
         .await?
         .map(Arc::new);
+        // Under the turn, so another export cannot fill it after the check.
+        if self.options.private {
+            reject_used_directory(&self.options.m2_path)?;
+        }
         // Under the turn, this file can only be one an export left when it
         // stopped before it finished.
         let unfinished = self.options.m2_path.join(UNFINISHED_EXPORT);
@@ -971,7 +1001,7 @@ impl<'a> Exporter<'a> {
                 if !found_unfinished {
                     crate::metadata::replace_file(&unfinished, UNFINISHED_EXPORT_TEXT)?;
                 }
-                stale.write_all()
+                stale.write_all(false)
             })
             .await
             .map_err(|e| ExportError::IoError(std::io::Error::other(e.to_string())))??;
@@ -1063,7 +1093,7 @@ impl<'a> Exporter<'a> {
         }
 
         if !self.options.dry_run {
-            // `write_metadata_blocking` opens, writes, fsyncs, and renames a handful
+            // `write_metadata_blocking` opens, writes and renames a handful
             // of XML files: blocking I/O that has no business running on the
             // async runtime. Hand it off so other tasks can progress while
             // the disk catches up. The `_remote.repositories` markers ride
@@ -1071,6 +1101,7 @@ impl<'a> Exporter<'a> {
             let m2_path = self.options.m2_path.clone();
             let prefixes = self.plan.group_prefixes.clone();
             let shared = self.options.shared;
+            let in_place = self.options.private;
             spawn_blocking(move || {
                 let _turn = turn;
                 let mut meta = meta;
@@ -1079,7 +1110,7 @@ impl<'a> Exporter<'a> {
                     write_group_metadata_blocking(&m2_path, group_id, id, plugins, shared)?;
                 }
                 if !markers.is_empty() {
-                    markers.write_all()?;
+                    markers.write_all(in_place)?;
                 }
                 match fs::remove_file(&unfinished) {
                     Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
@@ -1123,10 +1154,14 @@ impl<'a> Exporter<'a> {
         }
         let mut hashed: Vec<(usize, Result<String>)> = stream::iter(units.iter().enumerate())
             .map(|(index, unit)| {
-                let src = self.store.get_path(&unit.blob);
+                let (src, hold) = (self.store.get_path(&unit.blob), self.store.hold());
                 let blob = unit.blob.clone();
                 async move {
-                    let sha1 = spawn_blocking(move || verify_and_hash(&src, &blob)).await;
+                    let sha1 = spawn_blocking(move || {
+                        let _hold = hold;
+                        verify_and_hash(&src, &blob)
+                    })
+                    .await;
                     let sha1 = sha1.unwrap_or_else(|e| {
                         Err(ExportError::IoError(std::io::Error::other(e.to_string())))
                     });
@@ -1167,7 +1202,7 @@ impl<'a> Exporter<'a> {
             for ((group_id, id), plugins) in &prefixes {
                 write_group_metadata_blocking(&root, group_id, id, plugins, false)?;
             }
-            markers.write_all()?;
+            markers.write_all(false)?;
             read_tree(&root)
         })
         .await
@@ -1398,12 +1433,22 @@ impl<'a> Exporter<'a> {
         let base = artifact.directory_version();
         let file_version = artifact.file_version();
         let coordinate = &artifact.coordinate;
+        // A build's metadata is in the directory of the `SNAPSHOT` asked
+        // for, whatever directory its file is in.
+        let metadata_version = match &artifact.snapshot {
+            Some(_) => coordinate.version().to_string(),
+            None => base.clone(),
+        };
         let repo_ids = self.repo_ids_for(artifact);
-        let marked = (self.plan.marker_versions).contains(&(
-            coordinate.group_id().to_string(),
-            coordinate.artifact_id().to_string(),
-            base.clone(),
-        ));
+        // A `LATEST` names the SNAPSHOT, whose build may sit in a directory
+        // of its own.
+        let marked = [&base, &metadata_version].into_iter().any(|version| {
+            (self.plan.marker_versions).contains(&(
+                coordinate.group_id().to_string(),
+                coordinate.artifact_id().to_string(),
+                version.clone(),
+            ))
+        });
         if version_lists && marked {
             // A `RELEASE`, `LATEST` or plugin without a version reads the
             // markers of a list under each id the files' markers name, the
@@ -1436,7 +1481,7 @@ impl<'a> Exporter<'a> {
             let snapshot_key = SnapshotMetaKey {
                 group_id: coordinate.group_id().to_string(),
                 artifact_id: coordinate.artifact_id().to_string(),
-                base_version: base.clone(),
+                base_version: metadata_version.clone(),
                 repo_id: version_list_repo_id(&repo_id),
             };
             let state = meta.snapshots.entry(snapshot_key).or_default();
@@ -1654,28 +1699,29 @@ impl<'a> Exporter<'a> {
             // Evidence is kept under the file read: a SNAPSHOT parent's build.
             let file = recorded.build.as_deref().unwrap_or(&version);
             let read = ArtifactCoord::new(&group_id, &artifact_id, file, "pom", None);
-            if !queue.blobs.exists(self.store, support_blob).await
-                || !(self.plan)
-                    .admits_support_pom(recorded, &self.store.served_by(&read, support_blob).await?)
-            {
-                return Err(ExportError::MissingPinnedPom {
-                    coordinate: coord_key,
-                    digest: support_blob.to_string(),
-                });
+            let served_by = if queue.blobs.exists(self.store, support_blob).await {
+                self.store.served_by(&read, support_blob).await?
+            } else {
+                Vec::new()
+            };
+            if !self.plan.admits_support_pom(recorded, &served_by) {
+                return Err(refused_pom(&coord_key, support_blob, &served_by));
             }
             worklist.extend(queue.blobs.parent(self.store, support_blob));
             if let Some(build) = &recorded.build {
                 // Maven keeps a build it downloads under its timestamped name,
                 // tracked and listed in the version metadata, and a plain
-                // `-SNAPSHOT` copy that any repository's build may read.
+                // `-SNAPSHOT` copy that any repository's build may read. A
+                // build it reads as a release, such as JitPack's
+                // `main-abc-1`, has a directory of its own and no copy.
                 queue
                     .enqueued_poms
                     .insert((group_id.clone(), artifact_id.clone(), build.clone()));
                 let remote = ArtifactCoord::new(&group_id, &artifact_id, build, "pom", None);
-                for (version, repo_ids, plain_snapshot) in [
-                    (build.as_str(), recorded.repo_ids.clone(), false),
-                    (version.as_str(), Vec::new(), true),
-                ] {
+                let copy = rv_maven_types::is_snapshot_version(build)
+                    .then(|| (version.as_str(), Vec::new(), true));
+                let own = (build.as_str(), recorded.repo_ids.clone(), false);
+                for (version, repo_ids, plain_snapshot) in std::iter::once(own).chain(copy) {
                     let no_id = !plain_snapshot && recorded.repo_ids.is_empty();
                     queue.push(ExportUnit {
                         key: ArtifactCoord::new(&group_id, &artifact_id, version, "pom", None),
@@ -1749,15 +1795,16 @@ impl<'a> Exporter<'a> {
         };
         let (group, artifact, version) = pom_coord;
         let key = ArtifactCoord::new(group, artifact, version, "pom", None);
-        if blobs.exists(self.store, pinned).await
-            && (self.plan).admits_pom(pom_coord, &self.store.served_by(&key, pinned).await?)
-        {
-            return Ok(Some(pinned.clone()));
+        let served_by = if blobs.exists(self.store, pinned).await {
+            self.store.served_by(&key, pinned).await?
+        } else {
+            Vec::new()
+        };
+        if !self.plan.admits_pom(pom_coord, &served_by) {
+            let coordinate = format!("{group}:{artifact}:{version}");
+            return Err(refused_pom(&coordinate, pinned, &served_by));
         }
-        Err(ExportError::MissingPinnedPom {
-            coordinate: format!("{}:{}:{}", pom_coord.0, pom_coord.1, pom_coord.2),
-            digest: pinned.to_string(),
-        })
+        Ok(Some(pinned.clone()))
     }
 
     async fn blob_id_for_package(
@@ -1774,11 +1821,17 @@ impl<'a> Exporter<'a> {
         let served = async |blob| -> Result<bool> {
             Ok((self.plan).admits(artifact, &self.store.served_by(key, blob).await?))
         };
-        if let Some(Digest::Sha256(blob)) = artifact.pin()
-            && blobs.exists(self.store, blob).await
-            && served(blob).await?
+        let pin = artifact.sha256();
+        // Pinned bytes a route these settings do not take fetched.
+        let mut elsewhere = None;
+        if let Some(pin) = pin
+            && blobs.exists(self.store, pin).await
         {
-            return Ok(blob.clone());
+            let served_by = self.store.served_by(key, pin).await?;
+            if self.plan.admits(artifact, &served_by) {
+                return Ok(pin.clone());
+            }
+            elsewhere = (!served_by.is_empty()).then_some(pin);
         }
         // The locked lookup also checks that the blob file exists.
         if let Some(blob) = self.store.lookup_artifact_locked(key).await?
@@ -1791,28 +1844,41 @@ impl<'a> Exporter<'a> {
             // coordinate. Re-verify against B's pin so the mismatch is
             // caught with a clear "run `raeva sync` first" message instead of
             // silently exporting the wrong artifact.
-            if let Some(checksum) = artifact.pin() {
-                verify_pin_against_blob(self.store, key, &blob, checksum).await?;
+            if let Some(pin) = pin
+                && blob != *pin
+            {
+                return Err(ExportError::PinMismatch {
+                    key: key.to_string(),
+                    expected: pin.to_string(),
+                    actual: blob.to_string(),
+                });
             }
             return Ok(blob);
         }
-
-        let Some(checksum) = artifact.pin() else {
-            return Err(ExportError::MissingBlob {
-                key: key.to_string(),
+        if let Some(blob) = elsewhere {
+            return Err(ExportError::FetchedElsewhere {
+                file: key.to_string(),
+                digest: blob.to_string(),
             });
-        };
+        }
+        Err(ExportError::MissingBlob {
+            key: key.to_string(),
+        })
+    }
+}
 
-        // The store is SHA-256 keyed, so a SHA-1 or MD5 pin cannot address a
-        // blob and is reported as unsupported.
-        match checksum {
-            Digest::Sha256(_) => Err(ExportError::MissingBlob {
-                key: key.to_string(),
-            }),
-            Digest::Sha1(_) | Digest::Md5(_) => Err(ExportError::UnsupportedChecksum {
-                key: key.to_string(),
-                algorithm: checksum.algorithm().to_string(),
-            }),
+/// The refusal of the POM of `coordinate` pinned to `blob`, which routes
+/// `served_by` fetched, none of them one raeva.lock and the settings take.
+fn refused_pom(coordinate: &str, blob: &BlobId, served_by: &[ServedRoute]) -> ExportError {
+    if served_by.is_empty() {
+        ExportError::MissingPinnedPom {
+            coordinate: coordinate.to_string(),
+            digest: blob.to_string(),
+        }
+    } else {
+        ExportError::FetchedElsewhere {
+            file: format!("the POM for {coordinate}"),
+            digest: blob.to_string(),
         }
     }
 }
@@ -1822,6 +1888,17 @@ fn pom_origin(artifact: &LockArtifact) -> String {
     (artifact.pom_origins().next())
         .unwrap_or(&artifact.repo_url)
         .to_string()
+}
+
+/// Whether Maven keeps a plain `-SNAPSHOT` copy of the file of `artifact`:
+/// it asks for a `-SNAPSHOT` that resolved to a build whose version
+/// maven-resolver reads as a snapshot, so `1.0-20240101.010101-7` of
+/// `1.0-SNAPSHOT` and not JitPack's `main-0d99b1a098-1` of `main-SNAPSHOT`.
+fn has_plain_snapshot_copy(artifact: &LockArtifact) -> bool {
+    artifact.snapshot.is_some()
+        && rv_maven_types::is_snapshot_version(artifact.coordinate.version())
+        && TimestampedSnapshot::parse(artifact.coordinate.version()).is_none()
+        && TimestampedSnapshot::parse(&artifact.file_version()).is_some()
 }
 
 /// Queue a plain `-SNAPSHOT` copy of each timestamped file of a row that
@@ -1835,11 +1912,7 @@ fn queue_plain_snapshot_copies<'a>(
     queue: &mut ExportQueue,
 ) -> Result<()> {
     let requested: HashSet<(&str, &str, String)> = items
-        .filter(|artifact| {
-            artifact.snapshot.is_some()
-                && rv_maven_types::is_snapshot_version(artifact.coordinate.version())
-                && TimestampedSnapshot::parse(artifact.coordinate.version()).is_none()
-        })
+        .filter(|artifact| has_plain_snapshot_copy(artifact))
         .flat_map(|artifact| {
             [
                 artifact.file_version(),
@@ -1896,7 +1969,7 @@ fn queue_plain_snapshot_copies<'a>(
 type EntryKey = (Option<String>, String);
 
 /// Writes every accumulated metadata file underneath `m2_path`. Called from
-/// `spawn_blocking` so the fsync chain doesn't stall the async runtime.
+/// `spawn_blocking` so its file writes don't stall the async runtime.
 fn write_metadata_blocking(m2_path: &Path, meta: &mut MetadataAccumulator) -> Result<()> {
     // Files one repository serves for a SNAPSHOT may come from another
     // repository's build on disk; Maven merges every repository's entries,
@@ -2115,7 +2188,8 @@ fn write_snapshot_metadata_blocking(
         state
             .last_updated
             .clone()
-            .unwrap_or_else(|| compact_updated(timestamp).unwrap_or_default()),
+            .or_else(|| compact_updated(timestamp))
+            .unwrap_or_else(|| "00000000000000".to_string()),
         existing.last_updated,
     );
     let xml = render_versioned_metadata(&VersionedMetadata {
@@ -2468,6 +2542,9 @@ struct DestinationPaths {
     metadata: HashSet<String>,
     cleanup: HashSet<String>,
     folds_case: bool,
+    /// [`Self::names`] of each path asked, as every file asks them of each
+    /// directory above it.
+    named: RefCell<HashMap<PathBuf, Rc<[String]>>>,
 }
 
 impl DestinationPaths {
@@ -2480,7 +2557,16 @@ impl DestinationPaths {
     /// keeps apart is safe, and overwriting one is not. APFS also treats
     /// names equal under Unicode normalization as one, with or without case
     /// folding; ext4 keeps them apart.
-    fn names(&self, path: &Path) -> Vec<String> {
+    fn names(&self, path: &Path) -> Rc<[String]> {
+        if let Some(names) = self.named.borrow().get(path) {
+            return Rc::clone(names);
+        }
+        let names: Rc<[String]> = self.names_uncached(path).into();
+        (self.named.borrow_mut()).insert(path.to_path_buf(), Rc::clone(&names));
+        names
+    }
+
+    fn names_uncached(&self, path: &Path) -> Vec<String> {
         // A group path joins with `/` and the rest with the platform's
         // separator, so compare components.
         let name = (path.components())
@@ -2565,8 +2651,8 @@ impl DestinationPaths {
                 self.claims.len() - 1
             }
         };
-        for name in names {
-            self.index.entry(name).or_insert(index);
+        for name in names.iter() {
+            self.index.entry(name.clone()).or_insert(index);
         }
         Ok(())
     }
@@ -2585,7 +2671,7 @@ impl DestinationPaths {
         let path = dir.join(format!("maven-metadata-{id}.xml"));
         let depth = group.split('.').count();
         self.file(&path, owner, depth)?;
-        self.metadata.extend(self.names(&path));
+        self.metadata.extend(self.names(&path).iter().cloned());
         // Replacing metadata removes every checksum Maven may have saved.
         for extension in ["md5", "sha1", "sha256", "sha512"] {
             self.file(
@@ -2644,6 +2730,7 @@ fn planned_destinations(
         metadata: HashSet::new(),
         cleanup: HashSet::new(),
         folds_case,
+        named: RefCell::default(),
     };
     for (key, repo_ids) in units
         .iter()
@@ -2680,7 +2767,7 @@ fn planned_destinations(
     for (key, by_repo) in &meta.artifacts {
         let dir = PathBuf::from(validate_group_path(&key.group_id)?).join(&key.artifact_id);
         if !meta.shared {
-            paths.cleanup.extend(paths.names(&dir));
+            paths.cleanup.extend(paths.names(&dir).iter().cloned());
         }
         // An artifact id can spell a version directory, so owners name
         // the coordinate rather than the directory.
@@ -2715,7 +2802,7 @@ fn planned_destinations(
             .join(artifact)
             .join(version);
         if !meta.shared {
-            paths.cleanup.extend(paths.names(&dir));
+            paths.cleanup.extend(paths.names(&dir).iter().cloned());
         }
         paths.metadata_lists(
             &dir,
@@ -3076,10 +3163,9 @@ fn existing_file(
         if strategy == LinkStrategy::Copy || (is_link && strategy != LinkStrategy::Symlink) {
             return Ok(Existing::Replace);
         }
-        let pin = Digest::Sha256(blob_id.clone());
         if trust_sidecars
             && matches!(
-                store.check_pin_unless_unchanged(blob_id, &pin),
+                store.check_pin_unless_unchanged(blob_id, blob_id),
                 Ok(PinCheck::Match)
             )
             && let Some(sha1) = exported_sha1(dest, blob_id)
@@ -3331,15 +3417,58 @@ fn write_blocking(
     };
     fs::create_dir_all(parent)?;
 
-    // Stage the link at a unique path in the same directory, so the final
-    // rename is atomic. The link helpers create the file themselves, so the
-    // reserved name is emptied first; the guard removes it on any failure.
-    let temp_path = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
-    let _ = fs::remove_file(&temp_path);
+    // Something that does not take the export's turn, such as `mvn`, may
+    // have written the destination since it was judged.
+    // Only the verdict's SHA-1 is written, so this check may trust the
+    // sidecars.
+    let recheck = || -> Result<Option<bool>> {
+        let existing = existing_file(store, &src, &dest, blob_id, options.link_strategy, true)?;
+        Ok(
+            match decide(&existing, &dest, options, replace, key_str, blob_id)? {
+                Verdict::Keep => {
+                    ensure_sidecars(&dest, blob_id, &sha1)?;
+                    None
+                }
+                Verdict::Write { replaced } => Some(replaced),
+            },
+        )
+    };
+    // A private repository takes the file at its name, which must be free.
+    // Elsewhere the link is staged at a unique path in the same
+    // directory, so the final rename is atomic. The link helpers create the
+    // file themselves, so the reserved name is emptied first; the guard
+    // removes it on any failure.
+    let (temp_path, mut replaced) = if options.private {
+        // Only this export writes there: anything at the name is another
+        // writer's, which a write could follow or truncate.
+        match fs::symlink_metadata(&dest) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+            Ok(_) => {
+                return Err(ExportError::IoError(std::io::Error::other(format!(
+                    "{} appeared in a private repository that only this export writes",
+                    dest.display()
+                ))));
+            }
+        }
+        (None, false)
+    } else {
+        let temp_path = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
+        let _ = fs::remove_file(&temp_path);
+        (Some(temp_path), false)
+    };
+    let target: &Path = temp_path.as_deref().unwrap_or(&dest);
+    // A file a private export leaves at its name holds what it checked.
+    let unwritten = |err: ExportError| {
+        if temp_path.is_none() {
+            let _ = fs::remove_file(&dest);
+        }
+        err
+    };
     let missing = || ExportError::MissingBlob {
         key: key_str.to_string(),
     };
-    let (used_strategy, read_from) = link_with_fallback(&src, &temp_path, options.link_strategy)
+    let (used_strategy, read_from) = link_with_fallback(&src, target, options.link_strategy)
         .map_err(|e| match e {
             LinkError::SourceMissing { .. } => missing(),
             LinkError::IoError { ref source, .. }
@@ -3348,7 +3477,8 @@ fn write_blocking(
                 missing()
             }
             e => e.into(),
-        })?;
+        })
+        .map_err(unwritten)?;
     // The blob may have changed since it was hashed. A link shares the file
     // the store has now; a copy is checked on the file it read.
     // A symbolic link shares the store file it names and a hard link is
@@ -3356,7 +3486,7 @@ fn write_blocking(
     // than a regular file, such as a pipe, could wait without end.
     let linked = match used_strategy {
         LinkStrategy::Symlink => src.as_path(),
-        _ => temp_path.as_ref(),
+        _ => target,
     };
     let now = match &read_from {
         Some(file) => BlobSnapshot::of(file),
@@ -3364,24 +3494,21 @@ fn write_blocking(
     };
     let hard_link = used_strategy == LinkStrategy::Hardlink;
     if !(source.zip(now.ok())).is_some_and(|(seen, now)| seen.holds(&now, hard_link)) {
-        let (sha256_hex, _) = hash_open(&mut open_store_file(linked)?)?;
-        check_blob(&src, blob_id, sha256_hex)?;
+        let checked = open_store_file(linked)
+            .map_err(ExportError::from)
+            .and_then(|mut file| hash_open(&mut file))
+            .and_then(|(sha256_hex, _)| check_blob(&src, blob_id, sha256_hex));
+        checked.map_err(unwritten)?;
     }
 
-    // Something that does not take the export's turn, such as `mvn`, may
-    // have written the destination since it was judged.
-    // Only the verdict's SHA-1 is written, so this check may trust the
-    // sidecars.
-    let existing = existing_file(store, &src, &dest, blob_id, options.link_strategy, true)?;
-    let replaced = match decide(&existing, &dest, options, replace, key_str, blob_id)? {
-        Verdict::Keep => {
-            ensure_sidecars(&dest, blob_id, &sha1)?;
+    if temp_path.is_some() {
+        let Some(again) = recheck()? else {
             return Ok(written(ExportOutcome::Skipped, None, false));
-        }
-        Verdict::Write { replaced } => replaced,
-    };
+        };
+        replaced = again;
+    }
 
-    // Normalise perms on the staged tempfile (Copy only). The file came out
+    // Normalise perms on the written file (Copy only). The file came out
     // of the CAS as a read-only 0o444 blob, but Maven's offline resolver
     // (and plugins like the shade/assembly steps that rewrite artifacts in
     // place) expect a writable-by-owner 0o644 file in the local repository.
@@ -3390,7 +3517,7 @@ fn write_blocking(
     // have no meaningful perms of their own.
     let mut permissions_warning = None;
     if let LinkStrategy::Copy = used_strategy
-        && let Err(e) = set_artifact_perms(&temp_path)
+        && let Err(e) = set_artifact_perms(target)
     {
         permissions_warning = Some(ExportWarning::PermissionsNotSet {
             path: dest.to_path_buf(),
@@ -3398,25 +3525,27 @@ fn write_blocking(
         });
     }
 
-    // `rename` replaces a file or symlink, not a directory. `--overwrite`
-    // already chose to discard whatever occupied the path; clear a directory
-    // so the staged artifact can land.
-    if options.overwrite && fs::symlink_metadata(&dest).is_ok_and(|meta| meta.file_type().is_dir())
-    {
-        fs::remove_dir_all(&dest).map_err(ExportError::IoError)?;
+    if let Some(temp_path) = temp_path {
+        clear_directory(options, &dest)?;
+        // No directory sync: an entry a crash loses is written again by the
+        // next export.
+        temp_path
+            .persist(&dest)
+            .map_err(|e| ExportError::IoError(e.error))?;
     }
-    // No directory sync: an entry a crash loses is written again by the
-    // next export.
-    temp_path
-        .persist(&dest)
-        .map_err(|e| ExportError::IoError(e.error))?;
     // The sidecars follow the artifact. An export stopped in between leaves
     // the locked bytes under stale sidecars, which the next one repairs,
     // never the old bytes under a `.sha256` that names the new ones, which
     // would make an earlier export's file look like someone else's.
     let dest_str = dest.as_os_str().to_string_lossy();
-    write_sidecar_atomic(Path::new(&format!("{dest_str}.sha256")), blob_id.as_str())?;
-    write_sidecar_atomic(Path::new(&format!("{dest_str}.sha1")), &sha1)?;
+    for (extension, digest) in [("sha256", blob_id.as_str()), ("sha1", sha1.as_str())] {
+        let path = PathBuf::from(format!("{dest_str}.{extension}"));
+        if options.private {
+            write_new(&path, digest.as_bytes())?;
+        } else {
+            write_sidecar_atomic(&path, digest)?;
+        }
+    }
 
     Ok(written(
         ExportOutcome::Exported(used_strategy),
@@ -3501,6 +3630,40 @@ async fn lock_destination(
     .map_err(|err| ExportError::IoError(std::io::Error::other(err)))?
 }
 
+/// `rename` replaces a file or symlink, not a directory. `--overwrite`
+/// already chose to discard whatever occupied `dest`; clear a directory so
+/// the artifact can land.
+fn clear_directory(options: &ExportOptions, dest: &Path) -> Result<()> {
+    if options.overwrite && fs::symlink_metadata(dest).is_ok_and(|meta| meta.file_type().is_dir()) {
+        fs::remove_dir_all(dest).map_err(ExportError::IoError)?;
+    }
+    Ok(())
+}
+
+/// Refuse a private export into `m2` unless the directory is missing or
+/// holds only the export lock: what another writer put there could be
+/// read half written.
+fn reject_used_directory(m2: &Path) -> Result<()> {
+    let used = match fs::read_dir(m2) {
+        Ok(entries) => {
+            let mut used = false;
+            for entry in entries {
+                used |= entry?.file_name() != ".raeva-export.lock";
+            }
+            used
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err.into()),
+    };
+    if used {
+        return Err(ExportError::IoError(std::io::Error::other(format!(
+            "{} is not empty, and a private export writes only into a new directory",
+            m2.display()
+        ))));
+    }
+    Ok(())
+}
+
 /// Write a single sidecar file so observers never see partial content.
 fn write_sidecar_atomic(path: &Path, content: &str) -> Result<()> {
     crate::metadata::replace_file(path, content.as_bytes())?;
@@ -3537,41 +3700,6 @@ impl ExportStats {
             self.exported_count += 1;
         }
     }
-}
-
-/// Compare the indexed blob for `key` against the lockfile pin. The indexed
-/// blob is whatever Project A's `sync` populated into the shared store; if
-/// the current project's lockfile pins something else, we must refuse the
-/// export instead of shipping the wrong bytes.
-///
-/// A SHA-256 pin is compared with the indexed `BlobId`, which is the
-/// SHA-256; `verify_and_hash` re-hashes the file when it is copied. A SHA-1
-/// pin needs the file re-hashed here.
-async fn verify_pin_against_blob(
-    store: &Store,
-    key: &ArtifactCoord,
-    indexed: &BlobId,
-    pin: &Digest,
-) -> Result<()> {
-    let (algorithm, actual) = match pin {
-        Digest::Sha256(expected) if expected == indexed => return Ok(()),
-        Digest::Sha256(_) => ("sha256", indexed.to_string()),
-        Digest::Sha1(_) | Digest::Md5(_) => match store.check_pin_async(indexed, pin).await? {
-            PinCheck::Match => return Ok(()),
-            PinCheck::Mismatch { actual } => (pin.algorithm().as_str(), actual),
-            PinCheck::Missing => {
-                return Err(ExportError::MissingBlob {
-                    key: key.to_string(),
-                });
-            }
-        },
-    };
-    Err(ExportError::PinMismatch {
-        key: key.to_string(),
-        algorithm: algorithm.to_string(),
-        expected: pin.hex().to_string(),
-        actual,
-    })
 }
 
 fn validate_path_segment(field: CoordinateField, value: &str) -> Result<()> {

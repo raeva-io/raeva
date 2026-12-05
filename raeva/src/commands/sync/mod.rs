@@ -1,30 +1,38 @@
+mod build;
+mod clean_copy;
 mod disk;
 mod download;
 mod drift;
 mod merge;
 mod mode;
 mod plugins;
+mod put_back;
 mod regenerate;
+pub(crate) mod rerouted;
 mod resolve;
 mod trace;
+pub(crate) use build::{PHASES, is_goal};
 pub(crate) use drift::lock_needs_fresh_resolution;
 use mode::Intent;
 pub(crate) use mode::Mode;
 pub(crate) use plugins::{
-    check_frozen as check_frozen_plugins, check_held as check_plugin_tables,
-    check_resolved as check_resolved_plugins, check_traced as check_plugin_trace,
+    PluginRepositories, ReadingSets, check_frozen as check_frozen_plugins,
+    check_held as check_plugin_tables, check_resolved as check_resolved_plugins,
+    check_traced as check_plugin_trace, follow_recorded_release, select_release,
 };
+pub(crate) use rerouted::wholly_rerouted;
 pub(crate) use resolve::{
-    WORKSPACE_STALL_TIMEOUT_ENV, count_stored, platform_clients, platform_configs,
-    resolution_trust, restore_contexts, validate_frozen_resolution,
+    WORKSPACE_STALL_TIMEOUT_ENV, count_stored, dependencies_drifted, platform_clients,
+    platform_configs, resolution_trust, restore_contexts, unpinned_pom, validate_frozen_resolution,
 };
-pub(crate) use trace::traced_on;
+pub(crate) use trace::{failed_goal, option_args, project_profiles, traced_on};
 #[cfg(test)]
 pub(crate) use {plugins::inputs_digest, trace::trace_key};
 mod system_scope;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -33,7 +41,7 @@ use std::time::Instant;
 use clap::{ArgAction, Args};
 
 use rv_config::Config;
-use rv_lock::{LockOrigins, Lockfile, LockfileGuard, Platform};
+use rv_lock::{AmbientInput, LockOrigins, Lockfile, LockfileGuard, Platform};
 use rv_repo::{RepoClient, Repository, RestoreContext};
 use rv_store::Store;
 use rv_store::metadata_cache::SnapshotCheck;
@@ -49,6 +57,7 @@ use self::disk::check_disk_space;
 use self::download::ensure_artifacts;
 use self::drift::{lock_references_unconfigured_origin, lock_requires_snapshot_refresh};
 use self::merge::merge_previous;
+use self::put_back::PutBack;
 use self::resolve::{ResolvedReactorLock, check_origin_aliases, resolve_reactor_lock};
 use self::system_scope::warn_system_scope_from_lock;
 use crate::commands::lock_inputs::{
@@ -63,6 +72,14 @@ use crate::commands::lock_inputs::{
         ("sync", "Resolve and lock dependencies"),
         ("sync --frozen", "CI mode: resolve again and fail on any difference"),
         ("sync --update", "Force fresh resolution"),
+        (
+            "sync --build test",
+            "Also lock the plugins every lifecycle phase binds, for the Maven the launcher runs"
+        ),
+        (
+            "sync -DskipTests --build package --record",
+            "Also record what the plugins of that build download while they run"
+        ),
         ("sync --offline", "Use cached data and file repositories"),
         ("sync --platforms linux-x86_64,macos-aarch64", ""),
     ])
@@ -96,6 +113,25 @@ pub(crate) struct SyncArgs {
         help = "Accept files that have no server-published checksum sidecar and that raeva.lock does not pin (SUPPLY-CHAIN RISK: a hostile or misconfigured mirror could serve unverified bytes; off by default)"
     )]
     pub allow_missing_checksums: bool,
+    #[arg(
+        long,
+        value_name = "PHASE_OR_GOAL",
+        num_args = 1..,
+        conflicts_with = "frozen",
+        help = "Also lock the build's plugins, for the Maven the project's launcher runs: write \
+                [plugins] lock = true, which locks what every lifecycle phase binds, and that \
+                Maven's release into raeva.toml, and add each plugin goal given to [plugins] goals \
+                (e.g., --build test, or --build verify spotless:check)"
+    )]
+    pub build: Vec<String>,
+    #[arg(
+        long,
+        requires = "build",
+        help = "Also record the build --build names: run it once, online, in a clean copy of \
+                the project, and pin what its plugins download while they run, writing \
+                [plugins] record into raeva.toml (e.g., --build package --record)"
+    )]
+    pub record: bool,
 }
 
 /// Refuse `raeva sync` run without `-C` in a directory that an enclosing
@@ -190,39 +226,202 @@ pub(crate) fn enclosing_reactor(root: &Path) -> Option<PathBuf> {
 }
 
 pub(crate) async fn run(args: &SyncArgs, session: &Session) -> Result<Report> {
-    let config = session.config_async().await?;
+    // `[lock] maven` carries the Maven the launcher runs to the sync,
+    // which reads raeva.toml again; a sync that does not complete puts
+    // raeva.toml back, and raeva.lock with it.
+    let (edited, selected) = match args.build.is_empty() {
+        true => (None, None),
+        false => {
+            let (edited, selected) = build::apply(&args.build, args.record, session).await?;
+            (edited, Some(selected))
+        }
+    };
+    let home = selected.as_ref().map(|selected| selected.home.as_path());
+    let (mut report, recorded, put_back) = synced_for_launcher(args, session, home, false).await?;
+    crate::restore::keep(
+        (edited.and_then(build::Edited::keep))
+            .into_iter()
+            .chain(put_back.and_then(PutBack::keep)),
+    );
+    // The check `raeva mvn` makes of the lock is made here, and recorded for
+    // it, unless the resolution that wrote the lock recorded itself as that
+    // check: not where the recorded build wrote raeva.lock after it, nor
+    // where the sync kept tables it did not resolve.
+    if !args.build.is_empty() && !args.allow_missing_checksums && (args.record || !recorded) {
+        let frozen = SyncArgs {
+            frozen: true,
+            update: false,
+            platforms: Vec::new(),
+            allow_missing_checksums: false,
+            build: Vec::new(),
+            record: false,
+        };
+        // The check says what it is once it has a wait to tell, or before
+        // it asks again a repository that did not answer.
+        let unanswered = rv_repo::Heard::all_written_off();
+        let preface = match unanswered.is_empty() {
+            true => "Checking raeva.lock as 'raeva mvn' does".to_string(),
+            false => format!(
+                "Checking raeva.lock as 'raeva mvn' does; {} did not answer in this run, and \
+                 the check asks again",
+                crate::commands::util::join_and(unanswered)
+            ),
+        };
+        let begun = Instant::now();
+        let output = session.output().quieted_with_preface(preface);
+        let quiet = session.with_output(output.clone());
+        let checked = Box::pin(run_for_launcher(&frozen, &quiet, home, true)).await;
+        if output.prefaced() || checked.is_err() {
+            report.check = Some(ClosingCheck {
+                took: begun.elapsed(),
+                refused: checked.is_err(),
+            });
+        }
+        if let Err(error) = checked {
+            let error = error.to_string();
+            let mut lines = error.lines();
+            let first = lines.next().unwrap_or_default();
+            let first = match lines.next() {
+                Some(_) => format!(
+                    "{} (raeva sync --frozen gives the rest)",
+                    first.trim_end_matches(':')
+                ),
+                None => first.to_string(),
+            };
+            tracing::warn!(
+                sec_code = "FROZEN_CHECK_FAILED",
+                "raeva sync --frozen would refuse the raeva.lock this sync wrote: {first}"
+            );
+        }
+    }
+    Ok(Report::data(report))
+}
+
+/// [`run`] without `--build`, resolving the plugin tables for the Maven in
+/// `launcher`, the home of the Maven that will run the build, when given.
+/// With `reuse_check`, a `--frozen` check of a lock this home checked in
+/// full before, for the same inputs, resolves nothing; see
+/// [`SyncRun::checked_before`].
+pub(crate) async fn run_for_launcher(
+    args: &SyncArgs,
+    session: &Session,
+    launcher: Option<&Path>,
+    reuse_check: bool,
+) -> Result<Report> {
+    let (report, _, put_back) = synced_for_launcher(args, session, launcher, reuse_check).await?;
+    crate::restore::forgive(put_back.and_then(PutBack::keep));
+    Ok(Report::data(report))
+}
+
+/// Warn where `config` locks the plugins for another Maven release than
+/// the Maven Wrapper that runs the build downloads, which `raeva mvn` then
+/// refuses: a plain sync keeps the release `[lock] maven` names, and only
+/// `--build` asks the launcher.
+fn warn_wrapper_maven(config: &Config, session: &Session) {
+    let root = &config.project_root;
+    let mvn = config.plugin_launcher();
+    let wrapper = rv_config::project_launcher(root, None).ok();
+    let runs_wrapper = wrapper.as_ref().is_some_and(|wrapper| {
+        wrapper.is_absolute()
+            && rv_config::project_launcher(root, mvn).ok().as_ref() == Some(wrapper)
+    });
+    if config.plugins.is_none() || !runs_wrapper {
+        return;
+    }
+    let Some((path, version)) = rv_config::wrapper_release(&config.mvn_dir()) else {
+        return;
+    };
+    let locked = &config.lock.maven;
+    // `raeva mvn` explains a release whose build raeva does not lock.
+    let lockable = rv_maven_model::MavenRelease::of_version(&version)
+        .is_some_and(|release| release.unlockable_build().is_none());
+    if locked.release.version() == version || !lockable {
+        return;
+    }
+    session.output().warn(crate::output::Warning::new(
+        crate::output::WarningCode::WrapperMavenNotLocked,
+        format!(
+            "{} names Maven {version}, but this sync locked the plugins for Maven {}, as {} \
+             selects, so 'raeva mvn' with {} will refuse raeva.lock (exit 7); run '{}' with \
+             the phases the build runs, and commit raeva.toml and raeva.lock",
+            crate::output::inline_text(
+                &path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .display()
+                    .to_string()
+            ),
+            locked.release.version(),
+            crate::output::inline_text(&locked.source.to_string()),
+            rv_config::project_launcher_shown(root, mvn),
+            crate::output::command_line("sync --build <phase>"),
+        ),
+    ));
+}
+
+/// [`run_for_launcher`], whether the raeva.lock it leaves is the one its
+/// resolution wrote and recorded as its full check, and the raeva.lock it
+/// found, which it owes until the caller keeps it.
+async fn synced_for_launcher(
+    args: &SyncArgs,
+    session: &Session,
+    launcher: Option<&Path>,
+    reuse_check: bool,
+) -> Result<(SyncReport, bool, Option<PutBack>)> {
+    let mut config = session.config_async().await?;
+    crate::commands::mvn::sweep_left_runs(&config.paths.cache_dir);
+    // The jars the release selection stores are in no lock yet: holding the
+    // store from here keeps a `raeva store gc` from running before the
+    // run's own store opens. A store not there yet has nothing GC removes,
+    // and a check that fails first must not create it.
+    let store = &config.paths.store_dir;
+    let _held = store.is_dir().then(|| Store::open(store).ok());
+    plugins::select_release(
+        &mut config,
+        args.frozen,
+        Mode::sync(args, session.offline()),
+        launcher,
+    )
+    .await?;
+    if launcher.is_none() && !args.frozen {
+        warn_wrapper_maven(&config, session);
+    }
     // One timer for the whole run, so the JSON `duration_ms` and the
     // durations in text mode agree.
     let start = Instant::now();
-    if let Some(trace) = config.plugin_trace() {
-        trace.launcher(&config.project_root)?;
-        if !args.frozen && !session.offline() {
-            trace::check_forwarded(&config)?;
-        }
+    if config.plugin_launcher().is_some() || config.plugin_trace().is_some() {
+        rv_config::project_launcher(&config.project_root, config.plugin_launcher())?;
     }
+    if config.plugin_trace().is_some() && !args.frozen && !session.offline() {
+        trace::check_forwarded(&config)?;
+    }
+    // raeva.lock goes back, with raeva.toml, when a `--build` sync or one
+    // that records the build does not complete.
+    let records = !args.frozen && config.plugin_trace().is_some();
+    let mut put_back = (!args.build.is_empty() || records)
+        .then(|| PutBack::new(&config, session.project_root(), session.output()));
     let mut outcome = run_inner(
         args,
-        session.offline(),
-        session.project_root(),
+        reuse_check,
+        session,
         &config,
         start,
-        session.output(),
+        put_back.as_ref(),
     )
     .await?;
-    // A failed trace may put back the lock the sync found, which the
-    // SNAPSHOT check is not of.
+    // A lock put back is not the one the SNAPSHOT check is of.
     let mut record = outcome.snapshot_check.take();
-    if (outcome.trace.as_ref()).is_none_or(|start| start.previous.is_none())
+    if put_back.is_none()
         && let Some(record) = record.take()
     {
         record();
     }
     // The trace runs the project's build, so never to check a lock.
-    if !args.frozen && config.plugin_trace().is_some() {
+    if let Some(put_back) = put_back.as_mut().filter(|_| records) {
         if let Some(start) = outcome.trace.take() {
             // `--update` drops the trace before it runs it again, so its
             // changes are those from the lock it found.
-            let found = (start.previous.clone()).and_then(|bytes| {
+            let found = (args.update.then(|| put_back.found()).flatten()).and_then(|bytes| {
                 let lock = Lockfile::from_toml(&String::from_utf8_lossy(&bytes)).ok()?;
                 Some((bytes, lock))
             });
@@ -233,6 +432,7 @@ pub(crate) async fn run(args: &SyncArgs, session: &Session) -> Result<Report> {
                 start,
                 args.update,
                 args.allow_missing_checksums,
+                put_back,
             )
             .await?;
             if let Some(written) = &traced {
@@ -261,12 +461,12 @@ pub(crate) async fn run(args: &SyncArgs, session: &Session) -> Result<Report> {
                         Headline::Wrote => Headline::Wrote,
                         _ => Headline::Updated,
                     };
-                    outcome.changes.push("  plugin trace added".to_string());
+                    outcome.changes.push("  plugin recording added".to_string());
                 }
             }
         } else if !trace::traced_here(&config, &read_lockfile_at(&config.lock_path)?.platforms)? {
             session.output().note(
-                "raeva.lock has no trace of the build [plugins] trace names, which runs online \
+                "raeva.lock has no recording of the build [plugins] record names, which runs online \
                  only: run 'raeva sync' online",
             );
         }
@@ -274,10 +474,29 @@ pub(crate) async fn run(args: &SyncArgs, session: &Session) -> Result<Report> {
     if let Some(record) = record {
         record();
     }
-    Ok(Report::data(SyncReport {
+    let recorded = (outcome.full_check.take()).is_some_and(|full| {
+        lock_bytes(&config.lock_path).is_some_and(|bytes| lock_digest(&bytes) == full)
+    });
+    let report = SyncReport {
         outcome,
         elapsed: start.elapsed(),
-    }))
+        check: None,
+        suggest_build: !args.frozen && config.plugins.is_none(),
+        build_summary: (!args.build.is_empty())
+            .then(|| crate::commands::util::read_lockfile_at(&config.lock_path).ok())
+            .flatten()
+            .map(|lock| LockedFiles::of(&lock)),
+        // The lock is for this command line's -P, -D and -s options too.
+        build_check: (!args.build.is_empty()).then(|| {
+            let mut words = vec!["raeva mvn".to_string()];
+            words.extend(crate::commands::mvn::shown_options(config.command_line()));
+            words.extend(
+                (args.build.iter()).map(|target| crate::commands::util::shell_word(target)),
+            );
+            words.join(" ")
+        }),
+    };
+    Ok((report, recorded, put_back))
 }
 
 struct SyncOutcome {
@@ -290,6 +509,9 @@ struct SyncOutcome {
     trace: Option<trace::Start>,
     /// Records the SNAPSHOT check of the resolution.
     snapshot_check: Option<Box<dyn FnOnce() + Send>>,
+    /// The digest of the raeva.lock this run's resolution wrote and recorded
+    /// as its full check ([`record_checked`]).
+    full_check: Option<String>,
 }
 
 enum Headline {
@@ -309,17 +531,39 @@ enum Headline {
 struct SyncReport {
     outcome: SyncOutcome,
     elapsed: std::time::Duration,
+    /// The check `sync --build` ends with, when it was announced or
+    /// refused the lock.
+    check: Option<ClosingCheck>,
+    /// Say how to lock the build's plugins, which this lock does not.
+    suggest_build: bool,
+    /// The `raeva mvn` command that checks the lock of a `--build` sync.
+    build_check: Option<String>,
+    /// What the closing line of a `--build` sync counts.
+    build_summary: Option<LockedFiles>,
+}
+
+/// The check `sync --build` ends with, as the sync's headline tells it.
+struct ClosingCheck {
+    took: std::time::Duration,
+    /// Whether it refused the lock the sync wrote, as `raeva mvn` would.
+    refused: bool,
 }
 
 impl CommandOutput for SyncReport {
     fn to_json(&self) -> serde_json::Result<serde_json::Value> {
-        Ok(serde_json::json!({
+        let millis =
+            |time: std::time::Duration| u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+        let mut data = serde_json::json!({
             "resolved": self.outcome.dep_count,
             "platforms": (self.outcome.platforms.iter())
                 .map(ToString::to_string)
                 .collect::<Vec<_>>(),
-            "duration_ms": u64::try_from(self.elapsed.as_millis()).unwrap_or(u64::MAX),
-        }))
+            "duration_ms": millis(self.elapsed),
+        });
+        if let Some(check) = &self.check {
+            data["check_duration_ms"] = millis(check.took).into();
+        }
+        Ok(data)
     }
 
     fn render_human(&self, human: &mut Human<'_>) -> io::Result<()> {
@@ -331,25 +575,59 @@ impl CommandOutput for SyncReport {
             platform_list(&self.outcome.platforms)
         );
         let changes = &self.outcome.changes;
-        human.success(match self.outcome.headline {
-            Headline::Checked => format!("Checked {done}; raeva.lock is up to date"),
+        let refused = self.check.as_ref().is_some_and(|check| check.refused);
+        let then = match &self.check {
+            Some(check) if check.refused => format!(
+                ", but the check as 'raeva mvn' does refused it in {:.1}s",
+                check.took.as_secs_f32()
+            ),
+            Some(check) => format!(
+                ", then checked it as 'raeva mvn' does in {:.1}s",
+                check.took.as_secs_f32()
+            ),
+            None => String::new(),
+        };
+        let headline = match self.outcome.headline {
+            Headline::Checked => format!("Checked {done}; raeva.lock is up to date{then}"),
             Headline::CheckedStored(files) => format!(
                 "Checked {done}; raeva.lock is up to date and its {} are in the store \
-                 ('raeva lock verify' hashes them)",
+                 ('raeva lock verify' hashes them){then}",
                 crate::commands::util::plural(files, "pinned file", "pinned files")
             ),
-            Headline::UpToDate => format!("Resolved {done}; raeva.lock is up to date"),
-            Headline::Wrote => format!("Resolved {done} and wrote raeva.lock"),
+            Headline::UpToDate => format!("Resolved {done}; raeva.lock is up to date{then}"),
+            Headline::Wrote => format!("Resolved {done} and wrote raeva.lock{then}"),
             Headline::Updated if changes.is_empty() => {
-                format!("Resolved {done} and updated raeva.lock")
+                format!("Resolved {done} and updated raeva.lock{then}")
             }
-            Headline::Updated => format!("Resolved {done} and updated raeva.lock:"),
-        })?;
+            Headline::Updated => format!("Resolved {done} and updated raeva.lock{then}:"),
+        };
+        match refused {
+            true => human.warning(headline)?,
+            false => human.success(headline)?,
+        }
         for line in changes {
             human.note(line)?;
         }
-        if matches!(self.outcome.headline, Headline::Wrote) {
-            human.note("Commit raeva.lock. CI checks it with 'raeva sync --frozen'.")?;
+        // Not above the warning that CI would refuse it.
+        match (&self.build_check, &self.outcome.headline) {
+            _ if refused => {}
+            (Some(check), Headline::Wrote | Headline::Updated) => human.note(format!(
+                "Commit raeva.toml and raeva.lock. CI checks them with '{check}'."
+            ))?,
+            (None, Headline::Wrote) => {
+                human.note("Commit raeva.lock. CI checks it with 'raeva sync --frozen'.")?;
+            }
+            _ => {}
+        }
+        if self.suggest_build {
+            human.note(
+                "Dependencies locked. To lock the build's plugins too, so that 'raeva mvn test' \
+                 builds offline, run raeva sync --build test.",
+            )?;
+        }
+        // Rendered last, after the closing check's requests.
+        if let Some(locked) = self.build_summary.as_ref().filter(|_| !refused) {
+            human.note(locked.summary())?;
         }
         Ok(())
     }
@@ -357,12 +635,14 @@ impl CommandOutput for SyncReport {
 
 async fn run_inner(
     args: &SyncArgs,
-    offline: bool,
-    project_root: &Path,
+    reuse_check: bool,
+    session: &Session,
     config: &Config,
     start: Instant,
-    output: &Output,
+    put_back: Option<&PutBack>,
 ) -> Result<SyncOutcome> {
+    let (offline, project_root, output) =
+        (session.offline(), session.project_root(), session.output());
     let mode = Mode::sync(args, offline);
     tracing::info!(
         path = %project_root.display(),
@@ -385,11 +665,7 @@ async fn run_inner(
     // snapshot. Local frozen checks still run before the store or metadata
     // cache open.
     let _lockfile_guard = lockfile_guard(config, project_root, output).await?;
-    // `--update` drops the trace it runs again, which a failed build would
-    // leave raeva.lock without.
-    let previous = (args.update && config.plugin_trace().is_some())
-        .then(|| lock_bytes(&config.lock_path))
-        .flatten();
+    let _found = put_back.map(PutBack::find);
     let frozen = (args.frozen)
         .then(|| check_frozen_local(config, args, pom_exists, true))
         .transpose()?;
@@ -489,6 +765,7 @@ async fn run_inner(
         widened,
         start,
         output,
+        put_back,
     };
 
     if let Some(mut checked) = frozen {
@@ -498,29 +775,102 @@ async fn run_inner(
         let held = checked.held.take();
         let written = checked.written.take();
         let (models, platforms) = (checked.models.clone(), checked.platforms.clone());
-        let mut outcome = run.frozen(checked).await?;
-        plugins::check_frozen(
-            config,
-            run.store.clone(),
-            run.client.clone(),
-            held.as_ref(),
-            &models,
-            &platforms,
-        )
-        .await?;
-        // The plugin tables' files are in the store too, as checked against
-        // their pins.
-        if let (Headline::CheckedStored(files), Some(held)) = (&mut outcome.headline, &held) {
-            *files = pinned_count(held, &platforms);
-        }
+        // Taken before the check reads anything: what it then checked.
+        // A check that accepts files without checksums is not the one
+        // `raeva mvn` makes.
+        let begun = (!args.allow_missing_checksums)
+            .then(|| FullCheck::begin(config, &run.client))
+            .flatten();
+        let reused = match reuse_check {
+            true => {
+                run.checked_before(&checked, held.as_ref(), &validated, begun.as_ref())
+                    .await
+            }
+            false => None,
+        };
+        let full = begun.filter(|_| reused.is_none());
+        let outcome = match reused {
+            Some(outcome) => outcome,
+            None => {
+                let rerouted = || {
+                    rerouted::scan(
+                        config,
+                        &run.store,
+                        &run.client,
+                        &validated,
+                        &models,
+                        &platforms,
+                    )
+                };
+                // The count the note gives is the one a failure gives.
+                let announced = match run.mode.offline() {
+                    true => None,
+                    false => Some(rerouted().await),
+                };
+                // A repository that did not answer may hold up a check that
+                // asks again as long, so the check says what it is first.
+                if !run.mode.offline() && !rv_repo::Heard::all_written_off().is_empty() {
+                    output.preface();
+                }
+                if let Some(announced) = &announced {
+                    rerouted::announce(output, announced);
+                }
+                let check = async {
+                    let mut outcome = run.frozen(checked).await?;
+                    plugins::check_frozen(
+                        config,
+                        run.store.clone(),
+                        run.client.clone(),
+                        held.as_ref(),
+                        &models,
+                        &platforms,
+                    )
+                    .await?;
+                    // The plugin tables' files are in the store too, as
+                    // checked against their pins.
+                    if let (Headline::CheckedStored(files), Some(held)) =
+                        (&mut outcome.headline, &held)
+                    {
+                        *files = pinned_count(held, &platforms);
+                    }
+                    Ok(outcome)
+                };
+                match check.await {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        let env = crate::error::HintEnv::for_config(config);
+                        let scan = async {
+                            match announced {
+                                Some(announced) => announced,
+                                None => rerouted().await,
+                            }
+                        };
+                        return Err(rerouted::explain(err, scan, &env).await);
+                    }
+                }
+            }
+        };
         written.map_or(Ok(()), crate::commands::util::not_written)?;
-        record_checked(config, &run.client, &platforms, Some(&validated));
+        record_checked(
+            config,
+            &run.client,
+            &platforms,
+            Checked::Read(&validated),
+            full,
+        );
+        crate::commands::util::record_use(config, &run.store, &validated, []).await?;
         if !args.allow_missing_checksums {
             warn_locked_missing_checksums(&unverified, output);
         }
         return Ok(outcome);
     }
 
+    // Taken before the resolution reads anything, for a resolution of
+    // every table the lock it writes holds to count as its full check;
+    // `--update` reads past the cache a check reads.
+    let begun = (!args.allow_missing_checksums && !args.update)
+        .then(|| FullCheck::resolving(config, &run.client))
+        .flatten();
     if !pom_exists {
         return Err(CliError::ProjectFileMissing {
             path: pom_path.clone(),
@@ -571,33 +921,109 @@ async fn run_inner(
         run.client = run.client.with_lock_pins(lock);
     }
 
-    let reused = match previous_lock.as_ref() {
-        Some(lock) if !args.update => run.reuse(lock, held.as_ref(), &models, written).await?,
+    let rerouted = |lock| {
+        rerouted::scan(
+            config,
+            &run.store,
+            &run.client,
+            lock,
+            &models,
+            &run.platforms,
+        )
+    };
+    // The count the note gives is the one a failure gives.
+    let announced = match (held.as_ref().or(previous_lock.as_ref()), offline) {
+        (Some(lock), false) => Some(rerouted(lock).await),
         _ => None,
     };
-    let mut outcome = match reused {
-        Some(outcome) => outcome,
-        None => {
-            run.resolve_and_write(
-                &models,
-                previous_lock.as_ref(),
-                held.as_ref(),
-                pins,
-                unreadable.as_ref(),
-            )
-            .await?
+    if let Some(announced) = &announced {
+        rerouted::announce(output, announced);
+    }
+    let synced = async {
+        let reused = match previous_lock.as_ref() {
+            Some(lock) if !args.update => run.reuse(lock, held.as_ref(), &models, written).await?,
+            _ => None,
+        };
+        match reused {
+            Some(outcome) => Ok(outcome),
+            None => {
+                run.resolve_and_write(
+                    &models,
+                    previous_lock.as_ref(),
+                    held.as_ref(),
+                    pins,
+                    unreadable.as_ref(),
+                    begun,
+                )
+                .await
+            }
+        }
+    };
+    let mut outcome = match (synced.await, held.as_ref().or(previous_lock.as_ref())) {
+        (Ok(outcome), _) => outcome,
+        (Err(err), None) => return Err(err),
+        (Err(err), Some(lock)) => {
+            let scan = async {
+                match announced {
+                    Some(announced) => announced,
+                    None => rerouted(lock).await,
+                }
+            };
+            let env = crate::error::HintEnv::for_config(config);
+            return Err(rerouted::explain(err, scan, &env).await);
         }
     };
     // Under the guard: a lock another sync writes once it is released is
     // not this one's to put back.
     if config.plugin_trace().is_some() && !offline {
         outcome.trace = Some(trace::Start {
+            again: args.record,
+            build: !args.build.is_empty(),
             models,
             written: lock_bytes(&config.lock_path),
-            previous,
+            store: (*run.store).clone(),
         });
     }
     Ok(outcome)
+}
+
+/// What the closing line of a `raeva sync --build` and a `raeva mvn`
+/// counts of a lock: the files it pins on every platform, each once, the
+/// module extensions and Maven release jars among them, and how many of
+/// them its plugin tables pin.
+pub(crate) struct LockedFiles {
+    files: usize,
+    plugins: usize,
+}
+
+impl LockedFiles {
+    pub(crate) fn of(lock: &Lockfile) -> Self {
+        let mut files = lock.store_pins();
+        let mut plugins = BTreeSet::new();
+        for entry in &lock.platforms {
+            if let Some(tables) = entry.plugin_files() {
+                plugins.extend((tables.pinned_files()).map(|file| (file.key, file.pin)));
+            }
+        }
+        let of_plugins = plugins.len();
+        files.extend(plugins);
+        Self {
+            files: files.len(),
+            plugins: of_plugins,
+        }
+    }
+
+    /// The line, with the requests to repositories this run of raeva has
+    /// sent until now, which leaves out what Maven or a plugin asks.
+    pub(crate) fn summary(&self) -> String {
+        let requests = usize::try_from(rv_repo::requests_sent()).unwrap_or(usize::MAX);
+        format!(
+            "raeva.lock pins {}, {} of them plugin files; {} made by raeva",
+            crate::commands::util::plural(self.files, "file", "files"),
+            self.plugins,
+            crate::commands::util::plural(requests, "repository request", "repository requests"),
+        )
+    }
 }
 
 /// How many files `lock` pins on `platforms`, its plugin tables' included,
@@ -655,7 +1081,7 @@ const SHOWN_UNVERIFIED: usize = 5;
 /// Warn that raeva.lock pins files a repository published no checksum file
 /// for, which `--allow-missing-checksums` accepted when they were locked.
 fn warn_locked_missing_checksums(
-    files: &std::collections::BTreeMap<String, rv_maven_types::Digest>,
+    files: &std::collections::BTreeMap<String, rv_maven_types::Sha256>,
     output: &Output,
 ) {
     if files.is_empty() {
@@ -748,7 +1174,7 @@ impl LockDownloadContext {
             .client
             .policy()
             .admit(
-                models.iter().flat_map(ReactorModel::declared_repositories),
+                models.iter().flat_map(ReactorModel::vouched_repositories),
                 rv_repo::Declaration::LocalPom,
             )
             .admitted;
@@ -827,6 +1253,8 @@ struct SyncRun<'a> {
     widened: bool,
     start: Instant,
     output: &'a Output,
+    /// raeva.lock as the run found it, which it owes.
+    put_back: Option<&'a PutBack>,
 }
 
 impl SyncRun<'_> {
@@ -928,14 +1356,16 @@ impl SyncRun<'_> {
             // fails the resolution among every repository searched; the
             // restore of the lock as written names it as such.
             Err(err) if models_match && !matches!(err, CliError::LockfileMismatch { .. }) => {
-                self.output.step("Downloading the locked artifacts...");
-                self.download_lock(&selected, &models, None, None).await?;
+                self.announce_download(&selected).await;
+                if let Err(download) = self.download_lock(&selected, &models, None, None).await {
+                    return Err(resolve::with_first_finding(download, &err));
+                }
                 return Err(err);
             }
             Err(err) => return Err(err),
         };
         let downloads = with_origins_of(&selected, &resolved.lock, false);
-        self.output.step("Downloading the locked artifacts...");
+        self.announce_download(&downloads).await;
         self.download_lock(
             &downloads,
             &models,
@@ -961,10 +1391,10 @@ impl SyncRun<'_> {
         // The option names too, which a frozen check compares.
         if crate::commands::lock_inputs::reads_unnamed_jdk(config, &ambient)
             || previous.config_hash.as_deref() != Some(config_hash.as_str())
-            || previous.maven != config.lock.maven.mode
+            || previous.maven != config.lock.maven.mode()
             || previous.resolution.command_line != command_line_names(config, &ambient)
             || previous.unread_property_name().is_some()
-            || reads_hidden_env(config, previous)
+            || reads_hidden_env(config, &previous.resolution.ambient_inputs)
         {
             return Ok(None);
         }
@@ -1030,7 +1460,7 @@ impl SyncRun<'_> {
         // Offline, the restore reads only the store and local repositories,
         // and fails on a file they lack.
         if !self.mode.offline() {
-            self.output.step("Downloading the locked artifacts...");
+            self.announce_download(&selected).await;
         }
         let restored = match &resolved {
             Some(resolved) => {
@@ -1074,7 +1504,7 @@ impl SyncRun<'_> {
             }
             // The Maven 3.9 checks of new plugin tables read what the
             // modules' resolution reads, which raeva.lock does not hold.
-            (true, _) if config.lock.maven.mode == rv_maven_types::MavenMode::Maven39 => {
+            (true, _) if config.lock.maven.mode() == rv_maven_types::MavenMode::Maven39 => {
                 return Ok(None);
             }
             (true, held) => {
@@ -1089,13 +1519,21 @@ impl SyncRun<'_> {
         lock.mark_missing_checksums(&self.client.admissions(), Some(found));
         if kept && lock == *found {
             if !recorded && keep {
-                record_checked(config, &self.client, &self.platforms, Some(found));
+                record_checked(
+                    config,
+                    &self.client,
+                    &self.platforms,
+                    Checked::Read(found),
+                    None,
+                );
             }
+            self.record_use(found).await?;
             return Ok(Some(self.finish(&selected, Vec::new(), Headline::Checked)));
         }
         let before = lock_bytes(&config.lock_path);
         self.write(&lock)?;
-        record_checked(config, &self.client, &self.platforms, None);
+        record_checked(config, &self.client, &self.platforms, Checked::Kept, None);
+        self.record_use(&lock).await?;
         // Plugin tables resolved again can come out as they were.
         if before.is_some() && lock_bytes(&config.lock_path) == before {
             return Ok(Some(self.finish(&selected, Vec::new(), Headline::UpToDate)));
@@ -1105,7 +1543,8 @@ impl SyncRun<'_> {
     }
 
     /// `pins` holds the pins of `previous`, or of `unreadable`, which other
-    /// bytes must not replace without `--update`.
+    /// bytes must not replace without `--update`. A lock whose tables were
+    /// all resolved here, from `begun` on, is recorded as checked in full.
     async fn resolve_and_write(
         &self,
         models: &[ReactorModel],
@@ -1113,6 +1552,7 @@ impl SyncRun<'_> {
         held: Option<&Lockfile>,
         pins: Option<&Lockfile>,
         unreadable: Option<&regenerate::Unreadable>,
+        begun: Option<FullCheck>,
     ) -> Result<SyncOutcome> {
         let config = self.config;
         self.output.step("Resolving dependencies...");
@@ -1129,7 +1569,7 @@ impl SyncRun<'_> {
         if !self.args.update
             && let Some(pins) = pins
         {
-            download::check_repinned(pins, &resolved.lock, &self.store).await?;
+            download::check_repinned(pins, &resolved.lock)?;
         }
         self.output.step("Downloading artifacts...");
         self.download_lock(&resolved.lock, models, Some(&resolved), None)
@@ -1150,12 +1590,12 @@ impl SyncRun<'_> {
         self.download_merged(&lock, &fetched, models, &resolved)
             .await?;
         warn_system_scope_from_lock(&lock);
+        let mut tables = plugins::Tables::Resolved;
         if plugins::wanted(config) {
             let carried = unreadable.and_then(|unreadable| unreadable.pins.as_ref());
             let failed = self.recorded().then(Vec::new);
             let reads = Some(&resolved.pom_reads);
-            self.attach_plugins(&mut lock, models, held, carried, failed, reads)
-                .await?;
+            tables = (self.attach_plugins(&mut lock, models, held, carried, failed, reads)).await?;
         }
         // After the merge and the plugin tables, so a platform kept from the
         // previous lock and a plugin file take what this run learned of the
@@ -1163,7 +1603,39 @@ impl SyncRun<'_> {
         lock.mark_missing_checksums(&self.client.admissions(), pins);
         let before = lock_bytes(&config.lock_path);
         self.write(&lock)?;
-        record_checked(config, &self.client, &self.platforms, None);
+        let resolved_all = match tables {
+            plugins::Tables::Resolved => true,
+            // The check read `held`, which stands for the lock written only
+            // where both are the bytes raeva.lock held before; compared in
+            // memory, as raeva.lock may be written again meanwhile. That
+            // check read the newest SNAPSHOT builds the policies allow, and
+            // a frozen check reads the locked ones.
+            plugins::Tables::CheckedHere => match held {
+                Some(held)
+                    if lock.to_toml().ok().is_some_and(|text| {
+                        Some(text.as_bytes()) == before.as_deref()
+                            && held.to_toml().ok() == Some(text)
+                    }) =>
+                {
+                    let (store, client) =
+                        (self.store.clone(), self.mode.restoring(self.client.clone()));
+                    (plugins::checked(config, store, client, held, models, &self.platforms).await)
+                        .is_empty()
+                }
+                _ => false,
+            },
+            plugins::Tables::Unchecked => false,
+        };
+        let full = begun.filter(|_| resolved_all);
+        let full_check = record_checked(
+            config,
+            &self.client,
+            &self.platforms,
+            Checked::Wrote(&lock),
+            full,
+        )
+        .filter(|_| self.stands_for_frozen_check(&lock, models));
+        self.record_use(&lock).await?;
         let (client, project) = (self.client.clone(), project_key(config));
         let (checked, started) = (
             self.snapshot_checks(previous, &lock, models),
@@ -1192,12 +1664,36 @@ impl SyncRun<'_> {
 
         let mut outcome = self.finish(&lock, changes, headline);
         outcome.snapshot_check = Some(Box::new(record));
+        outcome.full_check = full_check;
         tracing::info!(
             artifacts = outcome.dep_count,
             elapsed_ms = self.start.elapsed().as_millis() as u64,
             "sync complete"
         );
         Ok(outcome)
+    }
+
+    /// Whether this run's resolution of `lock`, recorded as a full check,
+    /// stands for the `--frozen` check `raeva sync --build` would end with:
+    /// it resolved every platform the lock records, this machine's among
+    /// them, and that check would refuse nothing its resolution passed over,
+    /// a JDK `[lock] jdks` does not list or that does not tell its version,
+    /// a recording `[plugins] record` names, a pin without a checksum. A
+    /// repository on this file system makes every check a full one anyway.
+    fn stands_for_frozen_check(&self, lock: &Lockfile, models: &[ReactorModel]) -> bool {
+        let config = self.config;
+        let host = Platform::current().map(|platform| platform.os_arch()).ok();
+        (lock.platforms.iter()).all(|entry| self.platforms.contains(&entry.platform))
+            && (self.platforms.iter()).any(|platform| Some(platform.os_arch()) == host)
+            && unlisted_host_jdk(config).is_none()
+            && crate::commands::lock_inputs::refuse_unnamed_jdk_reads(
+                config,
+                &recorded_ambient(lock),
+            )
+            .is_ok()
+            && config.plugin_trace().is_none()
+            && lock.missing_checksum_files().is_empty()
+            && !reads_local_repository(config, models)
     }
 
     /// Give `lock` the plugin tables of its platforms.
@@ -1209,7 +1705,7 @@ impl SyncRun<'_> {
         carried: Option<&Lockfile>,
         failed: Option<Vec<Platform>>,
         pom_reads: Option<&resolve::ModulePomReads>,
-    ) -> Result<()> {
+    ) -> Result<plugins::Tables> {
         let (store, client) = (self.store.clone(), self.client.clone());
         let output = self.output;
         plugins::attach(
@@ -1225,6 +1721,115 @@ impl SyncRun<'_> {
             pom_reads,
         )
         .await
+    }
+
+    /// A `--frozen` check of `checked`, with its plugin tables `held`, that
+    /// resolves nothing, for a lock this home checked in full as it reads,
+    /// as `validated`, against the same inputs, with the same raeva, Maven
+    /// release, options and routes ([`fully_checked`]).
+    /// [`check_frozen_local`] passed, so the POMs and configuration are as
+    /// the lock records; what a full check would still find is checked as a
+    /// plain sync that keeps the lock checks it, and the files are restored
+    /// as there. `--frozen` keeps the locked SNAPSHOT builds, so no SNAPSHOT
+    /// check is due. `None`, with the reason logged, when the full check
+    /// runs instead.
+    async fn checked_before(
+        &self,
+        checked: &FrozenLocal,
+        held: Option<&Lockfile>,
+        validated: &Lockfile,
+        begun: Option<&FullCheck>,
+    ) -> Option<SyncOutcome> {
+        let config = self.config;
+        let (models, platforms) = (&checked.models, &checked.platforms);
+        let miss = |why: &str| {
+            tracing::info!("raeva.lock is checked in full: {why}");
+            None
+        };
+        if self.checked_otherwise() {
+            return miss("raeva.lock was changed since raeva checked it");
+        }
+        if !checked.models_match {
+            return miss("the POMs changed since it was written");
+        }
+        if let Err(why) = fully_checked(config, &self.client, platforms, validated, begun) {
+            return miss(why);
+        }
+        let Ok(selected) = checked.lock.select_platforms(platforms) else {
+            return miss("it records other platforms");
+        };
+        let rows = (selected.platforms.iter()).flat_map(|entry| &entry.artifacts);
+        if lock_needs_fresh_resolution(&selected, config, models)
+            || !rows
+                .clone()
+                .all(rv_lock::LockArtifact::checksums_as_resolved)
+        {
+            return miss("a plain sync would resolve it again");
+        }
+        if !extension_jars_stored(config, &self.store, &selected, models)
+            .await
+            .is_ok_and(|stored| stored)
+        {
+            return miss("the store lacks a build extension's jars");
+        }
+        if reads_local_repository(config, models) {
+            return miss("a repository is on this file system, where a listing can change");
+        }
+        if plugins::check_held(config, held, platforms).is_err()
+            || plugins::check_traced(config, validated, platforms).is_err()
+            || !held.is_none_or(|held| {
+                plugins::fresh(config, self.client.policy(), held, models, platforms)
+                    .is_ok_and(|fresh| fresh)
+            })
+        {
+            return miss("its plugin tables do not hold");
+        }
+        let plugin_reads: BTreeSet<AmbientInput> = (held.iter())
+            .flat_map(|held| &held.platforms)
+            .filter(|entry| platforms.contains(&entry.platform))
+            .filter_map(|entry| entry.plugins.as_ref())
+            .flat_map(|tables| tables.host_inputs.iter().cloned())
+            .collect();
+        if crate::commands::lock_inputs::reads_unnamed_jdk(config, &plugin_reads)
+            || reads_hidden_env(config, &plugin_reads)
+        {
+            return miss("its plugins read a JDK or a variable this host does not tell");
+        }
+        if !matches!(
+            self.download_lock(&selected, models, None, None).await,
+            Ok(true)
+        ) {
+            return miss("its files could not be restored as it pins them");
+        }
+        if let Some(held) = held.filter(|_| plugins::wanted(config)) {
+            let (store, client) = (self.store.clone(), self.client.clone());
+            let fetched = plugins::fetch(config, store, client, held, models, platforms, &[]);
+            if fetched.await.is_err() {
+                return miss("its plugins' files could not be restored as it pins them");
+            }
+        }
+        tracing::info!(
+            "raeva.lock was checked here in full for these inputs; it is not resolved again"
+        );
+        // A file restored past a failing repository matched its pin, and
+        // the earlier check stands: no check is made again for it.
+        for mut warning in
+            (self.output).discard_warnings(crate::output::WarningCode::RepositoryFallback)
+        {
+            warning.context["restored"] = true.into();
+            self.output.warn(warning);
+        }
+        Some(self.finish(&selected, Vec::new(), Headline::Checked))
+    }
+
+    /// Whether this home last wrote or checked other bytes of raeva.lock
+    /// for the same project and inputs.
+    fn checked_otherwise(&self) -> bool {
+        let Some(bytes) = lock_bytes(&self.config.lock_path) else {
+            return false;
+        };
+        (self.client.checked_lock(&checked_key(self.config, &bytes)))
+            .is_some_and(|(recorded, _)| recorded != lock_digest(&bytes))
     }
 
     /// Whether raeva.lock as it is now is one this home wrote, or checked,
@@ -1248,10 +1853,27 @@ impl SyncRun<'_> {
     fn write(&self, lock: &Lockfile) -> Result<()> {
         lock.warn_on_env_values(self.config.host().env_values());
         let path = &self.config.lock_path;
-        lock.write_atomic(path).map_err(|err| match err {
-            rv_lock::LockError::Io { source, .. } => CliError::io_at(path)(source),
-            other => other.into(),
-        })
+        let write = || {
+            lock.write_atomic(path).map_err(|err| match err {
+                rv_lock::LockError::Io { source, .. } => CliError::io_at(path)(source),
+                other => other.into(),
+            })
+        };
+        match self.put_back {
+            Some(put_back) => put_back.write(lock.to_toml()?.into_bytes(), write),
+            None => write(),
+        }
+    }
+
+    /// Say that the locked artifacts are downloaded where the store lacks a
+    /// file `lock` pins: a restore of what it holds fetches nothing.
+    async fn announce_download(&self, lock: &Lockfile) {
+        for (_, sha256) in lock.pinned_files().into_keys() {
+            if !self.store.exists_async(&sha256).await {
+                self.output.step("Downloading the locked artifacts...");
+                return;
+            }
+        }
     }
 
     /// Restore each platform with its own settings, declarations and policies.
@@ -1398,7 +2020,7 @@ impl SyncRun<'_> {
         }
         let found = rv_repo::RepositoryPolicy::screen(
             self.config,
-            others.iter().flat_map(ReactorModel::declared_repositories),
+            others.iter().flat_map(ReactorModel::vouched_repositories),
             rv_repo::Declaration::LocalPom,
         )
         .admitted;
@@ -1434,7 +2056,7 @@ impl SyncRun<'_> {
         lock: &Lockfile,
         fetched: &std::collections::BTreeSet<(
             rv_maven_types::ArtifactCoord,
-            rv_maven_types::Digest,
+            rv_maven_types::Sha256,
         )>,
         models: &[ReactorModel],
         resolved: &ResolvedReactorLock,
@@ -1499,6 +2121,10 @@ impl SyncRun<'_> {
     }
 
     /// What every successful mode ends with.
+    async fn record_use(&self, lock: &Lockfile) -> Result<()> {
+        crate::commands::util::record_use(self.config, &self.store, lock, []).await
+    }
+
     fn finish(&self, lock: &Lockfile, changes: Vec<String>, headline: Headline) -> SyncOutcome {
         SyncOutcome {
             dep_count: count_dependencies(
@@ -1509,6 +2135,7 @@ impl SyncRun<'_> {
             headline,
             trace: None,
             snapshot_check: None,
+            full_check: None,
         }
     }
 }
@@ -1555,6 +2182,8 @@ pub(crate) fn check_frozen_inputs(config: &Config) -> Result<()> {
         update: false,
         platforms: Vec::new(),
         allow_missing_checksums: false,
+        build: Vec::new(),
+        record: false,
     };
     let pom_exists = config.project_root.join("pom.xml").is_file();
     check_frozen_local(config, &args, pom_exists, false).map(drop)
@@ -1671,6 +2300,7 @@ fn other_platform_origin(err: CliError, lock: &Lockfile, recorded: &Lockfile) ->
     let CliError::Download {
         failures,
         first: rv_repo::RepoError::UntrustedRepoUrl(repo),
+        ..
     } = &err
     else {
         return err;
@@ -1746,41 +2376,64 @@ fn unnamed_jdk(config: &Config) -> String {
 /// resolution reads it. A restore of the same coordinates as a dependency,
 /// of this project or another sharing the store, may have stored one from
 /// a repository the extension does not resolve from, so a jar counts only
-/// as a plugin repository served it: one the settings' profiles, the POMs
-/// (the super POM's included) or Maven's request declare, each unless an
-/// earlier one has its id, as Maven orders them. A plugin repository only
-/// a remote parent declares is not among them, so its jars resolve again.
+/// as a plugin repository's route served it: one the settings' profiles, the
+/// module's POM (the super POM's included) or Maven's request declare, each
+/// unless an earlier one has its id, as Maven orders them. Another module's
+/// do not count, as Maven reads a module's extensions from its own. A
+/// plugin repository only a remote parent declares is not among them, so
+/// its jars resolve again.
 async fn extension_jars_stored(
     config: &Config,
     store: &Store,
     lock: &Lockfile,
     models: &[ReactorModel],
 ) -> Result<bool> {
-    let declared = (config.profile_plugin_repositories().iter())
-        .map(Repository::from)
-        .chain(
-            models
-                .iter()
-                .flat_map(ReactorModel::declared_plugin_repositories),
-        )
-        .chain(config.plugin_repositories().iter().map(Repository::from));
-    let mut plugin_repositories: Vec<Repository> = Vec::new();
-    for repo in declared {
-        if repo.id.is_none() || !(plugin_repositories.iter()).any(|known| known.id == repo.id) {
-            plugin_repositories.push(repo);
-        }
-    }
-    let from_plugin_repository = |served: &[(String, String)]| {
-        (served.iter()).any(|(url, _)| {
-            (plugin_repositories.iter()).any(|known| {
-                plugins::same_repository(url, rv_config::stored_repository(&known.url))
-            })
-        })
-    };
-    for (_, jar) in (lock.platforms.iter()).flat_map(rv_lock::LockPlatform::extension_jars) {
-        let (indexed, served) = store.indexed_and_served(&jar.coord(), &jar.sha256).await?;
-        if !indexed || !from_plugin_repository(&served) {
-            return Ok(false);
+    // A lock module no model holds, as on a platform the run has no model
+    // of, takes every module's.
+    let every: Vec<Repository> = (models.iter())
+        .flat_map(ReactorModel::declared_plugin_repositories)
+        .collect();
+    let origins = rv_lock::LockOrigins::for_root(&config.project_root);
+    for entry in &lock.platforms {
+        for module in entry
+            .modules
+            .iter()
+            .filter(|module| !module.extensions.is_empty())
+        {
+            let own: Vec<Repository> = (models.iter())
+                .filter(|model| model.platform == entry.platform)
+                .flat_map(|model| model.declared_plugin_repositories_of(&module.path))
+                .collect();
+            let modules = if own.is_empty() { &every } else { &own };
+            let declared = (config.profile_plugin_repositories().iter())
+                .map(Repository::from)
+                .chain(modules.iter().cloned())
+                .chain(config.plugin_repositories().iter().map(Repository::from));
+            let mut plugin_repositories: Vec<Repository> = Vec::new();
+            for repo in declared {
+                if repo.id.is_none()
+                    || !(plugin_repositories.iter()).any(|known| known.id == repo.id)
+                {
+                    plugin_repositories.push(repo);
+                }
+            }
+            let routes: Vec<_> = (plugin_repositories.iter())
+                .map(|known| rv_repo::mirrored_route(config, known))
+                .collect();
+            let from_plugin_repository = |served: &[rv_store::ServedRoute]| {
+                (served.iter()).any(|row| {
+                    (routes.iter()).any(|route| rv_repo::same_route(&origins, row, route))
+                })
+            };
+            let jars = (module.extensions.iter()).filter(|jar| {
+                !rv_maven_types::resolves_through_snapshot_metadata(jar.gav.version())
+            });
+            for jar in jars {
+                let (indexed, served) = store.indexed_and_served(&jar.coord(), &jar.sha256).await?;
+                if !indexed || !from_plugin_repository(&served) {
+                    return Ok(false);
+                }
+            }
         }
     }
     Ok(true)
@@ -1812,6 +2465,7 @@ fn with_origins_of(lock: &Lockfile, fresh: &Lockfile, support_poms_only: bool) -
         for (coord, pin) in &mut platform.support_poms {
             if let Some(fresh_pin) = found.support_poms.get(coord) {
                 pin.repo_url.clone_from(&fresh_pin.repo_url);
+                pin.other_repo_urls.clone_from(&fresh_pin.other_repo_urls);
             }
         }
     }
@@ -1835,24 +2489,65 @@ fn lock_bytes(path: &Path) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// What [`record_checked`] records raeva.lock as.
+pub(crate) enum Checked<'a> {
+    /// A lock a plain sync keeps as it reads, unchecked.
+    Kept,
+    /// A lock a check read as this.
+    Read(&'a Lockfile),
+    /// The lock a sync just wrote, or kept with CRLF line endings.
+    Wrote(&'a Lockfile),
+}
+
 /// Record that raeva.lock passed a full check of `platforms`, which read
 /// it as `checked`, or is what a sync just wrote for them, so a plain sync
 /// keeps its plugin tables without checking them again. A file replaced
 /// since the check is not recorded, and a check of other platforms of the
-/// same bytes stands.
+/// same bytes stands. A `full` check, one that resolved the lock again, or
+/// the resolution that wrote it as `checked`, is recorded with its stamp
+/// and the metadata cache's generation and second it ended in, which
+/// [`fully_checked`] reads; the lock's digest then.
 pub(crate) fn record_checked(
     config: &Config,
     client: &RepoClient,
     platforms: &[Platform],
-    checked: Option<&Lockfile>,
-) {
-    let Some(bytes) = lock_bytes(&config.lock_path) else {
-        return;
+    checked: Checked<'_>,
+    full: Option<FullCheck>,
+) -> Option<String> {
+    let bytes = lock_bytes(&config.lock_path)?;
+    let read = parse_lock(&bytes);
+    let holds = match checked {
+        Checked::Kept => true,
+        Checked::Read(lock) => read.as_ref() == Some(lock),
+        Checked::Wrote(lock) => holds_written(lock, &bytes),
     };
-    if checked.is_some_and(|checked| !reads_as(&bytes, checked)) {
-        return;
+    if !holds {
+        return None;
     }
-    let (project, sha256) = (checked_key(config, &bytes), lock_digest(&bytes));
+    let hash = read.and_then(|lock| hash_of(config, &lock));
+    let (project, sha256) = (key_for(config, hash.as_deref()), lock_digest(&bytes));
+    // Recorded as of now, unless another process changed the metadata
+    // cache while the check read it, the check went on from a repository
+    // on an answer that a later check may not get ([`rv_repo::MoveOn`]), or
+    // its models tested a file whose result raeva.lock does not record.
+    let full = (full.filter(|full| {
+        !matches!(checked, Checked::Kept)
+            && full.lock.as_ref().is_none_or(|lock| *lock == sha256)
+            && !crate::commands::lock_inputs::tests_unrecorded_files(config)
+    }))
+    .filter(|full| full.unrepeated == rv_repo::unrepeated_moves())
+    .and_then(|full| {
+        let stamp = check_stamp(client, &bytes, hash.as_deref()?, &full.inputs)?;
+        let (generation, second) = client.cache_unchanged_by_others(&full.writes)?;
+        Some(FullLine {
+            stamp,
+            second,
+            generation,
+        })
+    });
+    let fulls: Vec<String> = (full.iter())
+        .flat_map(|full| platforms.iter().map(|platform| full.line(platform)))
+        .collect();
     let mut covered: Vec<String> = platforms.iter().map(ToString::to_string).collect();
     if let Some((_, held)) = client
         .checked_lock(&project)
@@ -1860,9 +2555,307 @@ pub(crate) fn record_checked(
     {
         covered.extend(held.lines().map(str::to_string));
     }
+    // This check replaces an earlier one of the same platforms and stamp.
+    if let Some(full) = &full {
+        let replaced = |line: &String| {
+            (FullLine::parse(&full.stamp, line))
+                .is_some_and(|(_, platform)| platforms.contains(&platform))
+        };
+        covered.retain(|line| !replaced(line));
+    }
+    // Each combination of options a build of the same lock runs with adds
+    // its own; past the bound only this check's stay.
+    let held = (covered.iter()).filter(|line| line.starts_with(FULL));
+    if !fulls.is_empty() && held.count() + fulls.len() > MAX_FULL_CHECKS {
+        covered.retain(|line| !line.starts_with(FULL));
+    }
+    let recorded = !fulls.is_empty();
+    covered.extend(fulls);
     covered.sort();
     covered.dedup();
-    client.record_checked_lock(&project, &sha256, &covered.join("\n"));
+    let written = client.record_checked_lock(&project, &sha256, &covered.join("\n"));
+    (recorded && written).then_some(sha256)
+}
+
+/// The prefix of a line of the checked record that [`record_checked`]
+/// writes for a full check; a platform's own line never starts so.
+const FULL: &str = "full ";
+
+/// The most full checks of one raeva.lock a home keeps.
+const MAX_FULL_CHECKS: usize = 64;
+
+/// A full check of raeva.lock, or a sync's resolution of the raeva.lock
+/// it writes, as it began: the lock's digest then, for a check of the lock
+/// as it reads, the [`inputs_stamp`] of what it reads besides, the
+/// metadata cache's write count and the moves from one repository to the
+/// next that do not repeat so far, which [`record_checked`] compares with
+/// the counts when it ended.
+pub(crate) struct FullCheck {
+    lock: Option<String>,
+    inputs: String,
+    writes: rv_store::metadata_cache::WriteCount,
+    unrepeated: u64,
+}
+
+impl FullCheck {
+    /// A full check of raeva.lock as it reads now, before the check reads
+    /// the metadata cache. `None` when there is no record to keep of it.
+    pub(crate) fn begin(config: &Config, client: &RepoClient) -> Option<Self> {
+        let resolving = Self::resolving(config, client)?;
+        let bytes = lock_bytes(&config.lock_path)?;
+        Some(Self {
+            lock: Some(lock_digest(&bytes)),
+            ..resolving
+        })
+    }
+
+    /// A resolution of the raeva.lock a sync then writes, before it reads
+    /// the metadata cache.
+    fn resolving(config: &Config, client: &RepoClient) -> Option<Self> {
+        let writes = client.cache_writes()?;
+        Some(Self {
+            lock: None,
+            inputs: inputs_stamp(config, client)?,
+            writes,
+            unrepeated: rv_repo::unrepeated_moves(),
+        })
+    }
+}
+
+/// A line of the checked record that [`record_checked`] writes for a full
+/// check: its [`check_stamp`], and the second and the metadata cache's
+/// generation the check ended in.
+struct FullLine {
+    stamp: String,
+    second: i64,
+    generation: rv_store::metadata_cache::CacheGeneration,
+}
+
+impl FullLine {
+    fn line(&self, platform: &Platform) -> String {
+        format!(
+            "{FULL}{} {} {} {platform}",
+            self.stamp, self.second, self.generation
+        )
+    }
+
+    /// The line of a full check of `platform` with the stamp `stamp` that
+    /// `line` is, and the platform.
+    fn parse(stamp: &str, line: &str) -> Option<(Self, Platform)> {
+        let rest = line
+            .strip_prefix(FULL)?
+            .strip_prefix(stamp)?
+            .strip_prefix(' ')?;
+        let mut fields = rest.split(' ');
+        let (second, generation, platform) = (fields.next()?, fields.next()?, fields.next()?);
+        let full = Self {
+            stamp: stamp.to_string(),
+            second: second.parse().ok()?,
+            generation: generation.parse().ok()?,
+        };
+        Some((full, platform.parse().ok()?)).filter(|_| fields.next().is_none())
+    }
+}
+
+/// What a full check of the raeva.lock of `lock`'s bytes read: the lock,
+/// the inputs [`checked_key`] covers and, as `inputs` stamps them, the rest.
+/// It is a digest under the key beside the metadata cache, which CI caches
+/// carry, so the record holds no secret. `None` when there is no key or the
+/// inputs give no hash: no full check is kept.
+fn check_stamp(client: &RepoClient, lock: &[u8], hash: &str, inputs: &str) -> Option<String> {
+    let mut digest = client.keyed_digest()?;
+    for field in [lock_digest(lock).as_str(), hash, inputs] {
+        digest.update(&(field.len() as u64).to_le_bytes());
+        digest.update(field.as_bytes());
+    }
+    Some(digest.finalize_hex())
+}
+
+/// What a full check of raeva.lock reads besides the lock and the inputs
+/// [`checked_key`] covers: this raeva build, whether it ran offline, the
+/// Maven release and its jars, the `-D`, `-P` and `-s` options, the
+/// settings, configuration and `.mvn` option files, the mirrors,
+/// credentials and proxies its requests take, and the JDK, as a digest
+/// under the key beside the metadata cache. `None` when there is no key or
+/// a file cannot be read.
+fn inputs_stamp(config: &Config, client: &RepoClient) -> Option<String> {
+    use secrecy::ExposeSecret as _;
+    let mut digest = client.keyed_digest()?;
+    let mut field = |bytes: &[u8]| {
+        digest.update(&(bytes.len() as u64).to_le_bytes());
+        digest.update(bytes);
+    };
+    let optional = |value: Option<&str>| match value {
+        Some(value) => format!("+{value}"),
+        None => "-".to_string(),
+    };
+    field(env!("CARGO_PKG_VERSION").as_bytes());
+    // Builds of one version differ; the binary's own stamp tells them.
+    let binary = (std::env::current_exe().ok())
+        .and_then(|path| std::fs::File::open(path).ok())
+        .and_then(|file| rv_store::file_stamp(&file, &file.metadata().ok()?))?;
+    field(binary.as_bytes());
+    field(&[u8::from(client.is_offline())]);
+    let release = &config.lock.maven.release;
+    field(release.version().as_bytes());
+    let read = release.fingerprint();
+    field(optional(read.map(|read| read.maven_core_sha256.as_str())).as_bytes());
+    field(optional(read.map(|read| read.maven_model_builder_sha256.as_str())).as_bytes());
+    let line = config.command_line();
+    for (option, values) in [
+        ("-D", &line.defines),
+        ("-P", &line.profiles),
+        ("-s", &line.settings),
+    ] {
+        for value in values {
+            field(option.as_bytes());
+            field(value.as_bytes());
+        }
+    }
+    let mvn = config.mvn_dir();
+    let files = [
+        config.settings_path.clone(),
+        Some(config.user_config_path.clone()),
+        Some(config.project_config_path.clone()),
+        Some(mvn.join("maven.config")),
+        Some(mvn.join("jvm.config")),
+    ];
+    for path in files.iter().flatten() {
+        field(path.to_string_lossy().as_bytes());
+        match rv_config::read_optional_project_input(path) {
+            Ok(Some(bytes)) => field(&bytes),
+            Ok(None) => field(b"-"),
+            Err(_) => return None,
+        }
+    }
+    for mirror in config.mirrors() {
+        field(b"mirror");
+        field(optional(mirror.id.as_deref()).as_bytes());
+        field(mirror.url.as_bytes());
+        field(mirror.mirror_of.join(",").as_bytes());
+        field(optional(mirror.mirror_of_layouts.as_deref()).as_bytes());
+        field(&[u8::from(mirror.blocked)]);
+        field(optional(mirror.declared_url.as_deref()).as_bytes());
+    }
+    for auth in config.auth() {
+        field(b"auth");
+        field(optional(auth.id.as_deref()).as_bytes());
+        field(optional(auth.username.as_deref()).as_bytes());
+        let password = auth.password.as_ref().map(|secret| secret.expose_secret());
+        field(optional(password).as_bytes());
+        let token = auth.token.as_ref().map(|secret| secret.expose_secret());
+        field(optional(token).as_bytes());
+        field(&[u8::from(auth.password_dropped)]);
+    }
+    for proxy in config.proxies() {
+        field(format!("{proxy:?}").as_bytes());
+        let password = proxy.password.as_ref().map(|secret| secret.expose_secret());
+        field(optional(password).as_bytes());
+        let token = proxy.token.as_ref().map(|secret| secret.expose_secret());
+        field(optional(token).as_bytes());
+        let named = (proxy.token_env.as_deref()).and_then(|name| std::env::var(name).ok());
+        field(optional(named.as_deref()).as_bytes());
+    }
+    // And the options the resolver reads from the JVM's command line.
+    for name in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "MAVEN_OPTS",
+        "MAVEN_DEBUG_OPTS",
+        "MAVEN_ARGS",
+        "JAVA_TOOL_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "_JAVA_OPTIONS",
+        // The zone a `daily` row falls due in.
+        "TZ",
+    ] {
+        let value = std::env::var(name).ok();
+        field(optional(value.as_deref()).as_bytes());
+    }
+    let host = config.host();
+    // The JVM properties those options give, argument files read.
+    let environment = host.host_environment();
+    let properties: BTreeSet<_> = environment.system_properties().iter().collect();
+    for (name, value) in properties {
+        field(name.as_bytes());
+        field(value.as_bytes());
+    }
+    field(optional(host.java_home()).as_bytes());
+    field(optional(host.named_java_version()).as_bytes());
+    Some(digest.finalize_hex())
+}
+
+/// Whether a repository the configuration or the project's POMs name is a
+/// directory, whose version listings a check reads as they are now.
+fn reads_local_repository(config: &Config, models: &[ReactorModel]) -> bool {
+    let local = |url: &str| {
+        let url: String = (url.chars())
+            .filter(|c| !c.is_whitespace() && !c.is_control())
+            .collect();
+        let url = url.as_str();
+        url.get(..5)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
+            || rv_lock::is_project_relative_origin(url)
+    };
+    let configured = (config.repositories().iter())
+        .chain(config.settings_repositories())
+        .chain(config.plugin_repositories())
+        .chain(config.profile_plugin_repositories())
+        .map(|repo| repo.url.as_str())
+        .chain(config.mirrors().iter().map(|mirror| mirror.url.as_str()));
+    let declared = (models.iter()).flat_map(|model| {
+        (model.declared_repositories()).chain(model.declared_plugin_repositories())
+    });
+    configured.clone().any(local) || declared.into_iter().any(|repo| local(&repo.url))
+}
+
+/// Whether this home checked raeva.lock in full as it reads, as
+/// `checked`, for each of `platforms`, with the inputs, raeva, Maven
+/// release, options and routes `now` holds the stamp of, and no metadata
+/// cache row changed since; why not, otherwise.
+fn fully_checked(
+    config: &Config,
+    client: &RepoClient,
+    platforms: &[Platform],
+    checked: &Lockfile,
+    now: Option<&FullCheck>,
+) -> std::result::Result<(), &'static str> {
+    const UNCHECKED: &str = "this home has no full check of it as it reads for these inputs, \
+                             this raeva, this Maven release, these options and these \
+                             repositories";
+    let bytes = lock_bytes(&config.lock_path).ok_or(UNCHECKED)?;
+    let lock = lock_digest(&bytes);
+    let now = (now.filter(|now| now.lock.as_ref() == Some(&lock))).ok_or(UNCHECKED)?;
+    let read = parse_lock(&bytes)
+        .filter(|read| read == checked)
+        .ok_or(UNCHECKED)?;
+    let hash = hash_of(config, &read);
+    let stamp = check_stamp(
+        client,
+        &bytes,
+        hash.as_deref().ok_or(UNCHECKED)?,
+        &now.inputs,
+    )
+    .ok_or(UNCHECKED)?;
+    let (_, covered) = (client.checked_lock(&key_for(config, hash.as_deref())))
+        .filter(|(recorded, _)| *recorded == lock)
+        .ok_or(UNCHECKED)?;
+    for platform in platforms {
+        let full = (covered.lines())
+            .filter_map(|line| FullLine::parse(&stamp, line))
+            .find_map(|(full, checked)| (checked == *platform).then_some(full))
+            .ok_or(UNCHECKED)?;
+        // A cached file written or fallen due since, a listing the
+        // resolution reads among them, can change what the check says.
+        if client.cache_changed_since(full.second, &full.generation) {
+            return Err("the metadata cache changed since its last full check");
+        }
+    }
+    Ok(())
 }
 
 /// Whether the home of `client` wrote or checked raeva.lock as it reads,
@@ -1893,16 +2886,30 @@ async fn record_traced(config: &Config, before: Option<&[u8]>, written: &Lockfil
     if let Some((_, platforms)) = (client.checked_lock(&checked_key(config, before)))
         .filter(|(at, _)| *at == lock_digest(before))
     {
+        // The trace is not a full check of the lock it wrote.
+        let platforms: Vec<&str> = (platforms.lines())
+            .filter(|line| !line.starts_with(FULL))
+            .collect();
         let project = checked_key(config, &after);
-        client.record_checked_lock(&project, &lock_digest(&after), &platforms);
+        client.record_checked_lock(&project, &lock_digest(&after), &platforms.join("\n"));
     }
 }
 
+/// Whether `bytes` are the text of `lock`, as a sync writes it or keeps it
+/// with CRLF line endings.
+fn holds_written(lock: &Lockfile, bytes: &[u8]) -> bool {
+    lock.to_toml().is_ok_and(|text| {
+        (text.as_bytes() == bytes)
+            || std::str::from_utf8(bytes).is_ok_and(|kept| kept.replace("\r\n", "\n") == text)
+    })
+}
+
 fn reads_as(bytes: &[u8], lock: &Lockfile) -> bool {
-    (std::str::from_utf8(bytes).ok())
-        .and_then(|text| Lockfile::from_toml(text).ok())
-        .as_ref()
-        == Some(lock)
+    parse_lock(bytes).as_ref() == Some(lock)
+}
+
+fn parse_lock(bytes: &[u8]) -> Option<Lockfile> {
+    (std::str::from_utf8(bytes).ok()).and_then(|text| Lockfile::from_toml(text).ok())
 }
 
 fn lock_digest(bytes: &[u8]) -> String {
@@ -1913,12 +2920,23 @@ fn lock_digest(bytes: &[u8]) -> String {
 /// and the lock hash of `lock`'s inputs with the host's directories as they
 /// are, which the lock's own hash reads as markers.
 fn checked_key(config: &Config, lock: &[u8]) -> String {
-    let raw = (std::str::from_utf8(lock).ok())
-        .and_then(|text| Lockfile::from_toml(text).ok())
-        .and_then(|lock| {
-            resolution_config_hash(&config.with_host_paths(), &recorded_ambient(&lock)).ok()
-        });
-    format!("{}\n{}", project_key(config), raw.unwrap_or_default())
+    key_for(config, checked_hash(config, lock).as_deref())
+}
+
+/// [`checked_key`] for the lock whose [`checked_hash`] is `hash`.
+fn key_for(config: &Config, hash: Option<&str>) -> String {
+    format!("{}\n{}", project_key(config), hash.unwrap_or_default())
+}
+
+/// The lock hash of `lock`'s inputs with the host's directories as they
+/// are, which [`checked_key`] holds.
+fn checked_hash(config: &Config, lock: &[u8]) -> Option<String> {
+    hash_of(config, &parse_lock(lock)?)
+}
+
+/// [`checked_hash`] of the lock as read.
+fn hash_of(config: &Config, lock: &Lockfile) -> Option<String> {
+    resolution_config_hash(&config.with_host_paths(), &recorded_ambient(lock)).ok()
 }
 
 /// The project a SNAPSHOT check is recorded for: its canonical root.

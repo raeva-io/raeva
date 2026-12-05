@@ -50,7 +50,7 @@ impl Planner<'_> {
         let Some(module) = self.test_classpaths.get(pom_path) else {
             return Ok(Vec::new());
         };
-        let types = ArtifactTypes::pending(self.resolver().ctx.config.lock.maven.mode);
+        let types = ArtifactTypes::pending(self.resolver().ctx.config.lock.maven.mode());
         types.define((plugin_set.handlers.iter()).flat_map(|(_, defined)| defined.iter().cloned()));
         let (classpath, unordered) = test_classpath(module, declared, &types);
         // What Surefire finds in its realm only a plugin dependency brings.

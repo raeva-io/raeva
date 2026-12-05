@@ -1,5 +1,284 @@
 # Offline builds and the Maven reactor
 
+## Build offline with the Maven your project uses
+
+```sh
+raeva sync --build test   # also lock the plugins every lifecycle phase binds, Surefire's provider included
+raeva mvn test            # check the lock, run the project's Maven offline from it
+```
+
+Commit `raeva.toml` and `raeva.lock` after the first command. In CI, the
+second command is the whole build step: it fails before Maven starts when
+the lock is stale.
+
+A project with the Maven Wrapper (`./mvnw`) needs the wrapper's Maven
+distribution on disk before the network goes away. The wrapper downloads
+it on its first run into `~/.m2/wrapper/dists`, or the `wrapper/dists` of
+`MAVEN_USER_HOME` where that is set; without it,
+`raeva mvn` exits 3 before Maven starts, as `./mvnw -o` fails too. Run
+`./mvnw --version` once while online, and keep that directory where the
+offline build runs, such as in the CI cache.
+
+### `raeva sync --build`
+
+`raeva sync --build <phase or goal>...` is a `raeva sync` that first writes
+into `raeva.toml` what locking that build takes, creating the file if there
+is none:
+
+- `[plugins] lock = true`, which locks the plugins the POMs declare and
+  those the lifecycle phases bind;
+- each plugin goal, such as `spotless:check` or
+  `org.example:demo-maven-plugin:1.0:run@one`, added to `[plugins] goals`;
+- `[lock] maven`, the Maven that the project's launcher runs;
+- with `--record`, `[plugins] record`, the phases and goals given, in
+  order ([Locked plugins](#locked-plugins)).
+
+Name the phases you run in `raeva sync --build <phases>`. Today a lock
+without a recording holds the same declared and lifecycle-bound plugins
+for `test` as for `verify`, and a later release may narrow it to the
+phases named. If a build misses a forked goal's plugin or a file a plugin
+fetches from a Maven repository while it runs, sync again with
+`--record`, which covers only the phases it ran.
+
+The launcher is the one `raeva mvn` runs: `[plugins] mvn`, else the Maven
+Wrapper `./mvnw` at the project root (`mvnw.cmd` on Windows), else `mvn` on
+`PATH`. On Unix a `mvnw` without the execute bit runs through `/bin/sh`,
+for this probe, the recorded build and `raeva mvn`. raeva runs
+`<launcher> --version`, which runs no build, and reads
+the `Apache Maven` version and `Maven home:` lines. A wrapper that has not
+downloaded its distribution yet downloads it then, also under `--offline`.
+raeva also reads the `maven-core` and `maven-model-builder` jars under
+that home. `[lock] maven` becomes the exact release they are of, such as
+`"3.9.16"` ([Maven line and release](configuration.md#maven-line-and-release)),
+and the sync resolves the plugin tables from those jars, so
+`[maven_release]` in `raeva.lock` records that Maven. This holds for the
+first run too, when `raeva.toml` names no Maven or another line, as with a
+Maven 3.10 on a project raeva would otherwise resolve as 3.9. Every later
+sync reads `[lock] maven` and runs no launcher. After an update of the
+Maven Wrapper, run `raeva sync --build` again: a plain sync keeps the
+plugin tables of `[lock] maven`, and warns `WRAPPER_MAVEN_NOT_LOCKED` where
+`./mvnw` runs the build and `maven-wrapper.properties` names another
+release. A Maven raeva does not lock
+builds for, such as 3.8 or 4.0, is refused (exit 3), and so is a home whose
+jars are of another release than `--version` prints. raeva checks that
+release inside `maven-core` only, and takes the `maven-model-builder` jar
+whose file name carries the same version without looking at the release
+inside it. It reads the `Maven home:` line without the spaces around it
+and as UTF-8, so for a home whose path starts or ends with a space or is
+not UTF-8 it looks at another path, and fails (exit 3) where that path
+holds no Maven. When the release changes, raeva says so.
+
+The edit keeps comments, key order, every other setting and the file's
+permissions, and does not write a file whose values are already right, so
+a second identical run changes neither file. A `raeva.toml` that is a
+link, has another name (a hard link), or is not a regular file is not
+edited (exit 3). A `[plugins]` table that sets `goals`, `record` or `mvn`
+without `lock = true`, which no other command loads, gets it first, so
+`raeva sync --build` completes such a file. When the sync fails or is
+stopped before the closing check below, `raeva.toml` and `raeva.lock` are
+put back as they were, a file the sync created removed, each unless
+something else changed it meanwhile: the next `raeva sync --frozen`
+exits as it did before. From the closing check on, both stay, since the
+`raeva.lock` the sync wrote is made for the edit, also when that check
+fails or Ctrl-C stops it.
+
+The sync ends with the check `raeva sync --frozen` makes of the
+`raeva.lock` it wrote, which `raeva mvn` then takes (see `raeva mvn` step
+3 below). When that check refuses the lock, a raeva defect or a build whose
+inputs change as it runs, the sync warns `FROZEN_CHECK_FAILED` with the
+check's first line and keeps its exit status.
+
+`--build` takes phases and goals only. A Maven option is refused (exit 2):
+give `-P`, `-D` and `-s` to raeva itself, as in
+`raeva sync -Pci --build test`, or list profiles in `raeva.toml`. A word
+that is neither a phase of Maven's `clean`, `default` or `site` lifecycle
+nor a goal is refused too. `--build` with `--frozen` is refused (exit 2),
+as `--frozen` never writes a file. With `--offline` it resolves the
+plugins from the home and the file repositories, as an offline sync does.
+`--record` needs `--build`, and is refused with `--offline` (exit 2), as
+the recorded build runs online, a Maven build under Maven's rules
+([Locked plugins](#locked-plugins)). It runs the build even when `raeva.lock`
+already holds a current recording of it, so run it again after a change
+the recording's key does not cover, such as a formatter's configuration.
+
+A plain `raeva sync` whose `raeva.toml` does not lock the plugins ends with
+`Dependencies locked. To lock the build's plugins too, so that 'raeva mvn
+test' builds offline, run raeva sync --build test.`, except under `--quiet`
+and `--json`. A `raeva sync --build` that writes `raeva.lock` ends with
+`Commit raeva.toml and raeva.lock. CI checks them with 'raeva mvn <its -P,
+-D and -s options, phases and goals>'.` Every `raeva sync --build`, and a
+`raeva mvn` whose build passed, then says `raeva.lock pins <N> files, <M>
+of them plugin files; <K> repository requests made by raeva`. The count
+is of the requests raeva sent, not of those Maven or a plugin made.
+
+### `raeva mvn`
+
+`raeva mvn <maven args>`:
+
+1. Refuses a project whose `raeva.toml` does not set `[plugins] lock = true`
+   (exit 7).
+2. Runs the launcher's `--version` and reads the jars of the `Maven home:`
+   it prints. A launcher of another Maven than the `[maven_release]` of
+   `raeva.lock`, another release or the same release with other jars, is
+   refused (exit 7) before anything else runs, naming the launcher, what
+   chose it, its version and home, the release the lock records and what
+   selects it, and the `raeva sync --build` command that locks the build
+   for the launcher's Maven. A launcher whose `--version` fails fails
+   (exit 3, `CONFIG`), as raeva cannot tell which Maven runs; exit 1 is
+   left to a failed build. So does one that reports the lock's release
+   from a home raeva cannot read or that holds the jars of another
+   release; one that reports another release is refused as above (exit
+   7), whatever its home holds. A lock that is
+   missing, invalid or records no release is reported first, before the
+   launcher runs.
+3. Checks `raeva.lock` as `raeva sync --frozen` does, with the plugin
+   tables' data from that Maven's own jars, with the same diagnostics and
+   exit codes, restoring pinned files missing from the store (offline, one
+   missing fails as `--frozen --offline` does). A lock that is missing or
+   out of date gets one hint. Where `raeva.lock` locks the plugins for the
+   Maven the launcher runs, which `[lock] maven` or the wrapper names
+   exactly, and `[plugins] goals` lists each goal given, it is `raeva sync <the -D, -P and -s
+   options given>`, which updates the plugin tables too; otherwise it is
+   `raeva sync <those options> --build <the phases and goals given>`.
+   Either names each `-D` without its value. A check that passed
+   a failing repository still warns `REPOSITORY_FALLBACK`, saying that the
+   check is made again on each run while that repository fails, as such a
+   check is not recorded. Without the network,
+   a check that needs a POM `raeva.lock` does not pin, as after a version
+   change in `pom.xml`, fails as out of date (exit 7) and names that POM,
+   rather than as a network error. Where this raeva home already made that
+   check in full of `raeva.lock` as it reads, with the same inputs, raeva
+   build, Maven release, `-D`, `-P` and `-s` options, settings and
+   configuration files, mirrors, credentials, proxies and JDK, nothing is
+   resolved again: the checks that need no resolution, as a plain
+   `raeva sync` that keeps a lock makes them, and the restore of the
+   pinned files still run. That check is `raeva sync --frozen`'s, a
+   `raeva mvn`'s, `raeva lock verify`'s, the one `raeva sync --build`
+   makes of the lock its recorded build wrote, or the resolution of a
+   plain `raeva sync` that resolved every plugin table of the lock it
+   wrote; one that kept plugin tables is none, nor is `raeva sync
+   --update`, which reads past the cache a check reads. A row of the metadata cache
+   written since that check ended, by any process, such as a version
+   listing, or fallen due since, makes the next check a full one, and a
+   check while another process wrote a row is not recorded, nor is one
+   that went on from a repository to the next on an answer the cache does
+   not keep and the settings do not decide: any answer but a 404 or a 401
+   or 403 the cache keeps, such as a 5xx, a 410, an answer too large, a
+   refused redirect or address, a refusal after a redirect to another
+   origin, or a failed connection; nor one that read on without snapshot
+   metadata it could not parse. A blocked mirror or plain HTTP
+   repository, a repository filter and a disabled release or snapshot
+   policy repeat, and do not stop the record. Writes are
+   counted, not timed, so a `raeva mvn` right after the check takes it.
+   Rows fall due by their repositories' update policy, so the first
+   `raeva mvn` after a `daily` row falls due checks in full. A project
+   that names a repository in a directory is checked in full every time,
+   and so is a lock a check with `--allow-missing-checksums` passed.
+   `raeva sync --frozen` always resolves.
+4. Exports the lock, by copying each file, never by linking into the
+   store, to a new local repository in a directory of its own under the
+   raeva cache directory, outside the checkout. Concurrent `raeva mvn` runs
+   of one checkout each get their own; Maven's `target/` is still shared.
+5. Runs the launcher in the project directory with `-o`, the
+   `active_profiles` and `inactive_profiles` of `raeva.toml`, `-s` with the
+   settings file the check read when the Maven arguments give none, the
+   Maven arguments as written, and after their options, before a `--`,
+   `-Dmaven.repo.local=<that repository>` and empty
+   `maven.repo.local.tail` and `maven.repo.local.head`, which Maven takes
+   over any other value. Maven reads
+   stdin itself; raeva passes its stdout and stderr through as they come,
+   and, on a terminal, adds `-Dstyle.color=always` unless the Maven
+   arguments choose a colour, batch mode (`-B`) or a log
+   file (`-l`), or `MAVEN_OPTS`, `MAVEN_ARGS` or `NO_COLOR` choose. The
+   mavenrc files run as `mvn` runs them.
+6. Removes the repository once Maven exits, after reading what is left of
+   its output for up to two seconds, as a process a plugin started may
+   hold it open. Ctrl-C reaches Maven too, and
+   raeva waits for it to exit; SIGTERM raeva passes on to Maven and waits
+   as well. SIGTERM goes to the launcher's own process, which `mvn` and
+   `mvnw` replace with Maven's; a launcher script of your own that starts
+   Maven as a child, rather than with `exec`, can exit first, and raeva
+   then removes the repository while Maven still runs. A repository
+   raeva could not remove, as after SIGKILL, stays
+   in the cache directory as `mvn-*` until a later `raeva mvn` finds that
+   no process, the Maven of that run included, holds it, and removes it.
+
+Every argument after `mvn` is Maven's. raeva reads the `-D`, `-P` and
+`-s` options among them as Maven reads them, in any spelling Maven takes,
+checks `raeva.lock` with them in step 3, and passes them to Maven once,
+where they were written. `.mvn/maven.config` and `MAVEN_ARGS` are read by
+raeva as for `raeva sync`, and by Maven itself. Every other option, such
+as `-B`, `-ntp`, `-q`, `-T`, `-pl`, `-am`, `-U`, `-o`, `-e`, `-X`, `-l`
+or `-t`, goes to Maven only. Refused (exit 2), before anything runs:
+
+- `-f` (`--file`), which builds another POM than the lock is checked
+  for: run raeva with `-C <the project directory>`;
+- `-gs`, a global settings file, which raeva does not read: pass it with
+  `-s` if the build needs it;
+- `-itr`, which changes the repositories Maven resolves from: put it in
+  `.mvn/maven.config`, where raeva reads it;
+- `-llr`, a local repository as Maven 2 wrote it, unlike the one raeva
+  makes of the locked files;
+- a `-D` that sets `maven.repo.local` or a `maven.repo.local.tail` or
+  `maven.repo.local.head` property, as raeva sets the local repository;
+- an option Maven 3.9 and 3.10 do not know, an option without the value
+  it takes, and a quote no later argument closes, which Maven would
+  close with the arguments raeva adds.
+
+raeva's own options, such as `-q`, `--json`, `-C`, `--offline` and `-v`,
+go before `mvn`: `raeva mvn -q test` is a quiet Maven, while
+`raeva -q mvn test` is a quiet raeva. A `-D`, `-P` or `-s` before `mvn`,
+as in `raeva -DskipTests mvn package`, is refused (exit 2) with a hint to
+write it after `mvn`. So the lock and the build read the same options.
+
+The options make the lock out of date (exit 7) only where they change
+what raeva resolves, the dependency graphs, the plugin tables or the
+repositories, and the error names the option or profile that did, so an
+unread `-Dtest=FooTest` or `-DskipTests`, or a `-Pfast` whose profile only
+sets such properties, runs Maven. A recording is not keyed by options at all: what a plugin then
+misses fails the offline build, and `raeva mvn` gives the `--record`
+command with the options to record it again.
+
+Just before Maven starts, raeva prints `Running <launcher> (Maven
+<version>) offline on a local repository of the files raeva.lock pins` on
+stderr (not under `--quiet`). From then on raeva exits with Maven's exit
+status, or on Unix 128 plus the signal that stopped it, and prints no
+`error:` line of its own. On Windows a Ctrl-C makes it 130, whatever
+`cmd.exe` reports for the launcher's batch file after its "Terminate
+batch job" question. A failure before that line exits with raeva's
+codes ([Exit codes](json-output.md#exit-codes)) and ends with an `error:`
+line. Under `--json`, Maven's stdout goes to stderr with its stderr, and
+stdout holds the envelope ([JSON output](json-output.md#raeva-mvn)).
+
+When the build fails, raeva reads Maven's output, in the words Maven 3.9
+and 3.10 and their plugins use, for what the offline build missed: an
+artifact that `has not been downloaded from it before`, Resolver's
+`The following artifacts could not be resolved` list (which the
+remote-resources plugin also prints), Surefire 2's `Missing:` list, a
+plugin Maven could not choose a version of, and a plugin's own
+`Could not download` from a host that is not a Maven repository, and a
+host pip or npm failed to reach. It also
+names the first goal that failed. raeva then ends with a warning:
+
+- for artifacts `raeva.lock` does not pin that a failed goal asked for,
+  the `raeva sync <-D and -P options> --build <phases and goals> --record`
+  command that records the build;
+- for artifacts it does not pin without such a goal, the
+  `raeva sync ... --build ...` command that locks the build's plugins;
+- for artifacts it does pin, among them a SNAPSHOT whose base version's
+  directory holds a pinned file, that Maven looked for them in another
+  form, which locking or recording again does not change;
+- for a plugin without a version Maven cannot choose offline, to give
+  it a version in the POM;
+- for a download from another host, that the build needs network beyond
+  Maven repositories, which raeva does not lock, and no command.
+
+raeva's messages name options, never their values, which may hold a
+secret.
+
+The rest of this page describes what the lock holds and the manual recipe
+`raeva mvn` replaces.
+
 ## Scope
 
 Raeva locks and exports the dependency classpath: `compile`, `runtime`,
@@ -11,7 +290,7 @@ Build plugins, their dependencies, build extensions, and artifacts a plugin
 resolves from its own configuration (such as `annotationProcessorPaths`)
 are locked and exported only when `[plugins] lock = true` in `raeva.toml`
 asks for them, and what plugins download while they run only with
-`[plugins] trace`; see
+`[plugins] record`; see
 [Locked plugins](#locked-plugins). A module that resolves a dependency
 type Maven's core does not define pins its build extensions' jars either
 way, but they are exported only with them. Without them, fill a second local
@@ -114,7 +393,7 @@ the export refuse, from any repository (see
 ### Locked plugins
 
 With `[plugins] lock = true` in `raeva.toml`, `raeva sync` also locks what
-Maven 3.9.12, or 3.10.0 under `[lock] maven = "3.10"`, reads to run the
+the selected Maven release reads to run the
 build: the plugins the POMs and the packaging's lifecycle bind,
 their dependencies, the Surefire and Failsafe test providers, the
 annotation processor paths, build extensions and `.mvn/extensions.xml`,
@@ -123,6 +402,55 @@ builds brings in its POM's dependencies, collected as the compiler
 plugin's version collects them: from 3.11 without the module's dependency
 management, so their versions can differ from the module's own. They go in the plugin tables
 of `raeva.lock`, which record the inputs they were resolved from.
+
+A goal's prefix lookup also loads a plugin that only `<pluginManagement>`
+declares when its artifactId holds the prefix; `raeva sync` does not lock
+that one where its descriptor has another prefix: `mvn -o` warns that it
+cannot read it and goes on.
+
+A plugin the POMs do not pin takes the version the release's default
+lifecycle bindings name, and the super POM manages a few more, so the
+tables follow one exact release: for `raeva sync --build` and `raeva mvn`
+the one the launcher's home holds, otherwise the one `[lock] maven` or the
+wrapper's `distributionUrl` names (see
+[Maven line and release](configuration.md#maven-line-and-release)), else the
+one `raeva.lock` records for the selected line, else 3.9.16 or 3.10.2,
+whose data `raeva` carries. For another release `raeva sync` reads the
+data from the release's own jars, `org.apache.maven:maven-core` and
+`org.apache.maven:maven-model-builder`, which it fetches from the plugin
+repositories into the store, checksummed like any artifact: the default
+bindings (`META-INF/plexus/default-bindings.xml` and the `clean` and
+`site` lifecycles in 3.9, the lifecycle providers'
+`plugin-versions.properties` in 3.10), the super POM's
+`<pluginManagement>`, and `maven.build.version`. Of the super POM's
+`<pluginManagement>` raeva reads each plugin's coordinates and version,
+which is all the super POMs of Maven's own releases set there; a
+repackaged Maven whose super POM also gives a managed plugin dependencies
+is locked without them. A 3.9 release binds the goals its own
+`default-bindings.xml` maps, in Maven's order, and its `clean` and `site`
+lifecycles must bind as raeva's model of 3.9 does, or the sync fails
+rather than lock a guess. A 3.10 release binds its goals in Java code
+raeva does not read: raeva takes only the plugin versions from it and
+binds the goals as its model of 3.10 does, so a repackaged 3.10 that binds
+other goals is locked as Maven's own 3.10 binds them. The sync fails when
+`plugin-versions.properties` lacks the version of a plugin that model
+binds.
+
+`raeva.lock` records the release in `[maven_release]`, with the SHA-256 of
+both jars, which a Maven distribution ships unchanged on every OS. `raeva
+sync --frozen` refuses tables resolved for another release than the
+project now selects, naming both and what selected the new one, and
+tables resolved from other jars of that release than the ones it now
+reads. `raeva lock verify` does not compare releases: it checks the
+store's copies of the recorded jars of a release whose data raeva does not
+carry, and with `--download` warns `FROZEN_RESOLUTION_FAILED` where
+`raeva sync --frozen` would refuse the tables. Later runs find the
+jars in the store by those checksums, so `raeva --offline sync --frozen`,
+`export-m2` and `doctor` need no repository. Where the record names other
+jars of 3.9.16 or 3.10.2 than those raeva carries, as a repackaged Maven
+that `raeva sync --build` ran may hold, the commands follow the record
+while the store holds its jars; elsewhere `--frozen` refuses them. A lock
+without plugin tables records no release.
 `raeva sync --frozen` refuses tables that a resolution of the same inputs
 does not give. A plain `raeva sync` keeps the tables without resolving
 them only while each repository their rows name is one the configuration
@@ -144,18 +472,42 @@ plugin group's
 restore a seed. `raeva export-m2` writes their files next to the
 dependencies. `goals` adds the plugins of goals given on the command line,
 such as `spotless:check`. A goal named by its prefix is looked up as the
-Maven line does. Maven 3.9 reads the group metadata first, of the project's
-plugin groups, the `settings.xml` `<pluginGroups>` and Maven's default
-groups in that order, and the project's plugins after. Maven 3.10 asks the
-project's plugins first. The tables record the `<pluginGroups>` among their
-inputs. Without `[plugins] lock = true`, a sync drops the tables.
+selected release does. Maven 3.9.12 to 3.9.15 read the group metadata
+first, of the project's plugin groups, the `settings.xml` `<pluginGroups>`
+and Maven's default groups in that order, and the project's plugins after.
+Up to 3.9.11 the project's plugins come first and the project's plugin
+groups are not searched; from 3.9.16, and in 3.10, the project's plugins
+come first, those whose artifactId holds the prefix ahead
+([Configuration](configuration.md#maven-line-and-release)). The tables
+record the `<pluginGroups>` among their inputs. Without `[plugins] lock = true`, a sync drops the tables.
 
 What a plugin fetches while it runs, such as a formatter, a site skin or a
-distribution zip, is in no model. `trace` names the Maven arguments of the
-build and `mvn` its launcher, and a plain online `raeva sync` runs that
-build once from an export of the tables of the platform it traces, then
+distribution zip, is in no model. A recording pins it.
+`raeva sync <-D and -P options> --build <phases and goals> --record`
+writes `[plugins] record`, those phases and goals in order, and runs that
+build once, online, from an export of the tables of the platform it
+records, then
 pins each file Maven or a build it forks downloaded, after fetching it again and comparing the
-bytes. A file the export already holds is not traced again, also when the
+bytes. A forked build, such as maven-invoker-plugin's, downloads into a
+local repository of its own, and raeva tells where that repository starts
+from a POM the build downloaded into it, of the file's own version or
+another. A file in such a repository where the build downloaded no POM
+at all is not recorded, and the offline build fails on it. `mvn` names
+its launcher.
+A plain online `raeva sync`, with
+`--build` or `--update` too, runs the build whenever `raeva.toml` has
+`[plugins] record` and `raeva.lock` holds no current recording of it for
+this OS and architecture, as after a change to `raeva.toml` or to the
+plugins; `--record` runs it every time. The recorded build is a Maven
+build under Maven's rules: it runs the plugins of the project and its
+parent POMs online with your settings, and Maven decides which
+repositories it contacts and where credentials go. The trust and
+credential rules of [Repositories and
+mirrors](configuration.md#repositories-and-mirrors) and
+[Authentication](authentication.md#precedence) cover what raeva itself
+fetches. Where the sync withheld a credential or gave a repository a
+fetched POM's trust, it warns `RECORDED_BUILD_FOLLOWS_MAVEN` before the
+build starts (with `--json`, in the envelope after it). A file the export already holds is not recorded again, also when the
 build downloads it anew through a repository its `_remote.repositories`
 does not name, as `dependency:copy` does for a plugin's dependency it reads
 through a project repository: raeva.lock keeps the repositories the
@@ -164,24 +516,40 @@ and `mvn -o` refuses the file as present but unavailable. A file's
 coordinate comes from its path: the extension is the part after the last
 dot, or the last two after `tar`, so `a-1-jdk1.8.jar` has the classifier
 `jdk1.8` and `a-1-bin.tar.gz` the classifier `bin`.
-Plugin locking pins no SNAPSHOT build of a file, so the sync fails on one
-the traced build downloads, as on a SNAPSHOT plugin or build extension and
-on one in the dependencies of either (exit 5). A SNAPSHOT parent or BOM of a
-plugin is pinned with its build, as a dependency's is. A newer build of a SNAPSHOT
+A SNAPSHOT dependency of a plugin or build extension is pinned in the plugin
+tables at its build, as a project dependency is, and a SNAPSHOT parent or
+BOM of a plugin too: `--frozen` keeps that build, and a sync that is due or
+`--update` takes a newer one, as for a dependency. A SNAPSHOT plugin or
+build extension itself is refused (exit 5), also through a relocation, as
+are a plain `-SNAPSHOT` file with no build in the plugin tables and a
+SNAPSHOT file only the recorded build downloads: have the plugin that
+downloads it use a release, or leave its goal or phase out of
+`[plugins] record` and run that part online. A newer build of a SNAPSHOT
 dependency raeva.lock pins is left out: the export keeps the pinned one.
-The trace goes on the platform of the machine's OS, architecture
+The recording goes on the platform of the machine's OS, architecture
 and JDK, and one serves each JDK `[lock] jdks` lists; a file only another
-JDK's build downloads is not traced. `--frozen` refuses a lock without a
-trace of that build and launcher, and never runs it. Before the build
-starts, the sync prints one line with the launcher, the number of
-arguments and forwarded options, whether it added
+JDK's build downloads is not recorded. `--frozen` refuses a lock without a
+recording of that build and launcher, and never runs it.
+
+Inside a git work tree, the build runs in a clean copy of it: the files
+`git ls-files --cached --others --exclude-standard` lists, so ignored
+files, such as `target/` and the tools an earlier build left there, are
+not in it, and the build downloads what a build in a fresh clone
+downloads. The copy is removed afterwards, so the checkout keeps none of
+the build's output. Where a stop ends raeva before it removes the copy,
+the next `raeva sync` or `raeva mvn` removes it. Outside a git work tree the build runs in the project
+directory, with a note. Before the build
+starts, the sync prints one line with the launcher, the phases and goals,
+the number of `-P` and `-D` options it adds, and whether it added
 `-XX:-UseBASE64Intrinsics` to `JDK_JAVA_OPTIONS` ([Java4Shell](ci.md#java4shell)),
-not the arguments, which may hold a secret; `--quiet` and `--json` leave it
+not the options, which may hold a secret; `--quiet` and `--json` leave it
 out. raeva does not show or keep the build's output: it reads it only to
 match a few fixed patterns, and drops it. A build that fails stops the
-sync (exit 1), and `raeva.lock` then holds no trace of it, except after
-`--update`, which puts back the `raeva.lock` it found, trace included,
-and says so, as it does when Ctrl-C or SIGTERM stops that build. The
+sync (exit 1), which puts back the `raeva.lock` it found, recording
+included, or removes the one it created, unless something else changed it
+meanwhile, and says so, as it does when Ctrl-C or SIGTERM stops that
+build or the sync fails after it wrote `raeva.lock`: the next
+`raeva sync --frozen` exits as it did before. The
 error gives the exit status; the plugin, goal and module of Maven's
 `Failed to execute goal` line where they are a plugin `raeva.lock` pins,
 a goal its descriptor lists and a module of the reactor; and whether a
@@ -195,39 +563,31 @@ without their values; its `-P` options and the `active_profiles` and
 files `raeva.lock` pins, and empty `maven.repo.local.tail` and
 `maven.repo.local.head`; `MAVEN_SKIP_RC` where it ran the mavenrc files
 first (on Windows `mvn` runs them itself); and
-`-XX:-UseBASE64Intrinsics` in `JDK_JAVA_OPTIONS` where the build got it. A trace of other settings stays in
-`raeva.lock` until the online sync that traces again replaces it, and
+`-XX:-UseBASE64Intrinsics` in `JDK_JAVA_OPTIONS` where the build got it. A recording of other settings stays in
+`raeva.lock` until the online sync that records again replaces it, and
 holds the files it pinned to their bytes, unless that sync is `--update`;
-a sync on another OS or architecture drops it. The traced build gets raeva's `-P` and `-D` options and the
-`active_profiles` and `inactive_profiles` ids, as the resolution read them,
-and no `maven.repo.local.tail` or `maven.repo.local.head`, wherever one is
-set. The trace is keyed by those, the `-P` and `-D` options of
-`.mvn/maven.config`, the `-D` options of `.mvn/jvm.config` and the
-argument files it names, the profile ids as a set, `trace`, `mvn` and the
-plugins the tables hold, and by most `-D` options of `MAVEN_OPTS` and the
-other JVM option variables ([Configuration](configuration.md#plugins)).
-The `-D` and `-P` options of `MAVEN_ARGS` count as the command line's. It
-is not keyed by the plugins' configuration: after a POM change to what a traced plugin fetches,
-such as its formatter version, run `raeva sync --update` to trace again,
-or the offline build fails on the file the trace did not pin. A
-`raeva.lock` with merge conflicts keeps the trace of each side the same
-way. The traced build leaves its output, such as `target/`, in the
-checkout. A check such as Apache RAT asks `raeva.toml` for the license
-header it asks of every committed file. Commit `raeva.toml` and
-`raeva.lock`, and run the offline build below in a fresh clone or a
-`git worktree` of that commit, which holds none of the traced build's
-output.
-
-```toml
-# raeva.toml
-[plugins]
-lock = true
-trace = ["verify"]
-mvn = "./mvnw"
-```
+a sync on another OS or architecture drops it. The recorded build gets the `-P` and `-D` options of the
+command line, `MAVEN_ARGS` and `.mvn/maven.config`, the ones the static
+lock and `raeva mvn` read, and the `active_profiles` and
+`inactive_profiles` ids, as the resolution read them, and no
+`maven.repo.local.tail` or `maven.repo.local.head`, wherever one is set.
+The recording is keyed by the phases and goals of `record`, `mvn` and the
+plugins the tables hold, not by options: after `raeva sync --build test
+--record`, `raeva mvn -Dtest=FooTest test` and `raeva mvn -DskipTests
+package` replay it. Where other options make a plugin fetch a file the
+recording did not pin, the offline build fails on it, and `raeva mvn`
+gives the `--record` command with those options. The recording
+is not keyed by the plugins' configuration: after a POM change to what a recorded plugin fetches,
+such as its formatter version, run the `--record` command again,
+or the offline build fails on the file the recording did not pin. A
+`raeva.lock` with merge conflicts keeps the recording of each side the same
+way. A check such as Apache RAT asks `raeva.toml` for the license
+header it asks of every file in the clean copy. Commit `raeva.toml` and
+`raeva.lock`; `raeva mvn` with the same options then replays the build
+offline, or by hand:
 
 ```sh
-raeva sync
+raeva sync --build verify --record
 offline="$(mktemp -d "${TMPDIR:-/tmp}/raeva-offline.XXXXXX")"
 raeva export-m2 --m2-path "$offline/m2"
 ./mvnw -o "-Dmaven.repo.local=$offline/m2" verify
@@ -239,10 +599,11 @@ that reads the host, such as `${java.version}` or `${env.X}`, and a
 profile the JDK, OS or a property turns on that adds or changes a plugin
 make the host's values inputs: the tables record their names, a plain
 sync on a host with other values resolves the plugins again, and
-`--frozen` and `raeva export-m2` refuse there. A plugin without a version
-reads the JDK too: raeva skips a version whose `requiredJavaVersion` the
-JDK does not meet, as Maven does. Without `[lock] jdks` that is the host's
-JDK, whose version becomes an input when a descriptor names a requirement. List the JDKs in `[lock] jdks` to lock each one's plugins. A test that needs the
+`--frozen` and `raeva export-m2` refuse there. A plugin whose version comes
+from the repositories' metadata reads the JDK too: from Maven 3.9.12, raeva
+skips a version whose `requiredJavaVersion` the JDK does not meet, as Maven
+does. Without `[lock] jdks` that is the host's JDK, whose version becomes
+an input when a descriptor names a requirement. List the JDKs in `[lock] jdks` to lock each one's plugins. A test that needs the
 network fails offline whatever the lock holds. `<pluginRepositories>` in
 `settings.xml` profiles are read as Maven reads them: those of the active
 profiles come before the POMs', with their `<server>` credentials and
@@ -267,13 +628,18 @@ Maven accepts a file in the local repository for a build only when its
 `_remote.repositories` names a repository id that build reads it under.
 The export names the id of each repository that served the file, a
 plugin's repository included when a plugin and a dependency share the file,
-and the id of the mirror that serves that repository under the
-configuration now. For a file the export already held, a repository the
-traced build downloaded it from again is not among them
+and every repository a module or plugin read a parent or BOM through (the
+lock records those beside its `repo_url` as `other_repo_urls`, and
+`sync --frozen` holds them as [Recorded
+repositories](ci.md#recorded-repositories) says), and the id of the mirror
+that serves that repository under the configuration now. For a file the export already held, a repository the
+recorded build downloaded it from again is not among them
 ([Locked plugins](#locked-plugins)).
 `mvn -o` with the `settings.xml` mirror reads the mirror's id; without it,
 or with a mirror only in `config.toml`, which Maven does not read, it reads
-the declared id.
+the declared id. Where several ids name one URL, the export marks a file
+with each of them, though Maven marks it only with the id it read the file
+under: `raeva.lock` records where a file came from by URL, not by id.
 
 An origin `raeva.lock` records no id for, such as a `config.toml`
 repository without an `id`, is labelled `central`, and the export warns
@@ -323,8 +689,10 @@ keeps a dependency the POMs no longer reach or names another version, passes
 them and fails `raeva sync --frozen`.
 
 `raeva lock verify` checks that the store holds every pinned artifact, its
-POM, the parent POMs and imported BOMs the lock pins, and the files of the
-plugin tables, with the pinned bytes (exit 7 otherwise). It hashes every
+POM, the parent POMs and imported BOMs the lock pins, the files of the
+plugin tables, and the `maven-core` and `maven-model-builder` jars of a
+`[maven_release]` whose data raeva does not carry, with the pinned bytes
+(exit 7 otherwise). It hashes every
 file. `raeva sync` rehashes a
 stored file only when its size, timestamps, or file identity changed since
 it last matched. `--download` fetches a missing or corrupt file from the
@@ -529,11 +897,11 @@ Export writes the parents and BOMs `raeva.lock` records and the
 
 ## Maven Trusted Checksums
 
-`raeva export-checksums` writes `.mvn/checksums/checksums.sha256`, and
-`checksums.sha1` for SHA-1 pins, in Maven 3.9's Trusted Checksums summary
-format. They cover every pinned artifact, its POM, parents, and BOMs, and
-both the timestamped copy and the `-SNAPSHOT` copy of a snapshot. The
-command prints the properties that turn the check on (`--json`:
+`raeva export-checksums` writes `.mvn/checksums/checksums.sha256` in Maven
+3.9's Trusted Checksums summary format. A lock row pins its file by
+SHA-256, so the file covers every pinned artifact, its POM, parents, and
+BOMs, and both the timestamped copy and the `-SNAPSHOT` copy of a
+snapshot. The command prints the properties that turn the check on (`--json`:
 `maven_properties`):
 
 ```text
@@ -545,13 +913,14 @@ command prints the properties that turn the check on (`--json`:
 -Daether.trustedChecksumsSource.summaryFile.originAware=false
 ```
 
-Use `SHA-256,SHA-1` when `checksums.sha1` exists. Maven fails a file whose
-digest differs and accepts a file with no line. Without `[plugins] lock =
-true`, plugins and build extensions have no line, except the build
-extension jars of a module that resolves a dependency type Maven's core
-does not define, and `trustedChecksums.failIfMissing=true` fails on the
-first plugin or extension POM. A Maven extension that reads `raeva.lock` instead of this
-export is designed, not built ([Maven-side enforcement](design/maven-enforcement.md)).
+Maven fails a file whose digest differs and accepts a file with no line.
+Without `[plugins] lock = true`, plugins and build extensions have no
+line, except the build extension jars of a module that resolves a
+dependency type Maven's core does not define, and
+`trustedChecksums.failIfMissing=true` fails on the first plugin or
+extension POM. A Maven extension that reads `raeva.lock` instead of this
+export is designed, not built ([Maven-side
+enforcement](design/maven-enforcement.md)).
 
 A reactor build that stops before `package`, such as `mvn test-compile`,
 resolves a sibling module to `target/classes`. Trusted Checksums then fail
@@ -683,6 +1052,12 @@ leaves out declare, since a row can take the POM another platform read;
 the pins decide the bytes, and it resolves nothing through them. A file
 from a repository only another platform's resolution trusts stops it
 ([CI](ci.md#lock-every-platform-ci-runs-on)).
+A stored file serves a run only through the route that fetched it (the
+repository URL, the mirror that stood in for it and the id whose
+credentials the request carried), so under other mirror settings an
+offline run fails (exit 5), saying the copy came through another mirror or
+repository id, until one online run with those settings, as `mvn -o`
+refuses a file another repository downloaded.
 A home where an online `raeva sync --frozen` passed, or an online
 `raeva lock verify --download` resolved without `FROZEN_RESOLUTION_FAILED`,
 or that restored a seed saved after one, resolves offline on every platform
@@ -694,7 +1069,7 @@ check.
 
 ### Lockfile schema
 
-`raeva.lock` is schema 10
+`raeva.lock` is schema 11
 ([`schemas/raeva-lock.json`](../schemas/raeva-lock.json)). Every artifact
 row pins its `.pom`, and each platform pins the bytes, origin and SNAPSHOT
 build of every parent and BOM from a repository that its modules'
@@ -842,6 +1217,11 @@ such a module conflicts in Git. Adding a module changes only its own rows
 and records, those of the module that lists it in `<modules>`, and the
 graphs that name its `group:artifact`.
 
+`[maven_release]`, written only with plugin tables, names the Maven
+release they were resolved for (`version`) and the SHA-256 of its
+`maven-core` and `maven-model-builder` jars (`maven_core_sha256`,
+`maven_model_builder_sha256`).
+
 The top-level `maven` names the Maven line the lock was resolved as:
 absent for Maven 3.9, and `"3.10"` when `[lock] maven` or the Maven wrapper
 selects 3.10. `config_hash` and every `graph` digest cover it, so a plain
@@ -910,7 +1290,7 @@ This machine's platform is used only when there is no lock yet, or when
 `--platforms` names it. The output names the platforms checked. A `--platforms`
 sync keeps an unselected platform only when its model hash and configuration
 hash still match, its shared pins equal this run's, its `system` files
-are unchanged, and it holds plugin tables of the current inputs and trace when
+are unchanged, and it holds plugin tables of the current inputs and recording when
 `[plugins] lock = true`. Otherwise it is dropped with `PLATFORM_DROPPED`, which names
 the command that restores it. A row this run reads without its POM, where
 the kept platform read one, takes that POM with the repositories that
@@ -942,10 +1322,23 @@ plugin without a version read, `export-m2` writes `maven-metadata-<id>.xml`
 listing the versions ranges took from repository `<id>`, with the markers
 the others read, and removes
 the artifact's other `maven-metadata-*.xml` files, including ones an online
-Maven run or `mvn install` left. A version pinned exactly reads no list, so
-it adds none: Maven resolves it offline from its files, and a list naming
-it could give a range on the same artifact a version that the range's
-repositories did not list online. Each module and the plugin tables record
+Maven run or `mvn install` left. A plain version reads no list, so it adds
+none: Maven resolves it offline from its files, and a list naming it could
+give a range on the same artifact a version that the range's repositories
+did not list online. A range of one version, `[1.0]` or `[1.0,1.0]`, reads
+none in Maven's resolver either, but Maven's legacy resolver, with which
+plugins such as maven-remote-resources-plugin 1.5 resolve a project's
+dependencies, reads it, so the lock records each repository whose list
+names that version and the export lists it there. A repository without
+the list, or one that refuses it, adds none; a failure that may pass, such
+as HTTP 503, fails the sync (exit 4), as for any range, though Maven
+itself goes on without that repository's list. Offline, a list never
+fetched adds none, as a list a repository lacks reads the same offline;
+`--frozen` compares the result with the lock. That list takes only
+whether it names the version, so one repository id whose URLs list other
+versions besides it is no split list. Online, `--frozen` reads that list
+again, as for any range, and a list that no longer names the version is a
+lock mismatch (exit 7). Each module and the plugin tables record
 in `range_versions` the versions ranges took and each repository whose list
 named them: for a range read through several repositories, the highest
 version each lists that the graph holds, beside a reactor version too, and
@@ -977,9 +1370,12 @@ to the lists already there (see
 
 A `SNAPSHOT` is exported as Maven 3.9.11 leaves one: labeled timestamped
 files, unlabeled `-SNAPSHOT` copies, and `maven-metadata-<id>.xml`. It
-resolves offline with or without the mirror. A version without a hyphen
-before `SNAPSHOT`, such as `1.0SNAPSHOT`, is locked as a release and does
-not resolve offline; see [Verified against real projects](verification.md). Outside the shared local
+resolves offline with or without the mirror. A build whose version Maven
+reads as a release, such as JitPack's `main-0d99b1a098-1` of
+`main-SNAPSHOT` (its metadata's timestamp is a commit hash) or
+`1.020240101.010101-1` of `1.0SNAPSHOT`, is exported as Maven keeps it:
+its labeled files in a directory of that version, no `-SNAPSHOT` copy,
+and the metadata under the `SNAPSHOT` directory. Outside the shared local
 repository, every other repository id's `maven-metadata-<id>.xml` in its
 directory, and `maven-metadata-local.xml`, lists nothing, since `mvn -o`
 reads the latest build any of them names, in the export or in a tail. A
@@ -1042,7 +1438,8 @@ dependency is included in `raeva tree`, `raeva sbom`, and `raeva vuln`.
 ## Sources and Javadoc
 
 `export-m2 --with-sources` and `--with-javadocs` fetch classifier jars only
-from an origin the configuration or local POMs declare for that platform.
+from an origin the configuration names for that platform, or a local POM
+declares there at a URL raeva works out without reading a fetched parent.
 Any other origin warns `UNTRUSTED_CLASSIFIER_ORIGIN`. The jars are not
 pinned. Each is checked against the repository checksum, and skipped with
 `CLASSIFIER_CHECKSUM_MISSING` when there is none. A jar an earlier export
@@ -1055,7 +1452,7 @@ exports it again; any other is skipped with `CLASSIFIER_NOT_STORED`.
 - `pom.xml` models only. No polyglot models, and no extensions that change
   the model.
 - Build plugins are locked only with `[plugins] lock = true`, and what they
-  download while they run only with `[plugins] trace`.
+  download while they run only with `[plugins] record`.
 - `settings.xml` profile properties apply to the project's own models and
   their parents, not to dependency POMs.
 - Only the root `raeva.toml` applies.

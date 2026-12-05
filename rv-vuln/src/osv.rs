@@ -372,7 +372,7 @@ impl OsvClient {
                 ));
             }
         };
-        let refused = |status, retry_after| match status {
+        let refused = |_: &_, status, retry_after| match status {
             StatusCode::TOO_MANY_REQUESTS => VulnError::RateLimited {
                 retry_after: Some(retry_after),
             },

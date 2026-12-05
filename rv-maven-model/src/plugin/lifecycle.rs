@@ -1,8 +1,10 @@
 //! What Maven adds to every model before it builds: the default lifecycle
-//! bindings of each packaging, from maven-core 3.9.12's
+//! bindings of each packaging, as maven-core 3.9's
 //! `META-INF/plexus/default-bindings.xml` and the `clean` and `site`
-//! lifecycles of its `components.xml` or from maven-core 3.10.0's lifecycle
-//! providers, and the plugin parts of the super POM.
+//! lifecycles of its `components.xml` or maven-core 3.10's lifecycle
+//! providers bind them, and the plugin parts of the super POM. Which goals
+//! each line binds where is modelled here; the versions are the selected
+//! release's ([`MavenRelease`]).
 
 use std::collections::BTreeSet;
 
@@ -10,92 +12,33 @@ use super::{Plugin, PluginExecution};
 use rv_maven_types::MavenMode;
 
 use crate::activation::{Activation, ActivationProperty};
-use crate::{ActivationContext, HostInput, PomError, Repository};
+use crate::{ActivationContext, HostInput, MavenRelease, PomError, Repository};
 
 /// A mojo a lifecycle binds to a phase by default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LifecycleMojo {
+pub(crate) struct LifecycleMojo<'a> {
     /// The phase the goal runs in.
-    pub phase: &'static str,
+    pub phase: &'a str,
     /// The plugin's `groupId`.
-    pub group_id: &'static str,
+    pub group_id: &'a str,
     /// The plugin's `artifactId`.
-    pub artifact_id: &'static str,
-    /// The plugin version the binding names.
-    pub version: &'static str,
+    pub artifact_id: &'a str,
+    /// The plugin version the binding names, `None` while raeva has not
+    /// read the release's data.
+    pub version: Option<&'a str>,
     /// The goal.
-    pub goal: &'static str,
+    pub goal: &'a str,
 }
 
-const fn mojo(
-    phase: &'static str,
-    artifact_id: &'static str,
-    version: &'static str,
-    goal: &'static str,
-) -> LifecycleMojo {
-    LifecycleMojo {
-        phase,
-        group_id: super::DEFAULT_PLUGIN_GROUP,
-        artifact_id,
-        version,
-        goal,
-    }
-}
+/// The packagings whose default lifecycle bindings Maven itself maps.
+pub(crate) const MODELLED_PACKAGINGS: [&str; 7] =
+    ["pom", "jar", "ejb", "maven-plugin", "war", "rar", "ear"];
 
-/// The plugin versions a Maven line binds by default.
-struct Versions {
-    clean: &'static str,
-    site: &'static str,
-    resources: &'static str,
-    compiler: &'static str,
-    surefire: &'static str,
-    jar: &'static str,
-    install: &'static str,
-    deploy: &'static str,
-    ejb: &'static str,
-    plugin: &'static str,
-    war: &'static str,
-    rar: &'static str,
-    ear: &'static str,
-}
-
-const MAVEN_39: Versions = Versions {
-    clean: "3.2.0",
-    site: "3.12.1",
-    resources: "3.3.1",
-    compiler: "3.13.0",
-    surefire: "3.2.5",
-    jar: "3.4.1",
-    install: "3.1.2",
-    deploy: "3.1.2",
-    ejb: "3.2.1",
-    plugin: "3.13.1",
-    war: "3.4.0",
-    rar: "3.0.0",
-    ear: "3.3.0",
-};
-
-/// maven-core 3.10.0's `plugin-versions.properties`.
-const MAVEN_310: Versions = Versions {
-    clean: "3.5.0",
-    site: "3.22.0",
-    resources: "3.5.0",
-    compiler: "3.16.0",
-    surefire: "3.6.0",
-    jar: "3.5.1",
-    install: "3.2.0",
-    deploy: "3.2.0",
-    ejb: "3.3.0",
-    plugin: "3.16.0",
-    war: "3.5.1",
-    rar: "3.1.0",
-    ear: "3.4.0",
-};
-
-/// The mojos Maven binds by default for `packaging`, over its `clean`,
-/// `default` and `site` lifecycles in that order and in the order it visits
-/// each one's phases, or `None` for a packaging only a build extension can
-/// map.
+/// The phase, plugin `artifactId` and goal of each mojo the `default`
+/// lifecycle of `packaging` binds, in the order Maven visits them, or
+/// `None` for a packaging only a build extension can map: how 3.10.0
+/// binds, and 3.9.12, whose `default-bindings.xml` a 3.9 release with its
+/// data replaces.
 ///
 /// Maven reads each mapping's phases from a `HashMap`, so its bindings come
 /// in that map's order, which this keeps: it decides which plugin comes
@@ -104,104 +47,110 @@ const MAVEN_310: Versions = Versions {
 /// `maven-plugin`, which adds its descriptor goal in `process-classes`.
 /// Maven 3.10 sizes the `ear` map for its five phases, which orders them
 /// otherwise.
-pub(crate) fn default_lifecycle_bindings(
+pub(crate) fn default_goals(
     packaging: &str,
     mode: MavenMode,
-) -> Option<Vec<LifecycleMojo>> {
-    let v = versions(mode);
-    let java = |packager: LifecycleMojo, process_classes: Option<LifecycleMojo>| {
+) -> Option<Vec<(&'static str, &'static str, &'static str)>> {
+    let java = |packager, process_classes: Option<_>| {
         [
-            mojo(
+            (
                 "process-test-resources",
                 "maven-resources-plugin",
-                v.resources,
                 "testResources",
             ),
             packager,
-            mojo("compile", "maven-compiler-plugin", v.compiler, "compile"),
-            mojo("test", "maven-surefire-plugin", v.surefire, "test"),
-            mojo("install", "maven-install-plugin", v.install, "install"),
-            mojo(
-                "process-resources",
-                "maven-resources-plugin",
-                v.resources,
-                "resources",
-            ),
+            ("compile", "maven-compiler-plugin", "compile"),
+            ("test", "maven-surefire-plugin", "test"),
+            ("install", "maven-install-plugin", "install"),
+            ("process-resources", "maven-resources-plugin", "resources"),
         ]
         .into_iter()
         .chain(process_classes)
         .chain([
-            mojo(
-                "test-compile",
-                "maven-compiler-plugin",
-                v.compiler,
-                "testCompile",
-            ),
-            mojo("deploy", "maven-deploy-plugin", v.deploy, "deploy"),
+            ("test-compile", "maven-compiler-plugin", "testCompile"),
+            ("deploy", "maven-deploy-plugin", "deploy"),
         ])
         .collect::<Vec<_>>()
     };
-    let package = |artifact_id, version, goal| mojo("package", artifact_id, version, goal);
-    let default = match packaging {
+    Some(match packaging {
         "pom" => vec![
-            mojo("install", "maven-install-plugin", v.install, "install"),
-            mojo("deploy", "maven-deploy-plugin", v.deploy, "deploy"),
+            ("install", "maven-install-plugin", "install"),
+            ("deploy", "maven-deploy-plugin", "deploy"),
         ],
-        "jar" => java(package("maven-jar-plugin", v.jar, "jar"), None),
-        "ejb" => java(package("maven-ejb-plugin", v.ejb, "ejb"), None),
+        "jar" => java(("package", "maven-jar-plugin", "jar"), None),
+        "ejb" => java(("package", "maven-ejb-plugin", "ejb"), None),
         "maven-plugin" => java(
-            package("maven-jar-plugin", v.jar, "jar"),
-            Some(mojo(
-                "process-classes",
-                "maven-plugin-plugin",
-                v.plugin,
-                "descriptor",
-            )),
+            ("package", "maven-jar-plugin", "jar"),
+            Some(("process-classes", "maven-plugin-plugin", "descriptor")),
         ),
-        "war" => java(package("maven-war-plugin", v.war, "war"), None),
-        "rar" => java(package("maven-rar-plugin", v.rar, "rar"), None),
+        "war" => java(("package", "maven-war-plugin", "war"), None),
+        "rar" => java(("package", "maven-rar-plugin", "rar"), None),
         "ear" => {
-            let generate = mojo(
+            let generate = (
                 "generate-resources",
                 "maven-ear-plugin",
-                v.ear,
                 "generate-application-xml",
             );
-            let package = package("maven-ear-plugin", v.ear, "ear");
-            let install = mojo("install", "maven-install-plugin", v.install, "install");
-            let resources = mojo(
-                "process-resources",
-                "maven-resources-plugin",
-                v.resources,
-                "resources",
-            );
-            let deploy = mojo("deploy", "maven-deploy-plugin", v.deploy, "deploy");
+            let package = ("package", "maven-ear-plugin", "ear");
+            let install = ("install", "maven-install-plugin", "install");
+            let resources = ("process-resources", "maven-resources-plugin", "resources");
+            let deploy = ("deploy", "maven-deploy-plugin", "deploy");
             match mode {
                 MavenMode::Maven39 => vec![generate, package, install, resources, deploy],
                 MavenMode::Maven310 => vec![generate, resources, package, install, deploy],
             }
         }
         _ => return None,
-    };
-    let (clean, site) = clean_and_site(mode);
-    Some(std::iter::once(clean).chain(default).chain(site).collect())
+    })
 }
 
-fn versions(mode: MavenMode) -> &'static Versions {
-    match mode {
-        MavenMode::Maven39 => &MAVEN_39,
-        MavenMode::Maven310 => &MAVEN_310,
+fn mojo<'a>(
+    release: &'a MavenRelease,
+    (phase, artifact_id, goal): (&'static str, &'static str, &'static str),
+) -> LifecycleMojo<'a> {
+    LifecycleMojo {
+        phase,
+        group_id: super::DEFAULT_PLUGIN_GROUP,
+        artifact_id,
+        version: release.bound_version(artifact_id),
+        goal,
     }
 }
 
+/// The mojos Maven binds by default for `packaging`, over its `clean`,
+/// `default` and `site` lifecycles in that order and in the order it visits
+/// each one's phases, or `None` for a packaging only a build extension can
+/// map: the `default` lifecycle as a 3.9 release's `default-bindings.xml`
+/// maps it, else as [`default_goals`] models it.
+pub(crate) fn default_lifecycle_bindings<'a>(
+    packaging: &str,
+    release: &'a MavenRelease,
+) -> Option<Vec<LifecycleMojo<'a>>> {
+    let default: Vec<LifecycleMojo<'a>> = match release.mapping(packaging) {
+        Some(mapping) => (mapping?.iter())
+            .map(|mojo| LifecycleMojo {
+                phase: &mojo.phase,
+                group_id: &mojo.group_id,
+                artifact_id: &mojo.artifact_id,
+                version: Some(&mojo.version),
+                goal: &mojo.goal,
+            })
+            .collect(),
+        None => (default_goals(packaging, release.mode())?.into_iter())
+            .map(|goal| mojo(release, goal))
+            .collect(),
+    };
+    let (clean, site) = clean_and_site(release);
+    Some(std::iter::once(clean).chain(default).chain(site).collect())
+}
+
 /// The `clean` and `site` lifecycles' default bindings.
-fn clean_and_site(mode: MavenMode) -> (LifecycleMojo, [LifecycleMojo; 2]) {
-    let v = versions(mode);
+fn clean_and_site(release: &MavenRelease) -> (LifecycleMojo<'_>, [LifecycleMojo<'_>; 2]) {
     (
-        mojo("clean", "maven-clean-plugin", v.clean, "clean"),
+        mojo(release, ("clean", "maven-clean-plugin", "clean")),
         [
-            mojo("site", "maven-site-plugin", v.site, "site"),
-            mojo("site-deploy", "maven-site-plugin", v.site, "deploy"),
+            mojo(release, ("site", "maven-site-plugin", "site")),
+            mojo(release, ("site-deploy", "maven-site-plugin", "deploy")),
         ],
     )
 }
@@ -209,54 +158,65 @@ fn clean_and_site(mode: MavenMode) -> (LifecycleMojo, [LifecycleMojo; 2]) {
 /// The plugins of [`default_lifecycle_bindings`], each with an execution
 /// `default-<goal>` per goal, as maven-core's `DefaultLifecyclePluginAnalyzer`
 /// builds them. A plugin bound twice keeps the first version.
-pub(crate) fn lifecycle_plugins(packaging: &str, mode: MavenMode) -> Option<Vec<Plugin>> {
-    let bindings = default_lifecycle_bindings(packaging, mode)?;
+pub(crate) fn lifecycle_plugins(packaging: &str, release: &MavenRelease) -> Option<Vec<Plugin>> {
+    let bindings = default_lifecycle_bindings(packaging, release)?;
     Some(bound_plugins(bindings.iter().map(|mojo| {
         (
             mojo.phase,
             mojo.group_id,
             mojo.artifact_id,
-            Some(mojo.version),
+            mojo.version,
             mojo.goal,
         )
     })))
 }
 
-/// The plugins a build extension's lifecycle mapping of the `default`
-/// lifecycle binds, with the `clean` and `site` lifecycles' defaults
-/// around them, as for [`lifecycle_plugins`]. A mapping may leave a
-/// version out.
+/// The plugins a build extension's lifecycle mapping binds, in the
+/// `clean`, `default` and `site` lifecycles, a lifecycle the mapping leaves
+/// out with Maven's own bindings, as for [`lifecycle_plugins`]. A mapping
+/// may leave a version out.
 pub(crate) fn mapped_lifecycle_plugins(
-    mapping: &[super::MappedMojo],
-    mode: MavenMode,
+    mapping: &super::LifecycleMapping,
+    release: &MavenRelease,
 ) -> Vec<Plugin> {
-    let defaults = |mojos: &[LifecycleMojo]| {
+    type Bound<'m> = (&'m str, &'m str, &'m str, Option<&'m str>, &'m str);
+    fn defaults<'m>(mojos: &[LifecycleMojo<'m>]) -> Vec<Bound<'m>> {
         (mojos.iter())
             .map(|mojo| {
                 (
                     mojo.phase,
                     mojo.group_id,
                     mojo.artifact_id,
-                    Some(mojo.version),
+                    mojo.version,
                     mojo.goal,
                 )
             })
-            .collect::<Vec<_>>()
+            .collect()
+    }
+    fn mapped(mojos: &[super::MappedMojo]) -> impl Iterator<Item = Bound<'_>> {
+        mojos.iter().map(|mojo| {
+            (
+                mojo.phase.as_str(),
+                mojo.group_id.as_str(),
+                mojo.artifact_id.as_str(),
+                mojo.version.as_deref(),
+                mojo.goal.as_str(),
+            )
+        })
+    }
+    let (clean, site) = clean_and_site(release);
+    let clean = match &mapping.clean {
+        Some(mojos) => mapped(mojos).collect(),
+        None => defaults(&[clean]),
     };
-    let (clean, site) = clean_and_site(mode);
-    let mapped = mapping.iter().map(|mojo| {
-        (
-            mojo.phase.as_str(),
-            mojo.group_id.as_str(),
-            mojo.artifact_id.as_str(),
-            mojo.version.as_deref(),
-            mojo.goal.as_str(),
-        )
-    });
+    let site = match &mapping.site {
+        Some(mojos) => mapped(mojos).collect(),
+        None => defaults(&site),
+    };
     bound_plugins(
-        (defaults(&[clean]).into_iter())
-            .chain(mapped)
-            .chain(defaults(&site)),
+        (clean.into_iter())
+            .chain(mapped(&mapping.default))
+            .chain(site),
     )
 }
 
@@ -294,21 +254,10 @@ fn bound_plugins<'a>(
 }
 
 /// The super POM's `<pluginManagement>`: Maven 3.10's has none.
-pub(crate) fn super_pom_plugin_management(mode: MavenMode) -> Vec<Plugin> {
-    if mode == MavenMode::Maven310 {
-        return Vec::new();
-    }
-    [
-        ("maven-antrun-plugin", "3.1.0"),
-        ("maven-assembly-plugin", "3.7.1"),
-        ("maven-dependency-plugin", "3.7.0"),
-        ("maven-release-plugin", "3.0.1"),
-    ]
-    .into_iter()
-    .map(|(artifact_id, version)| {
-        Plugin::new(super::DEFAULT_PLUGIN_GROUP, artifact_id, Some(version))
-    })
-    .collect()
+pub(crate) fn super_pom_plugin_management(release: &MavenRelease) -> Vec<Plugin> {
+    (release.managed_plugins().iter())
+        .map(|(group_id, artifact_id, version)| Plugin::new(group_id, artifact_id, Some(version)))
+        .collect()
 }
 
 /// The plugins of Maven 3.9's super POM `release-profile`, which
@@ -365,6 +314,7 @@ pub(crate) fn super_pom_plugin_repository(mode: MavenMode) -> Repository {
         MavenMode::Maven310 => "${maven.repo.central}",
     };
     let mut central = Repository::new(Some("central"), url);
+    central.written_url_expression = false;
     central.snapshots_enabled = false;
     central.snapshots_enabled_text = Some("false".to_string());
     central
@@ -375,17 +325,24 @@ mod tests {
     use super::*;
 
     fn bindings(packaging: &str) -> Vec<String> {
-        bindings_of(packaging, MavenMode::Maven39)
+        release_bindings(packaging, &crate::maven_release::tests::maven_3_9_12())
     }
 
     fn bindings_of(packaging: &str, mode: MavenMode) -> Vec<String> {
-        default_lifecycle_bindings(packaging, mode)
+        release_bindings(packaging, &MavenRelease::builtin(mode))
+    }
+
+    fn release_bindings(packaging: &str, release: &MavenRelease) -> Vec<String> {
+        default_lifecycle_bindings(packaging, release)
             .unwrap()
             .iter()
             .map(|mojo| {
                 format!(
                     "{} {}:{}:{}",
-                    mojo.phase, mojo.artifact_id, mojo.version, mojo.goal
+                    mojo.phase,
+                    mojo.artifact_id,
+                    mojo.version.unwrap(),
+                    mojo.goal
                 )
             })
             .collect()
@@ -423,7 +380,7 @@ mod tests {
                 .contains(&"process-classes maven-plugin-plugin:3.13.1:descriptor".to_string())
         );
         assert_eq!(bindings("ear").len(), 8);
-        assert!(default_lifecycle_bindings("bundle", MavenMode::Maven39).is_none());
+        assert!(default_lifecycle_bindings("bundle", &MavenRelease::default()).is_none());
     }
 
     /// Each plugin and its executions as `help:effective-pom` of Maven
@@ -431,7 +388,7 @@ mod tests {
     #[test]
     fn plugins_come_in_maven_3_9_12s_order() {
         let summary = |packaging: &str| -> Vec<String> {
-            (lifecycle_plugins(packaging, MavenMode::Maven39)
+            (lifecycle_plugins(packaging, &MavenRelease::builtin(MavenMode::Maven39))
                 .unwrap()
                 .iter())
             .map(|plugin| {
@@ -480,11 +437,11 @@ mod tests {
 
     /// Each plugin with its version and executions as `help:effective-pom`
     /// of Maven 3.10.0 lists them for a POM that declares no plugin, and
-    /// its super POM manages none.
+    /// its super POM manages none; 3.10.2 binds Surefire 3.6.1.
     #[test]
     fn plugins_come_in_maven_3_10_0s_order() {
         let summary = |packaging: &str| -> Vec<String> {
-            (lifecycle_plugins(packaging, MavenMode::Maven310)
+            (lifecycle_plugins(packaging, &MavenRelease::builtin(MavenMode::Maven310))
                 .unwrap()
                 .iter())
             .map(|plugin| {
@@ -501,7 +458,7 @@ mod tests {
                 "maven-resources-plugin 3.5.0 default-testResources,default-resources",
                 "maven-jar-plugin 3.5.1 default-jar",
                 "maven-compiler-plugin 3.16.0 default-compile,default-testCompile",
-                "maven-surefire-plugin 3.6.0 default-test",
+                "maven-surefire-plugin 3.6.1 default-test",
                 "maven-install-plugin 3.2.0 default-install",
                 "maven-deploy-plugin 3.2.0 default-deploy",
                 "maven-site-plugin 3.22.0 default-site,default-deploy",
@@ -522,7 +479,9 @@ mod tests {
             bindings_of("maven-plugin", MavenMode::Maven310)
                 .contains(&"process-classes maven-plugin-plugin:3.16.0:descriptor".to_string())
         );
-        assert!(super_pom_plugin_management(MavenMode::Maven310).is_empty());
+        assert!(
+            super_pom_plugin_management(&MavenRelease::builtin(MavenMode::Maven310)).is_empty()
+        );
     }
 
     /// An extension's mapping binds its phases in Maven's HashMap order, and
@@ -540,7 +499,7 @@ mod tests {
              </phases></configuration></component></components></component-set>",
         )
         .unwrap();
-        let plugins = mapped_lifecycle_plugins(&mappings[0].1, MavenMode::Maven39);
+        let plugins = mapped_lifecycle_plugins(&mappings[0].1, &MavenRelease::default());
         let versions: Vec<_> = (plugins.iter().filter(|plugin| plugin.group_id == "x"))
             .map(|plugin| (plugin.artifact_id.as_str(), plugin.version.as_deref()))
             .collect();

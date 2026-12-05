@@ -560,6 +560,79 @@ fn a_conflicted_lock_is_regenerated_for_its_platforms_against_git_head() {
     assert_eq!(locked_platforms(&project), [host]);
 }
 
+/// A lock an older raeva wrote, committed so that git HEAD holds the same
+/// text, as a project locked with raeva 0.6.1 has it: the sync says that
+/// the lock at HEAD is from an older raeva and lists no changes against
+/// it, names the pins it keeps once, and writes the lock anew. A lock at
+/// HEAD that is not raeva's at all is named with why it cannot be read.
+#[test]
+fn a_lock_of_an_older_raeva_at_git_head_is_written_anew() {
+    let project = Project::synced();
+    let root = project.root();
+    let lock_path = root.join("raeva.lock");
+    let current = fs::read_to_string(&lock_path).unwrap();
+    let schema = format!("schema_version = {}\n", rv_lock::LOCKFILE_SCHEMA_VERSION);
+    assert!(current.contains(&schema), "{current}");
+    let older = current.replace(
+        &schema,
+        &format!(
+            "schema_version = {}\n",
+            rv_lock::LOCKFILE_SCHEMA_VERSION - 1
+        ),
+    );
+    fs::write(&lock_path, &older).unwrap();
+    git(&root, &["init", "-q"]);
+    git(&root, &["add", "pom.xml", "raeva.lock"]);
+    git(&root, &["commit", "-q", "-m", "lock"]);
+
+    let output = project.raeva(&["sync", "--offline"]);
+    assert_success(&output, "sync over the older lock");
+    let shown = text(&output);
+    let older_schema = rv_lock::LOCKFILE_SCHEMA_VERSION - 1;
+    assert!(
+        shown.contains("keeping the pins of raeva.lock;")
+            && shown.contains(&format!(
+                "raeva.lock at git HEAD is from an older raeva (schema {older_schema}) and \
+                 cannot be read to list the changes against; this sync writes raeva.lock anew"
+            ))
+            && !shown.contains("git has no readable raeva.lock at HEAD"),
+        "{shown}"
+    );
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), current);
+
+    fs::write(&lock_path, "not a lock\n").unwrap();
+    git(&root, &["add", "raeva.lock"]);
+    git(&root, &["commit", "-q", "-m", "break"]);
+    fs::write(&lock_path, &older).unwrap();
+    let output = project.raeva(&["sync", "--offline"]);
+    assert_success(&output, "sync over a lock git HEAD holds no lock of");
+    let shown = text(&output);
+    assert!(
+        shown.contains("raeva.lock at git HEAD cannot be read to list the changes against: "),
+        "{shown}"
+    );
+
+    let targets = (current.lines())
+        .find(|line| line.starts_with("targets = ["))
+        .unwrap();
+    let tabbed = current.replacen(
+        targets,
+        &format!("{}, \"bad\\tlabel\"]", targets.trim_end_matches(']')),
+        1,
+    );
+    fs::write(&lock_path, tabbed).unwrap();
+    git(&root, &["add", "raeva.lock"]);
+    git(&root, &["commit", "-q", "-m", "tab"]);
+    fs::write(&lock_path, &older).unwrap();
+    let output = project.raeva(&["sync", "--offline"]);
+    assert_success(&output, "sync over a HEAD lock naming a target with a tab");
+    let shown = text(&output);
+    assert!(
+        shown.contains("bad\\tlabel") && !shown.contains("bad\tlabel"),
+        "{shown}"
+    );
+}
+
 /// A symlinked raeva.lock is read through the link, and a sync that would
 /// rewrite it refuses and leaves both the link and the file it names.
 #[cfg(unix)]
@@ -611,8 +684,7 @@ fn frozen_on_another_machine_names_the_options_added_and_removed() {
     );
     let locked = fs::read_to_string(project.root().join("raeva.lock")).unwrap();
     assert!(
-        locked.contains("command_line = [\n    \"-Dlib.flag\",\n    \"-P!dev\",\n    \"-Pci\",\n]")
-            && !locked.contains("secret-value"),
+        locked.contains("command_line = [\"-Dlib.flag\"]") && !locked.contains("secret-value"),
         "{locked}"
     );
 
@@ -627,7 +699,7 @@ fn frozen_on_another_machine_names_the_options_added_and_removed() {
     for (options, expected) in [
         (
             &[][..],
-            "raeva.lock was written with -Dlib.flag, -P!dev and -Pci, which are not set here",
+            "raeva.lock was written with -Dlib.flag, which is not set here",
         ),
         (
             &["-Dlib.flag=other", "-Pci,!dev", "-DskipTests"],
@@ -956,6 +1028,130 @@ fn a_database_a_newer_raeva_wrote_is_named_and_kept() {
     }
 }
 
+/// A store index or metadata cache of an earlier generation, with a table
+/// of a name this raeva uses in an older shape, is started anew: a dry-run
+/// GC finds nothing recorded and leaves the file as it is, and the next run
+/// recreates it, keeps the stored files and goes on. An offline check needs
+/// the POMs the old cache held, so it fails until one run online.
+#[test]
+fn a_database_of_an_earlier_generation_is_started_anew() {
+    fn files(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            match path.is_dir() {
+                true => files(&path, found),
+                false => found.push(path),
+            }
+        }
+    }
+    let (server, project) = stub_libraries(1);
+    let lock_path = project.path().join("raeva.lock");
+    let jars = || {
+        (server.requests().iter())
+            .filter(|request| request.path.ends_with(".jar"))
+            .count()
+    };
+    // 0.6.1 wrote generation 2 of the index; 0.7.0 before the cache tables
+    // lost their suffixes wrote generation 3 of the cache.
+    for (database, older) in [
+        (
+            "store/index.sqlite",
+            "CREATE TABLE served_files (group_id TEXT, older_column TEXT);
+             PRAGMA user_version = 2;",
+        ),
+        (
+            "metadata.db",
+            "DROP TABLE snapshot_checks;
+             CREATE TABLE snapshot_checks (project TEXT PRIMARY KEY, older_column INTEGER);
+             PRAGMA user_version = 3;",
+        ),
+    ] {
+        let home = tempfile::TempDir::new().unwrap();
+        let run = |args: &[&str]| crate::common::run_raeva(project.path(), home.path(), args);
+        let _ = fs::remove_file(&lock_path);
+        assert_success(&run(&["sync"]), "cold sync");
+        let locked = fs::read(&lock_path).unwrap();
+        // A file written again would take a new modification time.
+        let blobs = || {
+            let mut found = Vec::new();
+            files(&home.path().join("store/blobs"), &mut found);
+            found.sort();
+            (found.into_iter())
+                .map(|path| {
+                    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+                    (path, modified)
+                })
+                .collect::<Vec<_>>()
+        };
+        let stored = blobs();
+        assert!(!stored.is_empty());
+        let path = database
+            .split('/')
+            .fold(home.path().to_path_buf(), |path, part| path.join(part));
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(older).unwrap();
+        drop(conn);
+        let bytes = fs::read(&path).unwrap();
+
+        let dry_run = run(&["store", "gc", "--dry-run"]);
+        assert_success(&dry_run, &format!("{database} gc --dry-run"));
+        assert_eq!(
+            text(&dry_run).contains("this store has recorded no project's use yet"),
+            database == "store/index.sqlite",
+            "{database}: {}",
+            text(&dry_run)
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes, "{database}");
+
+        if database == "metadata.db" {
+            let offline = run(&["--offline", "sync", "--frozen"]);
+            assert_status(&offline, 5, "offline frozen sync on a new cache");
+            let said = text(&offline);
+            let recreated = "DATABASE_RECREATED: deleted a damaged or older database";
+            assert!(said.contains(recreated), "{said}");
+            assert!(said.contains("written by an older raeva"), "{said}");
+            assert!(
+                said.contains("run 'raeva sync' without --offline"),
+                "{said}"
+            );
+        }
+        let downloaded = jars();
+        let first = run(&["sync", "--frozen"]);
+        let what = format!("{database} sync --frozen");
+        assert_success(&first, &what);
+        assert_eq!(
+            text(&first).contains("written by an older raeva"),
+            database != "metadata.db",
+            "{what}: {}",
+            text(&first)
+        );
+        for args in [
+            &["sync", "--frozen"][..],
+            &["--offline", "sync", "--frozen"],
+        ] {
+            let again = run(args);
+            assert_success(&again, &format!("{database} {args:?}"));
+            assert!(!text(&again).contains("DATABASE_RECREATED"), "{what}");
+        }
+        assert_success(&run(&["store", "gc", "--dry-run"]), "gc --dry-run");
+        assert_eq!(fs::read(&lock_path).unwrap(), locked, "{what}");
+        assert_eq!(blobs(), stored, "{what}");
+        // Which repository served a stored file is known again only from
+        // the repository's answer.
+        let asked = usize::from(database == "store/index.sqlite");
+        assert_eq!(jars(), downloaded + asked, "{what}");
+        let kept: i64 = rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE sql LIKE '%older_column%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 0, "{what}");
+    }
+}
+
 /// Rows written before a query read the damage go with the recreated
 /// database: the index rows of the files a restore found, which an offline
 /// run needs, and the POMs it seeded into the metadata cache.
@@ -964,8 +1160,8 @@ fn a_database_recreated_mid_restore_keeps_what_the_restore_wrote_before() {
     let (_server, project) = stub_libraries(60);
     let parent = "org/example/parent/1/parent-1.pom";
     for (database, table) in [
-        ("store/index.sqlite", "served_files"),
-        ("metadata.db", "pom_cache_v5"),
+        ("store/index.sqlite", "served_files_v2"),
+        ("metadata.db", "pom_cache"),
     ] {
         let home = tempfile::TempDir::new().unwrap();
         let sync = |args: &[&str]| crate::common::run_raeva(project.path(), home.path(), args);
@@ -1000,7 +1196,7 @@ fn a_database_recreated_mid_restore_keeps_what_the_restore_wrote_before() {
         let cached: bool = rusqlite::Connection::open(home.path().join("metadata.db"))
             .unwrap()
             .query_row(
-                "SELECT EXISTS (SELECT 1 FROM pom_cache_v5 WHERE path = ?1)",
+                "SELECT EXISTS (SELECT 1 FROM pom_cache WHERE path = ?1)",
                 [parent],
                 |row| row.get(0),
             )
@@ -1071,7 +1267,7 @@ fn a_cached_pom_that_no_longer_matches_its_digest_is_fetched_again() {
     let edited = rusqlite::Connection::open(home.path().join("metadata.db"))
         .unwrap()
         .execute(
-            "UPDATE pom_cache_v5 SET content = ?1 WHERE path = 'org/example/parent/1/parent-1.pom'",
+            "UPDATE pom_cache SET content = ?1 WHERE path = 'org/example/parent/1/parent-1.pom'",
             [
                 "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>\
               <artifactId>parent</artifactId><version>1</version><packaging>pom</packaging>\
@@ -1681,14 +1877,14 @@ fn a_loser_that_takes_a_system_declarations_descriptor_pins_no_pom() {
 fn a_loser_spelled_apart_from_an_equal_winner_pins_its_pom() {
     let cases = [
         ("1.0", "1.0", "1.0.0", "3.9"),
-        ("1.0", "1.0", "1.0.0", "3.10"),
+        ("1.0", "1.0", "1.0.0", "3.10.0"),
         ("alpha", "alpha", "0", "3.9"),
-        ("alpha", "alpha", "0", "3.10"),
+        ("alpha", "alpha", "0", "3.10.0"),
         ("1.0", "[1.0,1.0]", "1.0.0", "3.9"),
-        ("1.0", "[1.0]", "1.0.0", "3.10"),
+        ("1.0", "[1.0]", "1.0.0", "3.10.0"),
         ("alpha", "[alpha,alpha]", "0", "3.9"),
         ("1.0", "[1.0,1.0],[1.0.0,1.0.0]", "1.0.0", "3.9"),
-        ("1.0", "[1.0][1.0]", "1.0.0", "3.10"),
+        ("1.0", "[1.0][1.0]", "1.0.0", "3.10.0"),
     ];
     for (loser, requested, winner, mode) in cases {
         for (collector, depth_first) in [
@@ -1751,7 +1947,8 @@ fn a_loser_spelled_apart_from_an_equal_winner_pins_its_pom() {
 /// the build `1.020240101.010101-1` metadata names, which Maven 3.9.12
 /// reads as a release, with the module's model: the build POM's `leaf` is
 /// no dependency, and its parent no POM the lock pins, so the build's
-/// component in the SBOM has no licenses.
+/// component in the SBOM has no licenses. The lock records the
+/// `1.0SNAPSHOT` at that build.
 #[test]
 fn a_module_spelled_snapshot_without_a_hyphen_keeps_its_model() {
     let parent = "<parent><groupId>org.test</groupId><artifactId>corp</artifactId>\
@@ -1766,9 +1963,10 @@ fn a_module_spelled_snapshot_without_a_hyphen_keeps_its_model() {
     let packages: Vec<String> = (lock.platforms[0].modules[0].packages.iter())
         .map(|package| package.coordinate.to_string())
         .collect();
+    assert_eq!(packages, ["org.test:no-hyphen:1.0SNAPSHOT:jar"]);
     assert_eq!(
-        packages,
-        [format!("org.test:no-hyphen:{NO_HYPHEN_BUILD}:jar")]
+        lock.platforms[0].artifacts[0].file_version(),
+        NO_HYPHEN_BUILD
     );
     assert_status(
         &project.raeva(&["sync", "--offline", "--frozen"]),
@@ -1779,7 +1977,7 @@ fn a_module_spelled_snapshot_without_a_hyphen_keeps_its_model() {
     assert_status(&output, 0, "sbom");
     let bom: Value = serde_json::from_slice(&output.stdout).unwrap();
     let build = (bom["components"].as_array().unwrap().iter())
-        .find(|component| component["version"].as_str() == Some(NO_HYPHEN_BUILD))
+        .find(|component| component["version"].as_str() == Some("1.0SNAPSHOT"))
         .unwrap();
     assert!(build.get("licenses").is_none(), "{build}");
 }
@@ -1817,7 +2015,7 @@ fn another_artifact_at_a_modules_hyphenless_build_keeps_its_own_model() {
     assert_eq!(
         packages,
         [
-            format!("org.test:no-hyphen:{build}:jar"),
+            "org.test:no-hyphen:1.0SNAPSHOT:jar".to_string(),
             format!("org.test:other:{build}:jar"),
             "org.test:real-leaf:1:jar".to_string(),
         ]
@@ -2479,7 +2677,7 @@ fn a_singleton_range_that_beats_a_nearer_equal_version_pins_the_nearer_pom() {
             ("pom.xml".to_string(), root),
             (
                 "raeva.toml".to_string(),
-                "[lock]\nmaven = \"3.10\"\n".to_string(),
+                "[lock]\nmaven = \"3.10.0\"\n".to_string(),
             ),
         ];
         if let Some(collector) = collector {
@@ -3194,6 +3392,53 @@ fn a_losing_pom_beside_a_row_with_other_bytes_is_refused() {
     }
 }
 
+/// Where `b`'s repository URL has userinfo, or reads a `-D` named like a
+/// secret and points at the POM that conflicts with `a`'s, the sync
+/// refuses that repository before any conflict, and shows neither the
+/// password nor the value.
+#[test]
+fn a_pom_conflict_shows_no_secret_of_a_repository_url() {
+    for (case, url, refusal) in [
+        (
+            "userinfo",
+            "https://ci:s3cretpass@repo.example/repo-b/",
+            "has userinfo, which raeva.lock would record",
+        ),
+        (
+            "secret-named",
+            "file://${project.basedir}/../${cs.token}/",
+            "takes -Dcs.token",
+        ),
+    ] {
+        let project =
+            losing_pom_reactor(["a", "b"], "3.9", "", Some("<description>b</description>"));
+        let root = project.root();
+        let b = fs::read_to_string(root.join("b/pom.xml")).unwrap();
+        let b = b.replace("file://${project.basedir}/../repo-b/", url);
+        fs::write(root.join("b/pom.xml"), b).unwrap();
+        fs::rename(root.join("repo-b"), root.join("tok4567x")).unwrap();
+        if case == "userinfo" {
+            fs::rename(root.join("tok4567x"), root.join("repo-b")).unwrap();
+        }
+        let output = project.raeva(&["--json", "sync", "-Dcs.token=tok4567x"]);
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_status(&output, 3, case);
+        assert!(text.contains(refusal), "{case}: {text}");
+        assert!(
+            !text.contains("different bytes") && !text.contains("has one POM for"),
+            "{case}: {text}"
+        );
+        assert!(
+            !text.contains("s3cretpass") && !text.contains("tok4567x"),
+            "{case}: {text}"
+        );
+    }
+}
+
 /// Beside `a`'s losing `s:1` and `b`'s row without a POM, `c` resolves
 /// `s:1`'s jar from `repo-c`, which serves an empty POM with other bytes.
 /// The refusal names `a` and `c`, which read the two POMs, not `b`.
@@ -3530,10 +3775,10 @@ fn export_lists_the_spelling_the_range_module_holds() {
     }
 }
 
-/// agy's MF-06 project: on linux a profile adds `repo-a`, which serves
+/// On linux a profile adds `repo-a`, which serves
 /// `s:1`'s jar and no POM; on windows `repo-b` serves the same jar and a
 /// POM, whose `<project>` holds `s_body`. Both serve `extra:1`.
-fn mf06_project_with(s_body: &str) -> Project {
+fn split_pom_project_with(s_body: &str) -> Project {
     let profile = |id: &str, family: &str, repo: &str| {
         format!(
             "<profile><id>{id}</id><activation><os><family>{family}</family></os></activation>\
@@ -3578,7 +3823,7 @@ fn mf06_project_with(s_body: &str) -> Project {
 /// sync of linux alone on a fresh home stores that POM too.
 #[test]
 fn a_platform_subset_check_on_a_fresh_home_fetches_the_pom_another_platform_read() {
-    let project = mf06_project_with("");
+    let project = split_pom_project_with("");
     // A seed key names the host's platform, so the lock records it too.
     let host = rv_lock::Platform::current().unwrap().to_string();
     let mut platforms = vec!["linux-x86_64", "windows-x86_64"];
@@ -3745,7 +3990,7 @@ fn a_platform_subset_check_stops_at_a_repository_only_a_remote_parent_declares()
 /// and the platform it restores.
 #[test]
 fn a_seed_after_a_platform_subset_check_names_the_platforms_it_lacks() {
-    let project = mf06_project_with(&format!(
+    let project = split_pom_project_with(&format!(
         "<dependencies>{}</dependencies>",
         dependency("extra", "1")
     ));
@@ -3799,7 +4044,7 @@ fn a_seed_after_a_platform_subset_check_names_the_platforms_it_lacks() {
 /// plain sync of linux on a fresh home refuse it (exit 7).
 #[test]
 fn a_platform_subset_check_refuses_other_bytes_from_another_platforms_repository() {
-    let project = mf06_project_with("");
+    let project = split_pom_project_with("");
     let both = ["sync", "--platforms", "linux-x86_64,windows-x86_64"];
     assert_success(&project.raeva(&both), "sync both platforms");
     let pom = project.root().join("repo-b/org/test/s/1/s-1.pom");
@@ -3821,7 +4066,11 @@ fn a_platform_subset_check_refuses_other_bytes_from_another_platforms_repository
         let output = run_raeva(&project.root(), clean.path(), args);
         assert_status(&output, 7, &format!("{args:?} on a fresh home"));
         let stderr = crate::common::stderr(&output);
-        assert!(stderr.contains("org.test:s:1:pom from file://"), "{stderr}");
+        assert!(
+            stderr.contains("org.test:s:1:pom: expected sha256")
+                && stderr.contains("from the repository 'repo-b' (file://"),
+            "{stderr}"
+        );
         assert_eq!(fs::read_to_string(&lock_path).unwrap(), locked, "{args:?}");
     }
 }
@@ -3832,7 +4081,7 @@ fn a_platform_subset_check_refuses_other_bytes_from_another_platforms_repository
 /// a home whose linux check fetched the pinned POM from `repo-b`.
 #[test]
 fn a_platform_subset_sync_resolves_nothing_through_another_platforms_repository() {
-    let project = mf06_project_with("");
+    let project = split_pom_project_with("");
     let both = ["sync", "--platforms", "linux-x86_64,windows-x86_64"];
     assert_success(&project.raeva(&both), "sync both platforms");
     let fresh = tempfile::TempDir::new().unwrap();
@@ -3874,7 +4123,7 @@ fn a_platform_subset_sync_resolves_nothing_through_another_platforms_repository(
     }
 }
 
-/// agy's MF-06: on linux a profile adds `repo-a`, which serves `s:1`'s jar
+/// On linux a profile adds `repo-a`, which serves `s:1`'s jar
 /// and no POM; on windows `repo-b` serves the same jar and a POM. One sync
 /// of both pins the POM windows read on the linux row too, labelled with
 /// `repo-b`. A sync or `--frozen` check of linux alone resolves linux
@@ -3882,7 +4131,7 @@ fn a_platform_subset_sync_resolves_nothing_through_another_platforms_repository(
 /// keeps windows.
 #[test]
 fn a_platform_subset_agrees_with_a_pom_another_platform_read() {
-    let project = mf06_project_with("");
+    let project = split_pom_project_with("");
     let both = ["sync", "--platforms", "linux-x86_64,windows-x86_64"];
     assert_success(&project.raeva(&both), "sync both platforms");
     let lock_path = project.root().join("raeva.lock");
@@ -4005,7 +4254,7 @@ fn a_platform_subset_agrees_with_a_losing_pom_another_platform_read() {
     );
 }
 
-/// agy's MF-12: `r` lists `pick` `1.0-alpha-1` and `2.0`, `r2` lists
+/// `r` lists `pick` `1.0-alpha-1` and `2.0`, `r2` lists
 /// `1.0-a1`. `a` reads both and takes `[1.0-alpha-1,3.0)` beside `other:1.0`,
 /// which pins `[1.0-alpha-1]`; `b` reads `r2` alone and takes
 /// `[1.0-a1,2.0)`. Maven 3.9.12 and 3.10.0 online give `a` `1.0-alpha-1`
@@ -4325,6 +4574,106 @@ fn export_lists_a_range_version_and_not_an_exact_pin() {
     }
 }
 
+/// A range of one version, `[1]`, takes it without a list, but Maven's
+/// legacy resolver, with which maven-remote-resources-plugin 1.5 resolves
+/// a project's dependencies, reads the list: raeva.lock records that the
+/// repository's list names the version, the export lists it alone, and
+/// `--frozen` holds it, in either Maven line. Without a list the range
+/// still resolves, as Maven's resolver reads none.
+#[test]
+fn a_range_of_one_version_is_listed_for_the_legacy_resolver() {
+    for (mode, listed) in [("3.9", true), ("3.10", true), ("3.9", false)] {
+        let mut files = plain_reactor(&[("a", dependency("lib", "1"))]);
+        files.push((
+            "raeva.toml".to_string(),
+            format!("[lock]\nmaven = \"{mode}\"\n"),
+        ));
+        let core = "<dependencies><dependency><groupId>org.test</groupId>\
+                    <artifactId>core</artifactId><version>[1]</version></dependency>\
+                    </dependencies>";
+        files.extend(release("lib", "1", core));
+        files.extend(release("core", "1", ""));
+        files.extend(release("core", "2", ""));
+        if listed {
+            files.push(listing("core", &["1", "2"]));
+        }
+        let files: Vec<_> = (files.iter())
+            .map(|(path, text)| (path.as_str(), text.as_str()))
+            .collect();
+        let project = Project::synced_with(&files);
+        let expected: &[&str] = match listed {
+            true => &["a/pom.xml org.test:core 1 ./repository/"],
+            false => &[],
+        };
+        assert_eq!(range_versions(&project.root()), expected, "{mode}");
+        let m2 = export_to_m2(&project);
+        let lists: std::collections::BTreeMap<String, Vec<String>> = match listed {
+            true => [("project-local".to_string(), vec!["1".to_string()])].into(),
+            false => Default::default(),
+        };
+        assert_eq!(export_listings(&m2, "core"), lists, "{mode}");
+        let output = project.raeva(&["sync", "--frozen", "--offline"]);
+        assert_success(&output, "frozen");
+    }
+}
+
+/// A range of one `SNAPSHOT` version, `[1-SNAPSHOT]`, that the repository's
+/// list names is recorded as the `SNAPSHOT`, not as the build it resolves
+/// to, as for a release.
+#[test]
+fn a_range_of_one_snapshot_version_is_listed_as_the_snapshot() {
+    let build = "1-20260101.010101-1";
+    let mut files = plain_reactor(&[("a", dependency("lib", "1"))]);
+    let core = "<dependencies><dependency><groupId>org.test</groupId>\
+                <artifactId>core</artifactId><version>[1-SNAPSHOT]</version></dependency>\
+                </dependencies>";
+    files.extend(release("lib", "1", core));
+    let pom = "<project><modelVersion>4.0.0</modelVersion><groupId>org.test</groupId>\
+               <artifactId>core</artifactId><version>1-SNAPSHOT</version></project>";
+    let dir = "repository/org/test/core/1-SNAPSHOT";
+    files.push((format!("{dir}/core-{build}.pom"), pom.to_string()));
+    files.push((format!("{dir}/core-{build}.jar"), "jar".to_string()));
+    files.push((
+        format!("{dir}/maven-metadata.xml"),
+        "<metadata><groupId>org.test</groupId><artifactId>core</artifactId>\
+         <version>1-SNAPSHOT</version><versioning><snapshot><timestamp>20260101.010101\
+         </timestamp><buildNumber>1</buildNumber></snapshot></versioning></metadata>"
+            .to_string(),
+    ));
+    files.push(listing("core", &["1-SNAPSHOT", "2-SNAPSHOT"]));
+    let files: Vec<_> = (files.iter())
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let project = Project::synced_with(&files);
+    assert_eq!(
+        range_versions(&project.root()),
+        ["a/pom.xml org.test:core 1-SNAPSHOT ./repository/"]
+    );
+    assert_success(&project.raeva(&["sync", "--frozen", "--offline"]), "frozen");
+}
+
+/// A range of one version over an artifact the reactor builds at another
+/// version takes the repository's, and is listed as one the reactor does
+/// not build.
+#[test]
+fn a_range_of_one_version_past_the_reactor_s_is_listed() {
+    let mut files = plain_reactor(&[("a", dependency("lib", "1")), ("core", String::new())]);
+    let core = "<dependencies><dependency><groupId>org.test</groupId>\
+                <artifactId>core</artifactId><version>[2]</version></dependency>\
+                </dependencies>";
+    files.extend(release("lib", "1", core));
+    files.extend(release("core", "2", ""));
+    files.push(listing("core", &["2", "3"]));
+    let files: Vec<_> = (files.iter())
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let project = Project::synced_with(&files);
+    assert_eq!(
+        range_versions(&project.root()),
+        ["a/pom.xml org.test:core 2 ./repository/"]
+    );
+}
+
 /// `a` takes `pick` `[1,4)` at `2`, the highest its list names, while `c`
 /// holds `3` directly and loses `mid`'s `[1,4)`. Maven lists `2` for `a`
 /// online, `mvn -o` takes `3` where the export lists it. The export lists
@@ -4611,7 +4960,9 @@ fn export_lists_a_range_version_beside_a_reactor_version() {
 
 /// `a` imports `bom:1`, whose parent `par` `[1,3)` takes `1`; `c`'s parent
 /// is `par:1`, named exactly, which reads no list. `c` records no range,
-/// whichever module reads the list first.
+/// whichever module reads the list first. `c` spells the project's
+/// repository other ways too, with two slashes or an escaped letter: one
+/// directory is one origin, and the lock written reads back.
 #[test]
 fn a_parent_named_exactly_records_no_range_another_module_read() {
     let mut files = plain_reactor(&[(
@@ -4643,24 +4994,27 @@ fn a_parent_named_exactly_records_no_range_another_module_read() {
         .collect();
     let project = Project::with(&files);
     fs::create_dir_all(project.root().join("c")).unwrap();
-    fs::write(
-        project.root().join("c/pom.xml"),
-        format!(
-            "<project><modelVersion>4.0.0</modelVersion><parent><groupId>org.test</groupId>\
-             <artifactId>par</artifactId><version>1</version><relativePath/></parent>\
-             <artifactId>c</artifactId><repositories><repository><id>project-local</id>\
-             <url>file://{}/repository/</url></repository></repositories></project>",
-            project.root().display()
-        ),
-    )
-    .unwrap();
-    for _ in 0..5 {
-        fs::remove_file(project.root().join("raeva.lock")).ok();
-        assert_success(&project.raeva(&["sync", "--offline"]), "offline sync");
-        assert_eq!(
-            range_versions(&project.root()),
-            ["a/pom.xml org.test:par 1 ./repository/"]
-        );
+    for spelling in ["/repository/", "//repository/", "/repositor%79/"] {
+        fs::write(
+            project.root().join("c/pom.xml"),
+            format!(
+                "<project><modelVersion>4.0.0</modelVersion><parent><groupId>org.test</groupId>\
+                 <artifactId>par</artifactId><version>1</version><relativePath/></parent>\
+                 <artifactId>c</artifactId><repositories><repository><id>project-local</id>\
+                 <url>file://{}{spelling}</url></repository></repositories></project>",
+                project.root().display()
+            ),
+        )
+        .unwrap();
+        for _ in 0..5 {
+            fs::remove_file(project.root().join("raeva.lock")).ok();
+            assert_success(&project.raeva(&["sync", "--offline"]), spelling);
+            assert_eq!(
+                range_versions(&project.root()),
+                ["a/pom.xml org.test:par 1 ./repository/"],
+                "{spelling}"
+            );
+        }
     }
 }
 
@@ -4836,7 +5190,8 @@ fn frozen_refuses_a_command_line_name_the_run_does_not_set() {
     let written = fs::read_to_string(&lock_path).unwrap();
     assert!(!written.contains("[resolution]"), "{written}");
     let at = written.find("\n\n[[platforms]]").unwrap();
-    for name in ["-Dfake", "-Pfake"] {
+    {
+        let name = "-Dfake";
         let edited = format!(
             "{}\n\n[resolution]\ncommand_line = [\"{name}\"]{}",
             &written[..at],
@@ -4857,7 +5212,7 @@ fn frozen_refuses_a_command_line_name_the_run_does_not_set() {
     fs::write(&lock_path, &written).unwrap();
     assert_success(&project.raeva(&["sync", "-Pci"]), "sync -Pci");
     let locked = fs::read_to_string(&lock_path).unwrap();
-    assert!(locked.contains("command_line = [\"-Pci\"]"), "{locked}");
+    assert_eq!(locked, written, "a -P of no profile is not recorded");
     let reused = |output: &std::process::Output| {
         !String::from_utf8_lossy(&output.stderr).contains("Resolving dependencies")
     };

@@ -15,7 +15,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
-use rv_maven_model::{ActivationContext, ModelPolicy, ModelSource, Pom, PomError, Project};
+use rv_maven_model::{
+    ActivationContext, Coordinate, ModelPolicy, ModelSource, Pom, PomError, Project,
+};
 use rv_maven_types::{ArtifactCoord, Coord, MavenMode, Version, VersionReq};
 use rv_repo::{
     Admission, ArtifactRequest, Declaration, Metadata, Provenance, RepoError, Repository,
@@ -27,7 +29,11 @@ use crate::context::{IdListings, ListingRead, MetadataKey, RepoContext, ResolveC
 use crate::error::{ConflictingPom, DroppedRepo, RepoSearchStatus, ResolveError, Result};
 use crate::graph::{ExactCoord, RepoRef};
 use crate::parent_resolver::LocalParents;
-use crate::solver::{Backend, PathNode, ResolvedProject, ResolvedVersion, is_legacy_core};
+use crate::resolver::prefetch::{AHEAD_LEVELS, Ahead};
+use crate::solver::{
+    Backend, ExclusionKey, Management, PathNode, ResolvedProject, ResolvedVersion,
+    extend_exclusions, is_legacy_core,
+};
 use crate::util::{DynamicVersionToken, lock, parse_dynamic_version_token};
 use crate::workspace::{Workspace, WorkspaceModule};
 
@@ -94,13 +100,26 @@ struct BufferedPom {
 }
 
 /// Where a POM was read: the repository, the URL that served it for that
-/// repository, and the coordinate of the file read, which for a SNAPSHOT
-/// parent is its build's, as a restore keys it.
+/// repository and the id whose credentials the request carried, and the
+/// coordinate of the file read, which for a SNAPSHOT parent is its build's,
+/// as a restore keys it.
 #[derive(Clone, PartialEq)]
 pub(super) struct PomRoute {
     pub(super) key: ArtifactCoord,
     pub(super) repo: Arc<str>,
     pub(super) endpoint: Arc<str>,
+    pub(super) endpoint_id: Arc<str>,
+}
+
+impl PomRoute {
+    /// The route as the store records it.
+    pub(super) fn served(&self) -> rv_store::ServedRoute {
+        rv_store::ServedRoute {
+            repo_url: self.repo.to_string(),
+            endpoint_url: self.endpoint.to_string(),
+            endpoint_id: self.endpoint_id.to_string(),
+        }
+    }
 }
 
 /// A buffered support POM: its key, blob, bytes and the routes that
@@ -175,10 +194,10 @@ pub(super) type ModelKey = (PomGav, ModelTag);
 pub(super) struct ModelCache {
     pub(super) poms: HashMap<ModelKey, Arc<SupportPom>>,
     pub(super) reactor_ranges: HashMap<PomGav, String>,
-    /// In the Maven 3.9 mode, what each BOM the project builds imported
-    /// contributed, by coordinates: Maven 3.9 keeps the first build of a
-    /// BOM for every later import of it in the session, project or
-    /// dependency. See `ModelScope::cached_import`.
+    /// What each BOM the project builds imported contributed, by
+    /// coordinates: Maven keeps the first build of a BOM for every later
+    /// import of it in the session, project or dependency. See
+    /// `ModelScope::cached_import`.
     pub(super) imports: HashMap<PomGav, Arc<KeptImport>>,
     /// The versions each parent range key of `poms` listed, by the URL of
     /// the repository whose list named them, as the read that took it saw.
@@ -352,7 +371,7 @@ pub(super) fn refuse_split_listings(listings: &IdListings, mode: MavenMode) -> R
 /// repository per id, so only the second of an absent and an empty id is
 /// dropped. A repository declared on another path stays: the shared list is
 /// not kept per path.
-fn resolution_repositories(
+pub(super) fn resolution_repositories(
     repositories: &[rv_maven_model::Repository],
 ) -> impl Iterator<Item = Repository> + '_ {
     let mut blank_seen = false;
@@ -388,6 +407,10 @@ pub struct SupportPomProvenance {
     pub repo_id: String,
     /// URL of the declared repository that served the POM, never a mirror's.
     pub repo_url: String,
+    /// The URLs and ids of the other repositories that served the same
+    /// bytes: Maven takes the POM from its local repository only through a
+    /// repository `_remote.repositories` names for it.
+    pub other_origins: std::collections::BTreeSet<(String, String)>,
     /// The deployed build a `-SNAPSHOT` POM was read from, when the
     /// repository named one.
     pub snapshot: Option<rv_maven_types::SnapshotStamp>,
@@ -404,8 +427,9 @@ impl SupportPomProvenance {
     /// coordinate, so the losing half of the resolution would be exported
     /// against a POM it never read. For the same bytes a known repository
     /// replaces one without an id, which would otherwise drop the
-    /// coordinate's `_remote.repositories` marker.
-    pub(super) fn absorb(&mut self, coord: &str, other: &Self) -> Result<()> {
+    /// coordinate's `_remote.repositories` marker, and another repository
+    /// is one more origin.
+    pub(crate) fn absorb(&mut self, coord: &str, other: &Self) -> Result<()> {
         if self.sha256 != other.sha256 {
             return Err(ResolveError::ConflictingResolvedPomBytes(Box::new(
                 ConflictingPom {
@@ -417,10 +441,28 @@ impl SupportPomProvenance {
                 },
             )));
         }
+        // Another build with the same bytes sits at another path: an origin
+        // of that build did not serve this one.
+        if self.snapshot != other.snapshot {
+            return Ok(());
+        }
+        let mut origins = std::mem::take(&mut self.other_origins);
+        origins.extend(other.other_origins.iter().cloned());
+        origins.insert((self.repo_url.clone(), self.repo_id.clone()));
+        origins.insert((other.repo_url.clone(), other.repo_id.clone()));
         if self.repo_id.is_empty() && !other.repo_id.is_empty() {
             self.clone_from(other);
         }
+        origins.retain(|(url, _)| *url != self.repo_url);
+        self.other_origins = origins;
         Ok(())
+    }
+
+    /// The URLs of the other repositories that served the same bytes.
+    pub(crate) fn other_repo_urls(&self) -> Vec<String> {
+        let urls: std::collections::BTreeSet<&String> =
+            self.other_origins.iter().map(|(url, _)| url).collect();
+        urls.into_iter().cloned().collect()
     }
 }
 
@@ -432,6 +474,9 @@ pub(super) struct SupportPom {
     /// The bare `g:a:v` the provenance is recorded under.
     pub(super) name: String,
     provenance: SupportPomProvenance,
+    /// The declared repository that served it, as the lookup named it: a
+    /// parent lookup takes a POM repository's id as written.
+    repository: Repository,
     pub(super) bytes: Bytes,
     pub(super) blob: BlobId,
     route: PomRoute,
@@ -452,7 +497,13 @@ impl SupportPom {
         self.name.rsplit(':').next().unwrap_or_default()
     }
 
-    fn new(coord: &Coord, repo: &Repository, endpoint: &str, path: &str, bytes: Bytes) -> Self {
+    fn new(
+        coord: &Coord,
+        repo: &Repository,
+        endpoint: &Repository,
+        path: &str,
+        bytes: Bytes,
+    ) -> Self {
         let file_version = path
             .rsplit('/')
             .next()
@@ -477,9 +528,11 @@ impl SupportPom {
             provenance: SupportPomProvenance {
                 repo_id: repo.id.clone().unwrap_or_default(),
                 repo_url: repo.url.clone(),
+                other_origins: Default::default(),
                 snapshot,
                 sha256: blob.to_string(),
             },
+            repository: repo.clone(),
             blob,
             bytes,
             route: PomRoute {
@@ -491,7 +544,8 @@ impl SupportPom {
                     None,
                 ),
                 repo: Arc::from(repo.url.as_str()),
-                endpoint: Arc::from(endpoint),
+                endpoint: Arc::from(endpoint.url.as_str()),
+                endpoint_id: Arc::from(endpoint.id.as_deref().unwrap_or_default()),
             },
             model: None,
         }
@@ -553,6 +607,9 @@ pub(super) struct ModelService {
     /// exact blob rather than whatever the store's coordinate index points at
     /// by the time the export runs.
     pub(super) support_pom_provenance: Arc<RwLock<HashMap<String, SupportPomProvenance>>>,
+    /// By `(URL, id)`, the declared repositories that served a support POM,
+    /// which a restore takes as routes the resolution read through.
+    support_pom_repositories: Arc<Mutex<HashMap<RepoKey, Repository>>>,
     /// SHA-256 of the companion POM bytes this resolution actually parsed for
     /// each graph coordinate, recorded where those bytes are in hand, with
     /// the repository that served them. `None` records that no repository
@@ -606,6 +663,9 @@ pub(super) struct ModelService {
     /// reads beside the reactor's versions. They take no part in evicted
     /// ranges: only the version a list gave enters the lock.
     pub(super) reactor_range_listings: Arc<Mutex<RangeListings>>,
+    /// The repositories whose lists name the version a range of one version
+    /// pins, which only Maven's legacy resolver reads, as the reactor's.
+    pub(super) pinned_range_listings: Arc<Mutex<RangeListings>>,
     /// The `<release>` and `<latest>` each `RELEASE` and `LATEST` took.
     pub(super) markers: Arc<Mutex<BTreeSet<rv_lock::MetadataVersion>>>,
     latest_snapshots: Arc<Mutex<LatestSnapshots>>,
@@ -651,7 +711,8 @@ pub(super) struct ModelService {
     /// Ids of the entries in [`Self::repos`] that the configuration or the
     /// root lineage added, which a dependency's POM cannot redeclare.
     root_repo_ids: Arc<Mutex<HashSet<String>>>,
-    default_urls: Arc<HashSet<String>>,
+    /// The ids and URLs of the defaults.
+    defaults: Arc<[(Option<String>, String)]>,
     /// The URLs of Maven's request: the defaults and
     /// [`rv_config::Config::request_repositories`].
     request_urls: Arc<HashSet<String>>,
@@ -851,7 +912,7 @@ impl Search {
 impl ModelService {
     /// The Maven line the project resolves as.
     pub(super) fn mode(&self) -> MavenMode {
-        self.ctx.config.lock.maven.mode
+        self.ctx.config.lock.maven.mode()
     }
 
     pub(super) fn new(ctx: &ResolveContext, repos: Vec<Repository>) -> Self {
@@ -871,6 +932,7 @@ impl ModelService {
             loser_poms: Arc::default(),
             read_models: Arc::default(),
             support_pom_provenance: Arc::new(RwLock::new(HashMap::new())),
+            support_pom_repositories: Arc::default(),
             companion_pom_blobs: Arc::new(RwLock::new(HashMap::new())),
             recorded_support_poms: Arc::default(),
             companion_pom_origins: Arc::new(RwLock::new(HashMap::new())),
@@ -886,6 +948,7 @@ impl ModelService {
             range_listings: Arc::default(),
             range_reads: Arc::default(),
             reactor_range_listings: Arc::default(),
+            pinned_range_listings: Arc::default(),
             markers: Arc::default(),
             latest_snapshots: Arc::default(),
             range_ties: Arc::default(),
@@ -899,11 +962,12 @@ impl ModelService {
             retired_routes: Arc::default(),
             held_repo_ids: Arc::default(),
             root_repo_ids: Arc::new(Mutex::new(HashSet::new())),
-            default_urls: Arc::new(
-                (ctx.config.default_repositories().iter())
-                    .map(|repo| Repository::from(repo).url)
-                    .collect(),
-            ),
+            defaults: (ctx.config.default_repositories().iter())
+                .map(|repo| {
+                    let repo = Repository::from(repo);
+                    (repo.id, repo.url)
+                })
+                .collect(),
             request_urls: Arc::new(
                 (ctx.config.default_repositories().iter())
                     .chain(ctx.config.request_repositories())
@@ -1135,6 +1199,7 @@ impl ModelService {
             .clone_from(&self.workspace_support_poms);
         own.workspace_progress.clone_from(&self.workspace_progress);
         own.support_pom_provenance = Arc::clone(&self.support_pom_provenance);
+        own.support_pom_repositories = Arc::clone(&self.support_pom_repositories);
         own.recorded_support_poms = Arc::clone(&self.recorded_support_poms);
         own.kept_imports = Arc::clone(&self.kept_imports);
         own.reactor_models.clone_from(&self.reactor_models);
@@ -1170,7 +1235,8 @@ impl ModelService {
         // the effective GAV would bake `.mvn/maven.config` `-D` into
         // `${project.version}` for a reactor parent found by that version.
         if reactor_side {
-            pom.version = Some(module.gav().version.clone());
+            let fetched = module.descriptor.fetched_coordinate(Coordinate::Version);
+            pom.fill_coordinate(Coordinate::Version, module.gav().version.clone(), fetched);
             let activation = rv_maven_model::ActivationContext::new(self.ctx.environment());
             workspace.inject_root_properties(&mut pom, &activation);
         }
@@ -1432,6 +1498,14 @@ impl ModelService {
     }
 
     /// Snapshot the `"g:a:v" -> provenance` records collected for support POMs.
+    /// The declared repositories that served a support POM.
+    pub(super) fn support_pom_repositories_snapshot(&self) -> Vec<Repository> {
+        lock(&self.support_pom_repositories)
+            .values()
+            .cloned()
+            .collect()
+    }
+
     pub(super) fn support_pom_provenance_snapshot(&self) -> Vec<(String, SupportPomProvenance)> {
         let retired = lock(&self.retired_routes);
         self.support_pom_provenance
@@ -1502,6 +1576,7 @@ impl ModelService {
                 let provenance = SupportPomProvenance {
                     repo_id: String::new(),
                     repo_url: repo_url.to_string(),
+                    other_origins: Default::default(),
                     snapshot: None,
                     sha256: blob.to_string(),
                 };
@@ -1817,9 +1892,21 @@ impl ModelService {
             let other = |refusal: String| ("REPOSITORY_IGNORED", refusal);
             let secret_id =
                 rv_repo::secret_id_refusal(repo.id.as_deref(), repo.id_reads(), secrets, names);
+            // A fetched POM's URL is not the user's to change: what they can
+            // do is give the build another repository for what it needs.
+            let fetched = |refusal: String| match rv_config::secret_url_part(&url) {
+                Some(part) if repo.provenance() == rv_repo::Provenance::FetchedPom => format!(
+                    "URL has {part}, which {}, so raeva resolves without that repository; if the \
+                     build needs a file only it serves, declare a repository that serves the \
+                     file in raeva.toml or settings.xml, with any credential in an [[auth]] \
+                     entry or a <server>, not in the URL",
+                    rv_config::secret_part_refusal(&url, false)
+                ),
+                _ => format!("URL {refusal}"),
+            };
             let (code, refusal) =
                 match rv_repo::secret_part_refusal(&url, repo.url_reads(), secrets, names) {
-                    Some(refusal) => secret(format!("URL {refusal}")),
+                    Some(refusal) => secret(fetched(refusal)),
                     None => match (secret_id, rv_config::url_refusal(&url)) {
                         (Some(refusal), _) => secret(format!("id {refusal}")),
                         (None, Some(refusal)) if url.contains('\\') => {
@@ -1860,10 +1947,11 @@ impl ModelService {
     }
 
     /// Whether `repo` is one of the defaults the project's repositories go
-    /// before: on a default's URL, unless a POM declares it on a request
-    /// repository's.
+    /// before: a default's id on its URL, unless a POM declares it on a
+    /// request repository's. Under another id it is a repository of its own,
+    /// which Maven searches before the defaults.
     fn is_default(&self, repo: &Repository) -> bool {
-        self.default_urls.contains(&repo.url)
+        (self.defaults.iter()).any(|(id, url)| *url == repo.url && *id == repo.id)
             && (repo.provenance() == Provenance::Configured
                 || !self.requested_urls.contains(&repo.url))
     }
@@ -2281,6 +2369,22 @@ impl ModelService {
         found: bool,
         reader: rv_repo::MetadataReader,
     ) -> Result<Vec<(Repository, Arc<Metadata>)>> {
+        let coord = (group_id, artifact_id);
+        let flags = (with_snapshots, found);
+        (self.read_listings(source, searched, coord, flags, reader, true)).await
+    }
+
+    /// [`Self::listed_metadata`], recording what each repository id listed
+    /// for the split check only when `record`.
+    async fn read_listings(
+        &self,
+        source: &dyn PomSource,
+        searched: Vec<Repository>,
+        (group_id, artifact_id): (&str, &str),
+        (with_snapshots, found): (bool, bool),
+        reader: rv_repo::MetadataReader,
+        record: bool,
+    ) -> Result<Vec<(Repository, Arc<Metadata>)>> {
         let (repos, listings) = Self::version_listings(searched, with_snapshots)?;
         let concurrency = self
             .ctx
@@ -2337,7 +2441,7 @@ impl ModelService {
                 Err(err @ RepoError::NotFound(_)) if !err.is_filtered() => Some(&none_listed),
                 Err(_) => None,
             };
-            if let Some(metadata) = listed {
+            if let Some(metadata) = listed.filter(|_| record) {
                 // A range reads the list; `RELEASE` and `LATEST`, the
                 // markers, `LATEST` with snapshots.
                 let read = match reader {
@@ -2381,18 +2485,18 @@ impl ModelService {
             searched.push(RepoSearchStatus::from_fetch_error(repo, &err, |repo| {
                 source.effective_repository(repo)
             }));
-            // A listing without a repository that failed a retried request
-            // would differ from one with it. Bytes that fail or lack their
+            // A listing without a repository that answered a retried request
+            // with a failure would differ from one with it. Bytes that fail or lack their
             // checksum, and a redirect to plain HTTP, stop it as they stop
             // the search for a file.
             let refused = matches!(
                 err.cause(),
                 RepoError::ChecksumMismatch { .. }
-                    | RepoError::MissingChecksum(_)
+                    | RepoError::MissingChecksum { .. }
                     | RepoError::MissingMetadataChecksum(_)
                     | RepoError::RedirectRejected { .. }
             ) && !err.moves_to_next_repository();
-            if matches!(err, RepoError::Config(_)) || err.is_transient() || refused {
+            if matches!(err, RepoError::Config(_)) || err.holds_search() || refused {
                 return Err(ResolveError::Repo {
                     coord: Some(format!("{group_id}:{artifact_id}")),
                     source: Box::new(err),
@@ -3050,13 +3154,26 @@ impl ModelService {
             problems.insert(pom_gav(coord), problem);
         }
         drop(problems);
-        let stamp = rv_maven_types::SnapshotStamp::of_version(pom.version.as_str());
+        // The metadata may name a POM build of any text, as for the jar.
+        let stamp = rv_maven_types::SnapshotStamp::of_file_version(
+            base.version.as_str(),
+            pom.version.as_str(),
+        );
+        let jar_stamp = rv_maven_types::SnapshotStamp::of_file_version(
+            base.version.as_str(),
+            coord.version.as_str(),
+        );
+        // A build the lock cannot name, such as `1-abc-02`, is no plain
+        // `-SNAPSHOT` POM either.
+        if stamp.is_none() && pom.version != base.version {
+            return Err(ResolveError::UnrecordablePomBuild {
+                coord: base.to_string(),
+                build: pom.version.to_string(),
+            });
+        }
         let origin = CompanionPomOrigin {
             base: stamp.is_none(),
-            snapshot: stamp.filter(|stamp| {
-                Some(stamp)
-                    != rv_maven_types::SnapshotStamp::of_version(coord.version.as_str()).as_ref()
-            }),
+            snapshot: stamp.filter(|stamp| Some(stamp) != jar_stamp.as_ref()),
             repo_url: pom_repo,
         };
         self.companion_pom_origins
@@ -3239,7 +3356,6 @@ impl ModelService {
             match self.read_pom(source, &search_repos, repo, &req).await {
                 Ok((bytes, path)) => {
                     let effective = source.effective_repository(repo);
-                    let endpoint: Arc<str> = Arc::from(effective.url.as_str());
                     search.fallback.served(&effective, &req, path.clone());
                     self.note_progress();
                     let pom_blob = BlobId::from_bytes(&bytes);
@@ -3298,7 +3414,7 @@ impl ModelService {
                         let stub = Arc::new(SupportPom::new(
                             coord,
                             repo,
-                            &endpoint,
+                            &effective,
                             &path,
                             bytes.clone(),
                         ));
@@ -3309,7 +3425,8 @@ impl ModelService {
                         bytes,
                         blob: pom_blob,
                         repo_url: Arc::from(repo.url.as_str()),
-                        endpoint_url: endpoint,
+                        endpoint_url: Arc::from(effective.url.as_str()),
+                        endpoint_id: Arc::from(effective.id.as_deref().unwrap_or_default()),
                     };
                     // A model built from what another path read is this
                     // module's alone.
@@ -3390,10 +3507,12 @@ impl ModelService {
             match self.read_pom(source, &search_repos, repo, &req).await {
                 Ok((bytes, _)) => {
                     let url: Arc<str> = Arc::from(repo.url.as_str());
+                    let effective = source.effective_repository(repo);
                     let route = PomRoute {
                         key: pom_key(coord),
                         repo: Arc::clone(&url),
-                        endpoint: Arc::from(source.effective_repository(repo).url.as_str()),
+                        endpoint: Arc::from(effective.url.as_str()),
+                        endpoint_id: Arc::from(effective.id.as_deref().unwrap_or_default()),
                     };
                     let blob = BlobId::from_bytes(&bytes);
                     self.store_pom_bytes(&pom_key(coord), &bytes, &blob, &route)
@@ -3475,6 +3594,7 @@ impl ModelService {
             key: pom_key(coord),
             repo: Arc::clone(&pom.repo_url),
             endpoint: Arc::clone(&pom.endpoint_url),
+            endpoint_id: Arc::clone(&pom.endpoint_id),
         };
         self.store_pom_bytes(&pom_key(coord), &pom.bytes, pom_blob, &route)
             .await?;
@@ -3754,6 +3874,9 @@ impl ModelService {
         req: &ArtifactRequest,
     ) -> std::result::Result<(Bytes, String), RepoError> {
         let read = source.pom(repo, req);
+        if let Some(prefetcher) = self.ctx.prefetcher.as_ref() {
+            prefetcher.note_read(repos, req);
+        }
         match self.ctx.prefetcher.as_ref() {
             Some(prefetcher) => rv_repo::announcing_poms(prefetcher.arrival(repos), read).await,
             None => read.await,
@@ -3830,7 +3953,7 @@ impl ModelService {
             self.note_progress();
             match self.read_pom(source, &repos, repo, &req).await {
                 Ok((bytes, path)) => {
-                    let endpoint = source.effective_repository(repo).url;
+                    let endpoint = source.effective_repository(repo);
                     let pom = SupportPom {
                         model,
                         ..SupportPom::new(coord, repo, &endpoint, &path, bytes)
@@ -3885,6 +4008,10 @@ impl ModelService {
     }
 
     fn record_support_pom_provenance(&self, pom: &SupportPom) -> Result<()> {
+        let repository = &pom.repository;
+        lock(&self.support_pom_repositories)
+            .entry(repo_key(repository))
+            .or_insert_with(|| repository.clone());
         let mut recorded = self
             .support_pom_provenance
             .write()
@@ -3941,16 +4068,11 @@ impl ModelService {
         if route.key != *key {
             served_by = store.served_by(&route.key, blob).await?;
         }
-        if !(served_by.iter())
-            .any(|(repo, endpoint)| **repo == *route.repo && **endpoint == *route.endpoint)
-        {
-            let served = (
-                route.key.clone(),
-                blob.clone(),
-                route.repo.to_string(),
-                route.endpoint.to_string(),
-            );
-            store.record_served(vec![served]).await?;
+        let served = route.served();
+        if !served_by.contains(&served) {
+            store
+                .record_served(vec![(route.key.clone(), blob.clone(), served)])
+                .await?;
         }
         Ok(())
     }
@@ -3959,6 +4081,11 @@ impl ModelService {
 impl Backend for ModelService {
     fn maven_mode(&self) -> MavenMode {
         self.mode()
+    }
+
+    fn expands_range_candidates(&self) -> bool {
+        (self.ctx.config.lock.maven.release)
+            .has(rv_maven_model::MavenChange::RangeCandidatesExpanded)
     }
 
     fn order_taken(&self, coordinate: (&str, &str), versions: &mut [ResolvedVersion], first: bool) {
@@ -4011,6 +4138,68 @@ impl Backend for ModelService {
     fn is_reactor_module(&self, group: &str, artifact: &str, version: &str) -> bool {
         self.reactor().is_some_and(|workspace| {
             (workspace.candidates(group, artifact)).any(|module| module.gav().version == version)
+        })
+    }
+
+    fn note_pinned_range<'b>(
+        &'b self,
+        group_id: &'b str,
+        artifact_id: &'b str,
+        pinned: &'b Version,
+        repos: &'b RepoContext,
+    ) -> crate::solver::BoxFuture<'b, Result<()>> {
+        Box::pin(async move {
+            let Some(source) = self.ctx.pom_source.as_deref() else {
+                return Ok(());
+            };
+            if (self.workspace_versions(group_id, artifact_id, None).iter())
+                .any(|version| version.as_str() == pinned.as_str())
+            {
+                return Ok(());
+            }
+            let searched = self.search_repos(repos);
+            let reader = rv_repo::MetadataReader::VersionRange;
+            // `mvn -o` reads the one version from each list, so lists that
+            // differ elsewhere under one id do not split it.
+            let listed = self.read_listings(
+                source,
+                searched,
+                (group_id, artifact_id),
+                (true, false),
+                reader,
+                false,
+            );
+            // A repository without the list, or refusing it, lists no
+            // version; a failure that may pass fails the sync, as for a
+            // range, so the lock does not depend on it. Offline, a list
+            // never fetched lists none, which `--frozen` then compares.
+            let hits = match listed.await {
+                Ok(hits) => hits,
+                Err(ResolveError::ArtifactNotFound { .. }) => return Ok(()),
+                Err(ResolveError::Repo { source, .. })
+                    if matches!(source.status_code(), Some(401 | 403 | 404))
+                        || matches!(source.cause(), rv_repo::RepoError::OfflineNotCached(_)) =>
+                {
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
+            let pinned = pinned.as_str();
+            let key = (
+                group_id.to_string(),
+                artifact_id.to_string(),
+                pinned.to_string(),
+            );
+            let mut listings = lock(&self.pinned_range_listings);
+            for (repo, metadata) in &hits {
+                if (metadata.listed_versions())
+                    .any(|listed| listed.trim() == pinned && repo.allows_listed_version(listed))
+                {
+                    let by_origin = listings.entry(key.clone()).or_default();
+                    (by_origin.entry(repo.url.clone()).or_default()).insert(pinned.to_string());
+                }
+            }
+            Ok(())
         })
     }
 
@@ -4168,6 +4357,30 @@ impl Backend for ModelService {
 
     fn prefetch_project(&self, coord: &Coord, repos: &RepoContext) {
         self.prefetch_pom(coord, repos, None, false);
+    }
+
+    fn prefetch_project_ahead(
+        &self,
+        coord: &Coord,
+        repos: &RepoContext,
+        management: &Arc<Management>,
+        exclusions: Arc<[ExclusionKey]>,
+    ) {
+        let Some(prefetcher) = self.ctx.prefetcher.as_deref() else {
+            return;
+        };
+        if self.workspace_module_for_coord(coord).is_some() || self.ctx.has_project(coord, repos) {
+            return;
+        }
+        let ahead = Ahead {
+            management: Arc::clone(management),
+            exclusions: extend_exclusions(&exclusions, &[], self.drops_wagons_below(coord)),
+            drops_wagons: self.plugin,
+            reactor: self.workspace.clone().filter(|_| self.reactor_reader),
+            levels: AHEAD_LEVELS,
+        };
+        let repos = self.search_repos(repos);
+        prefetcher.hint_ahead(repos, ArtifactRequest::from_coord(coord), ahead);
     }
 
     fn prefetch_range_version(&self, coord: &Coord, repos: &RepoContext) {

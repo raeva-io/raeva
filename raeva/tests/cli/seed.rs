@@ -304,6 +304,54 @@ fn a_seed_with_changed_bytes_is_refused_and_not_used() {
     assert_success(&offline, "offline frozen sync after lock verify --download");
 }
 
+/// A seed file over `RAEVA_MAX_ARTIFACT_SIZE` is refused once the limit
+/// is read, as a download is, not read to its end and then refused for
+/// its bytes: a sparse file of a terabyte takes hours to read.
+#[test]
+fn a_seed_file_over_the_size_limit_is_refused_as_that() {
+    let server = repository();
+    let (project, _home, seed) = saved_seed(&server);
+    let jar = fs::read_dir(seed.join("blobs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| fs::read(path).unwrap() == b"lib jar bytes")
+        .expect("the jar's blob");
+    let mut permissions = fs::metadata(&jar).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    fs::set_permissions(&jar, permissions).unwrap();
+    let file = fs::OpenOptions::new().write(true).open(&jar).unwrap();
+    file.set_len(if cfg!(unix) { 1 << 40 } else { 64 << 20 })
+        .unwrap();
+    drop(file);
+
+    let empty = TempDir::new().unwrap();
+    let mut restore = raeva_command(project.path(), empty.path())
+        .env("RAEVA_MAX_ARTIFACT_SIZE", "1024")
+        .args(["--json", "seed", "restore", seed.to_str().unwrap()])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while restore.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            restore.kill().unwrap();
+            panic!("the restore read on past the limit");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let refused = restore.wait_with_output().unwrap();
+    assert_status(&refused, 7, "restore of a seed file over the limit");
+    let envelope = envelope(&refused);
+    assert_eq!(envelope["code"], "LOCKFILE_MISMATCH");
+    let error = envelope["error"].as_str().unwrap();
+    assert!(
+        error.contains("over the size limit of 1024 bytes for t:lib:1:jar"),
+        "{envelope}"
+    );
+}
+
 #[test]
 fn a_seed_for_another_lock_is_refused() {
     let server = repository();
@@ -439,8 +487,11 @@ fn a_seed_that_names_another_repository_is_refused() {
     let (project, _home, seed) = saved_seed(&server);
     edit_manifest(&seed, |manifest| {
         for file in manifest["files"].as_array_mut().unwrap() {
-            file["served"] =
-                serde_json::json!([["http://elsewhere.example/", "http://elsewhere.example/"]]);
+            file["served"] = serde_json::json!([[
+                "http://elsewhere.example/",
+                "http://elsewhere.example/",
+                "elsewhere"
+            ]]);
         }
     });
     let empty = TempDir::new().unwrap();
@@ -901,7 +952,7 @@ fn a_restored_row_lives_no_longer_than_its_update_policy() {
     let cache = rusqlite::Connection::open(empty.path().join("metadata.db")).unwrap();
     let longest: i64 = cache
         .query_row(
-            "SELECT MAX(expires_at - fetched_at) FROM version_list_cache_v4",
+            "SELECT MAX(expires_at - fetched_at) FROM version_list_cache",
             [],
             |row| row.get(0),
         )
@@ -1962,8 +2013,9 @@ fn a_seed_carries_a_snapshot_build_from_the_next_repository() {
     );
 }
 
-/// A lock written with `-Pextra`: seed save and restore without it refuse
-/// as `sync --frozen` does, naming the option, and the key is the same.
+/// A lock written with a `-D` a profile activation reads: seed save and
+/// restore without it refuse as `sync --frozen` does, naming the option, and
+/// the key is the same.
 #[test]
 fn a_seed_refuses_the_options_a_frozen_check_refuses() {
     let server = repository();
@@ -1973,23 +2025,23 @@ fn a_seed_refuses_the_options_a_frozen_check_refuses() {
         "central",
         &format!("http://{}/", server.addr()),
     );
-    let profile = "<profiles><profile><id>extra</id><dependencies><dependency>\
+    let profile = "<profiles><profile><id>extra</id><activation><property><name>with.lib</name></property></activation><dependencies><dependency>\
 <groupId>t</groupId><artifactId>lib</artifactId><version>1</version></dependency>\
 </dependencies></profile></profiles>";
     fs::write(project.path().join("pom.xml"), pom("app", profile)).unwrap();
     let home = TempDir::new().unwrap();
     let (project, home) = (project.path(), home.path());
-    assert_success(&run_raeva(project, home, &["-Pextra", "sync"]), "sync");
-    let frozen = ["-Pextra", "sync", "--frozen"];
+    assert_success(&run_raeva(project, home, &["-Dwith.lib", "sync"]), "sync");
+    let frozen = ["-Dwith.lib", "sync", "--frozen"];
     assert_success(&run_raeva(project, home, &frozen), "frozen sync");
     let seed = home.join("seed");
     let seed = seed.to_str().unwrap();
     for command in ["save", "restore"] {
         let refused = run_raeva(project, home, &["seed", command, seed]);
-        assert_status(&refused, 7, &format!("seed {command} without -Pextra"));
+        assert_status(&refused, 7, &format!("seed {command} without -Dwith.lib"));
         let stderr = String::from_utf8_lossy(&refused.stderr);
         assert!(
-            stderr.contains("-Pextra, which is not set here"),
+            stderr.contains("-Dwith.lib, which is not set here"),
             "{stderr}"
         );
         assert!(!stderr.contains("sync --frozen' first"), "{stderr}");
@@ -1999,18 +2051,18 @@ fn a_seed_refuses_the_options_a_frozen_check_refuses() {
         assert_success(&output, "seed key");
         output.stdout
     };
-    assert_eq!(key(&["seed", "key"]), key(&["-Pextra", "seed", "key"]));
+    assert_eq!(key(&["seed", "key"]), key(&["-Dwith.lib", "seed", "key"]));
     assert_success(
-        &run_raeva(project, home, &["-Pextra", "seed", "save", seed]),
+        &run_raeva(project, home, &["-Dwith.lib", "seed", "save", seed]),
         "seed save",
     );
     let restored = TempDir::new().unwrap();
-    let restore = ["-Pextra", "seed", "restore", seed];
+    let restore = ["-Dwith.lib", "seed", "restore", seed];
     assert_success(
         &run_raeva(project, restored.path(), &restore),
         "seed restore",
     );
-    let offline = ["-Pextra", "--offline", "sync", "--frozen"];
+    let offline = ["-Dwith.lib", "--offline", "sync", "--frozen"];
     assert_success(
         &run_raeva(project, restored.path(), &offline),
         "offline frozen sync",
@@ -2164,7 +2216,7 @@ fn a_seed_cannot_steer_its_restore_to_a_repository_the_lock_does_not_record() {
         rows.push(pom);
         for file in manifest["files"].as_array_mut().unwrap() {
             if file["coordinate"] == "t:lib:1:jar" {
-                file["served"] = serde_json::json!([[other_url, other_url]]);
+                file["served"] = serde_json::json!([[other_url, other_url, "other"]]);
             }
         }
     });
@@ -2361,6 +2413,11 @@ fn a_seed_carries_a_bom_parent_from_the_repository_only_the_bom_declares() {
             }
         };
         let first_endpoint = endpoint(&first_url);
+        let id = |url: &String| match (mirror_of, *url == first_url) {
+            ("*", _) => "nexus",
+            (_, true) => "first",
+            (_, false) => "second",
+        };
 
         let routes = [
             ("c:common:1.0:jar", &first_url),
@@ -2373,7 +2430,11 @@ fn a_seed_carries_a_bom_parent_from_the_repository_only_the_bom_declares() {
             edit_manifest(forged.path(), |manifest| {
                 for file in manifest["files"].as_array_mut().unwrap() {
                     if file["coordinate"] == coordinate {
-                        let route = [repository.clone(), endpoint(repository)];
+                        let route = [
+                            repository.clone(),
+                            endpoint(repository),
+                            id(repository).to_string(),
+                        ];
                         file["served"] = serde_json::json!([route]);
                     }
                 }
@@ -2415,9 +2476,9 @@ fn a_seed_carries_a_bom_parent_from_the_repository_only_the_bom_declares() {
         let store = rusqlite::Connection::open(ci.path().join("store/index.sqlite")).unwrap();
         let moved = store
             .execute(
-                "UPDATE served_files SET repo_url = ?1, endpoint_url = ?2 \
+                "UPDATE served_files_v2 SET repo_url = ?1, endpoint_url = ?2, endpoint_id = ?3 \
                  WHERE artifact_id = 'common' AND packaging = 'jar'",
-                [&first_url, &first_endpoint],
+                [&first_url, &first_endpoint, &id(&first_url).to_string()],
             )
             .unwrap();
         assert_eq!(moved, 1);

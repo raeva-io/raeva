@@ -13,7 +13,7 @@
           "platform": "<host-platform>"
         }
       ],
-      "schema_version": 10,
+      "schema_version": 11,
       "total_packages": 9,
       "unique_artifacts": 8,
       "warnings": []

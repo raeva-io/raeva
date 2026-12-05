@@ -11,10 +11,11 @@ use std::sync::{Arc, Mutex};
 use super::RepoClient;
 use crate::error::{RepoError, Result};
 use crate::fetch::{
-    FetchConfig, OptionalAnswer, Refusers, admitted, fetch_bytes, fetch_text, optional,
-    parse_checksum, verify_checksum,
+    FetchConfig, OptionalAnswer, Refusers, admitted, asked, asking, fetch_bytes, fetch_text,
+    optional, parse_checksum, verify_checksum,
 };
 use crate::routing::Route;
+use rv_store::metadata_cache::CacheTable;
 
 impl RepoClient {
     pub(super) async fn fetch_checksum(
@@ -61,12 +62,15 @@ impl RepoClient {
         let origin = repo.url.clone();
         let request = |algorithm: HashAlgorithm| async move {
             let checksum_url = repo.url_for_path(&format!("{path}.{}", algorithm.as_str()))?;
-            fetch_text(
-                &self.transport.client_for(&checksum_url)?,
-                &checksum_url,
-                Some(&repo.base_url()?),
-                route.auth()?,
-                &self.fetch,
+            asked(
+                asking(route),
+                fetch_text(
+                    &self.transport.client_for(&checksum_url)?,
+                    &checksum_url,
+                    Some(&repo.base_url()?),
+                    route.auth()?,
+                    &self.fetch,
+                ),
             )
             .await
         };
@@ -122,8 +126,19 @@ impl RepoClient {
                                     Either::Left((result, _)) => result,
                                     Either::Right((false, _)) => sha256.await,
                                     Either::Right((true, _)) => {
+                                        let again = crate::fetch::is_guess().then(|| {
+                                            let again = admitted(
+                                                true,
+                                                self::sha256(self.sha256_request(route, path)),
+                                            );
+                                            Mutex::new(Box::pin(crate::fetch::guessing(
+                                                false, again,
+                                            ))
+                                                as Again)
+                                        });
                                         *late = Some(LateSha256 {
                                             answer: Spawned(tokio::spawn(sha256)),
+                                            again,
                                             hints: self.sidecar_hints.clone(),
                                             origin: origin.clone(),
                                             repository: Arc::new(repo.clone()),
@@ -181,7 +196,7 @@ impl RepoClient {
         // 200 body held no hex token (HTML "not found"): the caller's
         // `require_checksums` and lock pin decide, as they do for all-404.
         outcome.unwrap_or_else(|| match first_err {
-            None | Some(RepoError::MissingChecksum(_)) => Ok(None),
+            None | Some(RepoError::MissingChecksum { .. }) => Ok(None),
             Some(err) => Err(err),
         })
     }
@@ -198,12 +213,15 @@ impl RepoClient {
         let mut first_err = None;
         for algorithm in [HashAlgorithm::Sha1, HashAlgorithm::Md5] {
             let url = repo.url_for_path(&format!("{path}.{}", algorithm.as_str()))?;
-            let text = fetch_text(
-                &self.transport.client_for(&url)?,
-                &url,
-                Some(&repo.base_url()?),
-                route.auth()?,
-                &self.fetch,
+            let text = asked(
+                asking(route),
+                fetch_text(
+                    &self.transport.client_for(&url)?,
+                    &url,
+                    Some(&repo.base_url()?),
+                    route.auth()?,
+                    &self.fetch,
+                ),
             )
             .await;
             if let Some(outcome) = checksum_outcome(path, algorithm, text, &mut first_err) {
@@ -211,6 +229,26 @@ impl RepoClient {
             }
         }
         Ok(None)
+    }
+
+    /// What an offline run lacks at `path` through `route`, with a word on a
+    /// copy another mirror or id fetched, which it does not take, as `mvn -o`
+    /// does not.
+    fn offline_miss(&self, route: &Route<'_>, path: &str) -> String {
+        // A version list's scope also names the policies it was read under.
+        if !path.ends_with(".pom") {
+            return path.to_string();
+        }
+        match self
+            .cache
+            .held_elsewhere(CacheTable::Pom, &route.scope, path)
+        {
+            Ok(true) => format!(
+                "{path} is held only as another mirror or repository id fetched it, which \
+                 these settings do not use, so it is"
+            ),
+            _ => path.to_string(),
+        }
     }
 
     pub(super) async fn fetch_path(&self, route: &Route<'_>, path: &str) -> Result<Bytes> {
@@ -224,17 +262,20 @@ impl RepoClient {
                     false => RepoError::UnprovenMissingPom(path.to_string()),
                 });
             }
-            return Err(RepoError::OfflineNotCached(path.to_string()));
+            return Err(RepoError::OfflineNotCached(self.offline_miss(route, path)));
         }
         let url = repo.url_for_path(path)?;
 
-        let fetched = fetch_bytes(
-            &self.transport.client_for(&url)?,
-            &url,
-            Some(&repo.base_url()?),
-            route.auth()?,
-            &self.fetch,
-            self.progress.as_ref(),
+        let fetched = asked(
+            asking(route),
+            fetch_bytes(
+                &self.transport.client_for(&url)?,
+                &url,
+                Some(&repo.base_url()?),
+                route.auth()?,
+                &self.fetch,
+                self.progress.as_ref(),
+            ),
         )
         .await;
         self.sidecar_hints.note_file(&repo.url, &fetched);
@@ -252,6 +293,7 @@ impl RepoClient {
             let client = self.transport.client_for(&url)?;
             Ok::<_, RepoError>((client, url, repo.base_url()?, route.auth()?.cloned()))
         })();
+        let repository = asking(route);
         let mut config = self.fetch.clone();
         if self.late_checks.is_some() {
             config.progress = Some(Arc::new(LateProgress {
@@ -261,7 +303,11 @@ impl RepoClient {
         }
         async move {
             let (client, url, root, auth) = request?;
-            fetch_text(&client, &url, Some(&root), auth.as_ref(), &config).await
+            asked(
+                repository,
+                fetch_text(&client, &url, Some(&root), auth.as_ref(), &config),
+            )
+            .await
         }
     }
 }
@@ -325,6 +371,7 @@ pub(super) fn needed_sha1(
                 status,
                 retry_after,
                 answered,
+                server,
             },
         ) => {
             let over = (answered.checked_add(retry_after))
@@ -335,8 +382,8 @@ pub(super) fn needed_sha1(
             // Noted first, so that a request the refusal keeps unsent finds
             // the answer.
             if let Some(url) = url {
-                fetch.refusers.note(url, status, retry_after, answered);
-                (fetch.cooldowns.of(url)).refuse_from(status, retry_after, answered);
+                (fetch.refusers).note(&server, url, None, status, retry_after, answered);
+                (fetch.cooldowns.named(&server)).refuse_from(status, retry_after, answered);
             }
             Some(sha1)
         }
@@ -347,6 +394,10 @@ pub(super) fn needed_sha1(
 /// the bytes.
 pub(super) struct LateSha256 {
     answer: Spawned<Result<String>>,
+    /// For a guess, which asks once, the `.sha256` asked for again as a
+    /// read asks for it, by the first read that relies on the bytes after a
+    /// busy answer or a timeout.
+    again: Option<Mutex<Again>>,
     hints: SidecarHints,
     origin: String,
     repository: Arc<crate::Repository>,
@@ -372,47 +423,89 @@ impl LateSha256 {
         failed: impl FnOnce() + Send + 'static,
         checks: &LateChecks,
     ) -> LateCheck {
-        let path: Arc<str> = Arc::from(self.path.as_str());
-        let repository = Arc::clone(&self.repository);
-        let on_failure = OnFailure(Some(Box::new(failed)));
-        let task = tokio::spawn(async move {
-            let mut on_failure = on_failure;
-            let answer = joined(self.answer.await);
-            self.hints
-                .note_sha256_answer(&self.origin, &self.path, &answer);
+        let LateSha256 {
+            answer,
+            again,
+            hints,
+            origin,
+            repository,
+            path,
+            sha1,
+        } = self;
+        let checked: Arc<str> = Arc::from(path.as_str());
+        let vouch = move |bytes: &Bytes, answer: Result<String>| {
+            hints.note_sha256_answer(&origin, &path, &answer);
             let mut first_err = None;
-            let outcome =
-                match checksum_outcome(&self.path, HashAlgorithm::Sha256, answer, &mut first_err) {
-                    Some(Ok(Some(sha256))) => match verify_checksum(&bytes, &sha256, &self.path) {
-                        Ok(()) => Ok(Vouched::Sha256),
-                        Err(_) => Ok(Vouched::Sha1OverWrongSha256),
-                    },
-                    Some(Err(err)) => Err(err),
-                    // A `.sha1` asked for now would be refused unsent, and
-                    // the probe would fail as it does when the `.sha256`
-                    // answers first.
-                    Some(Ok(None)) | None => match &self.sha1 {
-                        Some((cooldown, refusers, url)) => match cooldown.refusal() {
-                            Some((status, retry_after)) => Err(first_err
-                                .filter(RepoError::is_transient)
-                                .unwrap_or_else(|| refusers.refused(url, status, retry_after))),
-                            None => Ok(Vouched::Sha1),
-                        },
+            match checksum_outcome(&path, HashAlgorithm::Sha256, answer, &mut first_err) {
+                Some(Ok(Some(sha256))) => match verify_checksum(bytes, &sha256, &path) {
+                    Ok(()) => Ok(Vouched::Sha256),
+                    Err(_) => Ok(Vouched::Sha1OverWrongSha256),
+                },
+                Some(Err(err)) => Err(err),
+                // A `.sha1` asked for now would be refused unsent, and
+                // the probe would fail as it does when the `.sha256`
+                // answers first.
+                Some(Ok(None)) | None => match &sha1 {
+                    Some((cooldown, refusers, url)) => match cooldown.refusal() {
+                        Some((status, retry_after)) => Err(first_err
+                            .filter(RepoError::is_transient)
+                            .unwrap_or_else(|| {
+                                let server = cooldown.name().map_or_else(
+                                    || url.origin().ascii_serialization(),
+                                    str::to_string,
+                                );
+                                refusers.refused(&server, url, status, retry_after)
+                            })),
                         None => Ok(Vouched::Sha1),
                     },
-                };
-            if outcome.is_ok() {
-                on_failure.0 = None;
+                    None => Ok(Vouched::Sha1),
+                },
             }
-            drop(on_failure);
-            outcome.map_err(Arc::new)
-        });
-        let owner = Arc::new(Ownership(task.abort_handle()));
+        };
+        let vouch = Arc::new(vouch);
+        let (asked, asked_by) = tokio::sync::watch::channel(());
+        let on_failure = OnFailure(Some(Box::new(failed)));
+        let first = {
+            let (vouch, bytes, guess) = (Arc::clone(&vouch), bytes.clone(), again.is_some());
+            tokio::spawn(async move {
+                let (_asked, mut on_failure) = (asked, on_failure);
+                let answer = joined(answer.await);
+                if guess && answer.as_ref().is_err_and(RepoError::is_transient) {
+                    return Err(on_failure);
+                }
+                let outcome = vouch(&bytes, answer);
+                if outcome.is_ok() {
+                    on_failure.0 = None;
+                }
+                Ok(outcome.map_err(Arc::new))
+            })
+        };
+        let owner = Arc::new(Ownership(first.abort_handle()));
+        let outcome = async move {
+            match first.await {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(mut on_failure)) => {
+                    let again = again.expect("only a guess asks again");
+                    let again = again
+                        .into_inner()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let outcome = vouch(&bytes, again.await);
+                    if outcome.is_ok() {
+                        on_failure.0 = None;
+                    }
+                    outcome.map_err(Arc::new)
+                }
+                Err(err) => Err(Arc::new(RepoError::Internal(format!(
+                    "checksum task failed: {err}"
+                )))),
+            }
+        };
         let check = LateCheck {
-            path,
+            path: checked,
             repository,
             owner: Arc::downgrade(&owner),
-            outcome: futures::FutureExt::shared(Box::pin(joined_check(task)) as LateFuture),
+            asked: asked_by,
+            outcome: futures::FutureExt::shared(Box::pin(outcome) as LateFuture),
         };
         checks.start(check.clone(), owner);
         check
@@ -427,6 +520,8 @@ async fn joined_check(task: tokio::task::JoinHandle<LateOutcome>) -> LateOutcome
         ))))
     })
 }
+
+type Again = std::pin::Pin<Box<dyn Future<Output = Result<String>> + Send>>;
 
 /// Runs its function when dropped unless taken: when a check fails, or
 /// when its task is cancelled, even before it started.
@@ -475,6 +570,9 @@ pub(super) struct LateCheck {
     /// The task that asks for the `.sha256`, which a client relying on the
     /// check keeps from being cancelled.
     owner: std::sync::Weak<Ownership>,
+    /// Closed once the first request has its answer: a guess's check asks
+    /// again only for a read that waits for its outcome.
+    asked: tokio::sync::watch::Receiver<()>,
     outcome: futures::future::Shared<LateFuture>,
 }
 
@@ -494,6 +592,7 @@ impl LateCheck {
             path: Arc::clone(&self.path),
             repository: Arc::clone(&self.repository),
             owner: self.owner.clone(),
+            asked: self.asked.clone(),
             outcome: futures::FutureExt::shared(Box::pin(joined_check(task)) as LateFuture),
         }
     }
@@ -506,6 +605,13 @@ impl LateCheck {
     /// Wait for the check.
     pub(super) async fn outcome(&self) -> LateOutcome {
         self.outcome.clone().await
+    }
+
+    /// Wait for the first answer to the check's request, which is the
+    /// outcome unless a guess's request is to be asked again.
+    async fn asked(&self) {
+        let mut asked = self.asked.clone();
+        while asked.changed().await.is_ok() {}
     }
 
     /// The warning for bytes `vouched` vouched for, if they need one.
@@ -533,23 +639,27 @@ pub(super) fn unshared(err: Arc<RepoError>) -> RepoError {
             expected,
             actual,
             check,
+            served,
         } => RepoError::ChecksumMismatch {
             subject: subject.clone(),
             artifact: artifact.clone(),
             expected: expected.clone(),
             actual: actual.clone(),
             check: *check,
+            served: served.clone(),
         },
         RepoError::Unauthorized {
             status,
             url,
             redirected_to,
             sent,
+            kept,
         } => RepoError::Unauthorized {
             status: *status,
             url: url.clone(),
             redirected_to: redirected_to.clone(),
             sent: sent.clone(),
+            kept: *kept,
         },
         RepoError::HttpStatus {
             status,
@@ -646,19 +756,29 @@ fn checksum_outcome(
                 .tls_cause()
                 .is_some_and(rv_http::tls_failure_is_permanent) =>
         {
-            let retried = first_err.take().filter(RepoError::is_transient);
+            let retried = (first_err.take()).filter(|first| !first.moves_to_next_repository());
             return Some(Err(retried.unwrap_or(err)));
+        }
+        // A guess asks once, so a checksum file that retries might get is
+        // left to the read, which asks for the file itself.
+        Err(err) if crate::fetch::is_guess() && err.is_transient() => {
+            return Some(Err(err));
         }
         // Maven reads no `.sha256`, so any other failure of one is no
         // `.sha256`, as a 404 is: repo.dotcms.com redirects every miss to a
         // server that may answer 429.
         Err(_) if algorithm == HashAlgorithm::Sha256 => {}
-        // Transient failures here have already used their retries, and one
-        // is kept over other failures: it ends the repository search.
+        // Failures here have already used their retries. One that ends the
+        // repository search is kept over the others, then one that ends a
+        // restore: a retried one or a 5xx.
         Err(err) => {
+            let weight = |err: &RepoError| {
+                2 * u8::from(!err.moves_to_next_repository())
+                    + u8::from(err.is_transient() || matches!(err.status_code(), Some(500..=599)))
+            };
             if first_err
                 .as_ref()
-                .is_none_or(|first| err.is_transient() && !first.is_transient())
+                .is_none_or(|first| weight(&err) > weight(first))
             {
                 *first_err = Some(err);
             }
@@ -945,7 +1065,7 @@ impl LateChecks {
             let Some(check) = next else {
                 break;
             };
-            let _ = check.outcome().await;
+            check.asked().await;
             self.moved(std::time::Duration::ZERO);
             locked(&self.started).retain(|other| !other.is(&check));
         }
@@ -1040,5 +1160,32 @@ impl crate::fetch::FetchProgress for LateProgress {
             inner.on_retry(url, error, wait, attempt, attempts);
         }
         self.moved(wait);
+    }
+
+    fn on_unanswered_retry(
+        &self,
+        host: &crate::fetch::Unanswered,
+        url: &str,
+        error: &RepoError,
+        wait: std::time::Duration,
+        attempt: usize,
+        attempts: usize,
+    ) {
+        if let Some(inner) = &self.inner {
+            inner.on_unanswered_retry(host, url, error, wait, attempt, attempts);
+        }
+        self.moved(wait);
+    }
+
+    fn on_waiting(&self, host: &crate::fetch::Unanswered) {
+        if let Some(inner) = &self.inner {
+            inner.on_waiting(host);
+        }
+    }
+
+    fn on_down(&self, host: &crate::fetch::Unanswered, attempts: usize, again: bool) {
+        if let Some(inner) = &self.inner {
+            inner.on_down(host, attempts, again);
+        }
     }
 }

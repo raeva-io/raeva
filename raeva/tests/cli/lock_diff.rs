@@ -53,7 +53,8 @@ fn identical_locks_exit_zero_and_keep_supplied_paths() {
         data,
         json!({
             "old": "old.lock", "new": "./new.lock", "changed": false, "causes": [],
-            "changes": [], "edge_changes": [], "pom_changes": [], "plugin_changes": [], "checksum_markers": [], "changed_inputs": [],
+            "changes": [], "edge_changes": [], "pom_changes": [], "plugin_changes": [], "checksum_markers": [], "maven_release": null,
+            "changed_inputs": [],
             "platforms_added": [], "platforms_removed": [],
             "module_changes": [], "profile_changes": [],
             "via_limited": false, "warnings": [],
@@ -102,8 +103,9 @@ fn fixture_version_change_has_a_new_lock_path_and_grouped_text() {
     );
     assert!(!stdout.contains("via org.golden:core"), "{stdout}");
     assert_eq!(stdout.matches("checksum changed").count(), 1);
+    assert!(stdout.starts_with("Lockfile diff\n"), "{stdout}");
     assert!(
-        String::from_utf8(text.stderr)
+        !String::from_utf8(text.stderr)
             .unwrap()
             .contains("Lockfile diff")
     );
@@ -521,7 +523,7 @@ fn snapshot_origin_lists_change_the_json_and_text_diff() {
             };
             assert!(output.contains(before), "{output}");
             assert!(output.contains("https://moved.example/"), "{output}");
-            assert!(output.contains("pom:"), "{output}");
+            assert!(output.contains("(pom: https://poms.example/)"), "{output}");
         }
     }
 }

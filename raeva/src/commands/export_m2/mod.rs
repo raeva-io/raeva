@@ -48,7 +48,7 @@ locked build.
 
 Build plugins and extensions are exported only when [plugins] lock = true in \
 raeva.toml locks them, and what they download while they run only when \
-[plugins] trace pins it. Otherwise fill another repository with one online \
+[plugins] record pins it. Otherwise fill another repository with one online \
 Maven run and pass it as the tail. Reactor modules are not \
 exported either: run `mvn -o` at the reactor root, or with -pl <module> -am.
 
@@ -99,6 +99,10 @@ pub(crate) struct ExportM2Args {
         help = "Print what an export into an empty repository writes, as JSON, and write nothing"
     )]
     pub plan_json: bool,
+    /// The destination is a new directory one build reads and then drops;
+    /// see [`ExportOptions::private`].
+    #[arg(skip)]
+    pub private: bool,
 }
 
 pub(crate) async fn run(args: &ExportM2Args, session: &Session) -> Result<Report> {
@@ -118,7 +122,13 @@ pub(crate) async fn run(args: &ExportM2Args, session: &Session) -> Result<Report
         ));
     }
 
-    run_with(args, session, session.config_async().await?, false).await
+    let report = run_with(args, session, session.config_async().await?, false).await?;
+    // A plan is printed, not written: the watcher must not end the
+    // process before it is.
+    if !args.plan_json && !args.dry_run {
+        crate::restore::keep([]);
+    }
+    Ok(report)
 }
 
 /// [`run`] with `config`, whose lock path may name another lock than the
@@ -133,7 +143,7 @@ pub(crate) async fn run_with(
     // Maven 3.10 takes a local repository file only where its real path is
     // the one it asked for, so it reads none of a symbolic link export.
     if args.link == LinkStrategy::Symlink
-        && config.lock.maven.mode == rv_maven_types::MavenMode::Maven310
+        && config.lock.maven.mode() == rv_maven_types::MavenMode::Maven310
     {
         return Err(CliError::Usage(
             "--link symlink writes a repository Maven 3.10 does not read: it rejects a file \
@@ -187,6 +197,7 @@ pub(crate) async fn run_with(
             link_strategy: args.link,
             m2_path: PathBuf::new(),
             shared: false,
+            private: false,
         }
     } else {
         destination_options(args, &config, output)?
@@ -272,7 +283,12 @@ pub(crate) async fn run_with(
             .with_locked_versions(&lock);
             for (entry, model) in lock.platforms.iter().zip(&models) {
                 match (resolver.unversioned_plugins(&model.workspace, &entry.platform)).await {
-                    Ok(found) => unversioned.extend(found),
+                    Ok((found, unmapped)) => {
+                        unversioned.extend(found);
+                        if let Some(error) = unmapped {
+                            output.warn(warnings::plugins_unchecked(&entry.platform, &error));
+                        }
+                    }
                     // A home that holds the locked files may not serve every
                     // read of the plugin models.
                     Err(error) => output.warn(warnings::plugins_unchecked(&entry.platform, &error)),
@@ -321,8 +337,19 @@ pub(crate) async fn run_with(
         ("javadoc", args.with_javadocs),
     ];
     // The plugin rows come from the plugin repositories the configuration
-    // and the POMs declare, Maven's `central` among them.
-    let mut trusted = declared.clone();
+    // and the POMs declare, Maven's `central` among them. Without a
+    // resolution only the declarations the POMs vouch for are trusted.
+    let mut trusted: HashMap<Platform, Vec<Repository>> = (lock.platforms.iter())
+        .zip(&models)
+        .map(|(platform, model)| {
+            let vouched = rv_repo::RepositoryPolicy::screen(
+                &config,
+                model.vouched_repositories(),
+                rv_repo::Declaration::LocalPom,
+            );
+            (platform.platform.clone(), vouched.admitted)
+        })
+        .collect();
     if !plugin_tables.is_empty() {
         for model in &models {
             let Some(repos) = trusted.get_mut(&model.platform) else {
@@ -333,7 +360,7 @@ pub(crate) async fn run_with(
             let configured = (scoped.profile_plugin_repositories().iter())
                 .chain(scoped.plugin_repositories())
                 .map(Repository::from);
-            let declared = model.declared_plugin_repositories();
+            let declared = model.vouched_plugin_repositories();
             let admission = rv_repo::RepositoryPolicy::screen(
                 &config,
                 declared,
@@ -409,6 +436,11 @@ pub(crate) async fn run_with(
         .await
         .map_err(|failure| report_failure(output, failure))?;
     report_warnings(output, &stats.warnings);
+    // The lock a recorded build exports is the sync's, which records it.
+    if !trace && !args.dry_run {
+        let written = (items.iter()).filter_map(|item| item.sha256().cloned());
+        crate::commands::util::record_use(&config, &store, &lock, written).await?;
+    }
     let optional =
         |classifier: &str| (stats.optional_exported.get(classifier).copied()).unwrap_or_default();
     let (sources_exported, javadocs_exported) = (optional("sources"), optional("javadoc"));
@@ -488,6 +520,7 @@ fn destination_options(
         link_strategy: args.link,
         m2_path,
         shared,
+        private: args.private,
     })
 }
 
@@ -575,8 +608,9 @@ impl CommandOutput for ExportM2Report {
 /// Whether a POM of a module's lineage declares, without a version, a
 /// build plugin or extension that may name an artifact the export writes
 /// metadata for and raeva.lock records no `<release>` of: only then can the
-/// plugin models hold one. A POM this cannot read, or a name with an
-/// expression, counts.
+/// plugin models hold one. A POM this cannot read, a name with an
+/// expression, and a build extension, whose lifecycle mapping may bind
+/// such a plugin, count.
 fn lineages_may_name(
     lock: &rv_lock::Lockfile,
     store: &rv_store::Store,
@@ -609,9 +643,12 @@ fn lineages_may_name(
         .filter(|(group, artifact)| !released.contains(&(group.as_str(), artifact.as_str())))
         .collect();
     let names = |pom: &rv_maven_model::Pom| match pom.unversioned_plugins() {
-        Ok(Some(keys)) => keys
-            .into_iter()
-            .any(|key| key.0.contains('$') || key.1.contains('$') || candidates.contains(&key)),
+        Ok(Some((keys, extensions))) => {
+            extensions
+                || (keys.into_iter()).any(|key| {
+                    key.0.contains('$') || key.1.contains('$') || candidates.contains(&key)
+                })
+        }
         _ => true,
     };
     let parse = |bytes: Vec<u8>| {
@@ -1006,7 +1043,7 @@ async fn fetch_classifier_items(
                     );
                     Ok(None)
                 }
-                Err(RepoError::MissingChecksum(_)) => {
+                Err(RepoError::MissingChecksum { page: None, .. }) => {
                     tracing::warn!(
                         sec_code = "CLASSIFIER_CHECKSUM_MISSING",
                         classifier = %classifier,
@@ -1105,8 +1142,14 @@ mod tests {
         let pom_key = ArtifactCoord::new("test", "lib", "1", "pom", None);
         let jar = store.put_bytes(b"jar").await.unwrap();
         let jar_key = ArtifactCoord::new("test", "lib", "1", "jar", None);
-        let served = [(pom_key, pom.clone()), (jar_key.clone(), jar.clone())]
-            .map(|(key, blob)| (key, blob, url.clone(), url.clone()));
+        let served = [(pom_key, pom.clone()), (jar_key.clone(), jar.clone())].map(|(key, blob)| {
+            let route = rv_store::ServedRoute {
+                repo_url: url.clone(),
+                endpoint_url: url.clone(),
+                endpoint_id: "repo".into(),
+            };
+            (key, blob, route)
+        });
         store.record_served(served.into()).await.unwrap();
         let mut row = LockArtifact::new(jar_key, "./repository/");
         row.pom_sha256 = Some(pom);
@@ -1129,6 +1172,7 @@ mod tests {
             link_strategy: LinkStrategy::Copy,
             m2_path: dir.path().join("m2"),
             shared: false,
+            private: false,
         };
         let exporter = Exporter::new(options, &store, plan);
         for classifier in ["sources", "javadoc"] {
@@ -1145,10 +1189,8 @@ mod tests {
             .unwrap();
             assert_eq!(items.len(), 1);
             assert_eq!(
-                items[0].pin(),
-                Some(&Digest::Sha256(BlobId::from_bytes(
-                    b"downloaded classifier"
-                )))
+                items[0].sha256(),
+                Some(&BlobId::from_bytes(b"downloaded classifier"))
             );
             let other = store
                 .put_bytes(b"another repository's classifier")

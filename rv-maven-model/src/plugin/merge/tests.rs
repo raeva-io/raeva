@@ -8,7 +8,9 @@ use crate::{
 
 fn effective(pom: &str, source: &MemorySource) -> EffectivePlugins {
     let pom = Pom::parse_with_plugins(pom).unwrap();
-    let ctx = ActivationContext::default();
+    let release = crate::maven_release::tests::maven_3_9_12();
+    let ctx =
+        ActivationContext::new(crate::ModelEnvironment::default().with_maven_release(release));
     let project = ready(Project::build(
         pom,
         source,
@@ -213,6 +215,52 @@ fn a_plugin_not_inherited_keeps_only_its_inherited_executions() {
     assert_eq!(c.executions[0].configuration, None);
 }
 
+/// From Maven 3.10.2 a parent plugin with `<inherited>false</inherited>`
+/// no longer reaches the child for executions that are not inherited, as
+/// `help:effective-pom` of Maven 3.9.16, 3.10.1 and 3.10.2 shows for these
+/// POMs.
+#[test]
+fn a_plugin_not_inherited_reaches_the_child_without_executions_before_3_10_2() {
+    let parent = Pom::parse_with_plugins(
+        "<project><modelVersion>4.0.0</modelVersion><groupId>t</groupId><artifactId>parent</artifactId>\
+         <version>1</version><packaging>pom</packaging><build><plugins>\
+         <plugin><groupId>p</groupId><artifactId>e-plugin</artifactId><version>1</version>\
+         <inherited>false</inherited><dependencies><dependency><groupId>d</groupId>\
+         <artifactId>x</artifactId><version>1</version></dependency></dependencies>\
+         <executions><execution><id>e1</id><goals><goal>g</goal></goals></execution></executions></plugin>\
+         <plugin><groupId>p</groupId><artifactId>c-plugin</artifactId><version>1</version>\
+         <inherited>false</inherited><executions><execution><id>c1</id><inherited>true</inherited>\
+         <goals><goal>g</goal></goals></execution></executions></plugin></plugins></build></project>",
+    )
+    .unwrap();
+    let source = MemorySource::new().with_parent("t", "parent", "1", parent);
+    let child = "<project><modelVersion>4.0.0</modelVersion><parent><groupId>t</groupId>\
+                 <artifactId>parent</artifactId><version>1</version></parent>\
+                 <artifactId>child</artifactId><packaging>pom</packaging></project>";
+    for (version, reaches) in [("3.9.16", true), ("3.10.1", true), ("3.10.2", false)] {
+        let release = crate::MavenRelease::of_version(version).unwrap();
+        let mut ctx = ActivationContext::default();
+        ctx.environment =
+            (ctx.environment.with_maven_mode(release.mode())).with_maven_release(release);
+        let pom = Pom::parse_with_plugins(child).unwrap();
+        let project = ready(Project::build(
+            pom,
+            &source,
+            ModelPolicy::PROJECT_PLUGINS,
+            &ctx,
+        ))
+        .unwrap();
+        let plugins = project.plugins().unwrap().unwrap();
+        let e = plugins.plugin("p", "e-plugin");
+        assert_eq!(e.is_some(), reaches, "{version}");
+        if let Some(e) = e {
+            assert!(e.executions.is_empty(), "{version}");
+            assert_eq!(e.version.as_deref(), Some("1"), "{version}");
+        }
+        assert!(plugins.plugin("p", "c-plugin").is_some(), "{version}");
+    }
+}
+
 #[test]
 fn dependencies_extensions_and_repositories_merge() {
     let plugins = fixture();
@@ -297,7 +345,7 @@ fn only_a_project_build_has_a_plugin_model() {
 }
 
 /// `-DperformRelease=true` or `-Prelease-profile`, but not with
-/// `-P!release-profile`, activates Maven 3.9.12's super POM
+/// `-P!release-profile`, activates Maven 3.9.16's super POM
 /// `release-profile`, whose source and javadoc plugins resolve their
 /// version as `help:effective-pom` shows, and a profile can manage them.
 #[test]
@@ -326,7 +374,7 @@ fn perform_release_binds_the_super_poms_release_plugins() {
         [
             "maven-source-plugin:? attach-sources[jar-no-fork]",
             "maven-javadoc-plugin:? attach-javadocs[jar]",
-            "maven-deploy-plugin:3.1.2 default-deploy[deploy]",
+            "maven-deploy-plugin:3.1.4 default-deploy[deploy]",
         ]
     );
     let read = |name: &str| HostInput::UserProperty(name.into());
@@ -491,31 +539,32 @@ fn the_super_pom_merges_into_the_topmost_ancestor() {
     );
 }
 
-/// A property cycle in a configuration fails the plugin model, as Maven's
-/// interpolation reports it, and an unknown expression stays as written.
+/// A property cycle a configuration reads fails the project model, as
+/// Maven's interpolation reports it, and an unknown expression stays as
+/// written.
 #[test]
 fn a_configuration_property_cycle_fails_the_plugin_model() {
-    let pom = |value: &str| {
+    let pom = |properties: &str, value: &str| {
         format!(
             "<project><modelVersion>4.0.0</modelVersion><groupId>t</groupId><artifactId>a</artifactId>\
-             <version>1</version><properties><a>${{b}}</a><b>${{a}}</b></properties>\
+             <version>1</version><properties>{properties}</properties>\
              <build><plugins><plugin><groupId>p</groupId><artifactId>x</artifactId><version>1</version>\
              <configuration><v>{value}</v></configuration></plugin></plugins></build></project>"
         )
     };
-    let plugins = effective(&pom("${unknown}"), &MemorySource::new());
+    let plugins = effective(&pom("", "${unknown}"), &MemorySource::new());
     assert_eq!(xml(&plugins.plugins[0].configuration), "<v>${unknown}</v>");
 
-    let project = Pom::parse_with_plugins(&pom("${a}")).unwrap();
+    let project = Pom::parse_with_plugins(&pom("<a>${b}</a><b>${a}</b>", "${a}")).unwrap();
     let ctx = ActivationContext::default();
-    let project = ready(Project::build(
+    let error = ready(Project::build(
         project,
         &MemorySource::new(),
         ModelPolicy::PROJECT_PLUGINS,
         &ctx,
     ))
-    .unwrap();
-    assert!(project.plugins().is_err());
+    .unwrap_err();
+    assert!(error.to_string().contains("property cycle"), "{error}");
 }
 
 /// `Pom::parse` drops the plugin sections, so a plugin model built from
@@ -901,5 +950,140 @@ fn a_plugin_dependency_without_a_version_is_refused() {
     assert_eq!(
         built(&format!("<build><plugins>{twins}{own}</plugins></build>")),
         refused
+    );
+}
+
+/// A plugin the POM declares without a version, and those it does not
+/// declare, take the version the selected release binds: maven-core
+/// 3.9.12 binds maven-resources-plugin 3.3.1, and 3.9.16 binds 3.4.0.
+#[test]
+fn lifecycle_plugins_follow_the_selected_release() {
+    let pom = "<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version>\
+               <build><plugins><plugin><artifactId>maven-compiler-plugin</artifactId>\
+               </plugin></plugins></build></project>";
+    let versions = |release: crate::MavenRelease| {
+        let ctx =
+            ActivationContext::new(crate::ModelEnvironment::default().with_maven_release(release));
+        let pom = Pom::parse_with_plugins(pom).unwrap();
+        let project = ready(Project::build(
+            pom,
+            &MemorySource::new(),
+            ModelPolicy::PROJECT_PLUGINS,
+            &ctx,
+        ))
+        .unwrap();
+        let plugins = project.plugins().unwrap().unwrap().plugins;
+        let version = |id: &str| {
+            let plugin = plugins
+                .iter()
+                .find(|plugin| plugin.artifact_id == id)
+                .unwrap();
+            plugin.version.clone().unwrap()
+        };
+        [
+            version("maven-resources-plugin"),
+            version("maven-compiler-plugin"),
+        ]
+    };
+    assert_eq!(
+        versions(crate::maven_release::tests::maven_3_9_12()),
+        ["3.3.1", "3.13.0"]
+    );
+    assert_eq!(
+        versions(crate::MavenRelease::default()),
+        ["3.4.0", "3.15.0"]
+    );
+}
+
+/// Maven 3.9.11 and 3.10.0 bind a packaging's mapping by lifecycle id: the
+/// last `default` lifecycle, none for one without an id, and the mapping's
+/// own `clean` and `site` lifecycles in place of theirs. With no
+/// maven-site-plugin bound, Maven resolves its newest version in every
+/// build, which raeva refuses unless the project manages its version.
+#[test]
+fn a_lifecycle_mapping_binds_each_lifecycle_by_its_id() {
+    let mapping = |lifecycles: &str| {
+        let xml = format!(
+            "<component-set><components><component>\
+             <role>org.apache.maven.lifecycle.mapping.LifecycleMapping</role>\
+             <role-hint>foo</role-hint><configuration><lifecycles>{lifecycles}</lifecycles>\
+             </configuration></component></components></component-set>"
+        );
+        let mut mappings = crate::parse_lifecycle_mappings(&xml).unwrap();
+        assert_eq!(mappings.len(), 1);
+        mappings.remove(0).1
+    };
+    let lifecycle =
+        |id: &str, phases: &str| format!("<lifecycle>{id}<phases>{phases}</phases></lifecycle>");
+    let pom = |management: &str| {
+        format!(
+            "<project><modelVersion>4.0.0</modelVersion><groupId>t</groupId>\
+             <artifactId>app</artifactId><version>1</version><packaging>foo</packaging>\
+             <build><pluginManagement><plugins>{management}</plugins></pluginManagement>\
+             </build></project>"
+        )
+    };
+    let plugins = |mapping: &crate::LifecycleMapping, management: &str| {
+        let pom = Pom::parse_with_plugins(&pom(management)).unwrap();
+        let ctx = ActivationContext::default();
+        let source = MemorySource::default();
+        let project = ready(Project::build(
+            pom,
+            &source,
+            ModelPolicy::PROJECT_PLUGINS,
+            &ctx,
+        ))
+        .unwrap();
+        project.plugins_with_mapping(mapping)
+    };
+    let bound = |mapping| summary(&plugins(&mapping, "").unwrap().unwrap().plugins);
+
+    let two = mapping(
+        &(lifecycle("<id>default</id>", "<validate>t:first:1:go</validate>")
+            + &lifecycle("<id>default</id>", "<validate>t:second:1:go</validate>")),
+    );
+    assert_eq!(
+        bound(two),
+        [
+            "maven-clean-plugin:3.2.0 default-clean[clean]",
+            "second:1 default-go[go]",
+            "maven-site-plugin:3.12.1 default-site[site] default-deploy[deploy]",
+        ]
+    );
+    let unnamed = mapping(&lifecycle("", "<validate>t:noid:1:go</validate>"));
+    assert_eq!(bound(unnamed).len(), 2);
+    let own = mapping(
+        &(lifecycle("<id>clean</id>", "<clean>t:cleaner:1:go</clean>")
+            + &lifecycle("<id>default</id>", "<validate>t:dflt:1:go</validate>")
+            + &lifecycle(
+                "<id>site</id>",
+                "<site>org.apache.maven.plugins:maven-site-plugin:3.21.0:site</site>",
+            )),
+    );
+    assert_eq!(
+        bound(own),
+        [
+            "cleaner:1 default-go[go]",
+            "dflt:1 default-go[go]",
+            "maven-site-plugin:3.21.0 default-site[site]",
+        ]
+    );
+
+    let siteless = mapping(&lifecycle("<id>site</id>", "<site>t:siter:1:go</site>"));
+    let error = plugins(&siteless, "").unwrap_err();
+    assert!(
+        matches!(&error, crate::PomError::Unlockable(message)
+            if message.contains("packaging 'foo' binds no maven-site-plugin")),
+        "{error}"
+    );
+    let managed = "<plugin><artifactId>maven-site-plugin</artifactId><version>3.21.0</version>\
+                   </plugin>";
+    let model = plugins(&siteless, managed).unwrap().unwrap();
+    assert_eq!(
+        summary(&model.plugins),
+        [
+            "maven-clean-plugin:3.2.0 default-clean[clean]",
+            "siter:1 default-go[go]",
+        ]
     );
 }

@@ -39,6 +39,7 @@
           "old": null,
           "old_version": "1.0",
           "platform": "<host-platform>",
+          "purl": "pkg:maven/org.golden/api@1.1",
           "via": [
             [
               "org.golden:api:1.1:jar"
@@ -56,6 +57,7 @@
           "old": null,
           "old_version": "1.0",
           "platform": "<host-platform>",
+          "purl": "pkg:maven/org.golden/core@1.1",
           "via": [
             [
               "org.golden:core:1.1:jar"
@@ -66,6 +68,7 @@
       ],
       "checksum_markers": [],
       "edge_changes": [],
+      "maven_release": null,
       "module_changes": [],
       "new": "<tmp>/project/raeva.lock",
       "old": "<tmp>/project/old.lock",

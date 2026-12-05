@@ -128,11 +128,10 @@ compare under Maven 4 until it does.
 
 - **Files.** Every artifact Maven resolves through the repository system,
   POMs, parents and BOMs included, against the SHA-256 the lock pins for
-  that coordinate on the selected platform (SHA-1 for a row that a
-  SHA-1-only repository served), and a `system` file against its digest,
-  in the local repository and online alike. A coordinate the lock does
-  not pin is a miss. Reactor modules, which Maven resolves from the build
-  (`target/classes` before `package`), are skipped.
+  that coordinate on the selected platform, and a `system` file against
+  its digest, in the local repository and online alike. A coordinate the
+  lock does not pin is a miss. Reactor modules, which Maven resolves from
+  the build (`target/classes` before `package`), are skipped.
 - **The graph.** Before each mojo that requires dependency resolution, the
   module's resolved artifacts, by coordinate, type, classifier and scope,
   against the module's rows in the lock, filtered by the same cumulative
@@ -221,7 +220,7 @@ path against the working directory, so the entry needs
 ## Prior art
 
 - **[maven-lockfile](https://github.com/chains-project/maven-lockfile)**
-  (chains-project, 5.18.7). One `lockfile.json` per module, with SHA-256 and
+  (chains-project, 5.19.1). One `lockfile.json` per module, with SHA-256 and
   plugins. `validate` (`ValidateMojo.java`) is a mojo, default phase
   `compile`, `requiresOnline = true`, that builds a lock from the project
   again and compares; a core extension (`DynamicResolutionSpy`, an

@@ -27,10 +27,10 @@ impl PluginResolution {
             format!("{} {}", set.role.as_str(), set.coordinates.join(", "))
         };
         // By `group:artifact:version`: the file read, `None` for a POM read
-        // alone, its POM, and the set.
+        // alone, its POM and the repository that served it, and the set.
         type Read<'a> = (
             Option<&'a ArtifactCoord>,
-            Option<Sha256>,
+            Option<(Sha256, &'a str)>,
             &'a ResolvedPluginSet,
         );
         let mut reads: BTreeMap<String, Vec<Read<'_>>> = BTreeMap::new();
@@ -38,30 +38,49 @@ impl PluginResolution {
             let files = (set.artifacts.iter()).filter_map(|package| {
                 let artifact = package.artifact.as_ref()?;
                 let coordinate = &package.coordinate;
+                let origin = artifact
+                    .pom_repo_url
+                    .as_deref()
+                    .unwrap_or(&artifact.repo_url);
                 Some((
                     coordinate.gav.to_string(),
                     Some(coordinate),
-                    artifact.companion_pom.clone(),
+                    artifact.companion_pom.clone().map(|pom| (pom, origin)),
                 ))
             });
-            let poms = (set.poms.iter())
-                .filter_map(|(key, pom)| Some((key.clone(), None, Some(pom.sha256.parse().ok()?))));
+            let poms = (set.poms.iter()).filter_map(|(key, pom)| {
+                let sha256 = pom.sha256.parse().ok()?;
+                Some((key.clone(), None, Some((sha256, pom.repo_url.as_str()))))
+            });
             for (key, file, pom) in files.chain(poms) {
                 let held = reads.entry(key.clone()).or_default();
+                let digest =
+                    |read: &Option<(Sha256, &str)>| read.as_ref().map(|(sha, _)| sha.clone());
                 let differs = held.iter().find(|(_, read, by)| {
                     let any = maven39
                         && set.role != PluginRole::CoreExtension
                         && by.role != PluginRole::CoreExtension;
-                    *read != pom && (any || split_id || (read.is_some() && pom.is_some()))
+                    let (read, pom) = (digest(read), digest(&pom));
+                    read != pom && (any || split_id || (read.is_some() && pom.is_some()))
                 });
-                if let Some((other, _, by)) = differs {
+                if let Some((other, read, by)) = differs {
                     let coord = file.or(*other).map_or(key, ToString::to_string);
                     let (first, second) = (name(by), name(set));
+                    let shown = |read: &Option<(Sha256, &str)>| {
+                        (read.as_ref())
+                            .map(|(sha, origin)| crate::pom_read(sha.as_ref(), Some(origin)))
+                    };
+                    let idle = [(*by, &first), (set, &second)]
+                        .into_iter()
+                        .find(|(reader, _)| reader.idle)
+                        .map(|(_, name)| Box::<str>::from(name.as_str()));
                     return Err(match maven39 {
                         true => ResolveError::SharedDescriptorDiffers {
                             coord,
                             first,
                             second,
+                            poms: Box::new((shown(read), shown(&pom))),
+                            idle,
                         },
                         false => ResolveError::OnePomPerVersion {
                             coord,
@@ -92,10 +111,18 @@ impl PluginResolution {
                 let Some(artifact) = package.artifact.clone() else {
                     continue;
                 };
-                // The jar of a SNAPSHOT plugin itself comes with no build.
-                if artifact.snapshot.is_some()
-                    || artifact.pom_snapshot.is_some()
-                    || rv_maven_types::is_snapshot_version(package.coordinate.version())
+                // The jar of a SNAPSHOT plugin or extension itself comes
+                // with no build, also through a relocation; its
+                // dependencies carry theirs.
+                let coordinate = &package.coordinate;
+                let gav = format!(
+                    "{}:{}:{}",
+                    coordinate.group_id(),
+                    coordinate.artifact_id(),
+                    coordinate.version()
+                );
+                if rv_maven_types::is_snapshot_version(coordinate.version())
+                    && (set.coordinates.contains(&gav) || artifact.snapshot.is_none())
                 {
                     return Err(ResolveError::Plugin {
                         plugin: format!("{} {}", set.role.as_str(), set.coordinates.join(", ")),
@@ -116,7 +143,7 @@ impl PluginResolution {
                         // A repository without the POM reads the file
                         // without dependencies, which Maven does where
                         // another has it.
-                        if held.pin() != row.pin()
+                        if held.sha256() != row.sha256()
                             || (held.pom_sha256.is_some()
                                 && row.pom_sha256.is_some()
                                 && held.pom_sha256 != row.pom_sha256)
@@ -146,20 +173,25 @@ impl PluginResolution {
                 })?;
                 let mut pin = SupportPom::new(provenance.repo_url.clone(), sha256);
                 pin.snapshot = provenance.snapshot.clone();
-                match files.poms.get(coordinate) {
+                for url in provenance.other_repo_urls() {
+                    pin.add_origin(&url);
+                }
+                match files.poms.get_mut(coordinate) {
                     Some(held) if held.sha256 != pin.sha256 || held.snapshot != pin.snapshot => {
                         return Err(conflict(coordinate));
                     }
-                    Some(_) => {}
+                    // A set that reads it through another repository finds
+                    // it in the local repository only under that one's id.
+                    Some(held) => pin.origins().for_each(|origin| held.add_origin(origin)),
                     None => {
                         files.poms.insert(coordinate.clone(), pin);
                     }
                 }
-                record_id(
-                    &mut tables.repo_ids,
-                    &provenance.repo_url,
-                    &provenance.repo_id,
-                );
+                let origins = std::iter::once((&provenance.repo_url, &provenance.repo_id))
+                    .chain(provenance.other_origins.iter().map(|(url, id)| (url, id)));
+                for (url, id) in origins {
+                    record_id(&mut tables.repo_ids, url, id);
+                }
             }
             for (url, id) in &set.repositories {
                 record_id(&mut tables.repo_ids, url, id);
@@ -266,7 +298,7 @@ mod tests {
         ResolvedPluginSet {
             key: key.to_string(),
             role: PluginRole::Plugin,
-            coordinates: vec![coordinate.to_string()],
+            coordinates: vec![format!("t:p:{version}")],
             repo_urls: vec!["https://repo.example/".to_string()],
             artifacts: vec![ResolvedPackage {
                 coordinate,
@@ -294,6 +326,7 @@ mod tests {
             range_versions: Vec::new(),
             pom_reads: Default::default(),
             reactor_later: Vec::new(),
+            idle: false,
         }
     }
 
@@ -312,10 +345,61 @@ mod tests {
         *error
     }
 
+    /// A parent one set read through two repositories keeps both, with
+    /// their ids, as a parent two sets read through one each does.
+    #[test]
+    fn a_plugin_parent_keeps_every_repository_one_set_read_it_through() {
+        let mut plugin = set("sha256:a", "1", b"one", false);
+        let provenance = crate::SupportPomProvenance {
+            repo_url: "https://a.example/".to_string(),
+            repo_id: "a".to_string(),
+            other_origins: [("https://b.example/".to_string(), "b".to_string())].into(),
+            sha256: rv_maven_types::Sha256::from_bytes(b"parent").to_string(),
+            ..Default::default()
+        };
+        plugin.poms.push(("t:parent:1".to_string(), provenance));
+        let resolution = PluginResolution {
+            sets: vec![plugin],
+            modules: Vec::new(),
+            metadata: Vec::new(),
+            metadata_versions: Default::default(),
+            host_reads: Default::default(),
+        };
+        let inputs = rv_maven_types::Sha256::from_bytes(b"inputs");
+        let files = resolution.into_files(inputs).unwrap();
+        let pom = &files.poms["t:parent:1"];
+        assert_eq!(
+            pom.origins().collect::<Vec<_>>(),
+            ["https://a.example/", "https://b.example/"]
+        );
+        assert!(files.tables.repo_ids["https://b.example/"].contains("b"));
+    }
+
     /// A SNAPSHOT plugin, and two sets that read other bytes for one file,
-    /// are the project's or the repositories' doing, not raeva's.
+    /// are the project's or the repositories' doing, not raeva's. A
+    /// SNAPSHOT dependency of a plugin is pinned at its build.
     #[test]
     fn plugin_files_raeva_cannot_pin_are_resolution_errors() {
+        let mut dependency = set("sha256:a", "1", b"jar", false);
+        let mut snapshot = set("sha256:a", "1-SNAPSHOT", b"dep", true).artifacts;
+        snapshot[0].coordinate = ArtifactCoord::new("t", "d", "1-SNAPSHOT", "jar", None);
+        dependency.artifacts.extend(snapshot);
+        let resolution = PluginResolution {
+            sets: vec![dependency],
+            modules: Vec::new(),
+            metadata: Vec::new(),
+            metadata_versions: Default::default(),
+            host_reads: Default::default(),
+        };
+        let inputs = rv_maven_types::Sha256::from_bytes(b"inputs");
+        assert!(resolution.into_files(inputs).is_ok());
+        // `t:alias:1` relocated to a SNAPSHOT, whose jar comes with no build.
+        let mut relocated = set("sha256:a", "1-SNAPSHOT", b"jar", false);
+        relocated.coordinates = vec!["t:alias:1".to_string()];
+        assert!(matches!(
+            into_files(vec![relocated]),
+            ResolveError::PluginSnapshot { .. }
+        ));
         assert!(matches!(
             into_files(vec![set("sha256:a", "1-SNAPSHOT", b"jar", true)]),
             ResolveError::PluginSnapshot { .. }
@@ -386,7 +470,7 @@ mod tests {
         };
         assert_eq!(
             (first.as_str(), second.as_str()),
-            ("plugin t:p:1:jar", "build-extension t:q:1")
+            ("plugin t:p:1", "build-extension t:q:1")
         );
         assert!(reads(PluginRole::CoreExtension).is_ok());
         // Under a split repository id, Maven hands the reader without a POM
@@ -418,5 +502,31 @@ mod tests {
             resolution.refuse_descriptor_reads(false, false),
             Err(ResolveError::OnePomPerVersion { .. })
         ));
+        // A plugin no execution, <extensions> or packaging binds is named as
+        // one Maven reads only for a goal.
+        let refusal = |idle: bool| {
+            let mut sets = resolution.sets.clone();
+            sets[1].idle = idle;
+            let resolution = PluginResolution {
+                sets,
+                modules: Vec::new(),
+                metadata: Vec::new(),
+                metadata_versions: Default::default(),
+                host_reads: Default::default(),
+            };
+            resolution
+                .refuse_descriptor_reads(true, false)
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(
+            refusal(true).ends_with(
+                ", though Maven reads plugin t:p:2 only when a goal names it or a goal's \
+                 prefix lookup reaches it, as no execution, <extensions> or packaging binds it"
+            ),
+            "{}",
+            refusal(true)
+        );
+        assert!(!refusal(false).contains("though Maven reads"));
     }
 }

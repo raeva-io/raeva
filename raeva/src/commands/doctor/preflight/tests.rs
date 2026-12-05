@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use super::{Preflight, check, plugins_row, runs_frozen_sync};
+use super::{Preflight, check, plugins_row, runs_frozen_sync, runs_raeva_mvn};
 use crate::commands::doctor::Outcome;
 use crate::commands::util::read_lockfile_at;
 use crate::output::WarningCode;
@@ -81,12 +81,11 @@ fn a_plain_project_gets_the_mode_and_the_plugin_statement() {
         row(&found, "Maven mode").details,
         "Maven 3.9, neither [lock] maven nor a Maven wrapper names one"
     );
+    let plugins = &row(&found, "plugins").details;
     assert!(
-        row(&found, "plugins")
-            .details
-            .contains("pins no Maven plugins, and build extensions only for a module that"),
-        "{}",
-        row(&found, "plugins").details
+        plugins.contains("pins no Maven plugins, and build extensions only for a module that")
+            && plugins.contains("run 'raeva sync --build test' to lock them"),
+        "{plugins}"
     );
 }
 
@@ -106,7 +105,7 @@ fn the_maven_mode_names_the_wrapper_and_the_configuration() {
     let mode = row(&found, "Maven mode");
     assert_eq!(mode.outcome, Outcome::Info);
     assert!(
-        mode.details.starts_with("Maven 3.9, from ")
+        mode.details.starts_with("Maven 3.9.9, from ")
             && mode
                 .details
                 .ends_with("maven-wrapper.properties (Maven \"3.9.9\")"),
@@ -364,7 +363,7 @@ fn a_launcher_that_is_no_file_fails() {
     write(
         root.path(),
         "raeva.toml",
-        "[plugins]\nlock = true\ntrace = [\"test\"]\nmvn = \"./mvnw\"\n",
+        "[plugins]\nlock = true\nrecord = [\"test\"]\nmvn = \"./mvnw\"\n",
     );
     let found = preflight(root.path());
     let plugins = row(&found, "plugins");
@@ -430,7 +429,7 @@ fn a_lock_without_the_host_platform_warns() {
     write(root.path(), "pom.xml", POM);
     for (text, records) in [
         (lock.as_str(), format!("only {other}")),
-        ("schema_version = 10\n", "no platform".to_string()),
+        ("schema_version = 11\n", "no platform".to_string()),
     ] {
         write(root.path(), "raeva.lock", text);
         let found = preflight(root.path());
@@ -509,6 +508,36 @@ fn a_git_repository_gets_the_ci_and_gitattributes_snippets() {
         row(&found, "CI check").details,
         "raeva sync --frozen runs in .github/workflows/lock.yml"
     );
+    // raeva mvn checks the lock as raeva sync --frozen does.
+    write(
+        root.path(),
+        ".github/workflows/lock.yml",
+        "jobs:\n  build:\n    steps:\n      - run: raeva mvn -B test\n",
+    );
+    write(
+        root.path(),
+        ".github/workflows/other.yml",
+        "jobs:\n  lock:\n    steps:\n      - run: raeva -C app sync --frozen\n",
+    );
+    let found = preflight(&project);
+    assert_eq!(rows(&found)[2], "CI check info");
+    assert_eq!(
+        row(&found, "CI check").details,
+        "raeva sync --frozen runs in .github/workflows/other.yml; raeva mvn runs in \
+         .github/workflows/lock.yml"
+    );
+    // A file that runs both is named for each.
+    write(
+        root.path(),
+        ".github/workflows/other.yml",
+        "jobs:\n  lock:\n    steps:\n      - run: raeva sync --frozen\n      - run: raeva mvn test\n",
+    );
+    assert_eq!(
+        row(&preflight(&project), "CI check").details,
+        "raeva sync --frozen runs in .github/workflows/other.yml; raeva mvn runs in \
+         .github/workflows/lock.yml, .github/workflows/other.yml"
+    );
+    fs::remove_file(root.path().join(".github/workflows/other.yml")).expect("remove");
 
     write(
         &project,
@@ -565,9 +594,11 @@ fn a_git_repository_gets_the_ci_and_gitattributes_snippets() {
     let found = preflight(&project);
     assert_eq!(
         row(&found, ".gitattributes").details,
-        "'raeva.lock merge=union -merge' in app/.gitattributes keeps git from merging \
-         raeva.lock; remove it, since raeva sync merges a conflicted lock \
-         (https://github.com/raeva-io/raeva/blob/main/docs/ci.md)"
+        format!(
+            "'raeva.lock merge=union -merge' in app/.gitattributes keeps git from merging \
+             raeva.lock; remove it, since raeva sync merges a conflicted lock ({}ci.md)",
+            crate::DOCS
+        )
     );
 }
 
@@ -737,6 +768,16 @@ fn a_frozen_sync_is_found_in_its_spellings() {
     ] {
         assert_eq!(runs_frozen_sync(text), found, "{text}");
     }
+    for (text, found) in [
+        ("- run: raeva mvn -B test", true),
+        ("raeva -C app mvn verify", true),
+        ("sh 'raeva -q mvn package'", true),
+        ("- run: mvn test", false),
+        ("raeva sync --build test && mvn test", false),
+        ("# run: raeva mvn test", false),
+    ] {
+        assert_eq!(runs_raeva_mvn(text), found, "{text}");
+    }
 }
 
 /// The row says whether raeva.lock locks the plugins, and warns when the
@@ -760,7 +801,7 @@ fn the_plugin_row_follows_the_lock_and_raeva_toml() {
     assert_eq!(status(true), "info");
     let mut lock = Lockfile::new();
     // A lock of no platform pins no plugin.
-    fs::write(&path, "schema_version = 10\n").expect("write");
+    fs::write(&path, "schema_version = 11\n").expect("write");
     assert_eq!(status(true), "warn PLUGIN_TABLES_STALE");
     lock.platforms.push(LockPlatform::single_module(
         Platform::new("linux", "x86_64").expect("platform"),
@@ -809,7 +850,7 @@ fn the_plugin_row_follows_the_lock_and_raeva_toml() {
 }
 
 /// The row is ok only when `raeva sync --frozen` takes the plugin tables
-/// as held: with `[plugins] trace`, this machine's OS and architecture hold
+/// as held: with `[plugins] record`, this machine's OS and architecture hold
 /// a trace of the build raeva.toml names, and a trace anywhere is of that
 /// build; it also warns about another OS and architecture with no trace.
 #[test]
@@ -823,7 +864,7 @@ fn the_plugin_row_checks_the_trace() {
         let text = format!("[plugins]\nlock = true\n{trace}");
         write(root.path(), "raeva.toml", &text);
     };
-    toml("trace = [\"verify\"]\n");
+    toml("record = [\"verify\"]\n");
     let host = Platform::current().expect("host");
     let host = Platform::new(host.os(), host.arch()).expect("host");
     let other = match host.os() {
@@ -836,6 +877,7 @@ fn the_plugin_row_checks_the_trace() {
     let lock_of = |platforms: &[(&Platform, Option<bool>)]| {
         let config = load(root.path());
         let mut lock = Lockfile::new();
+        lock.maven_release = config.lock.maven.release.fingerprint().cloned();
         for (platform, trace) in platforms {
             let mut files = PluginFiles::new(Sha256::from_bytes(b"inputs"));
             let mut set = PluginSet::new(&format!("sha256:{}", "a".repeat(64)), PluginRole::Plugin);
@@ -850,7 +892,7 @@ fn the_plugin_row_checks_the_trace() {
                 files
                     .tables
                     .sets
-                    .push(PluginSet::new(&key, PluginRole::Trace));
+                    .push(PluginSet::new(&key, PluginRole::Record));
             }
             let mut entry = LockPlatform::single_module(
                 (*platform).clone(),
@@ -900,24 +942,24 @@ fn the_plugin_row_checks_the_trace() {
     let (host_name, other_name) = (host.os_arch(), other.os_arch());
     stale(
         &lock_of(&[(&host, Some(true)), (&other, None)]),
-        &format!("raeva.lock has no trace for {other_name} of the build"),
+        &format!("raeva.lock has no recording for {other_name} of the build"),
     );
     stale(
         &lock_of(&[(&host, Some(true)), (&other, Some(false))]),
-        &format!("holds a trace for platform '{other_name}' of another build"),
+        &format!("holds a recording for platform '{other_name}' of another build"),
     );
     stale(
         &lock_of(&[(&host, None)]),
-        &format!("no matching trace in raeva.lock for {host_name}"),
+        &format!("no matching recording in raeva.lock for {host_name}"),
     );
-    toml("trace = [\"package\"]\n");
+    toml("record = [\"package\"]\n");
     stale(
         &traced,
-        &format!("holds a trace for platform '{host_name}' of another build"),
+        &format!("holds a recording for platform '{host_name}' of another build"),
     );
     toml("");
     stale(
         &traced,
-        "which raeva.toml does not ask for with [plugins] trace",
+        "which raeva.toml does not ask for with [plugins] record",
     );
 }

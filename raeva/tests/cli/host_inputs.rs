@@ -2,8 +2,8 @@ use std::fs;
 use std::path::Path;
 
 use crate::common::{
-    assert_status, assert_success, publish, raeva_command, run_raeva, toml_strings,
-    write_with_sha256,
+    OS_MAVEN_PLUGIN, assert_status, assert_success, publish, raeva_command, run_raeva,
+    toml_strings, write_with_sha256,
 };
 use crate::offline_project::Project;
 
@@ -2062,17 +2062,19 @@ fn a_jdk_condition_that_decides_nothing_does_not_warn() {
 /// file, and no `JAVA_HOME` or `JAVA_VERSION`), a `<jdk>` condition of a POM
 /// or settings.xml, a `java.specification.version` condition, and a
 /// `.mvn/maven.config` `-D` value that expands `${java.version}` each
-/// change what is resolved, so the sync warns that raeva stood in 17 and
-/// fails (exit 3) instead of locking what 17 selects. With the JDK named,
-/// each resolves.
+/// change what is resolved, so the sync fails (exit 3), saying what reads
+/// the version, instead of locking what 17 selects, and does not also warn
+/// that it went on with 17. With the JDK named, each resolves.
 #[test]
 fn stand_in_jdk_reads_that_change_the_lock_refuse() {
     let refused = |output: &std::process::Output, what: &str| {
         assert_status(output, 3, what);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains("JAVA_VERSION_DEFAULTED")
-                && stderr.contains("the resolution depends on the JDK version"),
+            !stderr.contains("JAVA_VERSION_DEFAULTED")
+                && stderr.contains("the resolution depends on the JDK version")
+                && stderr.contains("JAVA_VERSION names it: ")
+                && stderr.contains("JAVA_VERSION to its version"),
             "{what}: {stderr}"
         );
     };
@@ -2220,11 +2222,7 @@ fn without_the_java_hook_the_java_on_the_path_is_the_host_jdk() {
     fs::write(root.join("pom.xml"), pom_xml).unwrap();
     let jdks = tempfile::TempDir::new().unwrap();
     let jdk21 = fake_jdk(jdks.path(), "21.0.4");
-    let host_path = std::env::var_os("PATH").unwrap_or_default();
-    let path = std::env::join_paths(
-        std::iter::once(std::path::PathBuf::from(&jdk21)).chain(std::env::split_paths(&host_path)),
-    )
-    .unwrap();
+    let path = crate::common::test_path(&[std::path::Path::new(&jdk21)]);
     let synced = raeva_command(&root, project.home())
         .env_remove(rv_maven_model::JAVA_PATH_TEST_ENV)
         .env("PATH", path)
@@ -2383,8 +2381,9 @@ fn lock_jdks_resolves_per_jdk_and_passes_frozen_across_matrix() {
     assert_status(&defaulted, 3, "frozen with the stand-in JDK");
     let stderr = String::from_utf8_lossy(&defaulted.stderr);
     assert!(
-        stderr.contains("JAVA_VERSION_DEFAULTED: the POM of org.test:root:1 reads")
-            && stderr.contains("the resolution depends on the JDK version"),
+        !stderr.contains("JAVA_VERSION_DEFAULTED")
+            && stderr
+                .contains("names it: profile jdk21 of org.test:root:1 (<jdk>[21,)</jdk>) reads it"),
         "{stderr}"
     );
 
@@ -2725,6 +2724,80 @@ fn only_a_build_refuses_a_jdk_condition_on_an_unnamed_jdk() {
     assert_success(&project.raeva_with(JDK_17, &export), "export under 17");
 }
 
+/// A report checks a stale lock by resolving again. Where a dependency's
+/// POM turns on a profile by the JDK version and nothing names that
+/// version, `vuln` stops (exit 3), naming the profile, its POM and what to
+/// set, and gives no warning that it went on with the stand-in 17. With the
+/// version named, the same stale lock is exit 7.
+#[test]
+fn a_stale_lock_names_the_profile_that_reads_the_unnamed_jdk() {
+    let project = Project::synced();
+    let root = project.root();
+    project.publish(
+        "org.test:jdkdep:1.0",
+        &format!(
+            "<profiles><profile><id>modern</id><activation><jdk>[9,)</jdk></activation>\
+             <dependencies>{LIB}</dependencies></profile></profiles>"
+        ),
+    );
+    project.publish("org.test:added:1.0", "");
+    let dependency = |artifact: &str| {
+        format!(
+            "<dependency><groupId>org.test</groupId><artifactId>{artifact}</artifactId>\
+             <version>1.0</version></dependency>"
+        )
+    };
+    let write_pom = |dependencies: &str| {
+        let extra = format!("<dependencies>{dependencies}</dependencies>");
+        fs::write(root.join("pom.xml"), pom("root", "repository/", &extra)).unwrap();
+    };
+    write_pom(&dependency("jdkdep"));
+    assert_success(
+        &project.raeva_with(JDK_17, &["sync", "--offline"]),
+        "sync under 17",
+    );
+    fs::copy(root.join("raeva.lock"), root.join("base.lock")).unwrap();
+    write_pom(&format!("{}{}", dependency("jdkdep"), dependency("added")));
+
+    let (osv_url, _osv) = crate::common::spawn_osv(200, r#"{"results":[]}"#);
+    let osv = ("RAEVA_OSV_BASE_URL", osv_url.as_str());
+    let base = root.join("base.lock");
+    let vuln = ["vuln", "--baseline", base.to_str().unwrap()];
+    let refused = project.raeva_with(&[osv], &vuln);
+    assert_status(&refused, 3, "a stale lock without a JDK version");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(!stderr.contains("JAVA_VERSION_DEFAULTED"), "{stderr}");
+    assert!(
+        stderr.contains("profile modern of org.test:jdkdep:1.0")
+            && stderr.contains("<jdk>[9,)</jdk>")
+            && stderr.contains("JAVA_VERSION"),
+        "{stderr}"
+    );
+    let json = project.raeva_with(&[osv], &[&["--json"][..], &vuln].concat());
+    let envelope: serde_json::Value = serde_json::from_slice(&json.stdout).expect("JSON");
+    assert_eq!(envelope["code"], "JDK_VERSION_UNNAMED", "{envelope}");
+    assert_eq!(
+        envelope["data"]["warnings"],
+        serde_json::json!([]),
+        "{envelope}"
+    );
+
+    let stale = project.raeva_with(&[osv, JDK_17[0]], &vuln);
+    assert_status(&stale, 7, "a stale lock under 17");
+
+    // A lock of the JDKs `[lock] jdks` lists needs none named.
+    write_pom(&dependency("jdkdep"));
+    fs::write(root.join("raeva.toml"), "[lock]\njdks = [\"17\"]\n").unwrap();
+    assert_success(
+        &project.raeva(&["sync", "--offline"]),
+        "sync with [lock] jdks",
+    );
+    fs::copy(root.join("raeva.lock"), &base).unwrap();
+    write_pom(&format!("{}{}", dependency("jdkdep"), dependency("added")));
+    let listed = project.raeva_with(&[osv], &vuln);
+    assert_status(&listed, 7, "a stale lock of the listed JDKs");
+}
+
 /// With `[lock] jdks`, `--frozen` checks that the build's JDK is listed. On a
 /// host where no JDK names its version, there is nothing to check, so it
 /// fails and says where it looked, rather than taking the stand-in 17.
@@ -2867,17 +2940,11 @@ fn lock_jdk_sections_record_their_own_package_scopes() {
 }
 
 /// A host value that reaches a POM activation through a POM property that
-/// names a settings.xml property, by any name interpolation follows, or
-/// that settings.xml expands into its own activation, stays out
-/// of raeva.lock and out of the `--frozen` message.
+/// names a settings.xml property, or that settings.xml expands into its own
+/// activation, stays out of raeva.lock and out of the `--frozen` message.
 #[test]
 fn settings_values_from_the_environment_stay_out_of_the_lock_and_messages() {
-    for (property, value) in [
-        ("<alias>${secret}</alias>", "${alias}"),
-        ("<alias>${secret}</alias>", "${project.properties.alias}"),
-    ] {
-        settings_values_stay_out_of_the_lock_and_messages(property, value);
-    }
+    settings_values_stay_out_of_the_lock_and_messages("<alias>${secret}</alias>", "${alias}");
 }
 
 fn settings_values_stay_out_of_the_lock_and_messages(property: &str, value: &str) {
@@ -2959,7 +3026,7 @@ fn a_settings_basedir_does_not_change_a_file_condition() {
             "repository/",
             &format!(
                 "<profiles><profile><id>marked</id><activation><file>\
-                 <exists>${{project.properties.basedir}}/marker</exists></file></activation>\
+                 <exists>${{basedir}}/marker</exists></file></activation>\
                  <dependencies>{LIB}</dependencies></profile></profiles>"
             ),
         ),
@@ -3133,7 +3200,7 @@ fn a_missing_likes_classifier_hints_at_the_override() {
                  </os.detection.classifierWithLikes></properties><dependencies><dependency>\
                  <groupId>org.test</groupId><artifactId>native</artifactId>\
                  <version>1.0</version><classifier>{classifier}</classifier></dependency>\
-                 </dependencies>"
+                 </dependencies>{OS_MAVEN_PLUGIN}"
             ),
         )
     };
@@ -3219,11 +3286,13 @@ fn classifier_likes_are_recorded_only_when_read() {
     let original = fs::read_to_string(&pom_path).expect("read pom");
     fs::write(
         &pom_path,
-        original.replace(
-            "<artifactId>lib</artifactId><version>1.0</version>",
-            "<artifactId>lib</artifactId><version>1.0</version>\
-             <classifier>${os.detected.classifier}</classifier>",
-        ),
+        original
+            .replace(
+                "<artifactId>lib</artifactId><version>1.0</version>",
+                "<artifactId>lib</artifactId><version>1.0</version>\
+                 <classifier>${os.detected.classifier}</classifier>",
+            )
+            .replace("</project>", &format!("{OS_MAVEN_PLUGIN}</project>")),
     )
     .expect("write pom");
     let dir = root.join("repository/org/test/lib/1.0");
@@ -3277,11 +3346,13 @@ fn settings_classifier_likes_are_recorded_only_when_read() {
     let original = fs::read_to_string(&pom_path).expect("read pom");
     fs::write(
         &pom_path,
-        original.replace(
-            "<artifactId>lib</artifactId><version>1.0</version>",
-            "<artifactId>lib</artifactId><version>1.0</version>\
-             <classifier>${os.detected.classifier}</classifier>",
-        ),
+        original
+            .replace(
+                "<artifactId>lib</artifactId><version>1.0</version>",
+                "<artifactId>lib</artifactId><version>1.0</version>\
+                 <classifier>${os.detected.classifier}</classifier>",
+            )
+            .replace("</project>", &format!("{OS_MAVEN_PLUGIN}</project>")),
     )
     .expect("write pom");
     let dir = root.join("repository/org/test/lib/1.0");
@@ -3410,6 +3481,385 @@ fn interpolated_dependency_activation_values_still_track_the_tested_property() {
         "deactivate dependency profile",
     );
     assert!(!locked_artifacts(&root).contains(&"org.test:leaf:1.0".to_string()));
+}
+
+/// A BOM whose profile activation names `${packaging}` while a `-D` sets
+/// `packaging` is built once, by the first module in reactor order to
+/// import it, whose default packaging the lookup it records takes: Maven
+/// 3.9.16, 3.10.0 and 3.10.2 give every later importer that build.
+#[test]
+fn the_first_importer_records_its_lookup_of_an_imported_bom() {
+    let module = |artifact: &str, packaging: &str, repository: &url::Url| {
+        format!(
+            "<project><modelVersion>4.0.0</modelVersion><parent><groupId>org.test</groupId>\
+             <artifactId>root</artifactId><version>1</version></parent>\
+             <artifactId>{artifact}</artifactId><packaging>{packaging}</packaging>\
+             <repositories><repository><id>project-local</id>\
+             <url>{repository}</url></repository></repositories>\
+             <dependencyManagement><dependencies><dependency><groupId>org.test</groupId>\
+             <artifactId>bom</artifactId><version>1.0</version><type>pom</type>\
+             <scope>import</scope></dependency></dependencies></dependencyManagement>\
+             <dependencies><dependency><groupId>org.test</groupId><artifactId>lib</artifactId>\
+             </dependency></dependencies></project>"
+        )
+    };
+    let managed = "<dependencyManagement><dependencies><dependency><groupId>org.test</groupId>\
+                   <artifactId>lib</artifactId><version>1.0</version></dependency></dependencies>\
+                   </dependencyManagement>";
+    for maven in ["3.9", "3.10"] {
+        for (first, second) in [("jar", "pom"), ("pom", "jar")] {
+            let config = format!("[lock]\nmaven = \"{maven}\"\n");
+            let project = Project::with(&[("raeva.toml", config.as_str())]);
+            // One URL for both modules, so they search alike.
+            let repository =
+                url::Url::from_directory_path(project.root().join("repository")).unwrap();
+            let root = "<project><modelVersion>4.0.0</modelVersion><groupId>org.test</groupId>\
+                        <artifactId>root</artifactId><version>1</version><packaging>pom\
+                        </packaging><modules><module>a</module><module>b</module></modules>\
+                        </project>";
+            for (path, text) in [
+                ("pom.xml", root.to_string()),
+                ("a/pom.xml", module("a", first, &repository)),
+                ("b/pom.xml", module("b", second, &repository)),
+            ] {
+                let path = project.root().join(path);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, text).unwrap();
+            }
+            project.publish(
+                "org.test:bom:1.0",
+                &format!(
+                    "<packaging>pom</packaging>{managed}<profiles><profile><id>flagged</id>\
+                     <activation><property><name>flag.${{packaging}}</name></property>\
+                     </activation>{managed}</profile></profiles>"
+                ),
+            );
+            let case = format!("{maven} {first} first");
+            assert_success(
+                &project.raeva(&["sync", "--offline", "-Dpackaging=x"]),
+                &case,
+            );
+            let text = fs::read_to_string(project.root().join("raeva.lock")).unwrap();
+            let lookup = |packaging: &str| {
+                text.contains(&format!(
+                    "\"default_packaging\":\"{packaging}\",\"source\":\"import\""
+                ))
+            };
+            assert!(lookup(first) && !lookup(second), "{case}: {text}");
+        }
+    }
+}
+
+/// Maven 3.9.16, 3.10.0 and 3.10.2 give every module of a reactor the
+/// first importing module's build of a BOM. Its profile on
+/// `flag.${packaging}` manages `lib` at 2, which `-Dflag.jar=1` activates
+/// for the `jar` packaging: listed first, the jar-packaged `a` gives every
+/// module `lib:2`, and the pom-packaged `b` `lib:1`. A module's own profile
+/// on that condition sees its own packaging, `jar` for `d`, which names
+/// none.
+#[test]
+fn every_module_takes_the_first_importers_build_of_a_bom() {
+    let managed = |artifact: &str, version: &str| {
+        format!(
+            "<dependencyManagement><dependencies><dependency><groupId>org.test</groupId>\
+             <artifactId>{artifact}</artifactId><version>{version}</version></dependency>\
+             </dependencies></dependencyManagement>"
+        )
+    };
+    let flagged = |artifact: &str| {
+        format!(
+            "<profiles><profile><id>flagged</id><activation><property>\
+             <name>flag.${{packaging}}</name></property></activation>{}</profile></profiles>",
+            managed(artifact, "2")
+        )
+    };
+    for maven in ["3.9", "3.10"] {
+        for (order, bom_lib) in [(["a", "b", "c", "d"], "2"), (["b", "a", "c", "d"], "1")] {
+            let config = format!("[lock]\nmaven = \"{maven}\"\n");
+            let project = Project::with(&[
+                ("raeva.toml", config.as_str()),
+                (".mvn/maven.config", "-Dflag.jar=1\n"),
+            ]);
+            let repository =
+                url::Url::from_directory_path(project.root().join("repository")).unwrap();
+            for artifact in ["lib", "own"] {
+                for version in ["1", "2"] {
+                    project.publish(&format!("org.test:{artifact}:{version}"), "");
+                }
+            }
+            project.publish(
+                "org.test:bom:1",
+                &format!(
+                    "<packaging>pom</packaging>{}{}",
+                    managed("lib", "1"),
+                    flagged("lib")
+                ),
+            );
+            let listed: String = (order.iter())
+                .map(|module| format!("<module>{module}</module>"))
+                .collect();
+            let root = format!(
+                "<project><modelVersion>4.0.0</modelVersion><groupId>org.test</groupId>\
+                 <artifactId>root</artifactId><version>1</version><packaging>pom</packaging>\
+                 <modules>{listed}</modules></project>"
+            );
+            fs::write(project.root().join("pom.xml"), root).unwrap();
+            for (module, packaging) in [("a", "jar"), ("b", "pom"), ("c", "war"), ("d", "")] {
+                let packaging = match packaging {
+                    "" => String::new(),
+                    packaging => format!("<packaging>{packaging}</packaging>"),
+                };
+                let pom = format!(
+                    "<project><modelVersion>4.0.0</modelVersion><groupId>org.test</groupId>\
+                     <artifactId>{module}</artifactId><version>1</version>{packaging}\
+                     <repositories><repository><id>project-local</id><url>{repository}</url>\
+                     </repository></repositories><dependencyManagement><dependencies>\
+                     <dependency><groupId>org.test</groupId><artifactId>own</artifactId>\
+                     <version>1</version></dependency><dependency><groupId>org.test</groupId>\
+                     <artifactId>bom</artifactId><version>1</version><type>pom</type>\
+                     <scope>import</scope></dependency></dependencies></dependencyManagement>\
+                     <dependencies><dependency><groupId>org.test</groupId>\
+                     <artifactId>lib</artifactId></dependency><dependency>\
+                     <groupId>org.test</groupId><artifactId>own</artifactId></dependency>\
+                     </dependencies>{}</project>",
+                    flagged("own")
+                );
+                fs::create_dir_all(project.root().join(module)).unwrap();
+                fs::write(project.root().join(module).join("pom.xml"), pom).unwrap();
+            }
+            let case = format!("{maven} {}", order.join(","));
+            assert_success(&project.raeva(&["sync", "--offline"]), &case);
+            let lock = lock(&project.root());
+            for (module, own) in [("a", "2"), ("b", "1"), ("c", "1"), ("d", "2")] {
+                let path = format!("{module}/pom.xml");
+                let modules = lock["platforms"][0]["modules"].as_array().unwrap();
+                let packages = (modules.iter())
+                    .find(|row| row["path"].as_str() == Some(path.as_str()))
+                    .and_then(|row| row["packages"].as_str())
+                    .unwrap_or_else(|| panic!("{case}: {module}"));
+                let versions: Vec<_> = (packages.lines())
+                    .filter_map(|line| line.split('\t').next())
+                    .collect();
+                let expected = [
+                    format!("org.test:lib:{bom_lib}"),
+                    format!("org.test:own:{own}"),
+                ];
+                assert!(
+                    expected
+                        .iter()
+                        .all(|coordinate| versions.contains(&coordinate.as_str())),
+                    "{case} {module}: {versions:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The pom-packaged `b` imports `bom`, whose profile on
+/// `flag.${packaging}` manages `lib` at 2, and `-Dflag.pom=1` activates it
+/// for `b`. `wrapper`, which `e` depends on, imports `bom` too: Maven
+/// 3.9.16 and 3.10.0 give it `b`'s build, `lib:2`, and 3.10.2, which keeps
+/// a dependency's imports apart, builds its own for the `jar` packaging,
+/// `lib:1`.
+#[test]
+fn a_dependency_takes_a_project_builds_import_before_maven_3_10_2() {
+    for (maven, locked) in [("3.9.16", "2"), ("3.10.0", "2"), ("3.10.2", "1")] {
+        let config = format!("[lock]\nmaven = \"{maven}\"\n");
+        let project = Project::with(&[
+            ("raeva.toml", config.as_str()),
+            (".mvn/maven.config", "-Dflag.pom=1\n"),
+        ]);
+        let repository = url::Url::from_directory_path(project.root().join("repository")).unwrap();
+        let import = "<dependencyManagement><dependencies><dependency><groupId>org.test</groupId>\
+                      <artifactId>bom</artifactId><version>1</version><type>pom</type>\
+                      <scope>import</scope></dependency></dependencies></dependencyManagement>";
+        let managed = |version: &str| {
+            format!(
+                "<dependencyManagement><dependencies><dependency><groupId>org.test</groupId>\
+                 <artifactId>lib</artifactId><version>{version}</version></dependency>\
+                 </dependencies></dependencyManagement>"
+            )
+        };
+        for version in ["1", "2"] {
+            project.publish(&format!("org.test:lib:{version}"), "");
+        }
+        project.publish(
+            "org.test:bom:1",
+            &format!(
+                "<packaging>pom</packaging>{}<profiles><profile><id>flagged</id><activation>\
+                 <property><name>flag.${{packaging}}</name></property></activation>{}\
+                 </profile></profiles>",
+                managed("1"),
+                managed("2")
+            ),
+        );
+        project.publish(
+            "org.test:wrapper:1",
+            &format!(
+                "{import}<dependencies><dependency><groupId>org.test</groupId>\
+                 <artifactId>lib</artifactId></dependency></dependencies>"
+            ),
+        );
+        let pom = |artifact: &str, body: &str| {
+            format!(
+                "<project><modelVersion>4.0.0</modelVersion><groupId>org.test</groupId>\
+                 <artifactId>{artifact}</artifactId><version>1</version>{body}</project>"
+            )
+        };
+        let repositories = format!(
+            "<repositories><repository><id>project-local</id><url>{repository}</url>\
+             </repository></repositories>"
+        );
+        for (path, text) in [
+            (
+                "pom.xml",
+                pom(
+                    "root",
+                    "<packaging>pom</packaging><modules><module>b</module><module>e</module>\
+                     </modules>",
+                ),
+            ),
+            (
+                "b/pom.xml",
+                pom(
+                    "b",
+                    &format!("<packaging>pom</packaging>{repositories}{import}"),
+                ),
+            ),
+            (
+                "e/pom.xml",
+                pom(
+                    "e",
+                    &format!(
+                        "{repositories}<dependencies><dependency><groupId>org.test</groupId>\
+                         <artifactId>wrapper</artifactId><version>1</version></dependency>\
+                         </dependencies>"
+                    ),
+                ),
+            ),
+        ] {
+            let path = project.root().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        assert_success(&project.raeva(&["sync", "--offline"]), maven);
+        let artifacts = locked_artifacts(&project.root());
+        let lib = format!("org.test:lib:{locked}");
+        assert!(artifacts.contains(&lib), "{maven}: {artifacts:?}");
+    }
+}
+
+/// `base` imports `bom` through its repository `mine`; `app`, with only
+/// `other`, imports the reactor's `base` as a BOM, whose build searches
+/// `other` first for `bom`, which both serve. Maven's session cache gives
+/// the later of the two imports the first module's build, nested or not,
+/// so `bom` is read once, through that module's repository, and the lock
+/// records no other origin for it, nor does the export label it with the
+/// other repository.
+#[test]
+fn a_nested_import_of_a_bom_takes_the_first_importers_build() {
+    for (maven, [first, second]) in ["3.9.16", "3.10.0", "3.10.2"]
+        .into_iter()
+        .flat_map(|maven| [(maven, ["base", "app"]), (maven, ["app", "base"])])
+    {
+        let read = if first == "base" { "mine" } else { "other" };
+        let unread = if first == "base" { "other" } else { "mine" };
+        let case = format!("{maven} {first},{second}");
+        let config = format!("[lock]\nmaven = \"{maven}\"\n");
+        let project = Project::with(&[("raeva.toml", config.as_str())]);
+        let root = project.root();
+        let import = |artifact: &str| {
+            format!(
+                "<dependencyManagement><dependencies><dependency><groupId>org.test</groupId>\
+                 <artifactId>{artifact}</artifactId><version>1</version><type>pom</type>\
+                 <scope>import</scope></dependency></dependencies></dependencyManagement>"
+            )
+        };
+        let bom = "<packaging>pom</packaging><dependencyManagement><dependencies><dependency>\
+                   <groupId>org.test</groupId><artifactId>lib</artifactId><version>1</version>\
+                   </dependency></dependencies></dependencyManagement>";
+        for repository in ["mine", "other"] {
+            publish(&root.join(repository), "org.test:bom:1", bom);
+        }
+        publish(&root.join("other"), "org.test:lib:1", "");
+        let repositories = |id: &str| {
+            let url = url::Url::from_directory_path(root.join(id)).unwrap();
+            format!(
+                "<repositories><repository><id>{id}</id><url>{url}</url></repository>\
+                 </repositories>"
+            )
+        };
+        let pom = |artifact: &str, body: &str| {
+            format!(
+                "<project><modelVersion>4.0.0</modelVersion><groupId>org.test</groupId>\
+                 <artifactId>{artifact}</artifactId><version>1</version>{body}</project>"
+            )
+        };
+        for (path, text) in [
+            (
+                "pom.xml",
+                pom(
+                    "root",
+                    &format!(
+                        "<packaging>pom</packaging><modules><module>{first}</module>\
+                         <module>{second}</module></modules>"
+                    ),
+                ),
+            ),
+            (
+                "base/pom.xml",
+                pom(
+                    "base",
+                    &format!(
+                        "<packaging>pom</packaging>{}{}",
+                        repositories("mine"),
+                        import("bom")
+                    ),
+                ),
+            ),
+            (
+                "app/pom.xml",
+                pom(
+                    "app",
+                    &format!(
+                        "{}{}<dependencies><dependency><groupId>org.test</groupId>\
+                         <artifactId>lib</artifactId></dependency></dependencies>",
+                        repositories("other"),
+                        import("base")
+                    ),
+                ),
+            ),
+        ] {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        assert_success(&project.raeva(&["sync", "--offline"]), &case);
+        let lock = lock(&root);
+        let rows = lock["platforms"][0]["support_poms"].as_array().unwrap();
+        let row = (rows.iter())
+            .find(|row| row["coordinate"].as_str() == Some("org.test:bom:1"))
+            .unwrap_or_else(|| panic!("{case}: {rows:?}"));
+        let expected = format!("./{read}/");
+        assert_eq!(
+            row["repo_url"].as_str(),
+            Some(expected.as_str()),
+            "{case}: {row:?}"
+        );
+        assert!(row.get("other_repo_urls").is_none(), "{case}: {row:?}");
+        let m2 = root.join("m2");
+        let export = ["export-m2", "--offline", "--m2-path", m2.to_str().unwrap()];
+        assert_success(&project.raeva(&export), &case);
+        let markers = fs::read_to_string(m2.join("org/test/bom/1/_remote.repositories")).unwrap();
+        assert!(
+            markers.contains(&format!("bom-1.pom>{read}=")),
+            "{case}: {markers}"
+        );
+        assert!(
+            !markers.contains(&format!(">{unread}=")),
+            "{case}: {markers}"
+        );
+    }
 }
 
 #[test]
@@ -4282,8 +4732,13 @@ fn literal_property_vectors_do_not_reuse_target_dependent_dependency_graphs() {
         "lock different dependency graphs per JDK",
     );
     let before = fs::read(root.join("raeva.lock")).unwrap();
-    let literal =
-        serde_json::to_string(&(0..6).flat_map(|_| ["17", "21"]).collect::<Vec<_>>()).unwrap();
+    let values = (0..6).flat_map(|_| ["17", "21"]);
+    let literal = serde_json::to_string(
+        &values
+            .map(|value| serde_json::json!({ "Value": value }))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
     fs::write(&options, format!("-Dflag={literal}\n")).unwrap();
     assert_status(
         &run(&frozen),
@@ -5891,4 +6346,151 @@ fn a_hidden_variable_that_decides_the_lock_refuses() {
             assert_eq!(&locked(), expected, "{case}");
         }
     }
+}
+
+/// Only os-maven-plugin sets `os.detected.*`, as a build extension that
+/// one module loads for every model of the build, its own or inherited, or
+/// as a core extension. Without it Maven 3.9.11 and 3.10.0 leave the
+/// classifier as written and fail on a dependency's POM that takes
+/// `${os.detected.name}-${os.detected.arch}` (lucille-jlama), but not on
+/// one that a consumer excludes; raeva fails there too, without a request,
+/// and names the dependency, the property and the plugin. A `-D` value
+/// answers it, as in Maven.
+#[test]
+fn os_detected_needs_os_maven_plugin() {
+    let project = Project::with(&[]);
+    let root = project.root();
+    let repo = root.join("repository");
+    publish_artifact(
+        &repo,
+        "jlama",
+        "1.0",
+        "jar",
+        "<dependencies><dependency><groupId>org.test</groupId><artifactId>native</artifactId>\
+         <version>1.0</version><classifier>${os.detected.name}-${os.detected.arch}</classifier>\
+         </dependency></dependencies>",
+    );
+    publish_artifact(&repo, "native", "1.0", "jar", "");
+    let dir = repo.join("org/test/native/1.0");
+    write_with_sha256(&dir.join("native-1.0-linux-x86_64.jar"), b"native");
+    let jlama = |exclusions: &str| {
+        format!(
+            "<dependencies><dependency><groupId>org.test</groupId><artifactId>jlama</artifactId>\
+             <version>1.0</version>{exclusions}</dependency></dependencies>"
+        )
+    };
+    let modules = "<packaging>pom</packaging><modules><module>tools</module>\
+                   <module>app</module></modules>";
+    let write = |app: &str, tools: &str| {
+        fs::write(root.join("pom.xml"), pom("root", "repository/", modules)).unwrap();
+        for (module, extra) in [("app", app), ("tools", tools)] {
+            fs::create_dir_all(root.join(module)).unwrap();
+            fs::write(
+                root.join(module).join("pom.xml"),
+                pom(module, "../repository/", extra),
+            )
+            .unwrap();
+        }
+    };
+    let sync = |extra: &[&str]| {
+        let mut args = vec!["sync", "--offline", "--platforms", "linux-x86_64"];
+        args.extend(extra);
+        project.raeva(&args)
+    };
+    let native_classifiers = || -> Vec<String> {
+        lock(&root)["platforms"][0]["artifacts"]
+            .as_array()
+            .expect("artifacts")
+            .iter()
+            .filter(|row| row["coordinate"]["artifact"].as_str() == Some("native"))
+            .map(|row| {
+                row["coordinate"]["classifier"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .collect()
+    };
+
+    write(&jlama(""), "");
+    let failed = sync(&[]);
+    assert_status(&failed, 5, "no module loads os-maven-plugin");
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains(
+            "property os.detected.name is not defined: org.test:jlama:1.0 declares \
+                         org.test:native:1.0::${os.detected.name}-${os.detected.arch}"
+        ) && stderr.contains("Only os-maven-plugin sets os.detected.name")
+            && stderr.contains("kr.motd.maven:os-maven-plugin"),
+        "{stderr}"
+    );
+    assert!(!root.join("raeva.lock").exists());
+
+    let excluded = "<exclusions><exclusion><groupId>org.test</groupId>\
+                    <artifactId>native</artifactId></exclusion></exclusions>";
+    write(&jlama(excluded), "");
+    assert_success(&sync(&[]), "the consumer excludes the dependency");
+    assert!(native_classifiers().is_empty());
+
+    write(&jlama(""), "");
+    assert_success(
+        &sync(&["-Dos.detected.name=linux", "-Dos.detected.arch=x86_64"]),
+        "-D values answer the properties",
+    );
+    assert_eq!(native_classifiers(), ["linux-x86_64"]);
+
+    // Another module's build extension loads it for this one's graph.
+    write(&jlama(""), OS_MAVEN_PLUGIN);
+    assert_success(&sync(&[]), "a module loads os-maven-plugin");
+    assert_eq!(native_classifiers(), ["linux-x86_64"]);
+    assert_success(&sync(&["--frozen"]), "frozen with the extension");
+    write(&jlama(""), "");
+    assert_status(&sync(&["--frozen"]), 5, "frozen without the extension");
+
+    // So does a core extension.
+    fs::create_dir_all(root.join(".mvn")).unwrap();
+    fs::write(
+        root.join(".mvn/extensions.xml"),
+        "<extensions><extension><groupId>kr.motd.maven</groupId>\
+         <artifactId>os-maven-plugin</artifactId><version>1.7.1</version></extension>\
+         </extensions>",
+    )
+    .unwrap();
+    assert_success(&sync(&[]), "a core extension");
+    assert_eq!(native_classifiers(), ["linux-x86_64"]);
+    fs::remove_file(root.join(".mvn/extensions.xml")).unwrap();
+    assert_status(&sync(&["--frozen"]), 7, "frozen without the core extension");
+    let sbom = project.raeva(&["--offline", "sbom"]);
+    assert_status(&sbom, 7, "sbom without the core extension");
+    let plain = sync(&[]);
+    assert_status(&plain, 5, "sync without the core extension");
+    assert!(
+        String::from_utf8_lossy(&plain.stderr).contains("Only os-maven-plugin sets"),
+        "{}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+
+    // The configuration hash covers the file, whatever the change gives.
+    write(&jlama(""), "");
+    let extensions = "<extensions><!-- one --></extensions>";
+    fs::write(root.join(".mvn/extensions.xml"), extensions).unwrap();
+    assert_success(
+        &sync(&["-Dos.detected.name=linux", "-Dos.detected.arch=x86_64"]),
+        "an empty core extensions file",
+    );
+    let frozen = [
+        "--frozen",
+        "-Dos.detected.name=linux",
+        "-Dos.detected.arch=x86_64",
+    ];
+    assert_success(&sync(&frozen), "frozen with the same file");
+    fs::write(
+        root.join(".mvn/extensions.xml"),
+        extensions.replace("one", "two"),
+    )
+    .unwrap();
+    let stale = sync(&frozen);
+    assert_status(&stale, 7, "frozen with another core extensions file");
+    let stderr = String::from_utf8_lossy(&stale.stderr);
+    assert!(stderr.contains(".mvn/extensions.xml"), "{stderr}");
 }

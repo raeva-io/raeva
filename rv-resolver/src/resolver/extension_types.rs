@@ -20,6 +20,7 @@ use rv_maven_types::{Gav, MavenMode, bounded};
 
 use super::PlatformResolver;
 use super::backend::{ModelCache, WorkspaceSupportPomBuffer};
+use super::reactor_models::KeptImports;
 use crate::SupportPomProvenance;
 use crate::error::{ResolveError, Result};
 use crate::util::lock;
@@ -46,6 +47,7 @@ struct Source {
     workspace: Arc<Workspace>,
     support_poms: Option<WorkspaceSupportPomBuffer>,
     models: Arc<ModelCache>,
+    imports: Arc<KeptImports>,
 }
 
 /// The jars of a build extension's realm, its own first, and the artifact
@@ -73,8 +75,9 @@ impl ExtensionTypes {
         workspace: Arc<Workspace>,
         support_poms: Option<WorkspaceSupportPomBuffer>,
         models: Arc<ModelCache>,
+        imports: Arc<KeptImports>,
     ) -> Self {
-        let mode = resolver.ctx.config.lock.maven.mode;
+        let mode = resolver.ctx.config.lock.maven.mode();
         Self {
             source: Some(Source {
                 resolver,
@@ -83,6 +86,7 @@ impl ExtensionTypes {
                 workspace,
                 support_poms,
                 models,
+                imports,
             }),
             mode,
             types: ArtifactTypes::pending(mode),
@@ -182,6 +186,7 @@ impl ExtensionTypes {
                 Arc::clone(&source.workspace),
                 source.support_poms.as_ref(),
                 Arc::clone(&source.models),
+                &source.imports,
             )
             .await?;
         let loaded = self.define(found, Vec::new(), poms);

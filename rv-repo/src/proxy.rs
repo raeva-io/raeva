@@ -1,5 +1,7 @@
 use std::sync::Arc;
+use std::time::Duration;
 
+use reqwest::StatusCode;
 use reqwest::header::HeaderValue;
 use rv_config::{EnvironmentProxy, ProxyAuthType, ProxyConfig};
 use secrecy::ExposeSecret;
@@ -30,7 +32,100 @@ pub fn configured_proxies(config: &rv_config::Config) -> Result<Vec<reqwest::Pro
 pub(crate) struct ProxySet {
     pub(crate) proxies: Vec<reqwest::Proxy>,
     pub(crate) hosts: Vec<String>,
+    endpoints: Vec<ProxyEndpoint>,
     routes: Arc<Routes>,
+}
+
+/// Where a proxy listens, and the `Proxy-Authorization` raeva sends it.
+#[derive(Clone)]
+pub(crate) struct ProxyEndpoint {
+    /// `host:port`, an IPv6 literal in brackets.
+    pub(crate) shown: String,
+    authorization: Option<HeaderValue>,
+}
+
+impl ProxyEndpoint {
+    /// Whether raeva sends this proxy credentials.
+    pub(crate) fn sends_credentials(&self) -> bool {
+        self.authorization.is_some()
+    }
+
+    /// What the proxy answers a `CONNECT` to `target`, asked again because
+    /// hyper-util keeps only whether the answer was 200 or an HTTP/1.1 407:
+    /// `Ok` for a 200, whose tunnel is closed unused.
+    pub(crate) async fn tunnel_answer(
+        &self,
+        target: &Url,
+        timeout: Duration,
+    ) -> Result<(), TunnelAnswer> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (Some(host), Some(port)) = (target.host_str(), target.port_or_known_default()) else {
+            return Err(TunnelAnswer::Unread);
+        };
+        let mut head =
+            format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n").into_bytes();
+        if let Some(authorization) = &self.authorization {
+            head.extend_from_slice(b"Proxy-Authorization: ");
+            head.extend_from_slice(authorization.as_bytes());
+            head.extend_from_slice(b"\r\n");
+        }
+        head.extend_from_slice(b"\r\n");
+        let ask = async {
+            let mut stream = tokio::net::TcpStream::connect(&self.shown).await.ok()?;
+            stream.write_all(&head).await.ok()?;
+            let mut answer = Vec::new();
+            let mut buf = [0u8; 512];
+            while !answer.windows(2).any(|pair| pair == b"\r\n") && answer.len() < 4096 {
+                match stream.read(&mut buf).await.ok()? {
+                    0 => break,
+                    read => answer.extend_from_slice(&buf[..read]),
+                }
+            }
+            Some(answer)
+        };
+        match tokio::time::timeout(timeout, ask).await {
+            Ok(Some(answer)) if answer.is_empty() => Err(TunnelAnswer::Closed),
+            Ok(Some(answer)) => match status_of_line(&answer) {
+                Some(StatusCode::OK) => Ok(()),
+                Some(status) => Err(TunnelAnswer::Status(status)),
+                None => Err(TunnelAnswer::Unread),
+            },
+            _ => Err(TunnelAnswer::Unread),
+        }
+    }
+}
+
+/// A proxy's answer to a `CONNECT` other than 200.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunnelAnswer {
+    /// The status the proxy answered with.
+    Status(StatusCode),
+    /// The proxy closed the connection without an answer.
+    Closed,
+    /// No status raeva could read, or a 200 to the question asked again.
+    Unread,
+    /// A refusal not asked about yet: the request's next attempt asks.
+    Unasked,
+}
+
+/// The status of an `HTTP/1.x NNN` line at the start of `answer`.
+fn status_of_line(answer: &[u8]) -> Option<StatusCode> {
+    let rest = (answer.strip_prefix(b"HTTP/1.1 ")).or_else(|| answer.strip_prefix(b"HTTP/1.0 "))?;
+    if !matches!(rest.get(3), None | Some(b' ' | b'\r' | b'\n')) {
+        return None;
+    }
+    StatusCode::from_bytes(rest.get(..3)?).ok()
+}
+
+impl TunnelAnswer {
+    /// Whether a later `CONNECT` may be let through.
+    pub fn is_transient(self) -> bool {
+        match self {
+            Self::Status(status) => rv_http::transient::status_is_transient(status),
+            Self::Closed | Self::Unasked => true,
+            Self::Unread => false,
+        }
+    }
 }
 
 impl ProxySet {
@@ -45,19 +140,28 @@ impl ProxySet {
         let routes = Arc::new(Routes(
             configs.iter().map(Route::new).collect::<Result<_, _>>()?,
         ));
+        let mut proxies = Vec::new();
+        let mut endpoints = Vec::new();
+        for (index, config) in configs.iter().enumerate() {
+            let (proxy, endpoint) = build_proxy(config, Arc::clone(&routes), index)?;
+            proxies.push(proxy);
+            endpoints.push(endpoint);
+        }
         Ok(Self {
-            proxies: configs
-                .iter()
-                .enumerate()
-                .map(|(index, config)| build_proxy(config, Arc::clone(&routes), index))
-                .collect::<Result<_, _>>()?,
+            proxies,
             hosts: configs.iter().map(|proxy| proxy.host.clone()).collect(),
+            endpoints,
             routes,
         })
     }
 
     pub(crate) fn carries(&self, url: &Url) -> bool {
         self.routes.select(url).is_some()
+    }
+
+    /// The proxy a request for `url` goes through.
+    pub(crate) fn endpoint_for(&self, url: &Url) -> Option<&ProxyEndpoint> {
+        self.endpoints.get(self.routes.select(url)?)
     }
 }
 
@@ -147,42 +251,60 @@ impl Routes {
 }
 
 /// The reqwest proxy for `configs[index]`, which carries the URLs that
-/// `routes` gives it.
+/// `routes` gives it, and where it listens.
 fn build_proxy(
     config: &ProxyConfig,
     routes: Arc<Routes>,
     index: usize,
-) -> Result<reqwest::Proxy, RepoError> {
+) -> Result<(reqwest::Proxy, ProxyEndpoint), RepoError> {
     let proxy_url = build_proxy_url(&config.host, config.port)?;
+    let shown = Url::parse(&proxy_url)
+        .ok()
+        .and_then(|url| {
+            Some(format!(
+                "{}:{}",
+                url.host_str()?,
+                url.port_or_known_default()?
+            ))
+        })
+        .ok_or_else(|| RepoError::Config("the proxy host is not valid".to_string()))?;
     let mut proxy = reqwest::Proxy::custom(move |url| {
         (routes.select(url) == Some(index)).then(|| proxy_url.clone())
     });
 
-    match config.auth_type.unwrap_or(ProxyAuthType::Basic) {
-        ProxyAuthType::Basic => {
-            if let Some(username) = config.username.as_deref() {
-                let password = config.password.as_ref().map_or("", |s| s.expose_secret());
-                // reqwest sends this as `Proxy-Authorization` on every
-                // request it routes through this proxy: on the CONNECT for an
-                // HTTPS URL, and on the request to the proxy for a plain HTTP
-                // one, which the proxy consumes. raeva never sends it to the
-                // repository itself.
-                proxy = proxy.basic_auth(username, password);
-            }
-        }
-        ProxyAuthType::Bearer => {
-            // Set on the proxy, not on each request, so reqwest sends it on
-            // the CONNECT for an HTTPS URL instead of inside the tunnel to
-            // the repository.
-            let token = proxy_auth_token(config)?;
-            let mut header = HeaderValue::from_bytes(format!("Bearer {token}").as_bytes())
+    let authorization = match config.auth_type.unwrap_or(ProxyAuthType::Basic) {
+        ProxyAuthType::Basic => config.username.as_deref().map(|username| {
+            use base64::Engine;
+            let password = config.password.as_ref().map_or("", |s| s.expose_secret());
+            let pair =
+                base64::engine::general_purpose::STANDARD.encode(format!("{username}:{password}"));
+            format!("Basic {pair}")
+        }),
+        ProxyAuthType::Bearer => Some(format!("Bearer {}", proxy_auth_token(config)?)),
+    };
+    let authorization = authorization
+        .map(|value| {
+            let mut header = HeaderValue::from_bytes(value.as_bytes())
                 .map_err(|err| RepoError::AuthSetup(err.to_string()))?;
             header.set_sensitive(true);
-            proxy = proxy.custom_http_auth(header);
-        }
+            Ok::<_, RepoError>(header)
+        })
+        .transpose()?;
+    if let Some(header) = &authorization {
+        // Set on the proxy, not on each request: reqwest sends it as
+        // `Proxy-Authorization` on the CONNECT for an HTTPS URL, and on the
+        // request to the proxy for a plain HTTP one, which the proxy
+        // consumes, never inside the tunnel to the repository.
+        proxy = proxy.custom_http_auth(header.clone());
     }
 
-    Ok(proxy)
+    Ok((
+        proxy,
+        ProxyEndpoint {
+            shown,
+            authorization,
+        },
+    ))
 }
 
 /// The bearer token for a proxy: `token` when set, else the value of the
@@ -198,53 +320,65 @@ fn proxy_auth_token(config: &ProxyConfig) -> Result<String, RepoError> {
         .map_err(|_| RepoError::AuthSetup(format!("proxy auth env var {env} not set")))
 }
 
-/// Assemble the `http:` URL of a proxy safely. Brackets bare IPv6 literals,
-/// rejects `@` (would smuggle a `userinfo@authority` switch) and other URL
-/// delimiters, then round-trips through `Url::parse` to surface any residual
-/// weirdness.
+/// The `http:` URL of a proxy at `host` and `port`. The host is an IP
+/// address, bracketed or not when IPv6, or a host name; anything else is
+/// refused without being shown, as it may hold a credential.
 pub(crate) fn build_proxy_url(host: &str, port: u16) -> Result<String, RepoError> {
+    let refused = |why: &str| Err(RepoError::Config(format!("proxy host {why}")));
     let trimmed = host.trim();
     if trimmed.is_empty() {
-        return Err(RepoError::Config(
-            "proxy host must not be empty".to_string(),
-        ));
+        return refused("must not be empty");
     }
-    // Reject userinfo characters outright: proxy creds live in
-    // ProxyConfig::username/password, not embedded in the host.
     if trimmed.contains('@') {
-        // Not echoed: what precedes the `@` is likely a password.
-        return Err(RepoError::Config(
-            "proxy host contains '@'; put credentials in the proxy config's \
-             username/password fields, not in the host"
-                .to_string(),
-        ));
+        return refused(
+            "contains '@'; put credentials in the proxy config's username/password fields, \
+             not in the host",
+        );
     }
-    if trimmed.contains(['/', '?', '#']) {
-        return Err(RepoError::Config(
-            "proxy host contains '/', '?' or '#'; expected a bare host name or IP literal"
-                .to_string(),
-        ));
-    }
-
-    // Bracket bare IPv6 literals (more than one `:`, no surrounding brackets).
-    // Hostnames and IPv4 literals contain at most one `:` if any (the port),
-    // but `host` is already port-free here. So multiple `:` ⇒ IPv6.
-    let bracketed = trimmed.starts_with('[') && trimmed.ends_with(']');
-    let candidate = if !bracketed && trimmed.contains(':') {
-        if trimmed.parse::<std::net::Ipv6Addr>().is_err() {
-            return Err(RepoError::Config(
-                "proxy host contains ':' but is not a valid IPv6 literal".to_string(),
-            ));
-        }
-        format!("http://[{trimmed}]:{port}")
+    let bracketed = (trimmed.strip_prefix('['))
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let lower = trimmed.to_ascii_lowercase();
+    let (candidate, expected) = if let Ok(addr) = bracketed.parse::<std::net::Ipv6Addr>() {
+        (format!("http://[{addr}]:{port}"), url::Host::Ipv6(addr))
+    } else if bracketed != trimmed || trimmed.contains(':') {
+        return refused("contains ':' or brackets but is not an IPv6 address");
+    } else if let Ok(addr) = trimmed.parse::<std::net::Ipv4Addr>() {
+        (format!("http://{trimmed}:{port}"), url::Host::Ipv4(addr))
+    } else if is_host_name(trimmed) {
+        (
+            format!("http://{trimmed}:{port}"),
+            url::Host::Domain(lower.as_str()),
+        )
     } else {
-        format!("http://{trimmed}:{port}")
+        return refused("is not a host name or an IP address");
     };
-    // Round-trip through url::Url so any residual malformed component is
-    // surfaced as a real error rather than silently accepted by reqwest.
-    Url::parse(&candidate)
-        .map_err(|err| RepoError::Config(format!("invalid proxy host: {err}")))?;
+    // The URL must name that host and port: a name the URL parser reads
+    // as another address, such as `127.1`, is refused.
+    let parsed = Url::parse(&candidate).ok();
+    let names = parsed.is_some_and(|url| {
+        url.host() == Some(expected)
+            && url.port_or_known_default() == Some(port)
+            && url.username().is_empty()
+            && url.password().is_none()
+    });
+    if !names {
+        return refused("is not a host name or an IP address");
+    }
     Ok(candidate)
+}
+
+/// Whether `host` is a DNS name: dot-separated labels of ASCII letters,
+/// digits, `-` and `_`, each 1 to 63 bytes, and 253 bytes in all, with
+/// an optional trailing dot beside them.
+fn is_host_name(host: &str) -> bool {
+    let name = host.strip_suffix('.').unwrap_or(host);
+    !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && (label.bytes()).all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
 }
 
 /// Whether `non_proxy_hosts` sends `host` direct. As in Maven, an entry
@@ -293,7 +427,7 @@ fn glob_matches(pattern: &[u8], text: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ProxySet, build_proxy_url};
+    use super::{ProxySet, build_proxy_url, status_of_line};
     use crate::error::RepoError;
     use rv_config::ProxyConfig;
     use secrecy::SecretString;
@@ -307,6 +441,23 @@ mod tests {
 
     const HTTP: &str = "http://repo.example/a";
     const HTTPS: &str = "https://repo.example/a";
+
+    /// Only a whole three-digit code is read from a proxy's answer to a
+    /// `CONNECT`: `2000` is no 200.
+    #[test]
+    fn only_a_whole_status_code_is_read_from_a_connect_answer() {
+        for (line, status) in [
+            (&b"HTTP/1.1 200 Connection established\r\n"[..], Some(200)),
+            (b"HTTP/1.0 503\r\n", Some(503)),
+            (b"HTTP/1.1 429", Some(429)),
+            (b"HTTP/1.1 2000 OK\r\n", None),
+            (b"HTTP/1.1 20", None),
+            (b"HTTP/2 200 OK\r\n", None),
+        ] {
+            let read = status_of_line(line).map(|status| status.as_u16());
+            assert_eq!(read, status, "{}", String::from_utf8_lossy(line));
+        }
+    }
 
     /// Selection as in Maven's `DefaultProxySelector`: an absent protocol
     /// is `http`, the first proxy whose `non_proxy_hosts` leave the host
@@ -399,6 +550,45 @@ mod tests {
             let rendered = build_proxy_url(host, 8080).unwrap_err().to_string();
             assert!(rendered.contains(says), "{host}: {rendered}");
             assert!(!rendered.contains("s3cret"), "{rendered}");
+        }
+    }
+
+    /// A proxy host is a host name or an IP address, and the URL raeva
+    /// connects to names that host and the configured port; any other
+    /// text is refused without being shown.
+    #[test]
+    fn a_proxy_host_is_a_host_name_or_an_ip_address() {
+        for (host, url) in [
+            ("proxy.example", "http://proxy.example:3128"),
+            (
+                "Proxy-1.corp_net.example.",
+                "http://Proxy-1.corp_net.example.:3128",
+            ),
+            ("localhost", "http://localhost:3128"),
+            ("10.0.0.1", "http://10.0.0.1:3128"),
+            ("::ffff:127.0.0.1", "http://[::ffff:127.0.0.1]:3128"),
+            ("[::ffff:127.0.0.1]", "http://[::ffff:127.0.0.1]:3128"),
+        ] {
+            assert_eq!(build_proxy_url(host, 3128).unwrap(), url, "{host}");
+        }
+        for host in [
+            "127.0.0.1\\x",
+            "proxy\\example",
+            "proxy example",
+            "proxy%2eexample",
+            "proxy.example:3128",
+            "proxy..example",
+            ".proxy.example",
+            "pr\u{f8}xy.example",
+            "1.2.3.4.5",
+            "127.1",
+            "0x7f.0.0.1",
+            "[127.0.0.1]",
+            "[::1]x",
+        ] {
+            let rendered = build_proxy_url(host, 3128).unwrap_err().to_string();
+            assert!(rendered.contains("proxy host"), "{host}: {rendered}");
+            assert!(!rendered.contains(host), "{rendered}");
         }
     }
 }

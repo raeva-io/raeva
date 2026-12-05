@@ -18,7 +18,7 @@ pub(crate) fn lock_needs_fresh_resolution(
 ) -> bool {
     !frozen_models_match(lock, models)
         || lock_references_unconfigured_origin(lock, config, models)
-        || reads_hidden_env(config, lock)
+        || reads_hidden_env(config, &lock.resolution.ambient_inputs)
 }
 
 /// Whether a plain sync must resolve again to look for newer SNAPSHOT

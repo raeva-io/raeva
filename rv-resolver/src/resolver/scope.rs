@@ -1003,16 +1003,18 @@ impl ModelSource for ModelScope<'_> {
         Some(self.offer(bom_gav(bom), kept))
     }
 
-    /// Maven 3.9 keeps the first build of a BOM in its session cache for
-    /// every later import of the coordinates, whatever the importer, so a
-    /// dependency's import takes what a project build with the user
-    /// properties made. Maven 3.10 builds each import again.
+    /// Maven keeps the first build of a BOM in its session cache for every
+    /// later import of the coordinates, whatever the importer, so before
+    /// 3.10.2 a dependency's import takes what a project build made.
     async fn cached_import(
         &self,
         bom: ImportCoord<'_>,
         fits: &(dyn Fn(&ImportedBom) -> bool + Sync),
     ) -> Option<Arc<ImportedBom>> {
-        if self.backend.mode() != MavenMode::Maven39 {
+        if self.trust == RepoTrust::Transitive
+            && (self.backend.ctx.config.lock.maven.release)
+                .has(rv_maven_model::MavenChange::DependencyImportsApart)
+        {
             return None;
         }
         self.backend.lineage_read();
@@ -1096,9 +1098,9 @@ impl ModelScope<'_> {
     }
 
     /// Keep what a project build imported as `bom` in the module's model
-    /// cache, in the Maven 3.9 mode; see [`ModelSource::cached_import`].
+    /// cache; see [`ModelSource::cached_import`].
     fn cache_import(&self, bom: PomGav, kept: Arc<KeptImport>) {
-        if self.trust == RepoTrust::Root && self.backend.mode() == MavenMode::Maven39 {
+        if self.trust == RepoTrust::Root {
             (lock(&self.backend.read_models).imports)
                 .entry(bom)
                 .or_insert(kept);
@@ -1153,7 +1155,11 @@ impl ModelScope<'_> {
     ) -> Result<(), ResolveError> {
         // A lineage URL as written that holds an expression has no scheme
         // for the parent lookup, so it serves nothing without a mirror, but
-        // holds its id as Maven's model resolver does.
+        // holds its id as Maven's model resolver does. In the project's own
+        // lineage a file: URL whose host holds one serves raeva nothing with
+        // a mirror either, as raeva refuses it as written: its effective
+        // declaration, once interpolated, is the one a refusal is reported
+        // for.
         let config = &self.backend.ctx.config;
         // Under `-itr` Maven's model resolver for a dependency's or a
         // plugin's model adds no repository its POMs declare.
@@ -1198,12 +1204,16 @@ impl ModelScope<'_> {
             );
         }
         let declared = repositories;
+        let importing = !lock(&self.import_repos).is_empty();
+        let lineage = self.trust == RepoTrust::Root && !importing;
         // Nor does a layout as written that holds one name a layout.
         let (repositories, unserved): (Vec<_>, Vec<_>) = (repositories.iter()).partition(|repo| {
             let layout = (repo.layout.as_deref()).is_some_and(|layout| layout.contains("${"));
             replace
                 || !repo.url.contains("${") && !layout
                 || rv_repo::mirror_serves(config, &rv_repo::Repository::from((*repo).clone()))
+                    && !(lineage
+                        && rv_maven_model::file_transport::host_refusal(&repo.url).is_some())
         });
         let unserved: Vec<_> = (unserved.into_iter())
             .map(|repo| rv_repo::Repository::from(repo.clone()))
@@ -1219,7 +1229,6 @@ impl ModelScope<'_> {
         if replace && self.trust == RepoTrust::Root {
             self.split_route(&repos)?;
         }
-        let importing = !lock(&self.import_repos).is_empty();
         let admitted = match self.trust {
             RepoTrust::Root if !importing => {
                 if replace {
@@ -2015,6 +2024,7 @@ mod tests {
         let other = super::super::backend::SupportPomProvenance {
             repo_id: String::new(),
             repo_url: "https://repo.example/".to_string(),
+            other_origins: Default::default(),
             snapshot: None,
             sha256: "0".repeat(64),
         };

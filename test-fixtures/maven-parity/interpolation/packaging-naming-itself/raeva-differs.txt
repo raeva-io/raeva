@@ -1,0 +1,5 @@
+# Maven fails with an internal error, a NullPointerException over the
+# packaging it cannot read; raeva reads it back as empty, which the lock
+# refuses.
+result=failure
+error=must not be empty

@@ -1,0 +1,2 @@
+<project><modelVersion>4.0.0</modelVersion><groupId>org.interp</groupId><artifactId>property-alias-full-name</artifactId><version>${project.properties.v}</version>
+<properties><v>1.0</v><project.properties.v>2.0</project.properties.v></properties></project>

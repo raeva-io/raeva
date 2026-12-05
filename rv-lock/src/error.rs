@@ -22,7 +22,7 @@ pub enum LockError {
     },
     /// The file is not TOML of the lockfile's shape. `message` has every
     /// character that is not safe to print escaped.
-    #[error("failed to parse lockfile {}: {message}", path.display())]
+    #[error("failed to parse lockfile {}: {}", path.display(), rv_config::redact_urls_in(message))]
     Toml {
         /// The lockfile's path.
         path: PathBuf,
@@ -31,7 +31,13 @@ pub enum LockError {
     },
     /// The lockfile has another schema version.
     #[error(
-        "unsupported lockfile schema version {found}; this raeva reads schema {expected} only{}",
+        "unsupported lockfile schema version {found}{}; this raeva reads schema {expected} only{}",
+        // Schema 10 came with raeva 0.6.1, schema 11 with 0.7.0.
+        match found {
+            ..10 => ", written by raeva 0.6.0 or older",
+            10 if *expected == 11 => ", written by raeva 0.6.1 or a later 0.6 release",
+            _ => "",
+        },
         if found > expected { ", so upgrade raeva to read it" } else { "" }
     )]
     UnsupportedSchema {
@@ -58,7 +64,7 @@ pub enum LockError {
         limit: u64,
     },
     /// The lockfile breaks a rule of the schema.
-    #[error("invalid lockfile: {0}")]
+    #[error("invalid lockfile: {}", rv_config::redact_urls_in(.0))]
     Invalid(String),
     /// A resolution read through a repository whose URL a lock cannot
     /// record: the configuration is at fault, not a lockfile.

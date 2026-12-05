@@ -101,7 +101,7 @@ fn a_dump_after_echoed_lines_reads_back() {
     assert_eq!(parse_dump(b"RAEVA-ENVIRONMENT A\0one\0\0"), None);
 }
 
-/// The traced build's shell sources a launcher in place of running it
+/// The recorded build's shell sources a launcher in place of running it
 /// only where its first commands are the mavenrc block of `bin/mvn` or a
 /// Maven Wrapper script that has it.
 #[test]
@@ -135,7 +135,7 @@ fn a_launcher_is_sourced_only_where_it_starts_with_the_mavenrc_block() {
     }
 }
 
-/// The traced build's shell sources the files once, in its own shell, as
+/// The recorded build's shell sources the files once, in its own shell, as
 /// the launcher would: `$0` and the arguments are the launcher's, an
 /// unexported variable reaches the launcher but not the JVM, and what
 /// raeva adds comes after the files, which do not see it.

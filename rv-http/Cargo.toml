@@ -22,12 +22,17 @@ bytes.workspace = true
 fastrand.workspace = true
 futures.workspace = true
 httpdate.workspace = true
+hyper.workspace = true
+hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
 reqwest.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
+h2.workspace = true
+rv-test-support.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "test-util"] }
 tempfile.workspace = true
+tokio-rustls.workspace = true

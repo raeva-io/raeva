@@ -232,6 +232,42 @@ fn a_read_only_project_fails_on_raeva_lock() {
     );
 }
 
+/// A read-only raeva.lock, which Windows does not let a rename replace,
+/// fails the sync that would write it as an I/O error on raeva.lock.
+#[cfg(windows)]
+#[test]
+fn a_read_only_lockfile_fails_the_sync_that_writes_it() {
+    let (project, home) = temp_project();
+    let pom = project.path().join("pom.xml");
+    write_empty_pom(&pom);
+    assert_success(
+        &run_raeva(project.path(), home.path(), &["sync", "--offline"]),
+        "sync",
+    );
+    let lock = project.path().join("raeva.lock");
+    let mut perms = fs::metadata(&lock).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&lock, perms).unwrap();
+    let text = fs::read_to_string(&pom).unwrap();
+    fs::write(&pom, text.replace("<version>1.0.0<", "<version>1.0.1<")).unwrap();
+    let output = run_raeva(
+        project.path(),
+        home.path(),
+        &["--json", "sync", "--offline"],
+    );
+    let mut perms = fs::metadata(&lock).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    fs::set_permissions(&lock, perms).unwrap();
+    assert_status(&output, 1, "sync onto a read-only raeva.lock");
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["code"], "IO", "{envelope}");
+    assert!(
+        envelope["error"].as_str().unwrap().contains("raeva.lock"),
+        "{envelope}"
+    );
+}
+
 /// SIGTERM, which CI runners send to cancel a job, stops a sync the way
 /// Ctrl-C does: its cleanup runs and it exits 143 rather than dying.
 #[cfg(unix)]
@@ -258,6 +294,44 @@ fn sigterm_stops_a_sync_like_ctrl_c() {
         .status()
         .expect("run kill");
     assert!(kill.success());
+    let output = child.wait_with_output().expect("wait for sync");
+    assert_status(&output, 143, "sync stopped by SIGTERM");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Terminated."));
+}
+
+/// SIGTERM also stops a sync busy building a costly model, which awaits
+/// nothing for minutes: it exits 143 a second after the signal.
+#[cfg(unix)]
+#[test]
+fn sigterm_stops_a_sync_busy_building_a_model() {
+    let (project, home) = temp_project();
+    let costly = format!(
+        "<project><modelVersion>4.0.0</modelVersion><groupId>t</groupId><artifactId>a</artifactId>\
+         <version>1{1}</version><properties><e></e><s>{0}</s></properties></project>",
+        "${e}".repeat(100_000),
+        "${s}".repeat(100_000)
+    );
+    fs::write(project.path().join("pom.xml"), costly).unwrap();
+    let mut child = raeva_command(project.path(), home.path())
+        .args(["sync", "--offline"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sync");
+    std::thread::sleep(Duration::from_secs(2));
+    let kill = std::process::Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .expect("run kill");
+    assert!(kill.success());
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("sync went on after SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let output = child.wait_with_output().expect("wait for sync");
     assert_status(&output, 143, "sync stopped by SIGTERM");
     assert!(String::from_utf8_lossy(&output.stderr).contains("Terminated."));

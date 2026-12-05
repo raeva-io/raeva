@@ -1,15 +1,17 @@
 //! Exit codes when raeva.lock cannot be read as a file.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 
 use crate::common::{assert_status, raeva_command, temp_project, write_empty_pom};
 
 /// An unreadable raeva.lock is a local IO failure (exit 1, code IO), not a
 /// configuration problem. Scripts that treat CONFIG as "edit raeva.toml" must
 /// not see permission errors there.
+#[cfg(unix)]
 #[test]
 fn an_unreadable_lockfile_exits_1_with_io() {
+    use std::os::unix::fs::PermissionsExt;
+
     let (project, home) = temp_project();
     write_empty_pom(&project.path().join("pom.xml"));
     let synced = raeva_command(project.path(), home.path())
@@ -206,7 +208,7 @@ fn a_missing_lockfile_sync_cannot_create_does_not_ask_for_a_sync() {
         assert_eq!(envelope["hints"], serde_json::json!([]), "{envelope}");
     }
     let old = project.path().join("old.lock");
-    fs::write(&old, "schema_version = 10\n").expect("write old lock");
+    fs::write(&old, "schema_version = 11\n").expect("write old lock");
     let missing = project.path().join("nowhere");
     let envelope = raeva(&missing, &["--json", "lock", "diff", old.to_str().unwrap()]);
     assert_eq!(envelope["code"], "CONFIG", "{envelope}");

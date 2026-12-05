@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use rv_config::maven_config::CommandLine;
 use rv_maven_model::{
-    ActivationContext, EffectiveDescriptor, Gav, MissingParent, ModelPolicy, Pom, PomError,
-    Provenance,
+    ActivationContext, Coordinate, EffectiveDescriptor, Gav, MissingParent, ModelPolicy, Pom,
+    PomError, Provenance,
 };
 use rv_maven_types::bounded;
 use thiserror::Error;
@@ -50,6 +50,25 @@ impl WorkspaceModule {
     /// Raw user-authored POM retained for workspace-aware model resolution.
     pub fn pom(&self) -> &Pom {
         &self.pom
+    }
+
+    /// The repositories, or with `plugins` the plugin repositories, the
+    /// project's POMs declare for this module that keep the project's
+    /// standing before a resolution has read its whole lineage: every one
+    /// when that lineage is local, otherwise only those whose URL as
+    /// written holds no expression, which no POM fetched from a repository
+    /// can decide.
+    pub fn vouched_repositories(
+        &self,
+        plugins: bool,
+    ) -> impl Iterator<Item = &rv_maven_model::Repository> {
+        let declared = match plugins {
+            true => &self.descriptor.plugin_repositories,
+            false => &self.descriptor.repositories,
+        };
+        let local = !self.descriptor.has_unread_parent;
+        (declared.iter())
+            .filter(move |repo| repo.root_declared && (local || !repo.written_url_expression))
     }
 
     /// The local `<relativePath>` parents resolution reads for this module,
@@ -836,10 +855,13 @@ impl Workspace {
 
     /// This reactor indexed with the modules at the indices of `gavs` under
     /// those effective GAVs, failing as discovery does on a duplicate.
-    pub fn with_effective_gavs(&self, gavs: Vec<(usize, Gav)>) -> Result<Self, WorkspaceError> {
+    pub fn with_effective_gavs(
+        &self,
+        gavs: Vec<(usize, Gav, Vec<Coordinate>)>,
+    ) -> Result<Self, WorkspaceError> {
         let mut workspace = self.clone();
-        for (index, gav) in gavs {
-            workspace.modules[index].descriptor.gav = gav;
+        for (index, gav, fetched) in gavs {
+            workspace.modules[index].descriptor.decide_gav(gav, fetched);
         }
         workspace.gav_index.clear();
         workspace.ga_index.clear();
@@ -1270,11 +1292,25 @@ fn resolve_module(
     let portable_entry = module_entry.replace('\\', "/");
     let declaring_dir = declaring_pom.parent().unwrap_or(root);
     let candidate = rv_fs::join_pom_entry(declaring_dir, &portable_entry);
+    let missing = |pom: &Path| WorkspaceError::MissingModule {
+        module: module_entry.to_string(),
+        module_pom: normalized_relative_pom(root, pom),
+        declaring_pom: declaring_pom_relative.clone(),
+        profile: profile.map(str::to_string),
+    };
     let (candidate, pom_entry) = match fs::metadata(&candidate) {
-        Ok(metadata) if metadata.is_dir() => (
-            rv_fs::join_pom_entry_pom_xml(declaring_dir, &portable_entry),
-            format!("{portable_entry}/pom.xml"),
-        ),
+        Ok(metadata) if metadata.is_dir() => {
+            let pom = rv_fs::join_pom_entry_pom_xml(declaring_dir, &portable_entry);
+            // Maven reports a directory without a pom.xml as a child module
+            // that does not exist, unless a core extension makes its model.
+            if fs::metadata(&pom).map_or_else(
+                |err| err.kind() == std::io::ErrorKind::NotFound,
+                |metadata| metadata.is_dir(),
+            ) {
+                return Err(missing(&pom));
+            }
+            (pom, format!("{portable_entry}/pom.xml"))
+        }
         Ok(_) => (candidate, portable_entry),
         Err(source) => {
             let pom_candidate = if candidate.extension().is_some() {
@@ -1283,12 +1319,7 @@ fn resolve_module(
                 candidate.join("pom.xml")
             };
             if source.kind() == std::io::ErrorKind::NotFound {
-                return Err(WorkspaceError::MissingModule {
-                    module: module_entry.to_string(),
-                    module_pom: normalized_relative_pom(root, &pom_candidate),
-                    declaring_pom: declaring_pom_relative,
-                    profile: profile.map(str::to_string),
-                });
+                return Err(missing(&pom_candidate));
             }
             return Err(WorkspaceError::Io {
                 path: display_path(&pom_candidate),
@@ -2103,7 +2134,10 @@ mod tests {
             assert!(Workspace::discover(dir.path()).is_err());
         });
         assert_eq!(text.matches("reads java.version").count(), 1, "{text}");
-        assert!(text.contains("the POM of com.example:c:1 reads"), "{text}");
+        assert!(
+            text.contains("profile jdk of com.example:c:1 (<jdk>17</jdk>) reads"),
+            "{text}"
+        );
     }
 
     /// Write a reactor at `root` with one module nested so deep that its POM
@@ -2314,19 +2348,23 @@ mod tests {
 
     /// `module..` names the directory `module`, but Maven then reads
     /// `module..\pom.xml`, which Win32 leaves alone, and reports the module
-    /// as missing.
+    /// as missing: the POM is looked up as written, not as `module\pom.xml`.
     #[cfg(windows)]
     #[test]
     fn module_entry_whose_pom_windows_does_not_trim_is_missing() {
-        for entry in ["module..", "module .", "module. /"] {
+        for (entry, pom) in [
+            ("module..", "module../pom.xml"),
+            ("module .", "module /pom.xml"),
+            ("module. /", "module. /pom.xml"),
+        ] {
             let temp = tempfile::tempdir().expect("tempdir");
             write_pom(temp.path(), "reactor", &[entry]);
             write_pom(&temp.path().join("module"), "module", &[]);
 
             let error = Workspace::discover(temp.path()).expect_err(entry);
             assert!(
-                matches!(&error, WorkspaceError::Io { source, .. }
-                    if source.kind() == std::io::ErrorKind::NotFound),
+                matches!(&error, WorkspaceError::MissingModule { module_pom, .. }
+                    if module_pom == pom),
                 "{entry:?}: {error}"
             );
         }

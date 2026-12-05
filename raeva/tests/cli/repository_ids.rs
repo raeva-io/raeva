@@ -322,6 +322,60 @@ fn modules_label_files_with_every_repository_that_served_them() {
     }
 }
 
+/// A parent two modules read through repositories of different ids is
+/// labelled with both, as its child is: Maven takes a POM from its local
+/// repository only through a repository `_remote.repositories` names for it.
+#[test]
+fn a_parent_two_modules_read_through_different_repositories_is_labelled_with_both() {
+    let base = TempDir::new().expect("base");
+    let parent = "<project><modelVersion>4.0.0</modelVersion><groupId>org.test</groupId>\
+                  <artifactId>lib-parent</artifactId><version>1</version>\
+                  <packaging>pom</packaging></project>";
+    let lib = "<project><modelVersion>4.0.0</modelVersion><parent><groupId>org.test</groupId>\
+               <artifactId>lib-parent</artifactId><version>1</version></parent>\
+               <artifactId>lib</artifactId></project>";
+    let (one, two) = (base.path().join("one"), base.path().join("two"));
+    for repository in [&one, &two] {
+        let write = |path: &str, bytes: &str| {
+            let path = repository.join(path);
+            fs::create_dir_all(path.parent().unwrap()).expect("create repository");
+            fs::write(path, bytes).expect("write file");
+        };
+        write("org/test/lib-parent/1/lib-parent-1.pom", parent);
+        write("org/test/lib/1/lib-1.pom", lib);
+        write("org/test/lib/1/lib-1.jar", "lib bytes");
+    }
+    let root = "<project><modelVersion>4.0.0</modelVersion><groupId>org.test</groupId>\
+                <artifactId>root</artifactId><version>1</version><packaging>pom</packaging>\
+                <modules><module>a</module><module>b</module></modules></project>";
+    let project = write_project(base.path(), root);
+    for (name, id, url) in [("a", "id-a", file_url(&one)), ("b", "id-b", file_url(&two))] {
+        fs::create_dir_all(project.join(name)).expect("create module");
+        let repositories = repository(id, &url, true, false);
+        fs::write(
+            project.join(name).join("pom.xml"),
+            module_pom(name, true, &repositories, &dependency("lib", "1")),
+        )
+        .expect("write module pom");
+    }
+    let home = TempDir::new().expect("home");
+    assert_success(&run_raeva(&project, home.path(), &["sync"]), "sync");
+    let frozen = run_raeva(&project, home.path(), &["sync", "--frozen"]);
+    assert_success(&frozen, "frozen check");
+    let m2 = base.path().join("m2");
+    export(&project, home.path(), &m2);
+
+    let lib = markers(&m2, "lib", "1");
+    let parent = markers(&m2, "lib-parent", "1");
+    for id in ["id-a", "id-b"] {
+        assert!(lib.contains(&format!("lib-1.pom>{id}=")), "{lib}");
+        assert!(
+            parent.contains(&format!("lib-parent-1.pom>{id}=")),
+            "{parent}"
+        );
+    }
+}
+
 /// Maven picks each file's SNAPSHOT build across repositories by `updated`,
 /// so a jar and its POM may come from different repositories, with different
 /// builds or the same one; a cold restore and `lock verify --download` find
@@ -2081,8 +2135,8 @@ fn the_profiles_of_parents_outside_the_reactor_get_lists() {
 
 /// A non-unique `-SNAPSHOT` replaced in place stays as stored, its POM with
 /// its jar, as Maven keeps both whatever the update policy, until
-/// `--update` fetches both again: the lock never pairs the new POM with the
-/// old jar.
+/// `--update` fetches both again, from a warm store or a cold one: the lock
+/// never pairs the new POM with the old jar.
 #[test]
 fn a_snapshot_replaced_in_place_keeps_its_jar_and_pom_until_update() {
     let base = TempDir::new().expect("base");
@@ -2140,6 +2194,17 @@ fn a_snapshot_replaced_in_place_keeps_its_jar_and_pom_until_update() {
     assert!(
         !updated.contains(BlobId::from_bytes(b"first").as_str()),
         "{updated}"
+    );
+    // A cold store's update from the old lock takes the same build.
+    fs::write(project.join("raeva.lock"), &first).expect("restore lock");
+    let cold = TempDir::new().expect("cold home");
+    assert_success(
+        &run_raeva(&project, cold.path(), &["sync", "--update"]),
+        "cold sync --update",
+    );
+    assert_eq!(
+        fs::read_to_string(project.join("raeva.lock")).expect("lock"),
+        updated
     );
 }
 
@@ -2340,6 +2405,27 @@ fn one_id_listing_other_versions_at_two_urls_is_refused() {
         }
         assert_eq!(errors[0], errors[1]);
     }
+}
+
+/// A range of one version reads the lists of one id at two URLs too, but
+/// takes only whether each names that version, so lists that differ
+/// elsewhere sync, and the export lists the version alone under the id.
+#[test]
+fn one_id_listing_other_versions_at_two_urls_syncs_a_range_of_one_version() {
+    let base = TempDir::new().expect("base");
+    publish_same_id(base.path(), &["1"], STAMP);
+    let project = same_id_project(base.path(), "pin", ["a", "b"], "[1]", true);
+    let home = TempDir::new().expect("home");
+    let output = run_raeva(&project, home.path(), &["sync"]);
+    assert!(output.status.success(), "{output:?}");
+    let m2 = TempDir::new().expect("m2");
+    let export = ["export-m2", "--m2-path", m2.path().to_str().unwrap()];
+    let output = run_raeva(&project, home.path(), &export);
+    assert!(output.status.success(), "{output:?}");
+    let listed = fs::read_to_string(m2.path().join("org/test/lib/maven-metadata-r.xml"))
+        .expect("list under r");
+    assert!(listed.contains("<version>1</version>"), "{listed}");
+    assert!(!listed.contains("<version>2</version>"), "{listed}");
 }
 
 /// Maven records a 404 for the version list under the repository id, so
@@ -4530,6 +4616,16 @@ fn a_pom_repository_id_raeva_fills_in_resolves_as_in_maven() {
         }
         let output = run_raeva(&project, home.path(), &["sync", "--frozen"]);
         assert_success(&output, &format!("{case} frozen"));
+        let offline = run_raeva(&project, home.path(), &["--offline", "sync", "--frozen"]);
+        assert_success(&offline, &format!("{case} offline frozen"));
+        // A fresh home reads every POM through the route the lock's
+        // resolution took, a parent's under the id as written.
+        let cold = settings_home(&central_server, &[("m", mirror_of)], &mirror_server);
+        fs::write(cold.path().join("config.toml"), config).expect("config.toml");
+        let output = run_raeva(&project, cold.path(), &["sync", "--frozen"]);
+        assert_success(&output, &format!("{case} cold frozen"));
+        let after = fs::read_to_string(project.join("raeva.lock")).expect("read lock");
+        assert_eq!(after, lock, "{case}");
     }
 }
 

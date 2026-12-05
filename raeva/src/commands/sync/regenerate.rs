@@ -3,7 +3,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use rv_lock::conflict::Sides;
-use rv_lock::{Lockfile, MAX_LOCKFILE_BYTES, Platform};
+use rv_lock::{LockError, Lockfile, MAX_LOCKFILE_BYTES, Platform};
 
 use crate::commands::parse_platform;
 use crate::commands::util::{join_and, plural};
@@ -18,7 +18,7 @@ pub(super) struct Unreadable {
     pub(super) platforms: Vec<Platform>,
     pub(super) head: Option<Lockfile>,
     /// The pins of each version of the text and of the lock at `HEAD`, which
-    /// other bytes must not replace, with the plugin traces that pin some
+    /// other bytes must not replace, with the plugin recordings that pin some
     /// of them: a lock of rows alone, never written. `None` under
     /// `--update`, which locks the bytes the repositories serve.
     pub(super) pins: Option<Lockfile>,
@@ -50,9 +50,11 @@ impl Unreadable {
         })?;
         let platforms = recover_platforms(&text);
         let head_text = head_text(path);
-        let head = (head_text.as_deref()).and_then(|text| Lockfile::from_toml(text).ok());
+        let head = (head_text.as_deref()).map(Lockfile::from_toml);
+        // A lock at HEAD that is this text adds no pins of its own.
+        let other_head = head_text.as_deref().filter(|head| *head != text);
         let pins = (!update)
-            .then(|| keep_pins(&text, head_text.as_deref(), refuse))
+            .then(|| keep_pins(&text, other_head, refuse))
             .transpose()?;
         let kept = if platforms.is_empty() {
             "it names no platform this raeva supports".to_string()
@@ -63,10 +65,21 @@ impl Unreadable {
             Some((_, names)) => format!("keeping the pins of {}", join_and(names.clone())),
             None => "keeping none of its pins, as --update asks".to_string(),
         };
-        let compared = if head.is_some() {
-            "the changes listed are against raeva.lock at git HEAD"
-        } else {
-            "git has no readable raeva.lock at HEAD to list the changes against"
+        let compared = match &head {
+            Some(Ok(_)) => "the changes listed are against raeva.lock at git HEAD".to_string(),
+            Some(Err(LockError::UnsupportedSchema { found, expected })) if found < expected => {
+                format!(
+                    "raeva.lock at git HEAD is from an older raeva (schema {found}) and cannot \
+                     be read to list the changes against; this sync writes raeva.lock anew"
+                )
+            }
+            Some(Err(error)) => format!(
+                "raeva.lock at git HEAD cannot be read to list the changes against: {}",
+                crate::output::inline_text(error.to_string().lines().next().unwrap_or_default())
+            ),
+            None => {
+                "git has no readable raeva.lock at HEAD to list the changes against".to_string()
+            }
         };
         tracing::warn!(
             sec_code = "LOCKFILE_REGENERATED",
@@ -74,7 +87,7 @@ impl Unreadable {
         );
         Ok(Self {
             platforms,
-            head,
+            head: head.and_then(std::result::Result::ok),
             pins: pins.map(|(pins, _)| pins),
         })
     }

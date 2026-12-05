@@ -317,10 +317,48 @@ fn a_read_without_a_pom_of_any_kind_is_refused() {
         shape.publish("plug", "ext", "1", Some(&ext));
         shape.module("pom.xml", "app", &format!("{modules}{build}"));
         let holds = [
-            "t:shared:1:jar has a different POM, or none, for module pom.xml",
+            "t:shared:1:jar has a POM for ",
+            " (sha256 ",
+            " and none for ",
+            "module pom.xml",
             set,
         ];
         shape.refused(case, &holds);
+    }
+}
+
+/// A refusal over a plugin that no execution binds, which Maven reads only
+/// for a goal, says so; one over a bound plugin does not.
+#[test]
+fn a_refusal_over_an_unbound_plugin_says_maven_reads_it_only_for_a_goal() {
+    let lib2 = dependencies(&["lib:2"]);
+    let clause = "though Maven reads plugin t:one-maven-plugin:1 only when a goal names it";
+    let unbound = format!(
+        "<build><plugins><plugin><groupId>t</groupId><artifactId>one-maven-plugin</artifactId>\
+         <version>1</version>{}</plugin></plugins></build>",
+        dependencies(&["shared:1"])
+    );
+    for (build, said) in [
+        (unbound, true),
+        (plugin(&dependencies(&["shared:1"])), false),
+    ] {
+        let shape = Shape::new(LOCK);
+        libraries(&shape);
+        shape.publish("plug", "shared", "1", Some(&lib2));
+        shape.publish("dep", "shared", "1", None);
+        shape.publish("plug", "shared", "2", Some(""));
+        shape.publish("dep", "shared", "2", Some(""));
+        shape.publish("dep", "b", "1", Some(&dependencies(&["shared:1"])));
+        shape.module(
+            "pom.xml",
+            "app",
+            &format!("{}{build}", dependencies(&["shared:2", "b:1"])),
+        );
+        let output = shape.run(&["--json", "sync"]);
+        assert_status(&output, 5, &build);
+        let text = envelope(&output).to_string();
+        assert!(text.contains("t:shared:1:jar has a POM for "), "{text}");
+        assert_eq!(text.contains(clause), said, "{text}");
     }
 }
 
@@ -402,7 +440,8 @@ fn two_files_of_one_version_read_two_ways_are_refused() {
             case,
             &[
                 "t:shared:1",
-                "has a different POM, or none, for module pom.xml",
+                " (sha256 ",
+                "for module pom.xml",
                 "plugin t:one-maven-plugin:1",
             ],
         );
@@ -499,7 +538,10 @@ fn a_core_extension_pom_the_modules_read_otherwise_is_refused() {
         match in_plug {
             Some(_) => shape.refused(
                 case,
-                &["has a different POM, or none", "core-extension t:ext:1"],
+                &[
+                    "has a different POM for module pom.xml (sha256 ",
+                    ") than for core-extension t:ext:1 (sha256 ",
+                ],
             ),
             None => shape.answered(case),
         }

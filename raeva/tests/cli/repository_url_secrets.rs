@@ -3,6 +3,7 @@
 //! one are refused with exit 3, a dependency's POM with one is ignored, and
 //! the secret reaches no output, log or lockfile.
 
+use std::fs;
 use std::path::Path;
 use std::process::Output;
 
@@ -334,6 +335,24 @@ fn a_dependency_repository_is_reported_by_why_raeva_does_not_read_it() {
         expected.push(("REPO_URL_SECRET_REFUSED".to_string(), "query".to_string()));
         expected.sort();
         assert_eq!(warned, expected, "{config}: {json}");
+        // The user cannot change a dependency's URL, and no message shows it.
+        let refused = (json["data"]["warnings"].as_array().into_iter().flatten())
+            .find(|warning| warning["code"] == "REPO_URL_SECRET_REFUSED")
+            .expect("the refusal");
+        let message = refused["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains(
+                "ignoring repository 'query' that a fetched POM declares because its URL has a \
+                 query, which raeva.lock would record, so raeva resolves without that repository; \
+                 if the build needs a file only it serves, declare a repository"
+            ),
+            "{message}"
+        );
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !text.contains("query.example") && !text.contains("page=1"),
+            "{text}"
+        );
     }
 }
 
@@ -341,6 +360,41 @@ fn a_dependency_repository_is_reported_by_why_raeva_does_not_read_it() {
 /// Cloudsmith take a token in the path, `/stage/{SECRET}/r1/` and
 /// `/open/r1/`, with the
 /// raeva.toml entry that points Central at a 404 stand-in.
+/// A project repository at `mavengem:https://rubygems.org`, which Maven
+/// reads through the mavengem wagon, is ignored, and a dependency only it
+/// could serve is refused by its id, not with a URL parser error.
+#[test]
+fn a_dependency_only_an_extension_repository_serves_is_refused_by_its_id() {
+    let (_central, central) = local_central();
+    let project = tempfile::tempdir().expect("project");
+    let home = tempfile::tempdir().expect("home");
+    let body = "<dependencies><dependency><groupId>rubygems</groupId><artifactId>reducer</artifactId>\
+<version>1.0.6</version><type>gem</type></dependency></dependencies>\
+<repositories><repository><id>mavengems</id><url>mavengem:https://rubygems.org</url>\
+</repository></repositories>";
+    fs::write(project.path().join("pom.xml"), pom("app", body)).expect("pom.xml");
+    fs::write(project.path().join("raeva.toml"), central).expect("raeva.toml");
+    let output = raeva_command(project.path(), home.path())
+        .env("RAEVA_RETRIES", "0")
+        .arg("sync")
+        .output()
+        .expect("run raeva sync");
+    assert_status(&output, 3, "sync");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "repository mavengems has no http, https or file URL. Maven reads such a URL only \
+             through a build extension"
+        ) && !stderr.contains("cannot-be-a-base"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("- repository mavengems, not asked: no http, https or file URL")
+            && !stderr.contains(rv_config::UNRECORDED_URL),
+        "{stderr}"
+    );
+}
+
 fn token_path_repository() -> (StubServer, StubServer, String) {
     let server = StubServer::start(|request| {
         let staged = format!("stage/{SECRET}");
@@ -655,6 +709,251 @@ fn a_remote_parent_url_path_taking_a_secret_named_input_is_ignored() {
     assert!(!project.path().join("raeva.lock").exists());
 }
 
+/// A remote parent's repository raeva cannot read, whose id takes a `-D`
+/// named like a secret, is warned of as `***`, in the message and in the
+/// JSON envelope's context, also for a value too short or too plain for
+/// the output to hide.
+#[test]
+fn an_unreadable_remote_parent_repository_with_a_secret_named_id_is_not_shown() {
+    let server = StubServer::start(|request| {
+        let parent = "<project><modelVersion>4.0.0</modelVersion><groupId>t</groupId>\
+<artifactId>parent</artifactId><version>1</version><packaging>pom</packaging>\
+<repositories><repository><id>${cs.token}</id><url>ftp://example.invalid/m/</url>\
+</repository></repositories></project>";
+        with_sha1(
+            &request.path,
+            [
+                (
+                    "/r0/t/parent/1/parent-1.pom".to_string(),
+                    parent.to_string(),
+                ),
+                ("/r0/t/a/1/a-1.pom".to_string(), pom("a", "")),
+                ("/r0/t/a/1/a-1.jar".to_string(), "a jar".to_string()),
+            ],
+        )
+    });
+    let project = tempfile::tempdir().expect("project");
+    let home = tempfile::tempdir().expect("home");
+    std::fs::write(
+        project.path().join("pom.xml"),
+        format!(
+            "<project><modelVersion>4.0.0</modelVersion><parent><groupId>t</groupId>\
+<artifactId>parent</artifactId><version>1</version><relativePath/></parent>\
+<artifactId>app</artifactId>{DEPENDENCY}</project>"
+        ),
+    )
+    .expect("pom.xml");
+    write_repo_toml(
+        project.path(),
+        "r0",
+        &format!("http://{}/r0/", server.addr()),
+    );
+    for (value, json) in [SECRET, "ab1", "release"]
+        .into_iter()
+        .flat_map(|value| [(value, false), (value, true)])
+    {
+        let _ = std::fs::remove_file(project.path().join("raeva.lock"));
+        let mut command = raeva_command(project.path(), home.path());
+        command.env("RAEVA_RETRIES", "0").env("RUST_LOG", "debug");
+        if json {
+            command.arg("--json");
+        }
+        let output = command
+            .args(["sync", &format!("-Dcs.token={value}")])
+            .output()
+            .expect("run raeva sync");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "{text}");
+        // A short or plain value may occur by chance elsewhere in the output.
+        assert!(value != SECRET || !text.contains(value), "{text}");
+        if json {
+            let envelope: serde_json::Value =
+                serde_json::from_slice(&output.stdout).expect("envelope");
+            let ignored: Vec<_> = (envelope["data"]["warnings"].as_array().expect("warnings"))
+                .iter()
+                .filter(|warning| warning["code"] == "REPOSITORY_IGNORED")
+                .map(|warning| &warning["context"]["repository"])
+                .collect();
+            assert_eq!(ignored, [&serde_json::json!("***")], "{value}: {text}");
+        } else {
+            let line = (text.lines())
+                .find(|line| line.contains("REPOSITORY_IGNORED"))
+                .unwrap_or_else(|| panic!("{value}: {text}"));
+            assert!(line.contains("(repository=***)"), "{value}: {line}");
+        }
+    }
+}
+
+/// A remote parent's unreadable repository whose id is the project's
+/// version or group, which reads a property named like a secret, is warned
+/// of as `***` whether the id names the field bare or with its prefix.
+#[test]
+fn an_unreadable_repository_whose_id_is_a_secret_coordinate_is_not_shown() {
+    let ids = ["version", "groupId"].map(|field| {
+        [
+            format!("${{{field}}}"),
+            format!("${{project.{field}}}"),
+            format!("${{pom.{field}}}"),
+        ]
+        .map(|id| (field, id))
+    });
+    for (field, id) in ids.into_iter().flatten() {
+        let parent = format!(
+            "<project><modelVersion>4.0.0</modelVersion><groupId>t</groupId>\
+<artifactId>parent</artifactId><version>1</version><packaging>pom</packaging>\
+<repositories><repository><id>{id}</id><url>ftp://example.invalid/m/</url>\
+</repository></repositories></project>"
+        );
+        let server = StubServer::start(move |request| {
+            with_sha1(
+                &request.path,
+                [
+                    ("/r0/t/parent/1/parent-1.pom".to_string(), parent.clone()),
+                    ("/r0/t/a/1/a-1.pom".to_string(), pom("a", "")),
+                    ("/r0/t/a/1/a-1.jar".to_string(), "a jar".to_string()),
+                ],
+            )
+        });
+        let project = tempfile::tempdir().expect("project");
+        let home = tempfile::tempdir().expect("home");
+        std::fs::write(
+            project.path().join("pom.xml"),
+            format!(
+                "<project><modelVersion>4.0.0</modelVersion><parent><groupId>t</groupId>\
+<artifactId>parent</artifactId><version>1</version><relativePath/></parent>\
+<artifactId>app</artifactId><{field}>${{cs.token}}</{field}>\
+<properties><cs.token>ab1</cs.token></properties>{DEPENDENCY}</project>"
+            ),
+        )
+        .expect("pom.xml");
+        write_repo_toml(
+            project.path(),
+            "r0",
+            &format!("http://{}/r0/", server.addr()),
+        );
+        let output = raeva_command(project.path(), home.path())
+            .env("RAEVA_RETRIES", "0")
+            .arg("sync")
+            .output()
+            .expect("run raeva sync");
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{id}: {text}");
+        let line = (text.lines())
+            .find(|line| line.contains("REPOSITORY_IGNORED"))
+            .unwrap_or_else(|| panic!("{id}: {text}"));
+        assert!(line.contains("(repository=***)"), "{id}: {line}");
+    }
+}
+
+/// A POM that declares one repository id twice is refused naming both
+/// URLs before interpolation, without the userinfo of one that has it.
+#[test]
+fn a_repeated_repository_id_is_refused_without_a_secret() {
+    let project = tempfile::tempdir().expect("project");
+    let home = tempfile::tempdir().expect("home");
+    std::fs::write(
+        project.path().join("pom.xml"),
+        pom(
+            "app",
+            &format!(
+                "<repositories><repository><id>r</id><url>https://repo.example/m/</url>\
+                 </repository><repository><id>r</id>\
+                 <url>https://ci:{SECRET}@repo.example/${{cs.token}}/</url></repository>\
+                 </repositories>"
+            ),
+        ),
+    )
+    .expect("pom.xml");
+    let output = raeva_command(project.path(), home.path())
+        .args(["sync", "-Dcs.token=tok4567"])
+        .output()
+        .expect("run raeva sync");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains(
+            "must be unique: r -> https://repo.example/m/ vs https://repo.example/$%7Bcs.token%7D/"
+        ),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains(SECRET) && !stderr.contains("tok4567"),
+        "{stderr}"
+    );
+}
+
+/// A dependency that only a repository its dependency's POM declares
+/// could serve fails naming the repositories that POM declares, with a
+/// raeva.toml entry to add one. A repository whose URL has userinfo or
+/// reads a `-D` named like a secret is not among them.
+#[test]
+fn a_not_found_dependency_names_no_secret_of_a_dependency_repository() {
+    let own = std::sync::Arc::new(std::sync::OnceLock::<String>::new());
+    let address = std::sync::Arc::clone(&own);
+    let server = StubServer::start(move |request| {
+        let address = address.get().expect("address");
+        let repositories = format!(
+            "<repositories><repository><id>plain</id><url>http://{address}/plain/</url>\
+             </repository><repository><id>leaky</id><url>http://ci:{SECRET}@{address}/r2/</url>\
+             </repository><repository><id>named</id><url>http://{address}/${{cs.token}}/</url>\
+             </repository></repositories><dependencies><dependency><groupId>t</groupId>\
+             <artifactId>b</artifactId><version>1</version></dependency></dependencies>"
+        );
+        with_sha1(
+            &request.path,
+            [
+                ("/r1/t/a/1/a-1.pom", pom("a", &repositories)),
+                ("/r1/t/a/1/a-1.jar", "a jar".to_string()),
+            ],
+        )
+    });
+    own.set(server.addr().to_string())
+        .expect("address set once");
+    let project = tempfile::tempdir().expect("project");
+    let home = tempfile::tempdir().expect("home");
+    std::fs::write(
+        project.path().join("pom.xml"),
+        pom(
+            "app",
+            "<dependencies><dependency><groupId>t</groupId><artifactId>a</artifactId>\
+<version>1</version></dependency></dependencies>",
+        ),
+    )
+    .expect("pom.xml");
+    write_repo_toml(
+        project.path(),
+        "r1",
+        &format!("http://{}/r1/", server.addr()),
+    );
+    let output = raeva_command(project.path(), home.path())
+        .env("RAEVA_RETRIES", "0")
+        .args(["sync", "-Dcs.token=tok4567"])
+        .output()
+        .expect("run raeva sync");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_status(&output, 5, "not found");
+    let served = format!("http://{}/", server.addr());
+    assert!(
+        stderr.contains("[[repositories]]") && stderr.contains(&format!("{served}plain/")),
+        "{stderr}"
+    );
+    for (at, _) in stderr.match_indices(&served) {
+        let path = &stderr[at + served.len()..];
+        assert!(
+            path.starts_with("r1/") || path.starts_with("plain/"),
+            "{stderr}"
+        );
+    }
+    assert!(
+        !stderr.contains(SECRET) && !stderr.contains("tok4567"),
+        "{stderr}"
+    );
+}
+
 /// `raeva doctor` does not probe a project repository whose URL path takes
 /// the value of a `-D` named like a secret, and shows neither the value nor
 /// an id that holds it.
@@ -901,6 +1200,47 @@ fn mirror_secret_case(broken_jar: bool) {
             text.contains("/***/m2/"),
             "json={json} jar={broken_jar}: {text}"
         );
+    }
+}
+
+/// A mirror whose URL path takes a token and that never answers is named,
+/// in the lines that say so, by its id and its host, with the repository it
+/// serves, and the path is left out.
+#[test]
+fn a_secret_in_the_url_of_a_mirror_that_does_not_answer_is_hidden() {
+    let mute = rv_test_support::net::MutePort::bind();
+    let project = tempfile::tempdir().expect("project");
+    let home = tempfile::tempdir().expect("home");
+    std::fs::write(project.path().join("pom.xml"), pom("app", DEPENDENCY)).expect("pom.xml");
+    std::fs::create_dir_all(home.path().join(".m2")).expect(".m2");
+    std::fs::write(
+        home.path().join(".m2").join("settings.xml"),
+        format!(
+            "<settings><mirrors><mirror><id>corp</id><mirrorOf>*</mirrorOf>\
+             <url>https://{}/${{env.RAEVA_MIRROR_TOKEN}}/m2/</url></mirror></mirrors></settings>",
+            mute.addr()
+        ),
+    )
+    .expect("settings.xml");
+    let output = raeva_command(project.path(), home.path())
+        .env("RAEVA_MIRROR_TOKEN", SECRET)
+        .env("RAEVA_RETRIES", "1")
+        .env(rv_repo::CONNECT_TIMEOUT_TEST_ENV, "100")
+        .arg("sync")
+        .output()
+        .expect("run raeva sync");
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{text}");
+    assert!(!text.contains(SECRET), "{text}");
+    let mirror = format!(
+        "mirror `corp` at https://{} of repository `central` (https://repo1.maven.org)",
+        mute.addr()
+    );
+    for line in [
+        format!("No answer from {mirror} (connection timed out); trying again, attempt 2 of 2"),
+        format!("No connection to {mirror} in 2 attempts (connection timed out)"),
+    ] {
+        assert!(text.contains(&line), "{line}\n{text}");
     }
 }
 
@@ -2194,4 +2534,147 @@ fn a_project_coordinate_that_takes_a_secret_is_refused() {
         .concat();
         assert!(found.is_empty(), "{case}: {found:?}");
     }
+}
+
+/// A value of raeva.lock, raeva.toml or settings.xml in the wrong place or
+/// of the wrong type is refused or ignored without showing a credential it
+/// carries: a URL's userinfo is dropped wherever a message quotes it, and
+/// a value of the wrong type is named by its type alone.
+#[test]
+fn a_misplaced_value_shows_no_credential() {
+    for url in [
+        format!("https://ci:{SECRET}@repo.example/m2/"),
+        format!("https://repo.example/m2/?token={SECRET}"),
+        format!("https://repo.example/m2/#{SECRET}"),
+    ] {
+        misplaced_value_shows_no_credential(&url);
+    }
+}
+
+fn misplaced_value_shows_no_credential(url: &str) {
+    let (project, home) = crate::common::temp_project();
+    crate::common::write_empty_pom(&project.path().join("pom.xml"));
+    let lock_path = project.path().join("raeva.lock");
+    let package = crate::common::package("org.example", "lib", "1.0");
+    let lock = crate::common::lock_text("linux-x86_64", None, vec![package]);
+    let run = |args: &[&str]| {
+        let mut outputs = Vec::new();
+        for json in [true, false] {
+            let mut cmd = raeva_command(project.path(), home.path());
+            if json {
+                cmd.arg("--json");
+            }
+            outputs.push(cmd.args(args).output().expect("raeva"));
+        }
+        outputs
+    };
+    let assert_hidden = |outputs: &[Output], case: &str| {
+        for output in outputs {
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(!text.contains(SECRET), "{case}: {text}");
+            // An unknown key that is no plain name is described, not shown.
+            assert!(
+                text.contains("repo.example")
+                    || text.contains("expected a sequence")
+                    || text.contains("a key that is not a plain name"),
+                "{case}: {text}"
+            );
+        }
+    };
+
+    let row = "repo_url = \"https://repo.example/maven2/\"\n";
+    assert!(lock.contains(row), "{lock}");
+    for (case, replacement) in [
+        (
+            "a string for a list",
+            format!("{row}other_repo_urls = \"{url}\"\n"),
+        ),
+        (
+            "a bare value for a list",
+            format!("{row}other_repo_urls = \"{SECRET}\"\n"),
+        ),
+        ("an unknown key", format!("{row}\"{url}\" = 1\n")),
+    ] {
+        fs::write(&lock_path, lock.replacen(row, &replacement, 1)).expect("write lock");
+        let outputs = run(&["sync", "--frozen", "--offline"]);
+        for output in &outputs {
+            assert_status(output, 3, case);
+        }
+        assert_hidden(&outputs, case);
+    }
+    for (case, from, to) in [
+        (
+            "a group",
+            "group = \"org.example\"",
+            format!("group = \"{url}\""),
+        ),
+        (
+            "a digest",
+            &*format!("digest = \"{}\"", "a".repeat(64)),
+            format!("digest = \"{url}\""),
+        ),
+        (
+            "a target",
+            "targets = [\"linux-x86_64\"]",
+            format!("targets = [\"{url}\"]"),
+        ),
+    ] {
+        assert!(lock.contains(from), "{lock}");
+        fs::write(&lock_path, lock.replacen(from, &to, 1)).expect("write lock");
+        let outputs = run(&["sync", "--frozen", "--offline"]);
+        for output in &outputs {
+            assert_status(output, 3, case);
+        }
+        assert_hidden(&outputs, case);
+    }
+    fs::remove_file(&lock_path).expect("remove lock");
+
+    fs::write(
+        project.path().join("raeva.toml"),
+        format!("\"{url}\" = 1\n"),
+    )
+    .expect("toml");
+    let outputs = run(&["sync", "--offline"]);
+    for output in &outputs {
+        assert_status(output, 3, "an unknown raeva.toml key");
+    }
+    assert_hidden(&outputs, "an unknown raeva.toml key");
+    for output in &outputs {
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let described = format!("a key that is not a plain name, {} characters", url.len());
+        assert!(text.contains(&described), "{text}");
+        assert!(!text.contains("repo.example"), "{text}");
+    }
+    fs::write(
+        project.path().join("raeva.toml"),
+        format!("[lock]\nmaven = \"{url}\"\n"),
+    )
+    .expect("toml");
+    assert_hidden(&run(&["sync", "--offline"]), "lock.maven");
+    fs::remove_file(project.path().join("raeva.toml")).expect("remove toml");
+
+    let m2 = home.path().join(".m2");
+    fs::create_dir_all(&m2).expect("m2");
+    fs::write(
+        m2.join("settings.xml"),
+        format!(
+            "<settings><proxies><proxy><host>proxy.example</host><port>80</port>\
+             <protocol>{url}</protocol></proxy></proxies>\
+             <activeProfiles><activeProfile>{url}</activeProfile></activeProfiles></settings>"
+        ),
+    )
+    .expect("settings");
+    let outputs = run(&["sync", "--offline"]);
+    for output in &outputs {
+        assert_success(output, "sync with ignored settings");
+    }
+    assert_hidden(&outputs, "settings.xml");
 }

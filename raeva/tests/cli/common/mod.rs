@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::OnceLock;
 
@@ -20,6 +21,9 @@ pub(crate) const HOST_ENV: &[&str] = &[
     "RAEVA_WORKSPACE_STALL_TIMEOUT_SECS",
     "RAEVA_EXPORT_M2_MAX_SUPPORT_POMS",
     "RAEVA_OSV_BASE_URL",
+    "RAEVA_CLOUD_URL",
+    "RAEVA_CLOUD_ORG",
+    "RAEVA_CLOUD_TOKEN",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
     "JAVA_HOME",
@@ -58,6 +62,15 @@ pub(crate) const HOST_ENV: &[&str] = &[
 /// paint ANSI into help text the tests parse.
 const CLAP_COLOR_ENV: &[&str] = &["CLICOLOR", "CLICOLOR_FORCE", "FORCE_COLOR"];
 
+/// A POM's build section that loads os-maven-plugin, the build extension
+/// that sets `os.detected.*`.
+pub(crate) const OS_MAVEN_PLUGIN: &str = "<build><extensions><extension><groupId>kr.motd.maven\
+    </groupId><artifactId>os-maven-plugin</artifactId><version>1.7.1</version></extension>\
+    </extensions></build>";
+
+/// The part of a docs link the binary prints that names this version's tag.
+pub(crate) const DOCS_OF_THIS_VERSION: &str = concat!("/blob/v", env!("CARGO_PKG_VERSION"), "/");
+
 pub(crate) fn temp_project() -> (TempDir, TempDir) {
     let project = TempDir::new().expect("temp project dir");
     let home = TempDir::new().expect("temp raeva home");
@@ -89,8 +102,48 @@ pub(crate) fn raeva_command(project_root: &Path, home: &Path) -> Command {
     for name in HOST_ENV.iter().chain(CLAP_COLOR_ENV) {
         cmd.env_remove(name);
     }
+    cmd.env("PATH", test_path(&[]));
     isolate_maven_user_home(&mut cmd, home, "");
     cmd
+}
+
+/// The `PATH` of a run: `first`, then a `mvn` (`mvn.cmd` on Windows) that
+/// fails, then this process's `PATH`. A test whose build has no launcher
+/// of its own fails the same way on every machine instead of running the
+/// machine's Maven.
+pub(crate) fn test_path(first: &[&Path]) -> std::ffi::OsString {
+    // One directory for every test process of this build, in the build's
+    // own temp directory: a static is never dropped, so a TempDir per
+    // process would stay behind in TMPDIR.
+    static NO_MAVEN: OnceLock<PathBuf> = OnceLock::new();
+    let no_maven = NO_MAVEN.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("no-maven");
+        let mvn = rv_test_support::launcher::launcher_path(&dir.join("mvn"));
+        // Written aside and renamed over one that differs, as a last
+        // build's, as processes start side by side; Windows refuses to
+        // replace one another process runs, which is then this one.
+        let aside = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("no-maven dir");
+        let written = rv_test_support::launcher::FakeMaven::reply(
+            "",
+            "a test ran mvn from PATH; give the build a launcher of its own\n",
+            127,
+        )
+        .write(&aside.path().join("mvn"));
+        let script = fs::read(&written).expect("no-maven script");
+        fs::create_dir_all(&dir).expect("no-maven dir");
+        if fs::read(&mvn).ok().as_ref() != Some(&script)
+            && let Err(err) = fs::rename(&written, &mvn)
+            && !(cfg!(windows) && fs::read(&mvn).ok().as_ref() == Some(&script))
+        {
+            panic!("{}: {err}", mvn.display());
+        }
+        dir
+    });
+    let host = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = (first.iter().map(|dir| dir.to_path_buf()))
+        .chain([no_maven.clone()])
+        .chain(std::env::split_paths(&host));
+    std::env::join_paths(dirs).expect("PATH")
 }
 
 /// Point Maven's user home, which the JVM takes from the passwd entry and
@@ -479,7 +532,7 @@ pub(crate) fn cli_commands(args: &[&str]) -> Vec<String> {
 
 /// Long names of global options from `raeva --help`, with a short form when
 /// clap shows one. `--help` and `--version` are omitted. Completeness tests
-/// compare these to the README Commands section.
+/// compare these to docs/commands.md.
 pub(crate) fn cli_global_flags() -> Vec<(String, Option<char>)> {
     let help = {
         let (project, home) = temp_project();
@@ -535,7 +588,7 @@ pub(crate) fn cli_global_flags() -> Vec<(String, Option<char>)> {
 pub(crate) fn cli_command_dirs() -> Vec<String> {
     let mut names = Vec::new();
     for command in cli_commands(&["--help"]) {
-        if command == "lock" || command == "seed" {
+        if command == "lock" || command == "seed" || command == "store" {
             for sub in cli_commands(&[&command, "--help"]) {
                 names.push(format!("{command}-{sub}"));
             }

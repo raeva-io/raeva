@@ -175,8 +175,8 @@ impl RepositoryPolicy {
             }
             // Maven 3.9 keeps such a repository and fails the build once it
             // searches it, as `crate::routing::Route::auth` fails the sync.
-            let maven_39 = config.lock.maven.mode == rv_maven_types::MavenMode::Maven39;
-            let url = match transitive && maven_39 && backslash_in_port(&repo.url) {
+            let maven_39 = config.lock.maven.mode() == rv_maven_types::MavenMode::Maven39;
+            let url = match transitive && maven_39 && backslash_in_port(repo.declared_url()) {
                 true => repo.url.replace('\\', "/"),
                 false => repo.url.clone(),
             };
@@ -409,7 +409,7 @@ static HTTP_REPO_WARNED: LazyLock<Mutex<HashSet<(String, bool)>>> = LazyLock::ne
 /// raeva reports without `-v`.
 pub(crate) fn http_repository_blocked(config: &Config, repo: &Repository, project: bool) -> bool {
     if !url::Url::parse(&repo.url).is_ok_and(|url| url.scheme() == "http")
-        || !crate::mirror::is_external_http_repo(&repo.url)
+        || !crate::mirror::is_external_http_repo(repo.declared_url())
         || crate::mirror::own_urls(config)
             .contains(&crate::repository::normalize_repo_url(&repo.url))
         || match crate::mirror::resolve_mirror(config.mirrors(), repo).1 {

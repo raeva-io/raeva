@@ -22,20 +22,41 @@ See [Configuration](configuration.md).
 
 Maven does not read `raeva.lock`. A frozen check validates the lock and
 restores its files into raeva's store; an ordinary online Maven build still
-resolves dependencies itself. To build with the pinned files, export them
-to an isolated Maven repository and build offline. See
-[Offline builds](offline-builds.md).
+resolves dependencies itself. To build with the pinned files, lock the
+build's plugins too and run Maven offline from the lock:
+
+```sh
+raeva sync --build test
+raeva mvn test
+```
+
+See [Offline builds](offline-builds.md), which also shows how to export
+the pinned files to an isolated Maven repository without plugin locking.
 
 The lock includes build plugins, plugin dependencies and Maven extensions
-only when `[plugins] lock = true` in `raeva.toml` asks for them, except the
-build extension jars of a module that resolves a dependency type Maven's
-core does not define,
-and what
-plugins fetch
-while they run only from a traced build ([Locked
+only when `[plugins] lock = true` in `raeva.toml`, which `raeva sync
+--build` writes, asks for them, except the build extension jars of a
+module that resolves a dependency type Maven's core does not define, and
+what plugins fetch while they run only from a recorded build ([Locked
 plugins](offline-builds.md#locked-plugins)). A Maven extension that checks
 plain `mvn` builds against the lock is designed, not built ([Maven-side
 enforcement](design/maven-enforcement.md)).
+
+The lock holds what comes from Maven repositories, nothing else. A build
+that reaches other hosts does not build offline from it: Node.js and npm
+packages that frontend-maven-plugin installs, a `pip install` that
+exec-maven-plugin runs, a test that fetches a URL. A recorded build does
+not record those downloads either. When such a build fails offline,
+`raeva mvn` says that it needs network beyond Maven repositories and names
+the hosts it saw in Maven's output (from a plugin's "Could not download"
+and pip's and npm's connection errors), and it suggests no `raeva sync`
+command, as none would help. Where pip says it failed to establish a new
+connection but not to which host, as on macOS, the warning names none. A
+test that fetches a URL, and any other program that fails without saying
+it tried a connection, gets no such warning: "Operation not permitted"
+alone is no connection, and a Java `UnknownHostException` may also name
+the machine's own host name. Keep those downloads in a cache of their own, or skip
+the step offline, as with `-DskipTests` for the tests.
 
 Raeva does not support Maven's `-pl` or `-am` project selection. It resolves
 the complete active reactor. Polyglot POMs and extensions that change the
@@ -43,7 +64,7 @@ Maven model are not supported. A project that depends on those features
 needs a different lock workflow.
 
 Raeva follows the resolution rules of Maven 3.9, or 3.10 when the project
-selects it. It runs build plugins only for a `[plugins] trace` build, and
+selects it. It runs build plugins only for a `[plugins] record` build, and
 does not claim compatibility with every Maven extension. The [verification
 page](verification.md) lists the tested projects and known differences.
 
@@ -66,10 +87,10 @@ where there is one. The main groups, all exit 3 unless noted:
   unset `MAVEN_CONFIG` ([Maven options](configuration.md#maven-options)).
 - A reactor selection (`-pl`, `-am`, `-amd`, `-rf` or `-N`) in
   `MAVEN_ARGS`, `.mvn/maven.config`, or a `MAVEN_CONFIG` a Maven Wrapper
-  script passes, with `[plugins] trace` set: every `raeva sync` that is
+  script passes, with `[plugins] record` set: every `raeva sync` that is
   neither `--frozen` nor offline fails, even one that finds raeva.lock up
-  to date, as the trace build would not build the whole reactor. Take it
-  out where raeva traces.
+  to date, as the recorded build would not build the whole reactor. Take it
+  out where raeva records.
   Otherwise raeva ignores it and locks the whole reactor.
 - A JVM option raeva cannot read exactly, such as a `MAVEN_OPTS` pattern
   the shell may expand or an OpenJ9 JDK's option variables, fails only
@@ -103,13 +124,13 @@ where there is one. The main groups, all exit 3 unless noted:
 - A SNAPSHOT jar Maven loads for a build extension whose handlers raeva
   reads, when its metadata names another build for its POM than for the
   jar: deploy the jar and its POM again as one build.
-- A `[plugins] trace` launcher that reads the mavenrc files its own way,
+- A `[plugins] record` launcher that reads the mavenrc files its own way,
   or mavenrc files that give a value anew each time they run, such as a
   JVM option, or on Windows a token they fetch: set the value in the
   environment and have the files keep it rather than make it again, or run
   both with `MAVEN_SKIP_RC=1`
   ([Java4Shell](ci.md#java4shell)).
-- With `[plugins] trace`, an argument file or `-Duser.home` given by a
+- With `[plugins] record`, an argument file or `-Duser.home` given by a
   relative path while raeva runs outside the project directory: run raeva
   in the project directory.
 

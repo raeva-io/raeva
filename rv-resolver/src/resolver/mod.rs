@@ -23,12 +23,12 @@ use petgraph::graph::NodeIndex;
 use rv_config::Config;
 use rv_lock::Platform;
 use rv_maven_model::held::{Held, Holds};
-use rv_maven_model::{Pom, Project, Scope};
+use rv_maven_model::{Coordinate, Pom, Project, Scope};
 use rv_maven_types::{ArtifactCoord, BlobId, Coord, Gav, Version};
 use rv_repo::{ArtifactRequest, RepoClient, Repository};
 use rv_store::Store;
 
-use crate::context::{ResolveContext, ResolveState};
+use crate::context::{OsProbe, ResolveContext, ResolveState};
 use crate::error::{ResolveError, Result};
 use crate::graph::Graph;
 use crate::output::ModuleResolution;
@@ -42,6 +42,9 @@ pub use backend::SupportPomProvenance;
 pub(crate) use backend::pom_digest_text;
 use backend::{ModelService, WorkspaceSupportPomBuffer};
 pub use extension_types::locked_artifact_types;
+pub use plugins::release::{
+    fetch_maven_release, read_maven_home, read_maven_jars, stored_maven_release,
+};
 pub use plugins::{PluginRequest, SetReads, plugin_goals};
 use reactor_models::{KeptImports, ReactorModels};
 use scope::ModelScope;
@@ -52,7 +55,7 @@ pub(crate) use utils::{filter_repos_for_version, merge_project_repos};
 
 /// Evidence rows for [`rv_store::Store::record_served`]: a key, its blob,
 /// and the repository and endpoint that served it.
-type ServedRows = Vec<(ArtifactCoord, BlobId, String, String)>;
+type ServedRows = Vec<(ArtifactCoord, BlobId, rv_store::ServedRoute)>;
 
 /// The dependency resolver. It resolves every active module of a
 /// [`Workspace`] for one platform at a time, with Maven's nearest-wins
@@ -98,7 +101,7 @@ impl Resolver {
     /// and reading repositories through `client`.
     pub fn new(config: Arc<Config>, store: Arc<Store>, client: RepoClient) -> Self {
         // Maven 3.10 validates the plugin sections of the project's POMs.
-        let state = match config.lock.maven.mode {
+        let state = match config.lock.maven.mode() {
             rv_maven_types::MavenMode::Maven310 => ResolveState::with_plugin_sections(),
             _ => ResolveState::new(),
         };
@@ -232,7 +235,7 @@ impl Resolver {
             .resolve_workspace_with_stall_timeout(workspace, self.stall_timeout)
             .await
             .map_err(|error| ResolveContext::naming_model_searches(&misses, error))?;
-        backend::refuse_split_listings(&listings, self.config.lock.maven.mode)?;
+        backend::refuse_split_listings(&listings, self.config.lock.maven.mode())?;
         Ok(resolution)
     }
 }
@@ -420,7 +423,7 @@ fn complete_resolution(
     // Record the id'd repositories that backed this resolution (config +
     // any POM-declared ones the backend accumulated during the solve) so
     // export-m2 can label markers for repos it cannot otherwise see.
-    let trusted_repositories = backend.effective_repos_snapshot();
+    let mut trusted_repositories = backend.effective_repos_snapshot();
     let mut repositories: Vec<(String, String)> = trusted_repositories
         .iter()
         .filter_map(|repo| {
@@ -431,6 +434,15 @@ fn complete_resolution(
         .collect();
     repositories.sort();
     repositories.dedup();
+    // A parent lookup reads a POM repository under its id as written, a
+    // route a restore takes too, which the effective list may not hold.
+    // raeva.lock records the id with the support POM's provenance.
+    for repo in backend.support_pom_repositories_snapshot() {
+        let key = backend::repo_key;
+        if !(trusted_repositories.iter()).any(|known| key(known) == key(&repo)) {
+            trusted_repositories.push(repo);
+        }
+    }
 
     // Merge the solver backend's support provenance (transitive deps'
     // parents/BOMs) with the root project's own (captured in
@@ -490,6 +502,10 @@ fn complete_resolution(
         )
         .1,
     );
+    range_versions.extend(pinned_range_versions(
+        &graph,
+        &lock(&backend.pinned_range_listings),
+    ));
     range_versions.extend(parent_range_versions(&lock(&backend.read_models)));
     range_versions.sort();
     range_versions.dedup();
@@ -566,6 +582,45 @@ fn parent_range_versions(models: &backend::ModelCache) -> Vec<rv_lock::RangeVers
 /// highest version of one of its origins. A read whose own highest version
 /// the graph does not hold, such as one through fewer repositories than
 /// another read of the range, evicts its origins' lists too.
+/// The version each range of one version pinned, by each repository whose
+/// list names it, where the graph holds it as spelled: a list naming
+/// another spelling that compares equal would give `mvn -o` a choice.
+fn pinned_range_versions(
+    graph: &Graph,
+    listings: &backend::RangeListings,
+) -> Vec<rv_lock::RangeVersion> {
+    // A SNAPSHOT node holds its build; the range names the SNAPSHOT.
+    let held: BTreeSet<(&str, &str, String)> = (graph.reachable().into_iter())
+        .filter(|index| *index != graph.root())
+        .filter_map(|index| graph.node(index))
+        .map(|node| {
+            let coord = &node.coord;
+            let (group, artifact): (&str, &str) = (&coord.group_id, &coord.artifact_id);
+            let version = (node.snapshot.as_ref())
+                .and_then(|stamp| stamp.requested_version(coord.version.as_str()))
+                .unwrap_or_else(|| coord.version.to_string());
+            (group, artifact, version)
+        })
+        .collect();
+    let mut taken = Vec::new();
+    for ((group, artifact, version), by_origin) in listings {
+        if !held.contains(&(group.as_str(), artifact.as_str(), version.clone())) {
+            continue;
+        }
+        for (origin, listed) in by_origin {
+            if listed.contains(version) {
+                taken.push(rv_lock::RangeVersion {
+                    group: group.clone(),
+                    artifact: artifact.clone(),
+                    version: version.clone(),
+                    origin: origin.clone(),
+                });
+            }
+        }
+    }
+    taken
+}
+
 fn range_outcomes(
     graph: &Graph,
     listings: &backend::RangeListings,
@@ -732,6 +787,9 @@ struct WorkspaceStoreState {
     pending_rows: Mutex<PendingRows>,
     progress: Arc<WorkspaceProgress>,
     models: Arc<ReactorModels>,
+    /// The imported BOMs the modules' build extension reads built, which
+    /// build with plugin sections, unlike `models`.
+    extension_imports: Arc<KeptImports>,
     /// Holds what a module logs ahead of its turn.
     holds: Holds,
 }
@@ -744,6 +802,7 @@ impl WorkspaceStoreState {
             pending_rows: Mutex::default(),
             progress: Arc::new(WorkspaceProgress::new()),
             models: Arc::default(),
+            extension_imports: Arc::default(),
             holds: Holds::default(),
         }
     }
@@ -764,6 +823,7 @@ impl WorkspaceStoreState {
                 key: key.clone(),
                 repo: Arc::clone(&repo),
                 endpoint: Arc::clone(&repo),
+                endpoint_id: Arc::from("repo"),
             };
             (state.support_poms).record(&key, &BlobId::from_bytes(&bytes), &bytes, &route);
         }
@@ -848,6 +908,9 @@ enum Pass {
     /// Run again, taking these parents and imported BOMs, by
     /// `group:artifact:version`, from the model cache first.
     ReadFirst(BTreeSet<String>),
+    /// Whether the build loads os-maven-plugin, from a pass that resolved
+    /// nothing else.
+    OsPlugin(bool),
 }
 
 impl PlatformResolver {
@@ -927,12 +990,50 @@ impl PlatformResolver {
         progress: Arc<WorkspaceProgress>,
     ) -> Result<WorkspaceResolution> {
         let mut resolver = self.clone();
+        // The outcome of the pass that looked up `os.detected.*` while no
+        // pass knew whether the build loads os-maven-plugin, which only that
+        // plugin sets, and the resolver of that pass.
+        let mut unprobed: Option<(Result<Pass>, Self)> = None;
         loop {
-            let pass = resolver.workspace_pass(workspace.clone(), Arc::clone(&progress));
-            match pass.await? {
-                Pass::Resolved(resolution) => return Ok(resolution),
+            // A pass's future is large, and a caller's stack holds this one.
+            let pass = Box::pin(resolver.workspace_pass(workspace.clone(), Arc::clone(&progress)));
+            let pass = match (pass.await, unprobed.take()) {
+                (Ok(Pass::OsPlugin(loaded)), Some((outcome, before))) => {
+                    resolver = Self::new(before.ctx.knowing_os(loaded));
+                    match loaded {
+                        true => continue,
+                        false => outcome,
+                    }
+                }
+                // A probe that fails leaves the pass's own failure to show.
+                (Err(_), Some((outcome @ Err(_), before))) => {
+                    resolver = before;
+                    outcome
+                }
+                (outcome, _)
+                    if resolver.ctx.os_probe() == OsProbe::Unknown
+                        && resolver.ctx.os_detection().read() =>
+                {
+                    unprobed = Some((outcome, resolver.clone()));
+                    resolver = Self::new(resolver.ctx.probing_os());
+                    continue;
+                }
+                (outcome, _) => outcome,
+            };
+            match pass? {
+                Pass::Resolved(mut resolution) => {
+                    // Whichever module loads the plugin sets them for every
+                    // graph.
+                    resolution.reactor_through_dependencies |= resolver.ctx.os_detection().read();
+                    return Ok(resolution);
+                }
                 Pass::ReadFirst(read_first) => {
                     resolver = Self::new(resolver.ctx.reading_first(read_first));
+                }
+                Pass::OsPlugin(_) => {
+                    return Err(ResolveError::InternalError(
+                        "a pass found out about os-maven-plugin unasked".to_string(),
+                    ));
                 }
             }
         }
@@ -956,9 +1057,14 @@ impl PlatformResolver {
         }
         // The support POMs these models read are written with the modules'.
         let support_poms = &store_state.support_poms;
+        self.admit_local_lineages(&workspace);
         let workspace =
             (reactor.with_effective_gavs(workspace, &store_state.progress, support_poms)).await?;
         let likes = reactor.classifier_likes(&workspace, support_poms).await;
+        if self.ctx.os_probe() == OsProbe::Probing {
+            let loaded = reactor.loads_os_maven_plugin(&workspace, support_poms);
+            return Ok(Pass::OsPlugin(loaded.await?));
+        }
         let module_concurrency = max_module_concurrency().min(workspace.len().max(1));
 
         let module_specs: Vec<(usize, String, PathBuf)> = workspace
@@ -1344,6 +1450,30 @@ impl PlatformResolver {
         }))
     }
 
+    /// Admit now, as each module's own resolution will, the project
+    /// repositories of the modules whose whole lineage is local. A fetched
+    /// POM's repository gets an id's credential on an origin the project's
+    /// POMs name, and the builds that run ahead of a module's turn look that
+    /// credential up before then.
+    fn admit_local_lineages(&self, workspace: &Workspace) {
+        let Some(source) = self.ctx.pom_source.as_deref() else {
+            return;
+        };
+        let (secrets, names) = self.ctx.config.secret_inputs();
+        let local = (workspace.modules().iter())
+            .filter(|module| !module.descriptor.has_unread_parent)
+            .flat_map(|module| backend::resolution_repositories(&module.descriptor.repositories))
+            .filter(|repo| repo.provenance() == rv_repo::Provenance::LocalPom);
+        let screened = rv_repo::RepositoryPolicy::screen_with(
+            &self.ctx.config,
+            &secrets,
+            &names,
+            local,
+            rv_repo::Declaration::LocalPom,
+        );
+        source.admit(screened.admitted, rv_repo::Declaration::LocalPom);
+    }
+
     /// os-maven-plugin's `os.detection.classifierWithLikes` for this
     /// platform's build. The plugin reads it once, after Maven sorts the
     /// reactor, from the first sorted project's model, else from the user
@@ -1394,7 +1524,7 @@ impl PlatformResolver {
         workspace: &Arc<Workspace>,
         support_poms: &WorkspaceSupportPomBuffer,
     ) -> Option<Project> {
-        let mode = self.ctx.config.lock.maven.mode;
+        let mode = self.ctx.config.lock.maven.mode();
         let order = workspace.project_order();
         let place = |index: usize| order.iter().position(|&listed| listed == index);
         let mut vertex = *order.first()?;
@@ -1508,7 +1638,10 @@ impl PlatformResolver {
         progress: Option<&Arc<WorkspaceProgress>>,
         count: usize,
         take: impl Fn(usize) -> bool,
-    ) -> Result<(backend::ReadModels, Vec<(usize, rv_maven_model::Gav)>)> {
+    ) -> Result<(
+        backend::ReadModels,
+        Vec<(usize, rv_maven_model::Gav, Vec<Coordinate>)>,
+    )> {
         let models = backend::ReadModels::default();
         let mut gavs = Vec::new();
         for (index, module) in workspace.modules().iter().enumerate().take(count) {
@@ -1553,7 +1686,9 @@ impl PlatformResolver {
                 progress.leave(index);
             }
             if take(index) {
-                gavs.push((index, descriptor?.gav));
+                let descriptor = descriptor?;
+                let fetched = descriptor.fetched_coordinates().to_vec();
+                gavs.push((index, descriptor.gav, fetched));
             }
         }
         Ok((models, gavs))
@@ -1669,7 +1804,7 @@ impl PlatformResolver {
             .remove(COLLECTOR))
         .or_else(|| environment.system_properties().get(COLLECTOR).cloned());
         let Some(collector) = collector else {
-            return Ok(self.ctx.config.lock.maven.mode == rv_maven_types::MavenMode::Maven39);
+            return Ok(self.ctx.config.lock.maven.mode() == rv_maven_types::MavenMode::Maven39);
         };
         environment.record_user_property(COLLECTOR);
         match collector.as_str() {
@@ -1729,7 +1864,7 @@ impl PlatformResolver {
             .await?;
         let built = Arc::new(lock(&root_models).clone());
         if let Some(turn) = &turn {
-            let mode = self.ctx.config.lock.maven.mode;
+            let mode = self.ctx.config.lock.maven.mode();
             turn.built(Arc::clone(&built), &project, &root_models, mode);
         }
         if !project.repositories.is_empty() {
@@ -1760,6 +1895,8 @@ impl PlatformResolver {
                 .as_ref()
                 .map(|state| Arc::clone(&state.support_poms)),
             built,
+            (workspace_store.as_ref())
+                .map_or_else(Arc::default, |state| Arc::clone(&state.extension_imports)),
         ));
         types.meet(&project).await?;
         let parents = project.parents;
@@ -1967,7 +2104,7 @@ impl PlatformResolver {
         let backend = ModelService::new(&self.ctx, Vec::new()).with_workspace(workspace);
         let management = Management::new(
             project.dependency_management.dependencies,
-            rv_maven_model::ArtifactTypes::core(self.ctx.config.lock.maven.mode),
+            rv_maven_model::ArtifactTypes::core(self.ctx.config.lock.maven.mode()),
         );
         Solver::new(&backend)
             .with_management(management)
@@ -2011,9 +2148,12 @@ impl PlatformResolver {
             };
             if !matches!(scheme.as_str(), "http" | "https" | "file") && !mirrored() {
                 // The URL is not shown: it may come from a secret's variable.
+                let (secrets, names) = self.ctx.config.secret_inputs();
+                let id = repo.id.as_deref().unwrap_or("<no id>");
+                let id = rv_repo::shown_id(id, &repo.id_reads, &secrets, &names);
                 tracing::warn!(
                     sec_code = "REPOSITORY_IGNORED",
-                    repository = %rv_maven_types::bounded(repo.id.as_deref().unwrap_or("<no id>")),
+                    repository = %rv_maven_types::bounded(&id),
                     "a POM repository has no http, https or file URL that raeva can read; as \
                      in Maven, its requests fail and the search goes on"
                 );
@@ -2034,7 +2174,7 @@ impl PlatformResolver {
         let root_support_pom_provenance = backend.support_pom_provenance_snapshot();
 
         project
-            .validate_build_coordinates(self.ctx.config.lock.maven.mode)
+            .validate_build_coordinates(self.ctx.config.lock.maven.mode())
             .map_err(|source| ResolveError::LocalPom {
                 path: path.display().to_string(),
                 source,
@@ -2101,12 +2241,9 @@ impl PlatformResolver {
                             true => served_by.clone(),
                             false => store.served_by(&route.key, &blob).await?,
                         };
-                        if !(served_by.iter()).any(|(served, through)| {
-                            **served == *route.repo && **through == *route.endpoint
-                        }) {
-                            let (repo, endpoint) =
-                                (route.repo.to_string(), route.endpoint.to_string());
-                            unserved.push((route.key, blob.clone(), repo, endpoint));
+                        let served = route.served();
+                        if !served_by.contains(&served) {
+                            unserved.push((route.key, blob.clone(), served));
                         }
                     }
                     if indexes && indexed {
@@ -2327,8 +2464,13 @@ impl PlatformResolver {
                 }
                 (Some(repo), None) => {
                     let store = &self.ctx.store;
+                    let route = rv_store::ServedRoute {
+                        repo_url: repo.url.clone(),
+                        endpoint_url: repo.url.clone(),
+                        endpoint_id: repo.id.clone().unwrap_or_default(),
+                    };
                     store
-                        .lookup_artifact_from(&key, &repo.url, &repo.url, false, false)
+                        .lookup_artifact_from(&key, &route, false, false)
                         .await?
                 }
                 (None, _) => None,
@@ -2387,11 +2529,15 @@ impl PlatformResolver {
 
             for candidate in cache_candidates {
                 if !verified_set.contains(&candidate.blob) {
+                    let what = match self.ctx.store.open_blob(&candidate.blob) {
+                        Ok(None) => "is missing",
+                        _ => "does not match its checksum",
+                    };
                     // Never repaired silently, `--frozen` included.
                     tracing::warn!(
                         sec_code = "STORE_FILE_REFETCHED",
                         coord = %candidate.key,
-                        "the store's copy of {} does not match its checksum; downloading it again",
+                        "the store's copy of {} {what}; downloading it again",
                         candidate.key
                     );
                     tracing::debug!(blob = %candidate.blob, "invalid cached artifact");

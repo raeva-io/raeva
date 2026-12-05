@@ -5,6 +5,7 @@ use rv_maven_types::{ArtifactCoord, Digest};
 use thiserror::Error;
 
 use crate::auth::SentCredential;
+use crate::proxy::TunnelAnswer;
 
 /// Why a request was refused before or during a redirect, carried by
 /// [`RepoError::RedirectRejected`]. Same-origin redirects are always
@@ -138,7 +139,12 @@ pub enum RepoError {
     NotFound(Missing),
     /// Bytes that do not match a checksum. `check` says which promise
     /// failed; `expected` and `actual` use that checksum's algorithm.
-    #[error("checksum mismatch for {subject}: expected {expected}, got {actual} ({})", check.describe(expected))]
+    #[error("checksum mismatch for {subject}: {}", match served.as_deref() {
+        Some(served @ Served { unlike: Some(unlike), .. }) if unlike.is_empty() => {
+            format!("the {} answered with {}", served.server(), unlike.describe())
+        }
+        _ => format!("expected {expected} ({}), got {actual}", check.describe(expected)),
+    })]
     ChecksumMismatch {
         /// The coordinate for a lock pin check (the URL path when no
         /// coordinate is known); for a sidecar check, the URL of a
@@ -154,14 +160,31 @@ pub enum RepoError {
         actual: Digest,
         /// Which checksum failed.
         check: IntegritySource,
+        /// For a pin check, the repository that served the bytes and what
+        /// they plainly are, when known.
+        served: Option<Box<Served>>,
     },
     /// The repository publishes no usable `.sha256`, `.sha1` or `.md5`
-    /// sidecar for a remote file and missing sidecars are not allowed.
-    /// Holds the repository path.
-    #[error(
-        "missing checksum for {0}: the repository publishes no usable .sha256, .sha1 or .md5 sidecar for this file"
-    )]
-    MissingChecksum(String),
+    /// sidecar for a remote file and missing sidecars are not allowed, or
+    /// its body is plainly not the file, which even the flag that allows
+    /// them does not take.
+    #[error("missing checksum for {path}: {}", match page {
+        Some(page) => format!(
+            "the {} answered with {}, and no checksum file vouches for it",
+            page.server(),
+            page.unlike.map_or("other bytes", crate::Unlike::describe),
+        ),
+        None => "the repository publishes no usable .sha256, .sha1 or .md5 sidecar for this \
+                 file"
+            .to_string(),
+    })]
+    MissingChecksum {
+        /// The repository path.
+        path: String,
+        /// The repository that answered with a body plainly not the file,
+        /// which no checksum file vouches for, refused for that.
+        page: Option<Box<Served>>,
+    },
     /// Remote metadata without a usable sidecar, from a repository whose
     /// checksum policy is `fail`, which no flag overrides. Holds the
     /// repository path.
@@ -204,8 +227,8 @@ pub enum RepoError {
     /// without a drive letter on Windows.
     #[error("invalid file URL: {0}")]
     InvalidFileUrl(String),
-    /// The server refused the request: 401 or 403 from a repository, or 407
-    /// from a proxy.
+    /// The server refused the request: 401 or 403 from a repository, or a
+    /// 407 that came through no proxy.
     #[error(
         "auth error: {status} for {url}{}{}",
         redirected_to.as_deref().map(|origin| format!(" (redirected to {origin})")).unwrap_or_default(),
@@ -227,16 +250,48 @@ pub enum RepoError {
         /// The credential a refused 401 or 403 request carried, `None` when
         /// it carried none.
         sent: Option<Box<SentCredential>>,
+        /// Whether the refusal is one an earlier run met and the metadata
+        /// cache kept, rather than an answer to a request of this run.
+        kept: bool,
     },
-    /// The proxy answered the `CONNECT` for an `https:` URL with something
-    /// other than 200 or an HTTP/1.1 407. Holds the redacted request URL.
-    /// Not passed over for the next repository: hyper-util reports a 200
-    /// whose first read ends inside the status line the same way.
+    /// The proxy answered 407 to a request or to the `CONNECT` for an
+    /// `https:` URL.
     #[error(
-        "proxy error: the proxy refused the tunnel to {0}, as it does for a host it blocks \
-         or, answering HTTP/1.0, for missing credentials"
+        "proxy error: the proxy {proxy} answered 407 Proxy Authentication Required for {url}: {}",
+        if *sent {
+            "it refused the credentials raeva sent; check the user name and password (or token) \
+             given for it"
+        } else {
+            "it wants credentials: a user name and password (or token) in config.toml or \
+             settings.xml, or user:password@ in HTTPS_PROXY or HTTP_PROXY"
+        }
     )]
-    ProxyTunnelRefused(String),
+    ProxyCredentials {
+        /// The proxy's `host:port`.
+        proxy: String,
+        /// The redacted request URL.
+        url: String,
+        /// Whether raeva sent the proxy credentials.
+        sent: bool,
+    },
+    /// The proxy refused the `CONNECT` for an `https:` URL otherwise, or
+    /// closed the connection. Not passed over for the next repository:
+    /// hyper-util reports a 200 whose first read ends inside the status
+    /// line as a refusal too.
+    #[error("proxy error: the proxy {proxy} {}", match answer {
+        TunnelAnswer::Status(status) => format!("answered {status} to the tunnel to {url}"),
+        TunnelAnswer::Closed => format!("closed the connection before it answered the tunnel to {url}"),
+        TunnelAnswer::Unread => format!("refused the tunnel to {url} with an answer raeva could not read"),
+        TunnelAnswer::Unasked => format!("refused the tunnel to {url}"),
+    })]
+    ProxyTunnelFailed {
+        /// The proxy's `host:port`.
+        proxy: String,
+        /// The redacted request URL.
+        url: String,
+        /// What the proxy answered.
+        answer: TunnelAnswer,
+    },
     /// Credentials or proxy authentication could not be set up from the
     /// configuration, so no request was sent.
     #[error("auth error: {0}")]
@@ -348,8 +403,11 @@ pub enum RepoError {
         #[source]
         error: Box<RepoError>,
     },
-    /// The failure of a `.sha256` check that several reads share, for a
-    /// read that cannot have a copy of it, such as a transport failure.
+    /// A failure several reads share: a `.sha256` check's, for a read that
+    /// cannot have a copy of it, such as a transport failure, or that of
+    /// the request that found an origin down, for the requests not sent
+    /// there after it, or that of a request the host never answered, for
+    /// the read that joins it.
     /// [`RepoError::cause`] unwraps it, as it does [`RepoError::Retried`].
     #[error(transparent)]
     Shared(std::sync::Arc<RepoError>),
@@ -419,9 +477,12 @@ pub enum ErrorClass {
     /// The repository refused the credentials (401, 403), or none could be
     /// set up.
     Auth,
-    /// A proxy refused the request: a 407, or any refusal of the tunnel to
-    /// an `https:` URL.
+    /// A proxy wants credentials or refused the ones sent: a 407.
     ProxyAuth,
+    /// A proxy refused the tunnel to an `https:` URL otherwise, or closed
+    /// the connection: the way to the repository failed, not the
+    /// repository.
+    Proxy,
     /// The fetched bytes do not match a checksum.
     Integrity(IntegritySource),
     /// The local store, the metadata cache or local I/O failed.
@@ -459,6 +520,37 @@ impl IntegritySource {
             Self::Sidecar => format!("the repository's .{} file", expected.algorithm().as_str()),
             Self::Header => "the checksum header the repository sent".to_string(),
             Self::LockPin => "the raeva.lock pin".to_string(),
+        }
+    }
+}
+
+/// The repository that served bytes other than raeva.lock pins, and what
+/// those bytes plainly are when they are not the file asked for. Only
+/// messages read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Served {
+    /// The repository's id, as declared.
+    pub repo_id: Option<String>,
+    /// Its URL, redacted.
+    pub repo_url: String,
+    /// The URL, redacted, of the mirror that served it in its place.
+    pub mirror: Option<String>,
+    /// What the body is in place of the file.
+    pub unlike: Option<crate::Unlike>,
+}
+
+impl Served {
+    /// The repository, by its id and URL, and the mirror that served it in
+    /// its place.
+    pub fn server(&self) -> String {
+        let url = &self.repo_url;
+        let repo = match self.repo_id.as_deref().filter(|id| !id.is_empty()) {
+            Some(id) => format!("repository '{}' ({url})", rv_maven_types::bounded(id)),
+            None => format!("repository {url}"),
+        };
+        match &self.mirror {
+            Some(mirror) => format!("mirror {mirror} of the {repo}"),
+            None => repo,
         }
     }
 }
@@ -528,7 +620,8 @@ impl RepoError {
             {
                 ErrorClass::ProxyAuth
             }
-            RepoError::ProxyTunnelRefused(_) => ErrorClass::ProxyAuth,
+            RepoError::ProxyCredentials { .. } => ErrorClass::ProxyAuth,
+            RepoError::ProxyTunnelFailed { .. } => ErrorClass::Proxy,
             RepoError::Unauthorized { .. } | RepoError::AuthSetup(_) => ErrorClass::Auth,
             RepoError::Http(http) => match tls_cause(http) {
                 Some(tls) => ErrorClass::Tls {
@@ -564,7 +657,7 @@ impl RepoError {
             | RepoError::InvalidFileUrl(_)
             | RepoError::TooLarge { .. }
             | RepoError::InvalidMetadata(_)
-            | RepoError::MissingChecksum(_)
+            | RepoError::MissingChecksum { .. }
             | RepoError::MissingMetadataChecksum(_)
             | RepoError::RedirectRejected { .. }
             | RepoError::NonGlobalAddress { .. }
@@ -583,17 +676,37 @@ impl RepoError {
             RepoError::Http(err) => transport_is_retryable(err),
             RepoError::Transfer(_) => true,
             RepoError::HttpStatus { status, .. } => status_is_transient(*status),
+            RepoError::ProxyTunnelFailed { answer, .. } => answer.is_transient(),
             _ => false,
         }
     }
 
     /// Whether the request never reached a server: the host name did not
     /// resolve, or the connection was refused or had no route
-    /// ([`rv_http::transient::transport_is_unreachable`]). A network
-    /// failure all the same, though not retried, except that a host name
-    /// that did not resolve is looked up once more.
+    /// ([`rv_http::transient::transport_is_unreachable`]), or, on the last
+    /// attempt, timed out. A network failure all the same, though not
+    /// retried, except that a host name that did not resolve is looked up
+    /// once more and a connection that timed out is tried again.
     pub fn is_unreachable(&self) -> bool {
         matches!(self.cause(), RepoError::Http(err) if transport_is_unreachable(err))
+            || self.timed_out_connecting()
+    }
+
+    /// Whether the connection timed out before a server answered.
+    pub fn timed_out_connecting(&self) -> bool {
+        matches!(self.cause(), RepoError::Http(err) if err.is_connect() && err.is_timeout())
+    }
+
+    /// Whether a search stops at this error rather than pass over the
+    /// repository: a failure retried at a server that answered.
+    pub fn holds_search(&self) -> bool {
+        self.is_transient() && !self.is_unreachable()
+    }
+
+    /// Whether this is a refusal an earlier run met and the metadata cache
+    /// kept: that run warned of it, so this one does not.
+    pub fn is_kept_refusal(&self) -> bool {
+        matches!(self.cause(), RepoError::Unauthorized { kept: true, .. })
     }
 
     /// Whether a search over the configured repositories goes on to the
@@ -601,10 +714,12 @@ impl RepoError {
     /// and so does raeva, except for bytes that fail their checksum or have
     /// none, and a redirect to plain HTTP, which it reports rather than
     /// work around. Nor does it move on after a failure it retried, such as
-    /// a 429 or a timeout: the lock would then name whichever repository
-    /// happened to answer, and a later `--frozen` would see drift.
+    /// a 429 or a read timeout, from a server that answered: the lock would
+    /// then name whichever repository happened to answer, and a later
+    /// `--frozen` would see drift. A server that no attempt reached is
+    /// passed over, as Maven passes it.
     pub fn moves_to_next_repository(&self) -> bool {
-        if self.is_transient() {
+        if self.holds_search() {
             return false;
         }
         match self.cause() {
@@ -618,6 +733,7 @@ impl RepoError {
             | RepoError::Transfer(_)
             | RepoError::TooLarge { .. }
             | RepoError::Unauthorized { .. }
+            | RepoError::ProxyCredentials { .. }
             | RepoError::HttpStatus { .. }
             | RepoError::BlockedMirror(_)
             | RepoError::NonGlobalAddress { .. }
@@ -633,6 +749,7 @@ impl RepoError {
             RepoError::Unauthorized { status, .. } | RepoError::HttpStatus { status, .. } => {
                 Some(status.as_u16())
             }
+            RepoError::ProxyCredentials { .. } => Some(407),
             _ => None,
         }
     }
@@ -649,7 +766,7 @@ impl RepoError {
 
 #[cfg(test)]
 mod tests {
-    use super::{ErrorClass, IntegritySource, RedirectRejectionKind, RepoError};
+    use super::{ErrorClass, IntegritySource, RedirectRejectionKind, RepoError, TunnelAnswer};
     use reqwest::StatusCode;
     use rv_maven_types::{Digest, HashAlgorithm};
 
@@ -706,6 +823,7 @@ mod tests {
             url: url(),
             redirected_to: None,
             sent: None,
+            kept: false,
         };
         let mismatch = |check| RepoError::ChecksumMismatch {
             subject: "artifact.jar".into(),
@@ -713,6 +831,7 @@ mod tests {
             expected: Digest::of_bytes(HashAlgorithm::Sha256, b"a"),
             actual: Digest::of_bytes(HashAlgorithm::Sha256, b"b"),
             check,
+            served: None,
         };
         let code = |code, retried| C::Status { code, retried };
         let path = "com/example/demo/1.0/demo-1.0.jar";
@@ -739,12 +858,20 @@ mod tests {
             (RepoError::AuthSetup("no token".to_string()), C::Auth, false, false, ""),
             (unauthorized(407), C::ProxyAuth, false, true, "auth error: 407 Proxy Authentication Required for https://repo.example/ \
                 - the proxy wants credentials: username and password (or token) in config.toml or settings.xml, or user:password@ in HTTPS_PROXY or HTTP_PROXY"),
-            (RepoError::ProxyTunnelRefused("https://repo.example/".to_string()), C::ProxyAuth, false, false, "refused the tunnel to https://repo.example/"),
+            (RepoError::ProxyCredentials { proxy: "proxy.example:3128".into(), url: "https://repo.example/".into(), sent: true },
+                C::ProxyAuth, false, true, "the proxy proxy.example:3128 answered 407 Proxy Authentication Required for https://repo.example/: it refused the credentials"),
+            (RepoError::ProxyTunnelFailed { proxy: "proxy.example:3128".into(), url: "https://repo.example/".into(), answer: TunnelAnswer::Status(StatusCode::FORBIDDEN) },
+                C::Proxy, false, false, "the proxy proxy.example:3128 answered 403 Forbidden to the tunnel to https://repo.example/"),
+            (RepoError::ProxyTunnelFailed { proxy: "proxy.example:3128".into(), url: "https://repo.example/".into(), answer: TunnelAnswer::Status(StatusCode::BAD_GATEWAY) },
+                C::Proxy, true, false, "answered 502 Bad Gateway to the tunnel"),
+            (RepoError::ProxyTunnelFailed { proxy: "proxy.example:3128".into(), url: "https://repo.example/".into(), answer: TunnelAnswer::Closed },
+                C::Proxy, true, false, "the proxy proxy.example:3128 closed the connection before it answered the tunnel to https://repo.example/"),
             (RepoError::Transfer(std::io::Error::other("stalled")), C::Transport { retried: true }, true, false, ""),
             (mismatch(IntegritySource::Sidecar), C::Integrity(IntegritySource::Sidecar), false, false,
-                "checksum mismatch for artifact.jar: expected sha256:ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb, \
-                got sha256:3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d (the repository's .sha256 file)"),
-            (mismatch(IntegritySource::LockPin), C::Integrity(IntegritySource::LockPin), false, false, ""),
+                "checksum mismatch for artifact.jar: expected sha256:ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb \
+                (the repository's .sha256 file), got sha256:3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d"),
+            (mismatch(IntegritySource::LockPin), C::Integrity(IntegritySource::LockPin), false, false,
+                "expected sha256:ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb (the raeva.lock pin), got"),
             (RepoError::Io(disk()), C::Store, false, true, ""),
             (RepoError::Store(rv_store::StoreError::IoError(disk())), C::Store, false, false, ""),
             (RepoError::Cache(rv_store::metadata_cache::CacheError::Pool("busy".to_string())), C::Store, false, false, ""),
@@ -756,7 +883,7 @@ mod tests {
             (RepoError::BlockedMirror("corp".to_string()), C::Config, false, true, "mirror 'corp' is blocked"),
             (RepoError::InvalidCoord("../x".to_string()), C::Other, false, false, ""),
             (RepoError::InvalidFileUrl("'file:/x'".to_string()), C::Other, false, false, "invalid file URL"),
-            (RepoError::MissingChecksum(path.to_string()), C::Other, false, false, "sidecar for this file"),
+            (RepoError::MissingChecksum { path: path.to_string(), page: None }, C::Other, false, false, "sidecar for this file"),
             (RepoError::MissingMetadataChecksum(path.to_string()), C::Other, false, false, "checksum policy is fail, which no flag lifts"),
             (RepoError::NonGlobalAddress { url: url(), addr: std::net::IpAddr::from([10, 0, 0, 5]) }, C::Other, false, true, ""),
             (RepoError::ProxiedUntrustedHost(url()), C::Other, false, true, "NO_PROXY"),
@@ -776,7 +903,7 @@ mod tests {
             if matches!(
                 err,
                 RepoError::OfflineNotCached(_)
-                    | RepoError::MissingChecksum(_)
+                    | RepoError::MissingChecksum { .. }
                     | RepoError::MissingMetadataChecksum(_)
             ) {
                 assert!(rendered.contains(path), "{rendered}");

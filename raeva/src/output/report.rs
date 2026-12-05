@@ -20,6 +20,9 @@ pub(crate) trait CommandOutput: Send {
 pub(crate) struct Report {
     pub(super) body: Body,
     pub(super) failure: Option<CliError>,
+    /// The exit status of a run that succeeded, when it is not 0: that of
+    /// the Maven `raeva mvn` ran.
+    pub(super) exit: Option<u8>,
 }
 
 impl std::fmt::Debug for Report {
@@ -46,6 +49,7 @@ impl Report {
         Self {
             body: Body::Data(Box::new(output)),
             failure: None,
+            exit: None,
         }
     }
 
@@ -53,6 +57,7 @@ impl Report {
         Self {
             body: Body::Document(text),
             failure: None,
+            exit: None,
         }
     }
 
@@ -64,6 +69,12 @@ impl Report {
         self
     }
 
+    /// A run that succeeded with the exit status `code`.
+    pub(crate) fn exiting(mut self, code: u8) -> Self {
+        self.exit = (code != 0).then_some(code);
+        self
+    }
+
     pub(crate) fn failure_mut(&mut self) -> Option<&mut CliError> {
         self.failure.as_mut()
     }
@@ -72,6 +83,7 @@ impl Report {
         Self {
             body: Body::Empty,
             failure: Some(error),
+            exit: None,
         }
     }
 }
@@ -141,6 +153,7 @@ mod tests {
                 "error.rs",
                 "main.rs",
                 "output.rs",
+                "restore.rs",
                 "session.rs",
             ],
         );

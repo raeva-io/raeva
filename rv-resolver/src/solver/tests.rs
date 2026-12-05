@@ -23,6 +23,8 @@ struct MockBackend {
     /// Names a newer build than the fetched one in metadata asked again.
     metadata_moves: bool,
     metadata_reads: std::sync::Mutex<HashMap<String, usize>>,
+    /// Collects as Maven 3.10.1 and later do.
+    expands_ranges: bool,
 }
 
 impl MockBackend {
@@ -67,6 +69,10 @@ const SNAPSHOT_BUILDS: [&str; 2] = ["20261011.010101-1", "20261012.010101-2"];
 impl Backend for MockBackend {
     fn maven_mode(&self) -> MavenMode {
         self.mode
+    }
+
+    fn expands_range_candidates(&self) -> bool {
+        self.expands_ranges
     }
 
     fn prefetch_project(&self, coord: &Coord, _repos: &RepoContext) {

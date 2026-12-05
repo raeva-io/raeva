@@ -7,8 +7,8 @@
 use indexmap::IndexMap;
 
 use super::{BuildPlugins, ConfigNode, Plugin, PluginExecution};
-use crate::Repository;
 use crate::dependency::Dependency;
+use crate::{MavenChange, MavenRelease, Repository};
 
 /// How a plugin merge treats the executions of the two sides, after the
 /// merger whose rule it follows.
@@ -306,16 +306,18 @@ pub(crate) fn merge_repositories(
 /// `InheritanceModelMerger`'s plugin containers: the parent's plugins a
 /// child inherits, those with `<inherited>false</inherited>` dropped unless
 /// they have executions, which come without their configuration and only
-/// for executions that say they are inherited; the child's plugins merged
-/// over them and placed as [`interleave`] places them.
-fn inherit_plugins(child: Vec<Plugin>, parent: &[Plugin]) -> Vec<Plugin> {
+/// for executions that say they are inherited, and from Maven 3.10.2 unless
+/// one does; the child's plugins merged over them and placed as
+/// [`interleave`] places them.
+fn inherit_plugins(child: Vec<Plugin>, parent: &[Plugin], release: &MavenRelease) -> Vec<Plugin> {
     if parent.is_empty() {
         return child;
     }
+    let needs_execution = release.has(MavenChange::UninheritedPluginNeedsExecution);
     let inherited: Vec<Plugin> = parent
         .iter()
         .filter(|plugin| plugin.is_inherited() || !plugin.executions.is_empty())
-        .map(|plugin| {
+        .filter_map(|plugin| {
             let mut copy = Plugin::new("", "", None);
             copy.group_id.clone_from(&plugin.group_id);
             copy.artifact_id.clone_from(&plugin.artifact_id);
@@ -326,7 +328,8 @@ fn inherit_plugins(child: Vec<Plugin>, parent: &[Plugin]) -> Vec<Plugin> {
                 Executions::Model,
                 plugin.is_inherited(),
             );
-            copy
+            let kept = plugin.is_inherited() || !needs_execution || !copy.executions.is_empty();
+            kept.then_some(copy)
         })
         .collect();
     // The parent's order leads; the child's plugins are placed among them.
@@ -350,11 +353,13 @@ pub(crate) fn inherit(
     child_repositories: &mut Vec<Repository>,
     parent: &BuildPlugins,
     parent_repositories: &[Repository],
+    release: &MavenRelease,
 ) {
-    child.plugins = inherit_plugins(std::mem::take(&mut child.plugins), &parent.plugins);
+    child.plugins = inherit_plugins(std::mem::take(&mut child.plugins), &parent.plugins, release);
     child.plugin_management = inherit_plugins(
         std::mem::take(&mut child.plugin_management),
         &parent.plugin_management,
+        release,
     );
     child.extensions = merge_list(
         std::mem::take(&mut child.extensions),

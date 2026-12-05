@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use rv_lock::MetadataVersionKind;
-use rv_maven_model::{HostInput, PluginDescriptor};
+use rv_maven_model::{HostInput, MavenChange, MavenRelease, PluginDescriptor};
 use rv_maven_types::{ArtifactCoord, Coord, MavenMode, Version, VersionReq};
 use rv_repo::{ArtifactRequest, RepoError, Repository};
 
@@ -103,7 +103,7 @@ impl Planner<'_> {
         let versions = resolver
             .plugin_versions(group_id, artifact_id, repos)
             .await?;
-        let mode = resolver.ctx.config.lock.maven.mode;
+        let mode = resolver.ctx.config.lock.maven.mode();
         let support_poms = self.support_poms.as_ref();
         let taken: Vec<&String> = held.iter().copied().filter(|held| !named(held)).collect();
         let held = (if taken.is_empty() { held } else { taken })
@@ -146,7 +146,7 @@ impl Planner<'_> {
             coord: format!("{group_id}:{artifact_id}"),
             requirement: format!(
                 "a plugin version whose prerequisites Maven {} meets",
-                resolver.ctx.config.lock.maven.mode.version()
+                resolver.ctx.config.lock.maven.release.version()
             ),
         })
     }
@@ -196,10 +196,13 @@ impl PlatformResolver {
                     });
                 }
                 Err(error) => {
+                    rv_repo::moved_on(&error);
                     if matches!(error, RepoError::NotFound(_)) && !error.is_filtered() {
                         missing.push(client.effective_repository(&listing));
                     }
-                    if !matches!(error, RepoError::NotFound(_) | RepoError::BlockedMirror(_)) {
+                    if !matches!(error, RepoError::NotFound(_) | RepoError::BlockedMirror(_))
+                        && !error.is_kept_refusal()
+                    {
                         skipped.push((client.effective_repository(&listing), error.to_string()));
                     }
                     remember_search_error(&mut first_error, error);
@@ -244,7 +247,7 @@ impl PlatformResolver {
     }
 
     /// Whether Maven takes `version` of the plugin: its POM's prerequisite
-    /// holds for the running Maven and its descriptor's
+    /// holds for the running Maven and, from 3.9.12, its descriptor's
     /// `requiredJavaVersion` for the JDK. Maven reads no
     /// `requiredMavenVersion` from the descriptor. One that does not
     /// resolve, or whose POM does not build, is skipped, as Maven skips it;
@@ -286,7 +289,9 @@ impl PlatformResolver {
         if !descriptor.names(group_id, artifact_id, base.as_deref().unwrap_or(version)) {
             return Ok(true);
         }
-        let required_java = descriptor.required_java_version.as_deref();
+        let release = &self.ctx.config.lock.maven.release;
+        let required_java = (descriptor.required_java_version.as_deref())
+            .filter(|_| release.has(MavenChange::PluginJavaPrerequisite));
         // Maven checks the JDK it runs on: a `[lock] jdks` target, else the
         // host's, which the resolution then has read.
         let java = match (self.ctx.platform.jdk(), required_java) {
@@ -298,17 +303,19 @@ impl PlatformResolver {
             }
             (None, None) => None,
         };
-        let mode = self.ctx.config.lock.maven.mode;
+        let mode = release.mode();
         let java = match (required_java, java.as_deref()) {
-            (Some(required), Some(java)) => java_meets(required, java, mode).ok_or_else(|| {
-                ResolveError::InvalidVersionRequirement {
-                    coord: format!("{coord} requiredJavaVersion"),
-                    value: required.to_string(),
-                }
-            })?,
+            (Some(required), Some(java)) => {
+                java_meets(required, java, release).ok_or_else(|| {
+                    ResolveError::InvalidVersionRequirement {
+                        coord: format!("{coord} requiredJavaVersion"),
+                        value: required.to_string(),
+                    }
+                })?
+            }
             _ => true,
         };
-        Ok(meets(maven.as_deref(), Some(mode.version()), mode) && java)
+        Ok(meets(maven.as_deref(), Some(release.version()), mode) && java)
     }
 
     /// The `plugin.xml` of a plugin version, `None` when the jar is in no
@@ -390,11 +397,11 @@ pub(super) fn stops_listing(error: &RepoError) -> bool {
     let refused = matches!(
         error.cause(),
         RepoError::ChecksumMismatch { .. }
-            | RepoError::MissingChecksum(_)
+            | RepoError::MissingChecksum { .. }
             | RepoError::MissingMetadataChecksum(_)
             | RepoError::RedirectRejected { .. }
     ) && !error.moves_to_next_repository();
-    matches!(error, RepoError::Config(_)) || error.is_transient() || refused
+    matches!(error, RepoError::Config(_)) || error.holds_search() || refused
 }
 
 /// Warn that the plugin metadata of `coordinate` was read without `repo`,
@@ -461,15 +468,17 @@ fn meets(required: Option<&str>, current: Option<&str>, mode: MavenMode) -> bool
 
 /// Whether the JDK of `java.version` `current` meets a plugin's
 /// `requiredJavaVersion` as Maven's `MavenPluginJavaPrerequisiteChecker`
-/// checks it in `mode`: Maven 3.9 reads `8` as `1.8`; 3.10 reads a
-/// `1.8` JDK as `8` unless the requirement names `1.8`. `None` for a
-/// requirement that does not parse, which fails Maven's build.
-fn java_meets(required: &str, current: &str, mode: MavenMode) -> Option<bool> {
-    let (required, current) = match mode {
-        MavenMode::Maven39 if required == "8" => ("1.8", current),
-        MavenMode::Maven310 if !required.contains("1.8") && current.starts_with("1.8") => {
+/// checks it in `release`: 3.9.12 reads a requirement of `8` as `1.8`;
+/// from 3.9.13 a `1.8` JDK reads as `8` unless the requirement names
+/// `1.8`. `None` for a requirement that does not parse, which fails
+/// Maven's build.
+fn java_meets(required: &str, current: &str, release: &MavenRelease) -> Option<bool> {
+    let mode = release.mode();
+    let (required, current) = match release.has(MavenChange::PluginJavaEightInRanges) {
+        true if !required.contains("1.8") && current.starts_with("1.8") => {
             (required, &current[2..])
         }
+        false if required == "8" => ("1.8", current),
         _ => (required, current),
     };
     let range = match required.starts_with(['[', '(']) {
@@ -489,7 +498,7 @@ fn java_meets(required: &str, current: &str, mode: MavenMode) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MavenMode, Versions, candidates, java_meets, meets};
+    use super::{MavenMode, MavenRelease, Versions, candidates, java_meets, meets};
 
     /// Maven's `TreeSet` keeps one of equal versions, the first listed, and
     /// Maven 3.10's resolver orders `alpha` below `0` where 3.9's has them
@@ -556,24 +565,29 @@ mod tests {
         assert!(meets(Some("1-\u{17f}napshot"), Some("1"), Maven39));
         assert!(!meets(Some("1-\u{17f}napshot"), Some("1"), Maven310));
         assert!(!meets(Some("[1-\u{17f}napshot,)"), Some("1"), Maven310));
-        assert_eq!(java_meets("1-\u{17f}napshot", "1", Maven39), Some(true));
-        assert_eq!(java_meets("1-\u{17f}napshot", "1", Maven310), Some(false));
+        let (v39, v310) = (
+            MavenRelease::builtin(Maven39),
+            MavenRelease::builtin(Maven310),
+        );
+        assert_eq!(java_meets("1-\u{17f}napshot", "1", &v39), Some(true));
+        assert_eq!(java_meets("1-\u{17f}napshot", "1", &v310), Some(false));
         // A range only the 3.10 order can bound, and one only 3.9's can.
         assert!(meets(Some("[alpha,0.min]"), Some("3.9.12"), Maven39));
         assert!(!meets(Some("[alpha,0.min]"), Some("3.10.0"), Maven310));
         assert!(!meets(Some("[0,alpha]"), Some("3.9.12"), Maven39));
         assert!(meets(Some("[0,alpha]"), Some("3.10.0"), Maven310));
-        assert_eq!(java_meets("[alpha,0.min]", "17", Maven39), None);
-        assert_eq!(java_meets("[alpha,0.min]", "17", Maven310), Some(false));
+        assert_eq!(java_meets("[alpha,0.min]", "17", &v39), None);
+        assert_eq!(java_meets("[alpha,0.min]", "17", &v310), Some(false));
     }
 
-    /// Maven 3.9.12 rewrites a requirement of `8` to `1.8`; 3.10.0 drops
-    /// `1.` from a `1.8` JDK when the requirement does not name `1.8`. A
-    /// range that does not parse fails the resolution.
+    /// Maven 3.9.12 rewrites a requirement of `8` to `1.8`; from 3.9.13,
+    /// and in 3.10, Maven drops `1.` from a `1.8` JDK when the requirement
+    /// does not name `1.8`. A range that does not parse fails the
+    /// resolution.
     #[test]
-    fn checks_the_java_requirement_as_each_maven_line_does() {
-        use MavenMode::{Maven39, Maven310};
-        for (required, current, v39, v310) in [
+    fn checks_the_java_requirement_as_each_maven_release_does() {
+        let release = |version: &str| MavenRelease::of_version(version).unwrap();
+        for (required, current, before, from_3_9_13) in [
             ("1.8", "21", true, true),
             ("17", "11", false, false),
             ("8", "1.8.0_442", true, true),
@@ -583,18 +597,19 @@ mod tests {
             ("8", "8", true, true),
             ("[17,)", "21.0.2", true, true),
         ] {
-            assert_eq!(
-                java_meets(required, current, Maven39),
-                Some(v39),
-                "{required} {current}"
-            );
-            assert_eq!(
-                java_meets(required, current, Maven310),
-                Some(v310),
-                "{required} {current}"
-            );
+            for (version, meets) in [
+                ("3.9.12", before),
+                ("3.9.13", from_3_9_13),
+                ("3.10.0", from_3_9_13),
+            ] {
+                assert_eq!(
+                    java_meets(required, current, &release(version)),
+                    Some(meets),
+                    "{version}: {required} {current}"
+                );
+            }
         }
-        assert_eq!(java_meets("[1.8", "21", Maven39), None);
-        assert_eq!(java_meets("[1.8", "21", Maven310), None);
+        assert_eq!(java_meets("[1.8", "21", &release("3.9.12")), None);
+        assert_eq!(java_meets("[1.8", "21", &release("3.10.0")), None);
     }
 }

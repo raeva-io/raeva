@@ -62,7 +62,7 @@ The destination is --m2-path, else -Dmaven.repo.local given to raeva, else local
 
 For a locked offline build, export to an empty directory of its own outside the project, as `raeva --help` shows. Its version lists then name only the locked versions, so `mvn -o` resolves what raeva.lock pins, also with a -Dmaven.repo.local.tail. Into the local repository other builds share, it adds the locked versions, removes nothing, and warns that `mvn -o` there is not a locked build.
 
-Build plugins and extensions are exported only when [plugins] lock = true in raeva.toml locks them, and what they download while they run only when [plugins] trace pins it. Otherwise fill another repository with one online Maven run and pass it as the tail. Reactor modules are not exported either: run `mvn -o` at the reactor root, or with -pl <module> -am.
+Build plugins and extensions are exported only when [plugins] lock = true in raeva.toml locks them, and what they download while they run only when [plugins] record pins it. Otherwise fill another repository with one online Maven run and pass it as the tail. Reactor modules are not exported either: run `mvn -o` at the reactor root, or with -pl <module> -am.
 
 --plan-json prints what an export into an empty directory writes, as JSON, and writes nothing: each file a repository serves, with its SHA-256 and the URL of the repository raeva.lock records for it, not a mirror's, and the text of each file the export writes itself. It covers every platform in raeva.lock and takes the digests from raeva's store, so run raeva sync first. The format is unstable.
 

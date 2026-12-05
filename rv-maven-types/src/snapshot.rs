@@ -14,6 +14,8 @@
 //! Maven's own `ArtifactUtils.isSnapshot` instead, which ignores case and
 //! requires a hyphen before a timestamp; see [`is_listed_snapshot_version`].
 
+use crate::{CoordinateField, validate_coordinate_component};
+
 const SNAPSHOT: &str = "SNAPSHOT";
 
 /// A timestamped snapshot version split into its parts.
@@ -150,8 +152,11 @@ pub fn timestamped_snapshot_version(version: &str, timestamp: &str, build: u32) 
 /// The timestamp and build number of one deployed snapshot file, the
 /// `20240101.010101-7` in `1.0-20240101.010101-7`.
 ///
-/// The timestamp always has the `YYYYMMDD.HHMMSS` shape. The order is
-/// timestamp, then build number.
+/// Maven's `DefaultVersionResolver` takes the `<snapshot>` timestamp of
+/// snapshot metadata as it is written, so besides `YYYYMMDD.HHMMSS` it can
+/// be other text, such as the commit hash JitPack writes: `main-SNAPSHOT`
+/// then resolves to `main-0d99b1a098-1`. The order is timestamp, then build
+/// number.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SnapshotStamp {
     timestamp: Box<str>,
@@ -159,13 +164,15 @@ pub struct SnapshotStamp {
 }
 
 impl SnapshotStamp {
-    /// A stamp from its parts. `None` unless `timestamp` has the
-    /// `YYYYMMDD.HHMMSS` shape.
+    /// A stamp from its parts. `None` unless `timestamp` is text a version
+    /// in a file name may hold ([`validate_coordinate_component`]).
     pub fn new(timestamp: &str, build: u32) -> Option<Self> {
-        is_snapshot_timestamp(timestamp).then(|| Self {
-            timestamp: timestamp.into(),
-            build,
-        })
+        validate_coordinate_component(CoordinateField::Version, timestamp)
+            .is_ok()
+            .then(|| Self {
+                timestamp: timestamp.into(),
+                build,
+            })
     }
 
     /// The stamp of a timestamped snapshot version such as
@@ -178,8 +185,8 @@ impl SnapshotStamp {
 
     /// The stamp of `file_version`, a file version the `SNAPSHOT` version
     /// `version` resolved to: the inverse of [`Self::resolved_version`], so
-    /// `1.020240101.010101-7` for `1.0SNAPSHOT` too. `None` for any other
-    /// pair.
+    /// `1.020240101.010101-7` for `1.0SNAPSHOT` and `main-0d99b1a098-1` for
+    /// `main-SNAPSHOT` too. `None` for any other pair.
     pub fn of_file_version(version: &str, file_version: &str) -> Option<Self> {
         let base = version.strip_suffix(SNAPSHOT)?;
         let (timestamp, build) = file_version.strip_prefix(base)?.rsplit_once('-')?;
@@ -191,7 +198,7 @@ impl SnapshotStamp {
         Self::new(timestamp, number)
     }
 
-    /// The `YYYYMMDD.HHMMSS` part.
+    /// The timestamp, `YYYYMMDD.HHMMSS` for a deployed snapshot.
     pub fn timestamp(&self) -> &str {
         &self.timestamp
     }
@@ -206,6 +213,14 @@ impl SnapshotStamp {
     /// `None` when `base_version` does not end in `SNAPSHOT`.
     pub fn resolved_version(&self, base_version: &str) -> Option<String> {
         timestamped_snapshot_version(base_version, &self.timestamp, self.build)
+    }
+
+    /// The `SNAPSHOT` version that resolves to `file_version` at this stamp:
+    /// the inverse of [`Self::resolved_version`]. `None` when
+    /// `file_version` does not end in this stamp.
+    pub fn requested_version(&self, file_version: &str) -> Option<String> {
+        let base = file_version.strip_suffix(&self.to_string())?;
+        Some(format!("{base}{SNAPSHOT}"))
     }
 }
 
@@ -371,6 +386,14 @@ mod tests {
             SnapshotStamp::of_version("1.0-20240101.010101-99999999999"),
             None
         );
-        assert_eq!(SnapshotStamp::new("2024-01-01", 1), None);
+        let jitpack = SnapshotStamp::of_file_version("main-SNAPSHOT", "main-0d99b1a098-1").unwrap();
+        assert_eq!((jitpack.timestamp(), jitpack.build()), ("0d99b1a098", 1));
+        assert_eq!(
+            jitpack.resolved_version("main-SNAPSHOT").as_deref(),
+            Some("main-0d99b1a098-1")
+        );
+        for timestamp in ["", "a/b", "a\\b", "a:b", "a\u{7}"] {
+            assert_eq!(SnapshotStamp::new(timestamp, 1), None, "{timestamp:?}");
+        }
     }
 }

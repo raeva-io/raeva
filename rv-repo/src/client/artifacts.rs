@@ -5,11 +5,11 @@ use std::sync::{Arc, Mutex};
 
 use tracing::warn;
 
-use rv_maven_types::{ArtifactCoord, BlobId, Digest};
+use rv_maven_types::{ArtifactCoord, BlobId, Digest, Sha256};
 use rv_store::metadata_cache::CacheTable;
-use rv_store::{Origin, PinCheck, Staged, Store};
+use rv_store::{Origin, Staged, Store};
 
-use super::models::PomRead;
+use super::models::{PomRead, share_unanswered};
 use super::requests::{DeferredWarnings, wrong_sha256 as wrong_sha256_warning};
 use super::{RepoClient, file_path, filter_path};
 use crate::artifact::ArtifactRequest;
@@ -21,8 +21,9 @@ use crate::routing::Route;
 /// checksum sidecar, and where it records the artifact.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FetchArtifact<'a> {
-    /// The checksum raeva.lock pins. Bytes that do not match it are not stored.
-    pub pin: Option<&'a Digest>,
+    /// The SHA-256 raeva.lock pins. Bytes that do not match it are not
+    /// stored.
+    pub pin: Option<&'a Sha256>,
     /// The coordinate to index the artifact under, in the same store lock
     /// that publishes the bytes, with the repository as its [`Origin`].
     pub index: Option<&'a ArtifactCoord>,
@@ -105,7 +106,7 @@ impl RepoClient {
     }
 
     fn note_stored(&self, repo: &crate::Repository, path: &str, blob: &BlobId, verified: bool) {
-        let pinned = || self.lock_pin(path).and_then(Digest::as_sha256) == Some(blob);
+        let pinned = || self.lock_pin(path) == Some(blob);
         if verified || !(repo.is_local() || pinned()) {
             self.note_admission(path, verified);
         }
@@ -117,12 +118,12 @@ impl RepoClient {
     /// as it checks its own download and publishes them only if they pass.
     /// Warnings wait for that call too. A `-SNAPSHOT` is the build its
     /// metadata names, read as a POM prefetch reads it. Offline, for a local
-    /// repository, and when the file fails this keeps nothing, and the later
-    /// call downloads the artifact itself. A checksum file that failed, once
-    /// retried, is kept with the file: the later call fails as its own
-    /// probe would have, without downloading the file again. `slot` is
-    /// dropped once the file has arrived, before the checksum files it
-    /// waits for.
+    /// repository, and when the file fails this keeps nothing but a miss the
+    /// run keeps, and the later call downloads the artifact itself. A
+    /// checksum file that failed, once retried, is kept with the file: the
+    /// later call fails as its own probe would have, without downloading the
+    /// file again. `slot` is dropped once the file has arrived, before the
+    /// checksum files it waits for.
     pub async fn prefetch_artifact(
         &self,
         repo: &crate::Repository,
@@ -144,8 +145,13 @@ impl RepoClient {
             else {
                 return;
             };
+            // Under the lock's choices a read takes only what the lock pins.
+            if self.holds_lock_choices() && self.lock_pin(&path).is_none() {
+                return;
+            }
             if self.known_absent(&route, &path).is_some()
                 || self.twin_fetched(&route, &path).is_some()
+                || self.kept_absent(&route, &path).await.is_some()
             {
                 return;
             }
@@ -186,7 +192,7 @@ impl RepoClient {
                     .map(Some)
             });
             let download = std::pin::pin!(async {
-                let staged = fetch_artifact_staged(
+                let fetch = fetch_artifact_staged(
                     &client,
                     &url,
                     Some(&repository_root),
@@ -196,8 +202,8 @@ impl RepoClient {
                     store,
                     None,
                     true,
-                )
-                .await;
+                );
+                let staged = crate::fetch::asked(crate::fetch::asking(route), fetch).await;
                 drop(slot);
                 staged
             });
@@ -220,7 +226,17 @@ impl RepoClient {
             }
         };
         self.sidecar_hints.note_file(&repo.url, &staged);
+        // A guess asks once, so what retries might get past is the read's
+        // to ask for.
+        if crate::fetch::is_guess()
+            && (staged.as_ref().err().into_iter())
+                .chain(checksum.as_ref().err())
+                .any(RepoError::is_transient)
+        {
+            return None;
+        }
         let (staged, _, included) = staged
+            .map_err(|err| share_unanswered(err, path))
             .inspect_err(|err| self.remember_absent(route, path, err, generation))
             .ok()?;
         Some(Prefetched {
@@ -236,8 +252,11 @@ impl RepoClient {
         format!(
             "{}
 {path}
-{}",
-            route.scope, self.require_checksums
+{}
+{:?}",
+            route.scope,
+            self.require_checksums,
+            route.sends()
         )
     }
 
@@ -287,9 +306,11 @@ impl RepoClient {
             .fetch_artifact_attempt(&route, &path, store, options)
             .await?;
         if let Some(key) = options.index {
+            let served = route.served_route();
             let origin = Origin {
-                repo_url: repo.url.clone(),
-                endpoint_url: route.endpoint.url.clone(),
+                repo_url: served.repo_url,
+                endpoint_url: served.endpoint_url,
+                endpoint_id: served.endpoint_id,
                 checksum_verified,
                 served: true,
             };
@@ -303,6 +324,13 @@ impl RepoClient {
             path,
             checksum_verified,
         })
+    }
+
+    /// Whether `store` holds the bytes raeva.lock pins for the release file
+    /// `key`, whichever route fetched them: the restore decides
+    /// whether they stand in, so no read needs them downloaded first.
+    pub fn holds_locked_bytes(&self, store: &Store, key: &ArtifactCoord) -> bool {
+        (self.release_lock_pin(&file_path(key))).is_some_and(|blob| store.get_path(blob).is_file())
     }
 
     /// The blob `store` holds for `key` as `repo` serves it now: one a
@@ -319,8 +347,25 @@ impl RepoClient {
         repo: &crate::Repository,
         key: &ArtifactCoord,
     ) -> std::result::Result<Option<BlobId>, rv_store::StoreError> {
-        let found = self.stored_from(store, repo, key, true).await?;
+        let found = self.stored_from(store, repo, key, true, true).await?;
         Ok(found.map(|(blob, _)| blob))
+    }
+
+    /// Whether [`Self::stored_artifact`] finds a blob, without counting it
+    /// as admitted: for a fetch ahead of the walk, which may ask a
+    /// repository the walk does not record the file from.
+    ///
+    /// # Errors
+    ///
+    /// The store's, when its index cannot be read.
+    pub async fn holds_stored_artifact(
+        &self,
+        store: &Store,
+        repo: &crate::Repository,
+        key: &ArtifactCoord,
+    ) -> std::result::Result<bool, rv_store::StoreError> {
+        let found = self.stored_from(store, repo, key, true, false).await?;
+        Ok(found.is_some())
     }
 
     /// [`Self::stored_artifact`], of only the bytes this route served, and
@@ -335,33 +380,42 @@ impl RepoClient {
         repo: &crate::Repository,
         key: &ArtifactCoord,
     ) -> std::result::Result<Option<(BlobId, bool)>, rv_store::StoreError> {
-        self.stored_from(store, repo, key, false).await
+        self.stored_from(store, repo, key, false, true).await
     }
 
     /// The stored blob for `key` as `repo` serves it, and whether a checksum
-    /// verified it. Bytes raeva.lock pins count without a checksum, and with
-    /// `recorded` also ones a lockfile recorded rather than the route served.
+    /// verified it, noted as admitted when `admit`. Bytes raeva.lock pins
+    /// count without a checksum, and with `recorded` also ones a lockfile
+    /// recorded rather than the route served, or that Central served under
+    /// its other name.
     async fn stored_from(
         &self,
         store: &Store,
         repo: &crate::Repository,
         key: &ArtifactCoord,
         recorded: bool,
+        admit: bool,
     ) -> std::result::Result<Option<(BlobId, bool)>, rv_store::StoreError> {
         let Some(endpoint) = self.unblocked_endpoint(repo, key) else {
             return Ok(None);
         };
-        let lookup = |unverified, recorded| {
-            store.lookup_artifact_from(key, &repo.url, &endpoint.url, unverified, recorded)
+        let route = rv_store::ServedRoute {
+            repo_url: repo.url.clone(),
+            endpoint_url: endpoint.url.clone(),
+            endpoint_id: endpoint.id.clone().unwrap_or_default(),
         };
+        let lookup =
+            |unverified, recorded| store.lookup_artifact_from(key, &route, unverified, recorded);
         for verified in [true, false] {
             if !verified && (self.require_checksums || self.rechecks(&file_path(key))) {
                 break;
             }
             if let Some(blob) = lookup(!verified, false).await?
-                && self.holds_release_pin(store, key, &blob).await?
+                && self.holds_release_pin(key, &blob)
             {
-                self.note_stored(&endpoint, &file_path(key), &blob, verified);
+                if admit {
+                    self.note_stored(&endpoint, &file_path(key), &blob, verified);
+                }
                 return Ok(Some((blob, verified)));
             }
         }
@@ -372,26 +426,55 @@ impl RepoClient {
         else {
             return Ok(None);
         };
-        match lookup(true, recorded).await? {
-            Some(blob) if holds_pin(store, &blob, pin).await? => Ok(Some((blob, false))),
-            _ => Ok(None),
+        let found = lookup(true, recorded).await?;
+        if found.as_ref() == Some(pin) {
+            return Ok(Some((pin.clone(), false)));
         }
+        // For a hint, the bytes Central served under its other name stand in
+        // for the pinned ones, as within one run ([`Self::twin_fetched`]);
+        // nothing records that this name served them.
+        if recorded
+            && found.is_none()
+            && let Some(twin) = self.router.central_twin(&self.router.route(repo))
+            && !twin.mirror.as_ref().is_some_and(|mirror| mirror.blocked)
+            && (self.ensure_filters_admit(&twin, key.gav.group.as_str(), &file_path(key))).is_ok()
+            && store
+                .lookup_artifact_from(key, &twin.served_route(), true, false)
+                .await?
+                .as_ref()
+                == Some(pin)
+        {
+            return Ok(Some((pin.clone(), false)));
+        }
+        // A directory on this file system has one origin under every
+        // spelling raeva.lock records as one, such as a path through a link:
+        // where this spelling has no answer, another's stands in when its
+        // latest answer is exactly the pinned bytes. A web route's miss
+        // costs no further query.
+        if found.is_some() || !(repo.is_local() || endpoint.is_local()) {
+            return Ok(None);
+        }
+        for row in store.served_by(key, pin).await? {
+            if crate::same_route(&self.origins, &row, &route)
+                && store
+                    .lookup_artifact_from(key, &row, true, recorded)
+                    .await?
+                    .as_ref()
+                    == Some(pin)
+            {
+                return Ok(Some((pin.clone(), false)));
+            }
+        }
+        Ok(None)
     }
 
     /// Whether stored `blob` may stand for `key`: it matches the pin
     /// raeva.lock gives the release file or timestamped snapshot build, if
     /// any. Under `--update` too, other bytes are not the repository's answer,
     /// so the file is fetched again.
-    async fn holds_release_pin(
-        &self,
-        store: &Store,
-        key: &ArtifactCoord,
-        blob: &BlobId,
-    ) -> std::result::Result<bool, rv_store::StoreError> {
-        match self.release_file_pin(&file_path(key)) {
-            Some(pin) => holds_pin(store, blob, pin).await,
-            None => Ok(true),
-        }
+    fn holds_release_pin(&self, key: &ArtifactCoord, blob: &BlobId) -> bool {
+        self.release_file_pin(&file_path(key))
+            .is_none_or(|pin| pin == blob)
     }
 
     /// The endpoint that serves `repo`, or `None` behind a blocked mirror
@@ -444,7 +527,7 @@ impl RepoClient {
         route: &Route<'_>,
         req: &ArtifactRequest,
         read: PomRead,
-        pin: Option<&Digest>,
+        pin: Option<&Sha256>,
     ) -> Result<String> {
         self.ensure_repo_allows_version(&route.endpoint, &req.version)?;
         self.ensure_filters_admit(route, &req.group_id, &filter_path(req))?;
@@ -469,14 +552,32 @@ impl RepoClient {
             // A miss a prefetch met stands for this read, credential
             // warnings included.
             let _ = route.auth();
+            self.keep_jar_miss(route, path, &miss).await;
+            return Err(miss);
+        }
+        if let Some(miss) = self.kept_absent(route, path).await {
             return Err(miss);
         }
         let generation = self.credential_generation();
-        let result = self.fetch_artifact_once(route, path, store, options).await;
+        let result = (self.fetch_artifact_once(route, path, store, options).await)
+            .map_err(|err| share_unanswered(err, path));
         if let Err(err) = &result {
             self.remember_absent(route, path, err, generation);
+            self.keep_jar_miss(route, path, err).await;
         }
         result
+    }
+
+    /// Keep `err` for `path` on `route` in the metadata cache when it is a
+    /// 404, 401 or 403, for [`Self::kept_absent`], which alone reads it.
+    async fn keep_jar_miss(&self, route: &Route<'_>, path: &str, err: &RepoError) {
+        if let Some(version) = path.rsplit('/').nth(1)
+            && !route.endpoint.is_local()
+            && let Ok(sent) = route.auth()
+        {
+            let scope = self.miss_scope(route, version, sent);
+            (self.keep_miss(route, path, version, scope.as_deref(), err)).await;
+        }
     }
 
     /// The miss recorded for `path` on `route` in this run. A repository
@@ -496,7 +597,7 @@ impl RepoClient {
     /// [`Self::release_lock_pin`] names, whichever repository serves them.
     /// Other bytes would otherwise sit in the store as that repository's
     /// copy of a coordinate the lock pins.
-    fn required_pin<'a>(&'a self, path: &str, options: FetchArtifact<'a>) -> Option<&'a Digest> {
+    fn required_pin<'a>(&'a self, path: &str, options: FetchArtifact<'a>) -> Option<&'a Sha256> {
         (options.pin).or_else(|| self.release_lock_pin(path))
     }
 
@@ -532,15 +633,8 @@ impl RepoClient {
             return Ok((blob, verified));
         }
         let accepted = match self.required_pin(path, options) {
-            Some(pin) => holds_pin(store, &blob, pin).await?,
-            None => {
-                verified
-                    || !self.require_checksums
-                    || match self.lock_pin(path) {
-                        Some(pin) => holds_pin(store, &blob, pin).await?,
-                        None => false,
-                    }
-            }
+            Some(pin) => *pin == blob,
+            None => verified || !self.require_checksums || self.lock_pin(path) == Some(&blob),
         };
         if !accepted || !store.exists_async(&blob).await {
             return self.download_artifact(route, path, store, options).await;
@@ -571,7 +665,7 @@ impl RepoClient {
         store: &Store,
         options: FetchArtifact<'_>,
     ) -> Result<Option<BlobId>> {
-        let Some(pin @ Digest::Sha256(sha256)) = self.required_pin(path, options) else {
+        let Some(pin) = self.required_pin(path, options) else {
             return Ok(None);
         };
         if !path.ends_with(".pom") {
@@ -582,7 +676,7 @@ impl RepoClient {
             let cached =
                 self.cache_get_entry(CacheTable::Pom, scope, path, Some(pin), PomRead::Use);
             if let Some((bytes, _)) = cached.await?
-                && BlobId::from_bytes(&bytes) == *sha256
+                && BlobId::from_bytes(&bytes) == *pin
             {
                 return Ok(Some(store.put_bytes(&bytes).await?));
             }
@@ -606,12 +700,9 @@ impl RepoClient {
         let client = self.transport.client_for(&url)?;
         let repository_root = repo.base_url()?;
         let auth = route.auth()?;
-        // A SHA-256 pin checks the file without its sidecar, which is read
-        // only when the bytes do not match a lock pin.
-        let pin = match options.pin {
-            Some(pin) => pin.as_sha256(),
-            None => self.lock_pin(path).and_then(Digest::as_sha256),
-        };
+        // A pin checks the file without its sidecar, which is read only when
+        // the bytes do not match a lock pin.
+        let pin = options.pin.or_else(|| self.lock_pin(path));
         // Otherwise the sidecar and the file are requested together. The
         // file waits in a private temporary file until the sidecar has
         // decided the checks, so nothing is published unverified. The
@@ -625,16 +716,19 @@ impl RepoClient {
         }
         let fresh = prefetched.is_none();
         let download = || {
-            fetch_artifact_staged(
-                &client,
-                &url,
-                Some(&repository_root),
-                auth,
-                &self.fetch,
-                self.progress.as_ref(),
-                store,
-                options.index,
-                true,
+            crate::fetch::asked(
+                crate::fetch::asking(route),
+                fetch_artifact_staged(
+                    &client,
+                    &url,
+                    Some(&repository_root),
+                    auth,
+                    &self.fetch,
+                    self.progress.as_ref(),
+                    store,
+                    options.index,
+                    true,
+                ),
             )
         };
         // What a sidecar probe beside the file logs waits for the file.
@@ -701,28 +795,41 @@ impl RepoClient {
                 expected: expected.clone(),
                 actual: actual.clone(),
                 check: IntegritySource::Header,
+                served: None,
             });
         }
-        let checksum = match included.filter(|_| sha1.is_some()) {
-            Some(included) => Some(Some(included)),
-            None => checksum.transpose()?,
-        };
         // A pin verifies or refuses the bytes without a sidecar: the
         // required one, or the one raeva.lock records when the bytes match it.
         let required = self.required_pin(path, options);
-        let pinned = required.is_some()
-            || self
-                .lock_pin(path)
-                .and_then(Digest::as_sha256)
-                .is_some_and(|pin| staged.blob() == pin);
-        let checksum = match checksum {
-            Some(checksum) => checksum,
-            None if pinned => None,
-            None => self.fetch_checksum(route, path).await?,
+        let pinned = required.is_some() || self.lock_pin(path) == Some(staged.blob());
+        let checksum = match included.filter(|_| sha1.is_some()) {
+            Some(included) => Ok(Some(included)),
+            None => match checksum.transpose() {
+                Ok(Some(checksum)) => Ok(checksum),
+                Ok(None) if pinned => Ok(None),
+                Ok(None) => self.fetch_checksum(route, path).await,
+                Err(err) => Err(err),
+            },
         };
+        // A checksum file that is missing, or unreadable as one, leaves the
+        // body to be the file asked for.
+        if !pinned
+            && !repo.is_local()
+            && matches!(checksum, Ok(None) | Err(RepoError::InvalidMetadata(_)))
+            && let Some(refused) = route.refuse(
+                path,
+                crate::unlike::of_unvouched_staged(path, &staged).await,
+            )
+        {
+            return Err(refused);
+        }
+        let checksum = checksum?;
         let unverified = checksum.is_none() && !pinned && !repo.is_local();
         if unverified && self.require_checksums {
-            return Err(RepoError::MissingChecksum(path.to_string()));
+            return Err(RepoError::MissingChecksum {
+                path: path.to_string(),
+                page: None,
+            });
         }
 
         // A `.sha256` that disagrees leaves the bytes to the `.sha1`, else
@@ -746,6 +853,7 @@ impl RepoClient {
             sidecar: checksum.as_ref(),
             pin: required,
             index: options.index,
+            served_by: Some(route),
         };
         let verified = match (
             publish_artifact(&url, transfer, store, staged, checks).await,
@@ -766,6 +874,7 @@ impl RepoClient {
                     expected: expected.clone(),
                     actual,
                     check: IntegritySource::Sidecar,
+                    served: None,
                 });
             }
             (verified, _) => verified?,
@@ -789,17 +898,4 @@ impl RepoClient {
 
         Ok((verified.blob, checksum.is_some()))
     }
-}
-
-/// Whether `blob` holds the bytes `pin` names: a SHA-256 pin is the blob id,
-/// another algorithm's is checked against the stored file.
-async fn holds_pin(
-    store: &Store,
-    blob: &BlobId,
-    pin: &Digest,
-) -> std::result::Result<bool, rv_store::StoreError> {
-    Ok(match pin.as_sha256() {
-        Some(pinned) => pinned == blob,
-        None => matches!(store.check_pin_async(blob, pin).await?, PinCheck::Match),
-    })
 }

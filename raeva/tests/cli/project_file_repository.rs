@@ -781,6 +781,357 @@ fn a_repository_beside_the_project_moves_with_the_tree() {
     }
 }
 
+/// A seed restored through a symbolic link to the project serves an
+/// offline export from the same home: the restore takes the routes of the
+/// repository beside the project that the lock records, through whichever
+/// path names it.
+#[cfg(unix)]
+#[test]
+fn a_seed_restored_through_a_link_exports_offline_from_the_same_home() {
+    let (stub, _server) = empty_repository();
+    let base = TempDir::new().expect("base");
+    let base = dunce::canonicalize(base.path()).expect("canonical base");
+    let tree = base.join("real/tree");
+    let project = tree.join("proj");
+    fs::create_dir_all(tree.join(".mvn")).expect("create .mvn");
+    fs::create_dir_all(&project).expect("create project");
+    publish_lib(&tree.join("shared"));
+    write_repo_toml(&project, "stub", &stub);
+    let url = "file://${maven.multiModuleProjectDirectory}/shared/";
+    fs::write(project.join("pom.xml"), lib_pom_with(url)).expect("write pom.xml");
+    std::os::unix::fs::symlink("real", base.join("via")).expect("link");
+    let linked = base.join("via/tree/proj");
+    let home = TempDir::new().expect("home");
+    assert_success(&run_raeva(&linked, home.path(), &["sync"]), "sync");
+    let seed = base.join("seed");
+    let seed = seed.to_str().unwrap();
+    let saved = run_raeva(&linked, home.path(), &["seed", "save", seed]);
+    assert_success(&saved, "seed save");
+
+    let restored = TempDir::new().expect("home");
+    let output = run_raeva(&linked, restored.path(), &["seed", "restore", seed]);
+    assert_success(&output, "seed restore");
+    let m2 = base.join("m2");
+    let output = run_raeva(
+        &linked,
+        restored.path(),
+        &["--offline", "export-m2", "--m2-path", m2.to_str().unwrap()],
+    );
+    assert_success(&output, "offline export-m2 after the restore");
+    assert_eq!(
+        fs::read(lib_dir(&m2).join("lib-1.0.jar")).expect("exported jar"),
+        LIB_JAR
+    );
+    let again = base.join("seed again");
+    let output = run_raeva(
+        &linked,
+        restored.path(),
+        &["seed", "save", again.to_str().unwrap()],
+    );
+    assert_success(&output, "seed save from the restored home");
+}
+
+/// A project reached through a symbolic link and by the path it leads to is
+/// one project, and the repository beside it one repository, declared as
+/// the path the run reached the project by: what a run through one path
+/// stored, `sync --frozen`, `raeva mvn` and `export-m2` through the other
+/// take offline from the same home.
+#[cfg(unix)]
+#[test]
+fn a_project_through_a_link_and_by_its_own_path_reads_one_store() {
+    let server = crate::plugin_lock::repository();
+    let url = format!("http://{}/", server.addr());
+    let (template, _) = crate::plugin_lock::plugin_project(&url);
+    let base = TempDir::new().expect("base");
+    let base = dunce::canonicalize(base.path()).expect("canonical base");
+    let real = base.join("real/proj");
+    copy_dir(template.path(), &real);
+    publish_lib(&base.join("real/shared"));
+    let pom = fs::read_to_string(real.join("pom.xml")).expect("pom.xml");
+    let pom = pom.replacen(
+        "</project>",
+        "<repositories><repository><id>shared</id>\
+         <url>file://${maven.multiModuleProjectDirectory}/../shared/</url></repository>\
+         </repositories>\
+         <dependencies><dependency><groupId>org.test</groupId><artifactId>lib</artifactId>\
+         <version>1.0</version></dependency></dependencies></project>",
+        1,
+    );
+    fs::write(real.join("pom.xml"), pom).expect("write pom.xml");
+    crate::maven_build::fake_launcher(&real.join("mvnw"), "3.9.12", "mvnw");
+    std::os::unix::fs::symlink("real", base.join("via")).expect("link");
+    let linked = base.join("via/proj");
+    for (first, then) in [(&linked, &real), (&real, &linked)] {
+        let case = format!("synced in {}, run in {}", first.display(), then.display());
+        for written in ["raeva.lock", "raeva.toml", "mvnw.args"] {
+            let _ = fs::remove_file(real.join(written));
+        }
+        let home = TempDir::new().expect("home");
+        fs::create_dir_all(home.path().join(".m2")).expect("create .m2");
+        // The mirror leaves the repository beside the project to itself.
+        fs::write(
+            home.path().join(".m2/settings.xml"),
+            format!(
+                "<settings><mirrors><mirror><id>stub</id><url>{url}</url>\
+                 <mirrorOf>external:*</mirrorOf></mirror></mirrors></settings>"
+            ),
+        )
+        .expect("write settings.xml");
+        let sync = run_raeva(first, home.path(), &["sync", "--build", "test"]);
+        assert_success(&sync, &format!("{case}: sync --build"));
+        let frozen = run_raeva(then, home.path(), &["--offline", "sync", "--frozen"]);
+        assert_success(&frozen, &format!("{case}: sync --frozen"));
+        let mvn = run_raeva(then, home.path(), &["mvn", "test"]);
+        assert_success(&mvn, &format!("{case}: raeva mvn"));
+        assert!(real.join("mvnw.args").exists(), "{case}: Maven did not run");
+        let m2 = base.join("m2");
+        let _ = fs::remove_dir_all(&m2);
+        let args = ["--offline", "export-m2", "--m2-path", m2.to_str().unwrap()];
+        assert_success(
+            &run_raeva(then, home.path(), &args),
+            &format!("{case}: export-m2"),
+        );
+        assert_eq!(
+            fs::read(lib_dir(&m2).join("lib-1.0.jar")).expect("exported jar"),
+            LIB_JAR,
+            "{case}"
+        );
+    }
+}
+
+/// A plugin and a build extension from a plugin repository beside the
+/// project, which the POM names as the path the run reached the project
+/// by, through a symbolic link, and also declares under another id as a
+/// repository: a seed saved there restores into a fresh home through the
+/// plugin repository's route, by either path, and with the repository gone
+/// the store stands for its jars: a sync keeps the lock that the
+/// extension's handler types a dependency in, and `raeva mvn` and `sync
+/// --frozen` run. Central serves the same POMs, as the store keeps no POM a
+/// file: repository serves.
+#[cfg(unix)]
+#[test]
+fn a_plugin_from_a_repository_beside_a_linked_project_restores_from_a_seed() {
+    // Central serves Maven's own plugins, the POMs of these two with other
+    // jars, and `t:web`, a war the build extension types.
+    let server = StubServer::start(|request| {
+        let jar = |artifact: &str| match artifact {
+            "demo-maven-plugin" | "bext" => (crate::plugin_lock::OTHER_JAR, true),
+            _ => (crate::plugin_lock::JAR, true),
+        };
+        let path = request.path.trim_start_matches('/');
+        match path.starts_with("t/web/1/web-1.war") {
+            true => crate::common::with_sha256(path, [("t/web/1/web-1.war", b"web")]),
+            false => crate::plugin_lock::serve(request, None, jar, |_| false),
+        }
+    });
+    let stub = format!("http://{}/", server.addr());
+    let base = TempDir::new().expect("base");
+    let base = dunce::canonicalize(base.path()).expect("canonical base");
+    let real = base.join("real/proj");
+    let shared = base.join("real/shared");
+    for artifact in ["demo-maven-plugin", "bext"] {
+        let dir = shared.join(format!("t/{artifact}/1"));
+        fs::create_dir_all(&dir).expect("create repository");
+        let pom = crate::common::pom(artifact, "<packaging>maven-plugin</packaging>");
+        fs::write(dir.join(format!("{artifact}-1.pom")), pom).expect("write pom");
+        let jar = match artifact {
+            "bext" => crate::artifact_types::extension_jar(b"bext"),
+            _ => crate::plugin_lock::JAR.to_vec(),
+        };
+        fs::write(dir.join(format!("{artifact}-1.jar")), jar).expect("write jar");
+    }
+    fs::create_dir_all(real.join(".mvn")).expect("create .mvn");
+    fs::write(
+        real.join("pom.xml"),
+        crate::common::pom(
+            "app",
+            "<packaging>pom</packaging><repositories><repository><id>deps</id>\
+             <url>file://${maven.multiModuleProjectDirectory}/../shared/</url></repository>\
+             </repositories><dependencies><dependency><groupId>t</groupId>\
+             <artifactId>web</artifactId><version>1</version><type>executable-war</type>\
+             </dependency></dependencies><pluginRepositories><pluginRepository><id>shared</id>\
+             <url>file://${maven.multiModuleProjectDirectory}/../shared/</url>\
+             </pluginRepository></pluginRepositories><build><extensions><extension>\
+             <groupId>t</groupId><artifactId>bext</artifactId><version>1</version>\
+             </extension></extensions><plugins><plugin><groupId>t</groupId>\
+             <artifactId>demo-maven-plugin</artifactId><version>1</version><executions>\
+             <execution><phase>validate</phase><goals><goal>run</goal></goals></execution>\
+             </executions></plugin></plugins></build>",
+        ),
+    )
+    .expect("write pom.xml");
+    crate::maven_build::fake_launcher(&real.join("mvnw"), "3.9.12", "mvnw");
+    std::os::unix::fs::symlink("real", base.join("via")).expect("link");
+    let linked = base.join("via/proj");
+    let settings = |home: &Path| {
+        fs::create_dir_all(home.join(".m2")).expect("create .m2");
+        fs::write(
+            home.join(".m2/settings.xml"),
+            format!(
+                "<settings><mirrors><mirror><id>stub</id><url>{stub}</url>\
+                 <mirrorOf>external:*</mirrorOf></mirror></mirrors></settings>"
+            ),
+        )
+        .expect("write settings.xml");
+    };
+    let home = TempDir::new().expect("home");
+    settings(home.path());
+    let sync = run_raeva(&linked, home.path(), &["sync", "--build", "test"]);
+    assert_success(&sync, "sync --build");
+    let seed = base.join("seed");
+    let seed = seed.to_str().unwrap();
+    assert_success(
+        &run_raeva(&linked, home.path(), &["seed", "save", seed]),
+        "seed save",
+    );
+
+    // With the repository gone, the store alone holds the two jars.
+    fs::rename(&shared, base.join("away")).expect("move the repository away");
+    for project in [&linked, &real] {
+        let case = format!("run in {}", project.display());
+        let restored = TempDir::new().expect("home");
+        settings(restored.path());
+        let output = run_raeva(project, restored.path(), &["seed", "restore", seed]);
+        assert_success(&output, &format!("{case}: seed restore"));
+        // The stored jars stand for the extension that types `t:web`, so a
+        // sync keeps the lock rather than resolve it again.
+        let output = run_raeva(project, restored.path(), &["sync", "--build", "test"]);
+        assert_success(&output, &format!("{case}: sync"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("Resolving"), "{case}: {stderr}");
+        let _ = fs::remove_file(real.join("mvnw.args"));
+        let output = run_raeva(project, restored.path(), &["mvn", "test"]);
+        assert_success(&output, &format!("{case}: raeva mvn"));
+        assert!(real.join("mvnw.args").exists(), "{case}: Maven did not run");
+        let frozen = ["--offline", "sync", "--frozen"];
+        let output = run_raeva(project, restored.path(), &frozen);
+        assert_success(&output, &format!("{case}: sync --frozen"));
+    }
+}
+
+/// A repository beside the project written with
+/// `${maven.multiModuleProjectDirectory}`, which a mirror serves, is not
+/// reported as ignored: the declaration as written, a file: URL whose host
+/// is the expression, waits for the interpolated one, which the mirror
+/// serves.
+#[test]
+fn a_mirrored_repository_named_by_the_project_directory_is_not_reported_ignored() {
+    let mirror = StubServer::start(|request| {
+        let files = [
+            ("org/test/lib/1.0/lib-1.0.pom", LIB_POM),
+            ("org/test/lib/1.0/lib-1.0.jar", LIB_JAR),
+        ];
+        crate::common::with_sha1(request.path.trim_start_matches('/'), files)
+    });
+    let url = format!("http://{}/", mirror.addr());
+    let base = TempDir::new().expect("base");
+    let project = base.path().join("proj");
+    fs::create_dir_all(project.join(".mvn")).expect("create .mvn");
+    publish_lib(&base.path().join("shared"));
+    fs::write(
+        project.join("pom.xml"),
+        "<project><modelVersion>4.0.0</modelVersion><groupId>org.test</groupId>\
+         <artifactId>app</artifactId><version>1</version><repositories><repository>\
+         <id>shared</id><url>file://${maven.multiModuleProjectDirectory}/../shared/</url>\
+         </repository></repositories><dependencies><dependency><groupId>org.test\
+         </groupId><artifactId>lib</artifactId><version>1.0</version></dependency>\
+         </dependencies></project>",
+    )
+    .expect("write pom.xml");
+    let home = TempDir::new().expect("home");
+    fs::create_dir_all(home.path().join(".m2")).expect("create .m2");
+    fs::write(
+        home.path().join(".m2/settings.xml"),
+        format!(
+            "<settings><mirrors><mirror><id>m</id><url>{url}</url><mirrorOf>shared</mirrorOf>\
+             </mirror><mirror><id>c</id><url>{url}</url><mirrorOf>external:*</mirrorOf>\
+             </mirror></mirrors></settings>"
+        ),
+    )
+    .expect("write settings.xml");
+    for args in [&["sync"][..], &["--offline", "sync", "--frozen"]] {
+        let output = run_raeva(&project, home.path(), args);
+        assert_success(&output, &args.join(" "));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains("REPOSITORY_IGNORED"), "{args:?}: {stderr}");
+    }
+    let lock = fs::read_to_string(project.join("raeva.lock")).expect("raeva.lock");
+    assert!(lock.contains("repo_url = \"../shared/\""), "{lock}");
+}
+
+/// A plugin from a plugin repository beside the project, which a mirror
+/// serves: with the metadata cache gone, `sync --frozen` offline takes its
+/// POM from the store, as it does a plugin's from Central, through the
+/// repository at the directory raeva.lock records relative to the project,
+/// under the spelling the POM gives it there, here through a link.
+#[cfg(unix)]
+#[test]
+fn an_offline_check_takes_a_mirrored_plugin_pom_beside_the_project_from_the_store() {
+    let server = StubServer::start(|request| {
+        crate::plugin_lock::serve(
+            request,
+            None,
+            |_| (crate::plugin_lock::JAR, true),
+            |_| false,
+        )
+    });
+    let mirror = format!("http://{}/", server.addr());
+    let base = TempDir::new().expect("base");
+    let real = base.path().join("real");
+    fs::create_dir_all(real.join("shared")).expect("create repository");
+    std::os::unix::fs::symlink(&real, base.path().join("via")).expect("link");
+    for (dir, url) in [
+        (
+            "real/proj",
+            "file://${maven.multiModuleProjectDirectory}/../shared/",
+        ),
+        (
+            "via/proj",
+            "file://${maven.multiModuleProjectDirectory}/../shared/",
+        ),
+        ("via/proj", "file://${project.basedir}/../shared/"),
+    ] {
+        let project = base.path().join(dir);
+        fs::create_dir_all(project.join(".mvn")).expect("create .mvn");
+        fs::write(
+            project.join("pom.xml"),
+            crate::common::pom(
+                "app",
+                &format!("<packaging>pom</packaging><pluginRepositories><pluginRepository><id>shared</id>\
+                 <url>{url}</url></pluginRepository>\
+                 </pluginRepositories><build><plugins><plugin><groupId>t</groupId>\
+                 <artifactId>demo-maven-plugin</artifactId><version>1</version><executions>\
+                 <execution><phase>validate</phase><goals><goal>run</goal></goals></execution>\
+                 </executions></plugin></plugins></build>"),
+            ),
+        )
+        .expect("write pom.xml");
+        crate::maven_build::fake_launcher(&project.join("mvnw"), "3.9.12", "mvnw");
+        let home = TempDir::new().expect("home");
+        fs::create_dir_all(home.path().join(".m2")).expect("create .m2");
+        fs::write(
+            home.path().join(".m2/settings.xml"),
+            format!(
+                "<settings><mirrors><mirror><id>m</id><url>{mirror}</url><mirrorOf>shared</mirrorOf>\
+                 </mirror><mirror><id>c</id><url>{mirror}</url><mirrorOf>external:*</mirrorOf>\
+                 </mirror></mirrors></settings>"
+            ),
+        )
+        .expect("write settings.xml");
+        let sync = run_raeva(&project, home.path(), &["sync", "--build", "test"]);
+        assert_success(&sync, &format!("sync --build in {dir} with {url}"));
+        let lock = fs::read_to_string(project.join("raeva.lock")).expect("raeva.lock");
+        assert!(lock.contains("repo_url = \"../shared/\""), "{lock}");
+        fs::remove_file(home.path().join("metadata.db")).expect("remove metadata.db");
+        for file in ["metadata.db-wal", "metadata.db-shm"] {
+            let _ = fs::remove_file(home.path().join(file));
+        }
+        let frozen = run_raeva(&project, home.path(), &["--offline", "sync", "--frozen"]);
+        assert_success(&frozen, &format!("sync --frozen in {dir} with {url}"));
+        fs::remove_dir_all(&project).expect("remove the project");
+    }
+}
+
 /// A project moved without the repository beside it does not pass
 /// `--frozen`: a URL that still names the repository where it was records
 /// another relative origin from the new place, and one written relative to

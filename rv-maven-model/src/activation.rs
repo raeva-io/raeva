@@ -216,8 +216,8 @@ pub fn host_property(environment: &ModelEnvironment, name: &str) -> Option<HostP
             environment.host_java_version(),
         ))),
         "java.home" => known(environment.host_java_home()),
-        "maven.version" => known(Some(mode.version())),
-        "maven.build.version" => known(Some(mode.build_version())),
+        "maven.version" => known(Some(environment.maven_release().version())),
+        "maven.build.version" => known(environment.maven_release().build_version()),
         "org.jline.terminal.exec.redirectPipeCreationMode" => known(Some(JLINE_REDIRECT_MODE)),
         "maven.multiModuleProjectDirectory" => known(environment.launcher_root()),
         _ => HostProperty::Unread,
@@ -366,10 +366,13 @@ fn jdk_on_every_patch(entry: &str, spec: &str) -> Option<bool> {
                 .filter(|_| part.bytes().all(|b| b.is_ascii_digit()))
         })
         .collect::<Option<_>>()?;
+    let bounds = jdk_bounds(spec);
     let mut values: BTreeSet<i32> = BTreeSet::from([0, i32::MAX]);
-    for part in spec.split(|c: char| !(c.is_ascii_digit() || c == '-' || c == '+')) {
-        if let Ok(number) = part.parse::<i32>() {
-            values.extend([number.saturating_sub(1), number, number.saturating_add(1)]);
+    for bound in &bounds {
+        for part in java_split(&bound.value, &['.']).into_iter().take(3) {
+            if let Ok(number) = part.parse::<i32>() {
+                values.extend([number.saturating_sub(1), number, number.saturating_add(1)]);
+            }
         }
     }
     values.retain(|value| *value >= 0);
@@ -387,7 +390,7 @@ fn jdk_on_every_patch(entry: &str, spec: &str) -> Option<bool> {
     }
     let mut answers = versions.iter().map(|version| {
         let text: Vec<String> = version.iter().map(i32::to_string).collect();
-        jdk_in_range(spec, &text.join("."))
+        in_jdk_bounds(&bounds, &text.join("."))
     });
     let first = answers.next()??;
     answers.all(|answer| answer == Some(first)).then_some(first)
@@ -561,6 +564,10 @@ impl ActivationContext {
         }
     }
 
+    fn reads_project_basedir(&self) -> bool {
+        (self.environment.maven_release()).has(crate::MavenChange::ProjectBasedirInFileActivation)
+    }
+
     /// Maven 3.10's `${project.rootDirectory}` for the project in
     /// [`Self::base_dir`], in the 3.10 mode only.
     pub(crate) fn root_directory(&self) -> Option<PathBuf> {
@@ -573,11 +580,12 @@ impl ActivationContext {
     }
 
     /// Whether `name` is a directory of the project that a `<file>` path
-    /// reads ahead of the properties: `${basedir}`, `${project.basedir}`
-    /// and, in the 3.10 mode, `${project.rootDirectory}`.
+    /// reads ahead of the properties: `${basedir}`, from Maven 3.9.5
+    /// `${project.basedir}` and, in the 3.10 mode, `${project.rootDirectory}`.
     pub(crate) fn is_file_directory(&self, name: &str) -> bool {
         match name {
-            "basedir" | "project.basedir" => self.base_dir.is_some(),
+            "basedir" => self.base_dir.is_some(),
+            "project.basedir" => self.base_dir.is_some() && self.reads_project_basedir(),
             "project.rootDirectory" => {
                 self.base_dir.is_some() && self.environment.maven_mode() == MavenMode::Maven310
             }
@@ -585,14 +593,16 @@ impl ActivationContext {
         }
     }
 
-    /// The values of `${basedir}`, `${project.basedir}` and, in the 3.10
-    /// mode, `${project.rootDirectory}`.
+    /// The directories a `<file>` path reads ahead of the properties, by
+    /// name, with their values.
     pub fn file_directories(&self) -> Vec<(&'static str, String)> {
         let mut directories = Vec::new();
         if let Some(base) = &self.base_dir {
             let base = base.to_string_lossy().into_owned();
-            directories.push(("basedir", base.clone()));
-            directories.push(("project.basedir", base));
+            if self.reads_project_basedir() {
+                directories.push(("project.basedir", base.clone()));
+            }
+            directories.push(("basedir", base));
         }
         if let Some(root) = self.root_directory() {
             directories.push(("project.rootDirectory", root.to_string_lossy().into_owned()));
@@ -671,29 +681,49 @@ impl ActivationContext {
     /// repository: a dependency's, a parent of one, or an imported BOM,
     /// unless `maven.model.dependencyInterpolation.full` is `true`.
     pub(crate) fn restricts_interpolation(&self) -> bool {
+        self.repository_model() && !self.full_interpolation()
+    }
+
+    fn full_interpolation(&self) -> bool {
         let full = |properties: &HashMap<String, String>| {
             (properties.get(FULL_EXTERNAL_INTERPOLATION))
                 .is_some_and(|value| value.eq_ignore_ascii_case("true"))
         };
-        self.repository_model() && !full(&self.properties) && !full(&self.system_properties)
+        full(&self.properties) || full(&self.system_properties)
     }
 
     /// Whether Maven 3.10 reads this model from a repository, so activates
-    /// its profiles apart and never its `<file>` profiles.
+    /// its profiles apart and never its `<file>` profiles; from 3.10.1 not
+    /// where `maven.model.dependencyInterpolation.full` is `true`.
     pub(crate) fn repository_model(&self) -> bool {
+        let release = self.environment.maven_release();
         self.environment.maven_mode() == MavenMode::Maven310
             && self.property_source != PropertySource::User
+            && !(release.has(crate::MavenChange::FullInterpolationActivatesProfiles)
+                && self.full_interpolation())
     }
 
     /// The active settings.xml profile properties, then the user
     /// properties, that model interpolation reads ahead of the model's own:
     /// in a [`Self::restricts_interpolation`] model only those Maven 3.10
-    /// reads there.
+    /// reads there, without a `packaging` Maven 3.9 added that holds its
+    /// own expression, which Maven passes over for the model's.
     pub(crate) fn model_user_properties(&self) -> impl Iterator<Item = (&String, &String)> {
         let restricted = self.restricts_interpolation();
+        let user = (self.properties.iter()).filter(|(name, value)| !self.passes_over(name, value));
         (self.settings_properties.iter())
-            .chain(&self.properties)
+            .chain(user)
             .filter(move |(name, _)| !restricted || is_safe_external_property(name))
+    }
+
+    /// Whether `name` is the `packaging` user property Maven 3.9 added from
+    /// a `<packaging>${packaging}</packaging>`, which its interpolator
+    /// passes over. A `-D` value that holds its own expression is not:
+    /// Maven fails on it.
+    pub(crate) fn passes_over(&self, name: &str, value: &str) -> bool {
+        self.packaging_injected
+            && name == "packaging"
+            && crate::properties::holds_own_expression(name, value)
     }
 
     /// Properties for activation interpolation, with the POM's own properties first.
@@ -783,8 +813,8 @@ impl ActivationContext {
                 Some(java_specification_version(self.environment.java_version()))
             }
             "java.home" => self.environment.java_home(),
-            "maven.version" => Some(self.environment.maven_mode().version()),
-            "maven.build.version" => Some(self.environment.maven_mode().build_version()),
+            "maven.version" => Some(self.environment.maven_release().version()),
+            "maven.build.version" => self.environment.maven_release().build_version(),
             "org.jline.terminal.exec.redirectPipeCreationMode" => (self.environment.maven_mode()
                 == MavenMode::Maven310)
                 .then_some(JLINE_REDIRECT_MODE),
@@ -826,8 +856,14 @@ impl ActivationContext {
                     .filter(|_| !windows || self.environment.windows_os_name().is_some()),
             ),
             ("os.arch", self.environment.os_arch()),
-            ("maven.version", Some(mode.version())),
-            ("maven.build.version", Some(mode.build_version())),
+            (
+                "maven.version",
+                Some(self.environment.maven_release().version()),
+            ),
+            (
+                "maven.build.version",
+                self.environment.maven_release().build_version(),
+            ),
             (
                 "org.jline.terminal.exec.redirectPipeCreationMode",
                 (mode == MavenMode::Maven310).then_some(JLINE_REDIRECT_MODE),
@@ -860,9 +896,13 @@ impl ActivationContext {
     ///
     /// `os.detected.*` is what os-maven-plugin sets from the JVM's `os.name`
     /// and `os.arch`, below a value [`Self::system_properties`] holds, as a
-    /// dependency's model sees the project's `-D` values.
+    /// dependency's model sees the project's `-D` values, in a build that
+    /// loads the plugin.
     pub(crate) fn interpolation_system_properties(&self) -> HashMap<String, String> {
         let mut properties = self.activation_system_properties();
+        if !self.environment.detects_os() {
+            return properties;
+        }
         for key in crate::properties::OS_DETECTED_PROPERTIES {
             if self.system_properties.contains_key(key) {
                 continue;
@@ -1084,7 +1124,7 @@ impl Activation {
             .filter(|_| !user_set("java.version"));
         let host_java_home = ctx.environment.host_java_home().is_some();
         let answered_on_every_edition = self
-            .answer_on_every_windows_edition(ctx, &ctx.environment.detached())
+            .answer_on_every_windows_edition(ctx, &ctx.environment.quiet())
             .is_some();
         let unread_value = |name: &str| {
             // A JVM option may set it in a way raeva does not read.
@@ -1136,12 +1176,18 @@ impl Activation {
                 .find(|read| unread(read))
                 .map(str::to_string)
         };
-        // Maven 3.9.12 and 3.10.0 interpolate every kind of condition with
-        // all system properties, so text still holding one of these after
+        // From Maven 3.9.7 every kind of condition is interpolated with all
+        // system properties, so text still holding one of these after
         // interpolation would be compared as written where Maven compares
         // the host's value. Condition interpolation leaves `java.home` out,
-        // as model interpolation does, except in a `<file>` path.
+        // as model interpolation does, except in a `<file>` path. Before,
+        // only a `<file>` path reads any.
         let unread_text = |name: &str| unread(name) || name == "java.home";
+        let interpolated = (ctx.environment.maven_release())
+            .has(crate::MavenChange::ActivationConditionsInterpolated);
+        let in_condition = |text: &Option<String>, unread: &dyn Fn(&str) -> bool| {
+            interpolated.then(|| in_text(text, unread)).flatten()
+        };
         let target_jdk = ctx
             .environment
             .target_jdk()
@@ -1192,10 +1238,10 @@ impl Activation {
                 && !SYSTEM_PROPERTY_NAMES.contains(&name);
             found = tested
                 .or(compared)
-                .or_else(|| in_text(&property.name, &unread_text))
+                .or_else(|| in_condition(&property.name, &unread_text))
                 .or_else(|| {
                     (!unset)
-                        .then(|| in_text(&property.value, &unread_text))
+                        .then(|| in_condition(&property.value, &unread_text))
                         .flatten()
                 });
             if found.is_some() {
@@ -1209,7 +1255,7 @@ impl Activation {
                 (&mut stripped.arch, &os.arch),
                 (&mut stripped.version, &os.version),
             ] {
-                if let Some(name) = in_text(text, &unread_text) {
+                if let Some(name) = in_condition(text, &unread_text) {
                     found.get_or_insert(name);
                     *field = None;
                 }
@@ -1239,7 +1285,7 @@ impl Activation {
                 others.os = None;
             }
         }
-        if let Some(name) = in_text(&self.jdk, &unread_text) {
+        if let Some(name) = in_condition(&self.jdk, &unread_text) {
             found.get_or_insert(name);
             others.jdk = None;
         }
@@ -1272,7 +1318,7 @@ impl Activation {
         ];
         let decided = (conditions.contains(&true) || others.file.is_some())
             && !others
-                .explicit_conditions_active(ctx, &ctx.environment.detached())
+                .explicit_conditions_active(ctx, &ctx.environment.quiet())
                 .unwrap_or(true);
         (!decided).then_some(name)
     }
@@ -1374,11 +1420,15 @@ impl Activation {
             })?;
         }
         if let Some(jdk) = &self.jdk {
-            if (jdk.starts_with('[') || jdk.starts_with('(')) && !jdk.is_ascii() {
+            // Maven fails on an empty `java.version` before it reads `<jdk>`.
+            if (jdk.starts_with('[') || jdk.starts_with('('))
+                && !jdk_bounds_ascii(jdk)
+                && set_java_version(ctx).is_none_or(|version| !version.is_empty())
+            {
                 return Err(ActivationError::NonAsciiJdkRange(jdk.clone()));
             }
             test((&interpolation.jdk, jdk_java), &|reads| {
-                Ok(jdk_active(jdk, self.jdk_from_input, ctx, reads))
+                jdk_active(jdk, self.jdk_from_input, ctx, reads)
             })?;
         }
         if let Some(property) = &self.property {
@@ -1460,7 +1510,11 @@ impl Activation {
         let property = (activation.property.iter_mut()).flat_map(|p| [&mut p.name, &mut p.value]);
         let os = (activation.os.iter_mut())
             .flat_map(|os| [&mut os.name, &mut os.family, &mut os.arch, &mut os.version]);
-        for text in property.chain(os).chain([&mut activation.jdk]).flatten() {
+        // Before Maven 3.9.7 only a `<file>` path is interpolated.
+        let interpolated = (ctx.environment.maven_release())
+            .has(crate::MavenChange::ActivationConditionsInterpolated);
+        let conditions = property.chain(os).chain([&mut activation.jdk]);
+        for text in conditions.flatten().filter(|_| interpolated) {
             *text = with_os_name(text, name);
         }
         let file = (activation.file.iter_mut()).flat_map(|f| [&mut f.exists, &mut f.missing]);
@@ -1517,6 +1571,9 @@ pub(crate) struct ProfileSelection {
     /// For each profile, whether its activation read `java.version`, also
     /// through a lookup that keeps only the expression.
     pub(crate) reads_java: Vec<bool>,
+    /// For each profile, the set variables outside the allowlist its
+    /// activation read.
+    pub(crate) hidden: Vec<crate::environment::HiddenReads>,
     /// For each profile, the property its activation tests that raeva does
     /// not read from the host, if any.
     pub(crate) unread: Vec<Option<String>>,
@@ -1602,7 +1659,7 @@ pub(crate) fn is_active_by_default(profile: &crate::Profile) -> bool {
 /// Maven 3.10 selects the profiles of a model it reads from a repository
 /// apart: it leaves out every profile with a `<file>` condition, and the
 /// conditions see no user property, with `own`, the POM's `<properties>`
-/// as written, below the system properties.
+/// as written, below the system properties in 3.10.0 only.
 pub(crate) fn select_profiles(
     profiles: &[crate::Profile],
     own: &crate::PropertyMap,
@@ -1610,6 +1667,13 @@ pub(crate) fn select_profiles(
 ) -> Result<ProfileSelection, PomError> {
     use std::collections::HashSet;
 
+    let none = crate::PropertyMap::new();
+    let own = match (ctx.environment.maven_release())
+        .has(crate::MavenChange::RepositoryProfilesWithoutOwnProperties)
+    {
+        true => &none,
+        false => own,
+    };
     let external = ctx.repository_model().then(|| ctx.external_activation(own));
     let ctx = external.as_ref().unwrap_or(ctx);
 
@@ -1622,11 +1686,14 @@ pub(crate) fn select_profiles(
     let mut selection = Vec::with_capacity(profiles.len());
     let mut reads = Vec::with_capacity(profiles.len());
     let mut reads_java = Vec::with_capacity(profiles.len());
+    let mut hidden = Vec::with_capacity(profiles.len());
     let mut unread = Vec::with_capacity(profiles.len());
     for (index, profile) in profiles.iter().enumerate() {
         let id = profile.id.as_str();
         let mut read = BTreeSet::new();
         let java_read = Arc::new(AtomicBool::new(false));
+        let hidden_read = crate::environment::HiddenReads::default();
+        hidden.push(Arc::clone(&hidden_read));
         let file =
             (profile.activation.as_ref()).is_some_and(|activation| activation.file.is_some());
         if explicit_inactive.contains(id) || (external.is_some() && file) {
@@ -1639,7 +1706,8 @@ pub(crate) fn select_profiles(
         let selected = explicit_active.contains(id)
             || match &profile.activation {
                 Some(activation) => {
-                    let recorder = ctx.environment.selection(&java_read);
+                    let recorder =
+                        (ctx.environment.selection(&java_read)).collecting_hidden(&hidden_read);
                     let active = activation
                         .explicit_conditions_active(ctx, &recorder)
                         .map_err(|error| error.into_pom_error(id))?;
@@ -1670,6 +1738,7 @@ pub(crate) fn select_profiles(
         },
         reads,
         reads_java,
+        hidden,
         unread,
         selected: selection,
     })
@@ -1704,8 +1773,17 @@ enum ActivationError {
         construct: String,
         why: &'static str,
     },
+    /// A `<jdk>` condition where `java.version` is empty.
+    NoJavaVersion,
     /// A `<jdk>` range with a character that is not ASCII, held here.
     NonAsciiJdkRange(String),
+    /// A condition the locked release reads unlike the releases raeva
+    /// follows: what it is, and the change that release lacks.
+    Unfollowed {
+        construct: &'static str,
+        release: crate::MavenRelease,
+        change: crate::MavenChange,
+    },
 }
 
 impl ActivationError {
@@ -1725,11 +1803,25 @@ impl ActivationError {
                  characters, more than the {MAX_REGEX_LENGTH} raeva compiles",
                 bounded(id)
             ),
+            ActivationError::NoJavaVersion => {
+                format!(
+                    "Failed to determine Java version for profile {}",
+                    bounded(id)
+                )
+            }
             ActivationError::UnsupportedRegex { construct, why } => format!(
                 "Failed to determine activation for profile {}: regex: {} is not supported, {why}",
                 bounded(id),
                 bounded(&construct)
             ),
+            ActivationError::Unfollowed {
+                construct,
+                release,
+                change,
+            } => {
+                let construct = format!("the {construct} of profile {}", bounded(id));
+                return PomError::Unlockable(release.unfollowed(&construct, change));
+            }
             // `Integer.parseInt` reads the bounds, and takes the decimal
             // digits of the JDK's Unicode version.
             ActivationError::NonAsciiJdkRange(range) => {
@@ -1791,7 +1883,7 @@ fn property_active(
         // so a transitive POM cannot key a profile off a host secret.
         let allowed = ctx.environment.allows_env(key);
         if !allowed {
-            ctx.environment.warn_hidden_env(key);
+            recorder.warn_hidden_env(key, None);
         }
         // Unset, the variable gives way to the model's own value, so the
         // outcome follows the variable's value rather than the condition.
@@ -1958,8 +2050,8 @@ pub(crate) fn property_matches(name: &str, value: Option<&str>, actual: Option<&
 }
 
 /// Match Maven 3.9's `OperatingSystemProfileActivator`. It lowercases the
-/// expected and actual values before comparing, strips one leading `!` after
-/// that, and reads the actual values from the system properties, so a `-D`
+/// expected and actual values before comparing, the expected ones not in
+/// 3.9.7, strips one leading `!` after that, and reads the actual values from the system properties, so a `-D`
 /// override of `os.name`, `os.arch` or `os.version` applies here too. An empty
 /// `<os/>` never activates. The values are the POM reader's trimmed text,
 /// interpolated and not trimmed again. `<version>` is only tested, and a bad
@@ -1971,25 +2063,48 @@ fn os_active(
 ) -> Result<bool, ActivationError> {
     let mut active =
         os.family.is_some() || os.name.is_some() || os.arch.is_some() || os.version.is_some();
-    let actual = |key: &str| {
-        recorder.record_user_property(key);
-        ctx.user_or_system_property(key).map(str::to_lowercase)
+    let release = ctx.environment.maven_release();
+    // Before 3.9.7 plexus-utils reads the JVM's own values, which a `-D`
+    // of `mvn` does not change.
+    let overridden = release.has(crate::MavenChange::OsConditionsReadUserProperties);
+    let actual = |key: &str| match overridden {
+        true => {
+            recorder.record_user_property(key);
+            ctx.user_or_system_property(key).map(str::to_lowercase)
+        }
+        false => ctx.system_property(key).map(str::to_lowercase),
     };
     let name = actual("os.name");
+    let case_sensitive = release.has(crate::MavenChange::OsConditionsCaseSensitive);
+    let expected = |value: &str| match case_sensitive {
+        true => value.to_string(),
+        false => value.to_lowercase(),
+    };
     if active && let Some(family) = &os.family {
         // `dos` and `unix` test the JVM's `path.separator`, which `-D` sets.
         // The lock lists a set one whether or not a condition reads it.
         let separator = ctx.user_or_system_property("path.separator");
-        active = family_matches(family, name.as_deref(), separator);
+        active = family_matches(&expected(family), name.as_deref(), separator);
     }
-    if active && let Some(expected) = &os.name {
-        active = exact_matches(expected, name.as_deref());
+    if active && let Some(name_test) = &os.name {
+        active = exact_matches(&expected(name_test), name.as_deref());
     }
-    if active && let Some(expected) = &os.arch {
-        active = exact_matches(expected, actual("os.arch").as_deref());
+    if active && let Some(arch) = &os.arch {
+        active = exact_matches(&expected(arch), actual("os.arch").as_deref());
     }
-    if active && let Some(expected) = &os.version {
-        active = version_matches(expected, actual("os.version").as_deref())?;
+    if active && let Some(version) = &os.version {
+        if !release.has(crate::MavenChange::OsVersionAsWritten) {
+            return Err(ActivationError::Unfollowed {
+                construct: "<os> <version>",
+                release: release.clone(),
+                change: crate::MavenChange::OsVersionAsWritten,
+            });
+        }
+        let actual = actual("os.version");
+        active = match case_sensitive && !version.starts_with("regex:") {
+            true => exact_matches(version, actual.as_deref()),
+            false => version_matches(version, actual.as_deref())?,
+        };
     }
     Ok(active)
 }
@@ -2002,11 +2117,10 @@ pub(crate) fn negation(test: &str) -> (bool, &str) {
     }
 }
 
-/// `<name>` and `<arch>`: equality after lowercasing. An unknown actual value
-/// matches neither `x` nor `!x`.
-fn exact_matches(expected: &str, actual: Option<&str>) -> bool {
-    let test = expected.to_lowercase();
-    let (reverse, test) = negation(&test);
+/// `<name>` and `<arch>`: equality with the lowercased actual value. An
+/// unknown actual value matches neither `x` nor `!x`.
+fn exact_matches(test: &str, actual: Option<&str>) -> bool {
+    let (reverse, test) = negation(test);
     actual.is_some_and(|actual| (actual == test) != reverse)
 }
 
@@ -2016,14 +2130,19 @@ fn exact_matches(expected: &str, actual: Option<&str>) -> bool {
 fn version_matches(expected: &str, actual: Option<&str>) -> Result<bool, ActivationError> {
     match expected.strip_prefix("regex:") {
         Some(pattern) => full_regex_match(pattern, actual),
-        None => Ok(exact_matches(expected, actual)),
+        None => Ok(exact_matches(&expected.to_lowercase(), actual)),
     }
 }
 
-fn family_matches(expected: &str, os_name: Option<&str>, path_separator: Option<&str>) -> bool {
-    let test = expected.to_lowercase();
-    let (reverse, test) = negation(&test);
-    os_name.is_some_and(|os_name| is_family(test, os_name, path_separator) != reverse)
+fn family_matches(test: &str, os_name: Option<&str>, path_separator: Option<&str>) -> bool {
+    let (reverse, test) = negation(test);
+    // Maven 3.9.7 compares a family as written, so one not in lowercase
+    // names none it knows and is lowercased to be looked up in `os.name`.
+    let lower = test.to_lowercase();
+    os_name.is_some_and(|os_name| match lower == test {
+        true => is_family(test, os_name, path_separator) != reverse,
+        false => os_name.contains(&lower) != reverse,
+    })
 }
 
 /// Maven 3.9's `org.apache.maven.utils.Os.isFamily` for a lowercased family
@@ -2061,29 +2180,25 @@ fn jdk_active(
     text_from_host: bool,
     ctx: &ActivationContext,
     recorder: &ModelEnvironment,
-) -> bool {
+) -> Result<bool, ActivationError> {
     // `JdkVersionProfileActivator` reads the system properties, which hold
     // the `-D` values.
     recorder.record_user_property("java.version");
-    let found = ctx
-        .properties
-        .get("java.version")
-        .or_else(|| ctx.system_properties.get("java.version"));
-    match found {
-        // Maven refuses an empty `java.version` before it reads `<jdk>`.
-        Some(found) => !found.is_empty() && jdk_matches(jdk, found),
+    match set_java_version(ctx) {
+        Some(found) if found.is_empty() => Err(ActivationError::NoJavaVersion),
+        Some(found) => Ok(jdk_matches(jdk, found)),
         // Every host `java.version` starts with the empty prefix.
-        None if jdk.is_empty() => true,
+        None if jdk.is_empty() => Ok(true),
         None => {
             recorder.record(if text_from_host {
                 HostInput::JavaVersion
             } else {
                 HostInput::Jdk(jdk.to_string())
             });
-            jdk_matches(
+            Ok(jdk_matches(
                 jdk,
                 tested_java_version(ctx.environment.host_java_version(), &ctx.environment),
-            )
+            ))
         }
     }
 }
@@ -2104,11 +2219,36 @@ struct JdkBound {
     closed: bool,
 }
 
-/// Maven classifies comma-separated pieces by their brackets and ignores
-/// pieces with no bracket. A single bound gets an open upper bound of 99999999.
+/// The `java.version` a `-D` or system property sets, if one does.
+fn set_java_version(ctx: &ActivationContext) -> Option<&String> {
+    (ctx.properties.get("java.version")).or_else(|| ctx.system_properties.get("java.version"))
+}
+
+/// Whether the parts of the `<jdk>` range `range` that Maven parses with
+/// `Integer.parseInt`, the first three numbers of the bounds it compares,
+/// are ASCII. The rest of the range Maven never parses.
+fn jdk_bounds_ascii(range: &str) -> bool {
+    jdk_bounds(range).iter().all(|bound| {
+        (java_split(&bound.value, &['.']).into_iter())
+            .take(3)
+            .all(|part| part.is_ascii())
+    })
+}
+
 fn jdk_in_range(range: &str, actual: &str) -> Option<bool> {
+    in_jdk_bounds(&jdk_bounds(range), actual)
+}
+
+/// The bounds Maven compares `java.version` with for the `<jdk>` range
+/// `range`. Maven classifies comma-separated pieces by their brackets,
+/// ignores pieces with no bracket and reads only the first two it keeps.
+/// A single bound gets an open upper bound of 99999999.
+fn jdk_bounds(range: &str) -> Vec<JdkBound> {
     let mut bounds: Vec<JdkBound> = Vec::new();
     for token in java_split(range, &[',']) {
+        if bounds.len() == 2 {
+            break;
+        }
         let (value, closed) = if token.starts_with('[') {
             (token.replace('[', ""), true)
         } else if token.starts_with('(') {
@@ -2123,7 +2263,8 @@ fn jdk_in_range(range: &str, actual: &str) -> Option<bool> {
             continue;
         };
         bounds.push(JdkBound {
-            value: value.trim().to_string(),
+            // Java's `trim` drops the characters up to the space only.
+            value: value.trim_matches(|c| c <= ' ').to_string(),
             closed,
         });
     }
@@ -2133,6 +2274,10 @@ fn jdk_in_range(range: &str, actual: &str) -> Option<bool> {
             closed: false,
         });
     }
+    bounds
+}
+
+fn in_jdk_bounds(bounds: &[JdkBound], actual: &str) -> Option<bool> {
     use std::cmp::Ordering::*;
     match jdk_relation(actual, bounds.first()?, true)? {
         Equal => Some(true),
@@ -2479,14 +2624,14 @@ mod tests {
         let host = crate::HostSnapshot::for_testing(&[]).with_java_version("1.8.0_442");
         let environment = host.environment("linux", "x86_64");
         for (mode, name, value, active) in [
-            (MavenMode::Maven39, "maven.version", "3.9.12", true),
-            (MavenMode::Maven310, "maven.version", "3.9.12", false),
-            (MavenMode::Maven310, "maven.version", "3.10.0", true),
+            (MavenMode::Maven39, "maven.version", "3.9.16", true),
+            (MavenMode::Maven310, "maven.version", "3.9.16", false),
+            (MavenMode::Maven310, "maven.version", "3.10.2", true),
             (MavenMode::Maven310, "!maven.version", "", false),
             (
                 MavenMode::Maven310,
                 "maven.build.version",
-                "Apache Maven 3.10.0 (c43a36b8d67be7e0805a411bc0898af1a51f5472)",
+                "Apache Maven 3.10.2 (61b8bc355f4c4325463c22aa9afe4e7811a290f8)",
                 true,
             ),
             (MavenMode::Maven39, "maven.home", "", true),
@@ -3138,7 +3283,7 @@ mod tests {
             ("!linux", None, false),
         ] {
             assert_eq!(
-                exact_matches(expected, actual),
+                exact_matches(&expected.to_lowercase(), actual),
                 matches,
                 "{expected:?} on {actual:?}"
             );
@@ -3275,6 +3420,12 @@ mod tests {
         };
         assert!(!os_active(&os("windows"), &ctx, &ctx.environment).unwrap());
         assert!(os_active(&os("unix"), &ctx, &ctx.environment).unwrap());
+        // Only a build that loads os-maven-plugin has them.
+        assert!(
+            !ctx.interpolation_system_properties()
+                .contains_key("os.detected.name")
+        );
+        ctx.environment = (ctx.environment).with_os_detection(&crate::OsDetection::new(true));
         let detected = ctx.interpolation_system_properties();
         assert_eq!(
             detected.get("os.detected.name").map(String::as_str),
@@ -3346,6 +3497,30 @@ mod tests {
             ("21-ea", "[21,22)", None),
         ] {
             assert_eq!(jdk_on_every_patch(entry, spec), expected, "{entry} {spec}");
+        }
+        // Only the first three numbers of the first two bounds are read,
+        // whatever follows them: Maven 3.9.12 and 3.10.0 on JDK 17 and 21
+        // activate `[17,18),10000,10010` and `[17,18),[20,22)` on 17 alone.
+        // Testing every number the text spells took hours for 2,000 of them.
+        let numbers = |prefix: &str| {
+            (0..2000)
+                .map(|n| format!("{prefix}{}", 10_000 + n))
+                .collect::<Vec<_>>()
+        };
+        for spec in [
+            format!("[17,18),{}", numbers("").join(",")),
+            format!("[17,18),{}", numbers("[").join(",")),
+            format!("[17.0.0.{},18)", numbers("").join(".")),
+        ] {
+            for (entry, active) in [("17", true), ("21", false)] {
+                let (sender, receiver) = std::sync::mpsc::channel();
+                let spec = spec.clone();
+                std::thread::spawn(move || {
+                    let _ = sender.send(jdk_on_every_patch(entry, &spec));
+                });
+                let answer = receiver.recv_timeout(std::time::Duration::from_secs(60));
+                assert_eq!(answer, Ok(Some(active)), "{entry}");
+            }
         }
         for (entry, value, expected) in [
             ("21", "21", None),
@@ -3453,13 +3628,43 @@ mod tests {
             let active = activation(&format!("<jdk>{jdk}</jdk>")).is_active(&ctx);
             assert_eq!(active, expected, "<jdk>{jdk}</jdk>");
         }
-        // Maven refuses an empty `java.version` and activates no `<jdk>`.
-        for jdk in ["", "!17", "17"] {
+        // Only the numbers Maven parses must be ASCII: Maven 3.9.12 on JDK
+        // 17 activates `[17,18),é`, and with `-Djava.version=` fails
+        // `[1é,18)` for the Java version too.
+        let jdk = |range: &str, java: &str| {
+            let mut ctx = ActivationContext::default();
+            ctx.properties.insert("java.version".into(), java.into());
+            (activation(&format!("<jdk>{range}</jdk>")).evaluate("j", &ctx))
+                .map(|(active, _)| active)
+                .map_err(|error| error.to_string())
+        };
+        assert_eq!(jdk("[17,18),\u{e9}", "17.0.2"), Ok(true));
+        assert_eq!(jdk("[17.0.0.\u{e9},18)", "17.0.2"), Ok(true));
+        for range in ["[1\u{e9},18)", "[17,1\u{ff18})", "[\u{3000}17,18)"] {
+            let error = jdk(range, "17.0.2").unwrap_err();
+            assert!(error.contains("not ASCII"), "{range}: {error}");
+            let error = jdk(range, "").unwrap_err();
+            assert!(
+                error.contains("Failed to determine Java version"),
+                "{range}: {error}"
+            );
+        }
+        // An empty `java.version` fails the profile, whatever its `<jdk>` and
+        // other conditions, as Maven 3.9.12 and 3.10.0 fail the build with
+        // `-Djava.version=` in .mvn/maven.config ("Failed to determine Java
+        // version for profile j").
+        for condition in [
+            "<jdk></jdk>",
+            "<jdk>!17</jdk>",
+            "<jdk>[17,)</jdk><property><name>x</name></property>",
+        ] {
             let mut ctx = ActivationContext::default();
             ctx.properties.insert("java.version".into(), String::new());
-            assert!(
-                !activation(&format!("<jdk>{jdk}</jdk>")).is_active(&ctx),
-                "<jdk>{jdk}</jdk> on -Djava.version="
+            let error = activation(condition).evaluate("j", &ctx).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "invalid model: Failed to determine Java version for profile j",
+                "{condition}"
             );
         }
     }
@@ -3544,6 +3749,8 @@ mod tests {
     fn os_version_follows_maven() {
         let version = Some("7.2.9-arch1-1");
         assert!(version_matches("7.2.9-ARCH1-1", version).unwrap());
+        // An uppercase prefix is a literal.
+        assert!(!version_matches("REGEX:.*", version).unwrap());
         assert!(version_matches("regex:7\\.2\\..*", version).unwrap());
         assert!(!version_matches("regex:7\\.2\\.9-ARCH.*", version).unwrap());
         assert!(version_matches("!1.0", version).unwrap());

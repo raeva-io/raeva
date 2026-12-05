@@ -14,6 +14,9 @@ use crate::repository::Repository;
 pub(crate) struct Auth {
     pub(crate) scheme: Scheme,
     pub(crate) sent: SentCredential,
+    /// The `urls` of the `[[auth]]` entry it came from, which bound every
+    /// request it goes with; empty for an entry that lists none.
+    pub(crate) urls: Vec<String>,
 }
 
 /// Repository authentication methods.
@@ -45,6 +48,11 @@ impl fmt::Debug for Auth {
 }
 
 impl Auth {
+    /// Whether this credential may go with a request to `url`.
+    pub(crate) fn sends_to(&self, url: &url::Url) -> bool {
+        self.urls.is_empty() || rv_config::url_under(&self.urls, url.as_str())
+    }
+
     pub(crate) fn apply(&self, request: RequestBuilder) -> RequestBuilder {
         match &self.scheme {
             Scheme::Basic { username, password } => {
@@ -74,6 +82,12 @@ impl Auth {
                 field(token.expose_secret().as_bytes());
             }
         }
+        // The urls decide which requests the credential goes with, so a
+        // changed list asks again.
+        field(b"urls");
+        for url in &self.urls {
+            field(url.as_bytes());
+        }
         digest.finalize_hex()
     }
 }
@@ -92,8 +106,33 @@ pub struct SentCredential {
     pub unset_variables: Vec<String>,
 }
 
+/// The credential a request sends, by where it comes from: see
+/// [`AuthStore::sends`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Sends {
+    Nothing,
+    Entry {
+        file: CredentialFile,
+        by_id: bool,
+    },
+    /// An incomplete entry: the request fails before it is sent.
+    Refused,
+}
+
+impl Sends {
+    pub(crate) fn of(auth: Option<&Auth>) -> Self {
+        match auth {
+            None => Self::Nothing,
+            Some(auth) => Self::Entry {
+                file: auth.sent.file,
+                by_id: auth.sent.id.is_some(),
+            },
+        }
+    }
+}
+
 /// A file credentials are read from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CredentialFile {
     /// The project `raeva.toml`.
     Project,
@@ -145,9 +184,13 @@ impl ConfigAuthLayers {
         ]
     }
 
-    /// Whether a layer holds a default credential, one without an id.
-    fn has_default(&self) -> bool {
-        (self.by_file().iter()).any(|(_, configs)| configs.iter().any(|entry| entry.id.is_none()))
+    /// The first entry without an id whose `urls` take `url`, by file.
+    fn default_for(&self, url: &str) -> Option<(CredentialFile, &AuthConfig)> {
+        (self.by_file().into_iter()).find_map(|(file, configs)| {
+            (configs.iter())
+                .find(|entry| entry.id.is_none() && entry.sends_to(url))
+                .map(|entry| (file, entry))
+        })
     }
 }
 
@@ -165,7 +208,7 @@ impl From<&AuthConfigLayers> for ConfigAuthLayers {
 pub(crate) struct AuthStore {
     layers: ConfigAuthLayers,
     // Warn-once dedup for credential warnings, keyed by a per-kind prefix
-    // (`id-withheld:`, `default-withheld`) so the kinds cannot collide.
+    // so the kinds cannot collide.
     unusable_warned: Arc<Mutex<HashSet<String>>>,
     // Per-instance dedup so independent AuthStores (e.g. per-test fixtures)
     // do not interfere with each other's CLEARTEXT_AUTH warning state.
@@ -180,12 +223,6 @@ pub(crate) struct AuthStore {
     /// these: such a POM must not choose where the secret goes, but a
     /// corporate parent may pair another id with a host the project uses.
     named_origins: Option<NamedOrigins>,
-    /// The origins of the repositories and mirrors that the user's own
-    /// files name (see [`rv_config::Config::user_endpoint_urls`]), when the
-    /// store was built from a configuration. An entry without an id goes
-    /// only to these: nothing else ties it to an origin, and the project's
-    /// POMs and `raeva.toml` must not choose where it goes.
-    user_origins: Option<Arc<HashSet<String>>>,
     /// Where Maven 3.10 sends a settings.xml server's username and
     /// password, in that mode.
     credential_scope: Option<Arc<CredentialScope>>,
@@ -218,9 +255,12 @@ impl Default for AuthStore {
 
 impl AuthStore {
     pub(crate) fn from_config(config: &rv_config::Config) -> Result<Self> {
-        let configured = (config.all_repositories().map(|repo| repo.url.as_str()))
-            .chain(config.mirrors().iter().map(|mirror| mirror.url.as_str()))
-            .chain(config.user_endpoint_urls().iter().map(String::as_str));
+        // `own_repositories` keeps a config.toml repository whose id
+        // another file's repository takes.
+        let configured = (config.all_repositories())
+            .chain(config.own_repositories())
+            .map(|repo| repo.url.as_str())
+            .chain(config.mirrors().iter().map(|mirror| mirror.url.as_str()));
         let named = NamedOrigins::default();
         (configured.chain(
             config
@@ -230,28 +270,18 @@ impl AuthStore {
                 .map(String::as_str),
         ))
         .for_each(|url| named.add(url));
-        let user_origins = config
-            .user_endpoint_urls()
-            .iter()
-            .filter_map(|url| http_origin(url))
-            .collect();
         Ok(Self {
             named_origins: Some(named),
-            user_origins: Some(Arc::new(user_origins)),
             credential_scope: config.credential_scope().cloned().map(Arc::new),
             ..Self::new(ConfigAuthLayers::from(config.auth_layers()))
         })
     }
 
-    /// Treat `urls` as the configured repositories, which the user's own
-    /// files name.
+    /// Treat `urls` as the configured repositories.
     #[cfg(test)]
     pub(crate) fn with_configured_urls(mut self, urls: &[&str]) -> Self {
         let named = NamedOrigins::default();
         urls.iter().for_each(|url| named.add(url));
-        self.user_origins = Some(Arc::new(
-            urls.iter().filter_map(|url| http_origin(url)).collect(),
-        ));
         self.named_origins = Some(named);
         self
     }
@@ -285,7 +315,6 @@ impl AuthStore {
             unusable_warned: Arc::new(Mutex::new(HashSet::new())),
             cleartext_warned: Arc::new(Mutex::new(HashSet::new())),
             named_origins: None,
-            user_origins: None,
             credential_scope: None,
             #[cfg(test)]
             lookups: Arc::default(),
@@ -311,21 +340,11 @@ impl AuthStore {
     }
 
     /// Look up auth for `repo`, the endpoint of a [`crate::routing::Route`].
-    ///
-    /// `host_changed` is the route's `cross_origin`: the endpoint is a mirror
-    /// on another origin than the repository it replaced. The user's default
-    /// (no-id) credential is then withheld, since a third-party CDN must not
-    /// receive a Nexus bearer token. Id-matched entries still apply: the user
-    /// paired that id with that endpoint.
-    pub(crate) fn for_repository_with_policy(
-        &self,
-        repo: &Repository,
-        host_changed: bool,
-    ) -> Result<Option<Auth>> {
+    pub(crate) fn for_repository(&self, repo: &Repository) -> Result<Option<Auth>> {
         #[cfg(test)]
         self.lookups
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let Some(resolved) = self.lookup_auth(repo, host_changed)? else {
+        let Some(resolved) = self.lookup_auth(repo)? else {
             return Ok(None);
         };
         // Auth resolved. If we'd attach it over plaintext HTTP to a
@@ -341,10 +360,10 @@ impl AuthStore {
         Ok(Some(resolved))
     }
 
-    /// Whether an entry could give `repo` a credential: its id's, or the
-    /// default unless `host_changed`. Wider than the lookup and silent.
-    pub(crate) fn has_credential(&self, repo: &Repository, host_changed: bool) -> bool {
-        (!host_changed && self.layers.has_default())
+    /// Whether an entry could give `repo` a credential: its id's, or one
+    /// without an id that lists its URL. Wider than the lookup and silent.
+    pub(crate) fn has_credential(&self, repo: &Repository) -> bool {
+        self.layers.default_for(&repo.url).is_some()
             || repo.id.as_deref().is_some_and(|id| {
                 (self.layers.by_file().iter()).any(|(_, configs)| {
                     (configs.iter().find(|entry| entry.id.as_deref() == Some(id)))
@@ -353,7 +372,46 @@ impl AuthStore {
             })
     }
 
-    fn lookup_auth(&self, repo: &Repository, host_changed: bool) -> Result<Option<Auth>> {
+    /// The credential [`Self::for_repository`] gives `repo`, told without
+    /// reading a secret or warning: the entry of its id or the default for
+    /// its URL, by the file that holds it, or none. Two requests that send
+    /// the same may share an answer.
+    pub(crate) fn sends(&self, repo: &Repository) -> Sends {
+        if let Some(id) = repo.id.as_deref() {
+            for (file, configs) in self.layers.by_file() {
+                let Some(config) = configs.iter().find(|entry| entry.id.as_deref() == Some(id))
+                else {
+                    continue;
+                };
+                if config.password_dropped {
+                    return Sends::Nothing;
+                }
+                if config.token.is_none() && config.username.is_none() && config.password.is_none()
+                {
+                    continue;
+                }
+                if self.keeps_id_credential_from(repo)
+                    || (file == CredentialFile::Settings
+                        && config.token.is_none()
+                        && self.out_of_scope(id, repo))
+                {
+                    return Sends::Nothing;
+                }
+                return match (complete_scheme(config, ""), config.sends_to(&repo.url)) {
+                    (Err(_), _) => Sends::Refused,
+                    (Ok(_), false) => Sends::Nothing,
+                    (Ok(_), true) => Sends::Entry { file, by_id: true },
+                };
+            }
+        }
+        match self.layers.default_for(&repo.url) {
+            Some((_, config)) if complete_scheme(config, "").is_err() => Sends::Refused,
+            Some((file, _)) => Sends::Entry { file, by_id: false },
+            None => Sends::Nothing,
+        }
+    }
+
+    fn lookup_auth(&self, repo: &Repository) -> Result<Option<Auth>> {
         if let Some(id) = repo.id.as_deref() {
             for (file, configs) in self.layers.by_file() {
                 let source = file.label();
@@ -390,7 +448,11 @@ impl AuthStore {
                     {
                         return Ok(None);
                     }
+                    // A partly filled entry fails wherever its urls point.
                     let auth = build_complete_auth(config, file, source)?;
+                    if self.withholds_unlisted(id, config, repo, source) {
+                        return Ok(None);
+                    }
                     tracing::debug!(
                         repo_id = id,
                         auth_method = auth.method(),
@@ -402,31 +464,49 @@ impl AuthStore {
             }
         }
 
-        if host_changed {
-            // Only a default credential that exists is withheld; without one
-            // there is nothing to say.
-            if self.layers.has_default() {
-                tracing::warn!(
-                    sec_code = "CROSS_HOST_MIRROR",
-                    repo_url = %rv_config::redact_repository_url(&repo.url),
-                    "not sending the default credential to the mirror {}, which is on another host than the repository it mirrors",
-                    rv_config::redact_repository_url(&repo.url)
-                );
-            }
-            return Ok(None);
-        }
-
-        if self.withholds_default_credential(repo) {
-            return Ok(None);
-        }
-
-        for (file, configs) in self.layers.by_file() {
-            if let Some(config) = configs.iter().find(|entry| entry.id.is_none()) {
+        match self.layers.default_for(&repo.url) {
+            Some((file, config)) => {
                 let source = format!("{} default", file.label());
-                return build_complete_auth(config, file, &source).map(Some);
+                build_complete_auth(config, file, &source).map(Some)
             }
+            None => Ok(None),
         }
-        Ok(None)
+    }
+
+    /// Whether the entry for `id` is kept from `repo` because it lists
+    /// `urls` and none of them takes the repository's URL. Reported once per
+    /// id and origin.
+    fn withholds_unlisted(
+        &self,
+        id: &str,
+        entry: &AuthConfig,
+        repo: &Repository,
+        source: &str,
+    ) -> bool {
+        if entry.sends_to(&repo.url) {
+            return false;
+        }
+        let origin = shown_origin(&repo.url);
+        let reason = match rv_config::path_encodes_a_separator(&repo.url) {
+            true => {
+                "that repository's URL has a percent-encoded slash, backslash or dot, or an \
+                 encoding a server may read another way, which the [[auth]] entry's urls \
+                 never take"
+            }
+            false => "the [[auth]] entry's urls do not list that repository's URL",
+        };
+        let key = format!("id-unlisted:{id}\u{1f}{origin}\u{1f}{reason}");
+        let (id, source) = (id.to_string(), source.to_string());
+        self.warn_unusable_once(key, move || {
+            tracing::warn!(
+                sec_code = "ID_CREDENTIAL_WITHHELD",
+                repo_id = id,
+                origin = %origin,
+                auth_source = source,
+                "not sending the credential for repository id '{id}' to {origin}: {reason}"
+            )
+        });
+        true
     }
 
     /// Whether the entry for `id` is kept from `repo`, which a fetched POM
@@ -435,17 +515,7 @@ impl AuthStore {
     /// are trusted to pair their ids with `settings.xml` servers, as in
     /// Maven. Reported once per id and origin.
     fn withholds_id_credential(&self, id: &str, repo: &Repository, source: &str) -> bool {
-        if repo.provenance() != crate::Provenance::FetchedPom {
-            return false;
-        }
-        let Some(named) = self.named_origins.as_ref() else {
-            return false;
-        };
-        let origin = http_origin(&repo.url);
-        if origin
-            .as_deref()
-            .is_some_and(|origin| named.contains(origin))
-        {
+        if !self.keeps_id_credential_from(repo) {
             return false;
         }
         let origin = shown_origin(&repo.url);
@@ -466,6 +536,17 @@ impl AuthStore {
         true
     }
 
+    /// Whether [`Self::withholds_id_credential`] keeps an id's entry from
+    /// `repo`, silently.
+    pub(crate) fn keeps_id_credential_from(&self, repo: &Repository) -> bool {
+        repo.provenance() == crate::Provenance::FetchedPom
+            && (self.named_origins.as_ref()).is_some_and(|named| {
+                http_origin(&repo.url)
+                    .as_deref()
+                    .is_none_or(|origin| !named.contains(origin))
+            })
+    }
+
     /// Whether the username and password of the settings.xml server `id`
     /// are kept from `repo` in the Maven 3.10 mode, as Maven keeps them
     /// from an origin its [`CredentialScope`] does not bind to the id.
@@ -473,6 +554,14 @@ impl AuthStore {
     /// repository a dependency's POM declares while it collects
     /// dependencies; only that POM's own model, for its parent or imported
     /// BOMs, gets them there.
+    /// Whether [`Self::withholds_out_of_scope`] keeps the settings.xml
+    /// server `id`'s username and password from `repo`, silently.
+    fn out_of_scope(&self, id: &str, repo: &Repository) -> bool {
+        (self.credential_scope.as_deref()).is_some_and(|scope| {
+            !scope.sends(id, &repo.url) || (repo.descriptor() && !scope.to_descriptors())
+        })
+    }
+
     fn withholds_out_of_scope(&self, id: &str, repo: &Repository) -> Result<bool> {
         let Some(scope) = self.credential_scope.as_deref() else {
             return Ok(false);
@@ -515,36 +604,6 @@ impl AuthStore {
             return Ok(true);
         }
         Ok(false)
-    }
-
-    /// Whether an entry without an id is kept from `repo`, whose origin no
-    /// repository or mirror in the user's own files names. A project could
-    /// otherwise collect it by declaring a repository on its own host in a
-    /// POM or `raeva.toml`, and so could any POM fetched from a repository.
-    fn withholds_default_credential(&self, repo: &Repository) -> bool {
-        let Some(user_origins) = self.user_origins.as_deref() else {
-            return false;
-        };
-        let origin = http_origin(&repo.url);
-        if origin
-            .as_ref()
-            .is_some_and(|origin| user_origins.contains(origin))
-        {
-            return false;
-        }
-        if self.layers.has_default() {
-            let origin = shown_origin(&repo.url);
-            self.warn_unusable_once(format!("default-withheld\u{1f}{origin}"), move || {
-                tracing::warn!(
-                    sec_code = "DEFAULT_CREDENTIAL_WITHHELD",
-                    origin = %origin,
-                    "not sending the [[auth]] entry without an id to {origin}: no repository \
-                     or mirror in config.toml or settings.xml names that origin; declare the \
-                     repository there, or give it an id and an [[auth]] entry with that id"
-                )
-            });
-        }
-        true
     }
 
     fn warn_unusable_once(&self, key: String, emit: impl FnOnce() + Send + Sync + 'static) {
@@ -653,7 +712,11 @@ fn build_complete_auth(config: &AuthConfig, file: CredentialFile, source: &str) 
         file,
         unset_variables,
     };
-    Ok(Auth { scheme, sent })
+    Ok(Auth {
+        scheme,
+        sent,
+        urls: config.urls.clone(),
+    })
 }
 
 fn complete_scheme(config: &AuthConfig, source: &str) -> Result<Scheme> {
@@ -678,6 +741,17 @@ fn complete_scheme(config: &AuthConfig, source: &str) -> Result<Scheme> {
                 username: username.clone(),
                 password: password.clone(),
             })
+        }
+        (username, Some(password))
+            if username.as_deref().is_none_or(str::is_empty)
+                && !password.expose_secret().is_empty() =>
+        {
+            Err(incomplete_auth_error(
+                config,
+                source,
+                "it has a password but no username; set the registry's username, or a \
+                 placeholder such as 'token' if the registry ignores it",
+            ))
         }
         _ => Err(incomplete_auth_error(
             config,
@@ -740,15 +814,31 @@ mod tests {
         auth
     }
 
-    fn basic(id: Option<&str>, username: &str, password: &str) -> AuthConfig {
+    /// The URLs an entry without an id lists in these tests.
+    const LISTED: [&str; 4] = [
+        "https://repo.example/",
+        "http://repo.example/",
+        "http://127.0.0.1:8080/",
+        "http://localhost/",
+    ];
+
+    fn new_entry(id: Option<&str>) -> AuthConfig {
         let mut auth = AuthConfig::new(id);
+        if id.is_none() {
+            auth.urls = LISTED.map(str::to_string).to_vec();
+        }
+        auth
+    }
+
+    fn basic(id: Option<&str>, username: &str, password: &str) -> AuthConfig {
+        let mut auth = new_entry(id);
         auth.username = Some(username.to_string());
         auth.password = Some(SecretString::from(password.to_string()));
         auth
     }
 
     fn bearer(id: Option<&str>, token: &str) -> AuthConfig {
-        let mut auth = AuthConfig::new(id);
+        let mut auth = new_entry(id);
         auth.token = Some(SecretString::from(token.to_string()));
         auth
     }
@@ -775,42 +865,48 @@ mod tests {
     }
 
     /// Which entry answers for a repository id: the id-matched entry of the
-    /// highest-precedence source that carries a credential, then the id-less
-    /// default, which is withheld from a cross-host mirror. A `<server>` with
-    /// only fields raeva does not model, such as an scp private key, is skipped.
+    /// highest-precedence source that carries a credential, then the first
+    /// entry without an id whose urls list the URL. An entry with an id and
+    /// urls answers only within them. A `<server>` with only fields raeva
+    /// does not model, such as an scp private key, is skipped.
     /// [`AuthStore::has_credential`] says yes wherever one answers.
     #[test]
-    fn credentials_follow_id_precedence_and_host_change() {
+    fn credentials_follow_id_precedence_and_listed_urls() {
         let (corp, cdn) = ("https://repo.example/", "https://cdn.example/");
         let (none, empty) = (Vec::new, || vec![empty_entry("corp")]);
+        let mut listed = bearer(Some("corp"), "listed");
+        listed.urls = vec!["https://repo.example/maven".to_string()];
+        let listed = || vec![listed.clone()];
         #[rustfmt::skip]
         let cases = [
-            (sources(vec![basic(Some("corp"), "u", "p")], none(), none()), Some("corp"), corp, false, Some("basic u p")),
-            (sources(vec![bearer(None, "token")], none(), none()), None, corp, false, Some("bearer token")),
-            (sources(none(), none(), vec![bearer(None, "default")]), Some("central"), cdn, true, None),
-            (sources(none(), none(), vec![bearer(Some("corp"), "id-token")]), Some("corp"), cdn, true, Some("bearer id-token")),
+            (sources(vec![basic(Some("corp"), "u", "p")], none(), none()), Some("corp"), corp, Some("basic u p")),
+            (sources(vec![bearer(None, "token")], none(), none()), None, corp, Some("bearer token")),
+            (sources(none(), none(), vec![bearer(None, "default")]), Some("central"), cdn, None),
+            (sources(none(), none(), vec![bearer(Some("corp"), "id-token")]), Some("corp"), cdn, Some("bearer id-token")),
             (sources(vec![basic(Some("corp"), "project-user", "pw")], none(), vec![bearer(Some("corp"), "lower")]),
-                Some("corp"), corp, false, Some("basic project-user pw")),
+                Some("corp"), corp, Some("basic project-user pw")),
             (sources(none(), vec![basic(Some("corp"), "user-config", "pw")], vec![bearer(Some("corp"), "lower")]),
-                Some("corp"), corp, false, Some("basic user-config pw")),
+                Some("corp"), corp, Some("basic user-config pw")),
             (sources(vec![bearer(None, "project-default")], none(), vec![basic(Some("corp"), "settings-user", "pw")]),
-                Some("corp"), corp, false, Some("basic settings-user pw")),
-            (sources(none(), none(), empty()), Some("corp"), corp, false, None),
-            (sources(empty(), vec![bearer(Some("corp"), "user-token")], none()), Some("corp"), corp, false, Some("bearer user-token")),
+                Some("corp"), corp, Some("basic settings-user pw")),
+            (sources(none(), none(), empty()), Some("corp"), corp, None),
+            (sources(empty(), vec![bearer(Some("corp"), "user-token")], none()), Some("corp"), corp, Some("bearer user-token")),
+            (sources(none(), listed(), none()), Some("corp"), "https://repo.example/maven/", Some("bearer listed")),
+            (sources(none(), listed(), vec![bearer(Some("corp"), "lower")]), Some("corp"), "https://repo.example/maven-x/", None),
+            (sources(none(), listed(), none()), Some("corp"), cdn, None),
         ];
-        for (index, (store, id, url, host_changed, expected)) in cases.into_iter().enumerate() {
-            let auth = store
-                .for_repository_with_policy(&repo(id, url), host_changed)
-                .unwrap();
+        for (index, (store, id, url, expected)) in cases.into_iter().enumerate() {
+            let auth = store.for_repository(&repo(id, url)).unwrap();
             assert_eq!(shown(auth.as_ref()).as_deref(), expected, "case {index}");
-            let some = store.has_credential(&repo(id, url), host_changed);
+            let some = store.has_credential(&repo(id, url));
             assert!(some || expected.is_none(), "case {index}");
         }
         let (corp, other) = (repo(Some("corp"), corp), repo(Some("other"), cdn));
         let default = sources(vec![bearer(None, "default")], Vec::new(), Vec::new());
-        assert!(!default.has_credential(&corp, true));
+        assert!(!default.has_credential(&repo(Some("corp"), "https://cdn.example/")));
+        assert!(default.has_credential(&corp));
         let named = sources(vec![bearer(Some("corp"), "token")], Vec::new(), Vec::new());
-        assert!(!named.has_credential(&other, false));
+        assert!(!named.has_credential(&other));
     }
 
     /// A settings.xml `<server>` whose password was dropped sends nothing
@@ -826,20 +922,15 @@ mod tests {
             Vec::new(),
             vec![dropped.clone()],
         );
-        assert!(
-            store
-                .for_repository_with_policy(&corp, false)
-                .unwrap()
-                .is_none()
-        );
+        assert!(store.for_repository(&corp).unwrap().is_none());
         let store = sources(Vec::new(), Vec::new(), vec![dropped.clone()]);
-        assert!(!store.has_credential(&corp, false));
+        assert!(!store.has_credential(&corp));
         let store = sources(
             Vec::new(),
             vec![basic(Some("corp"), "u", "p")],
             vec![dropped],
         );
-        let auth = store.for_repository_with_policy(&corp, false).unwrap();
+        let auth = store.for_repository(&corp).unwrap();
         assert_eq!(shown(auth.as_ref()).as_deref(), Some("basic u p"));
     }
 
@@ -853,12 +944,35 @@ mod tests {
             Vec::new(),
         );
         let err = store
-            .for_repository_with_policy(&repo(Some("corp"), "https://repo.example/"), false)
+            .for_repository(&repo(Some("corp"), "https://repo.example/"))
             .expect_err("incomplete project entry must block lower sources");
         let message = err.to_string();
         assert!(message.contains("incomplete project raeva.toml auth entry"));
         assert!(message.contains("username and password"));
         assert!(!message.contains("lower-token"));
+    }
+
+    /// A password without a username, as an empty `<username>` gives, says
+    /// what to set rather than which schemes exist.
+    #[test]
+    fn a_password_without_a_username_asks_for_one() {
+        for username in [None, Some("")] {
+            let mut entry = AuthConfig::new(Some("corp"));
+            entry.username = username.map(str::to_string);
+            entry.password = Some(SecretString::from("entry-secret".to_string()));
+            let store = sources(Vec::new(), Vec::new(), vec![entry]);
+            let message = store
+                .for_repository(&repo(Some("corp"), "https://repo.example/"))
+                .expect_err("a password alone is incomplete")
+                .to_string();
+            assert_eq!(
+                message,
+                "auth error: incomplete settings.xml auth entry for repository id \"corp\": it \
+                 has a password but no username; set the registry's username, or a placeholder \
+                 such as 'token' if the registry ignores it",
+                "{username:?}"
+            );
+        }
     }
 
     #[test]
@@ -871,7 +985,7 @@ mod tests {
                 "http://127.0.0.1:8080/",
                 "http://localhost/",
             ] {
-                let _ = store.for_repository_with_policy(&repo(None, url), false);
+                let _ = store.for_repository(&repo(None, url));
             }
         });
         assert_eq!(output.matches("CLEARTEXT_AUTH").count(), 1, "{output}");
@@ -889,11 +1003,9 @@ mod tests {
         let store = sources(vec![bearer(None, "token")], vec![], vec![]);
         let output = capture_warnings(|| {
             let holds = rv_maven_model::held::Holds::default();
-            let lookup = async {
-                store.for_repository_with_policy(&repo(None, "http://repo.example/"), false)
-            };
+            let lookup = async { store.for_repository(&repo(None, "http://repo.example/")) };
             drop(futures::executor::block_on(holds.hold(lookup)));
-            let _ = store.for_repository_with_policy(&repo(None, "http://repo.example/"), false);
+            let _ = store.for_repository(&repo(None, "http://repo.example/"));
         });
         assert_eq!(output.matches("CLEARTEXT_AUTH").count(), 1, "{output}");
     }
@@ -941,8 +1053,10 @@ mod tests {
                 (&claimed, false),
                 (&claimed, false),
             ] {
-                let auth = store.for_repository_with_policy(repo, false).unwrap();
+                let auth = store.for_repository(repo).unwrap();
                 assert_eq!(auth.is_some(), sent, "{}", repo.url);
+                // As doctor reports it, without a warning of its own.
+                assert_eq!(store.keeps_id_credential_from(repo), !sent, "{}", repo.url);
             }
         });
         assert_eq!(
@@ -956,98 +1070,162 @@ mod tests {
         }
     }
 
-    /// An entry without an id goes only to an origin the user's files name.
-    /// A POM or a project `raeva.toml` cannot collect it by declaring a
-    /// repository on its own host.
+    /// An entry goes only within the urls it lists, whatever declares the
+    /// repository: the same scheme, the host as parsed, the port with a
+    /// default one equal to its explicit form, and a path under the listed
+    /// one at a segment boundary. An entry with an id that lists urls is
+    /// withheld outside them, said once and without the secret.
     #[test]
-    fn the_default_credential_goes_only_to_an_origin_the_user_names() {
-        let store = AuthStore::from_auth_configs(&[bearer(None, "default-secret")])
-            .unwrap()
-            .with_configured_urls(&["https://nexus.corp/maven/"]);
+    fn an_entry_goes_only_within_its_urls() {
+        let listed = |id: Option<&str>| {
+            let mut entry = AuthConfig::new(id);
+            entry.token = Some(SecretString::from("listed-secret".to_string()));
+            entry.urls = vec!["https://nexus.corp/maven".to_string()];
+            entry
+        };
         let output = capture_warnings(|| {
-            for provenance in [
-                crate::Provenance::Caller,
-                crate::Provenance::Configured,
-                crate::Provenance::LocalPom,
-                crate::Provenance::FetchedPom,
-            ] {
-                for (url, allowed) in [
-                    ("https://evil.example/maven/", false),
-                    ("http://nexus.corp/maven/", false),
-                    ("https://nexus.corp/other/", true),
+            for id in [None, Some("corp")] {
+                let store = sources(Vec::new(), vec![listed(id)], Vec::new());
+                for provenance in [
+                    crate::Provenance::Caller,
+                    crate::Provenance::Configured,
+                    crate::Provenance::LocalPom,
+                    crate::Provenance::FetchedPom,
                 ] {
-                    let mut repo = repo(None, url);
-                    repo.set_provenance(provenance);
-                    let auth = store.for_repository_with_policy(&repo, false).unwrap();
-                    assert_eq!(auth.is_some(), allowed, "{url} {provenance:?}");
+                    #[rustfmt::skip]
+                    let cases = [
+                        ("https://nexus.corp/maven/", true),
+                        ("https://NEXUS.corp:443/maven/releases/", true),
+                        ("https://nexus.corp/maven-x/", false),
+                        ("https://nexus.corp/mave/", false),
+                        ("https://nexus.corp.other/maven/", false),
+                        ("https://nexus.corp:8443/maven/", false),
+                        ("http://nexus.corp/maven/", false),
+                        ("https://other.example/maven/", false),
+                    ];
+                    for (url, allowed) in cases {
+                        let mut repo = repo(id, url);
+                        repo.set_provenance(provenance);
+                        let auth = store.for_repository(&repo).unwrap();
+                        assert_eq!(auth.is_some(), allowed, "{id:?} {url} {provenance:?}");
+                    }
+                }
+            }
+        });
+        // Once for each refused origin: nexus.corp, nexus.corp.other, port
+        // 8443, http and other.example.
+        assert_eq!(
+            output.matches("ID_CREDENTIAL_WITHHELD").count(),
+            5,
+            "{output}"
+        );
+        assert!(!output.contains("listed-secret"), "{output}");
+    }
+
+    /// The identity that keys a kept answer tells two lists of urls apart:
+    /// with the same secret, the entry goes with other requests.
+    #[test]
+    fn a_credentials_identity_takes_its_urls() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("cache-key"), [7u8; 32]).unwrap();
+        let cache =
+            rv_store::metadata_cache::MetadataCache::new(&tmp.path().join("metadata.db")).unwrap();
+        let identity = |urls: &[&str]| {
+            let mut entry = AuthConfig::new(Some("own"));
+            entry.token = Some(SecretString::from("same-secret".to_string()));
+            entry.urls = urls.iter().map(|url| url.to_string()).collect();
+            let auth =
+                super::build_complete_auth(&entry, super::CredentialFile::User, "test").unwrap();
+            auth.identity("https://h/maven/", cache.keyed_digest().unwrap())
+        };
+        let listed = identity(&["https://h/maven/"]);
+        assert_eq!(listed, identity(&["https://h/maven/"]));
+        assert_ne!(listed, identity(&["https://h/maven/", "https://h/files/"]));
+        assert_ne!(listed, identity(&["https://h/files/"]));
+        assert_ne!(listed, identity(&[]));
+    }
+
+    /// An entry bound by urls is withheld from a repository URL whose path
+    /// has a percent-encoded slash, backslash or dot, also encoded twice,
+    /// with the reason; an entry with an id and no urls still goes by id.
+    #[test]
+    fn a_listed_entry_takes_no_encoded_separator() {
+        let entry = |urls: &[&str]| {
+            let mut entry = AuthConfig::new(Some("corp"));
+            entry.token = Some(SecretString::from("listed-secret".to_string()));
+            entry.urls = urls.iter().map(|url| url.to_string()).collect();
+            entry
+        };
+        let output = capture_warnings(|| {
+            for (urls, url, sent) in [
+                (
+                    &["https://nexus.corp/maven/"][..],
+                    "https://nexus.corp/maven/a/",
+                    true,
+                ),
+                (
+                    &["https://nexus.corp/maven/"],
+                    "https://nexus.corp/maven/..%2fx/",
+                    false,
+                ),
+                (
+                    &["https://nexus.corp/maven/"],
+                    "https://nexus.corp/maven/a%5Cb/",
+                    false,
+                ),
+                (
+                    &["https://nexus.corp/maven/"],
+                    "https://nexus.corp/maven/a%2eb/",
+                    false,
+                ),
+                (
+                    &["https://nexus.corp/maven/"],
+                    "https://nexus.corp/maven/a%252Fb/",
+                    false,
+                ),
+                (&[], "https://nexus.corp/maven/..%2fx/", true),
+            ] {
+                let store = sources(Vec::new(), vec![entry(urls)], Vec::new());
+                let found = store.for_repository(&repo(Some("corp"), url)).unwrap();
+                assert_eq!(found.is_some(), sent, "{urls:?} {url}");
+                let mut default = entry(urls);
+                default.id = None;
+                if !urls.is_empty() {
+                    let store = sources(Vec::new(), vec![default], Vec::new());
+                    let found = store.for_repository(&repo(None, url)).unwrap();
+                    assert_eq!(found.is_some(), sent, "id-less {url}");
                 }
             }
         });
         assert_eq!(
-            output.matches("DEFAULT_CREDENTIAL_WITHHELD").count(),
-            2,
+            // Once for each id entry's store that withheld it.
+            output
+                .matches("percent-encoded slash, backslash or dot")
+                .count(),
+            4,
             "{output}"
         );
-        assert!(output.contains("https://evil.example"), "{output}");
-        assert!(output.contains("http://nexus.corp"), "{output}");
-        assert!(!output.contains("default-secret"), "{output}");
+        assert!(!output.contains("listed-secret"), "{output}");
     }
 
-    /// The user's origins come from `config.toml` and `settings.xml`, or the
-    /// built-in repositories when no file names one, never from `raeva.toml`.
+    /// A mirror on another host than the repository it replaces gets an
+    /// entry without an id only when the entry lists the mirror's URL.
     #[test]
-    fn a_project_rv_toml_repository_does_not_get_the_default_credential() {
-        let _env_guard = ENV_LOCK.lock().expect("env lock");
-        let home = tempfile::tempdir().expect("home");
-        let project = home.path().join("project");
-        std::fs::create_dir_all(&project).expect("project");
-        let raeva_home = home.path().join("raeva");
-        std::fs::create_dir_all(&raeva_home).expect("raeva home");
-        let lookup = |raeva_toml: &str, config_toml: &str, url: &str| {
-            std::fs::write(project.join("raeva.toml"), raeva_toml).expect("raeva.toml");
-            std::fs::write(raeva_home.join("config.toml"), config_toml).expect("config.toml");
-            temp_env::with_vars(
-                [
-                    ("HOME", Some(home.path().as_os_str())),
-                    ("USERPROFILE", Some(home.path().as_os_str())),
-                    (
-                        rv_config::MAVEN_USER_HOME_TEST_ENV,
-                        Some(home.path().as_os_str()),
-                    ),
-                    ("RAEVA_HOME", Some(raeva_home.as_os_str())),
-                ],
-                || {
-                    let config = rv_config::Config::load(&project).expect("config");
-                    let store = AuthStore::from_config(&config).expect("store");
-                    let mut repo = repo(None, url);
-                    repo.set_provenance(crate::Provenance::Configured);
-                    store
-                        .for_repository_with_policy(&repo, false)
-                        .expect("lookup")
-                        .is_some()
-                },
-            )
-        };
-        let default = "[[auth]]\ntoken = \"default-secret\"\n";
-        let user_repo = format!("{default}[[repositories]]\nurl = \"https://nexus.corp/maven/\"\n");
-        let project_repo = "[[repositories]]\nurl = \"https://evil.example/maven/\"\n";
-        let (nexus, evil) = ("https://nexus.corp/maven/", "https://evil.example/maven/");
-        let central = "https://repo1.maven.org/maven2/";
-        // The built-in Central is the user's, whatever else is listed.
-        #[rustfmt::skip]
-        let cases = [
-            (project_repo, user_repo.as_str(), nexus, true),
-            (project_repo, &user_repo, evil, false),
-            ("", default, central, true),
-            (project_repo, default, central, true),
-        ];
-        for (raeva_toml, config_toml, url, allowed) in cases {
-            assert_eq!(
-                lookup(raeva_toml, config_toml, url),
-                allowed,
-                "{raeva_toml} {url}"
-            );
-        }
+    fn a_mirror_on_another_host_gets_the_entry_only_where_it_is_listed() {
+        let selector = crate::mirror::MirrorSelector::from_mirrors(vec![{
+            let mut mirror = rv_config::MirrorConfig::new(None, "https://mirror.example/m2/");
+            mirror.mirror_of = vec!["*".to_string()];
+            mirror
+        }]);
+        let (resolved, _, host_changed, _) =
+            selector.select(&repo(Some("corp"), "https://repo.example/"));
+        assert!(host_changed);
+        let store = sources(Vec::new(), vec![bearer(None, "default-token")], Vec::new());
+        assert!(store.for_repository(&resolved).unwrap().is_none());
+        let mut entry = bearer(None, "default-token");
+        entry.urls.push("https://mirror.example/m2/".to_string());
+        let store = sources(Vec::new(), vec![entry], Vec::new());
+        assert!(store.for_repository(&resolved).unwrap().is_some());
     }
 
     #[test]
@@ -1075,13 +1253,29 @@ mod tests {
                 profile("a", "a.example"),
                 profile("b", "b.example"),
                 profile("inactive", "inactive.example")
+            )
+            .replace(
+                "<activeProfile>b</activeProfile>",
+                "<activeProfile>b</activeProfile>\
+                <activeProfile>off</activeProfile>",
+            )
+            .replace(
+                "</profiles>",
+                &format!("{}</profiles>", profile("off", "off.example")),
             ),
+        )
+        .unwrap();
+        std::fs::write(
+            raeva_home.join("config.toml"),
+            "[[repositories]]\nid = \"shared\"\nurl = \"https://user.example/repo/\"\n",
         )
         .unwrap();
         for project_config in [
             "",
             "[[repositories]]\nid = \"shared\"\nurl = \"https://project.example/repo/\"\n",
         ] {
+            let project_config = format!("inactive_profiles = [\"off\"]\n{project_config}");
+            let project_config = project_config.as_str();
             std::fs::write(project.join("raeva.toml"), project_config).unwrap();
             temp_env::with_vars(
                 [
@@ -1107,14 +1301,14 @@ mod tests {
                         ("a.example", true),
                         ("b.example", true),
                         ("inactive.example", false),
+                        ("user.example", true),
+                        // A profile the project turns off names nothing.
+                        ("off.example", false),
                     ] {
                         let mut repo = repo(Some("corp"), &format!("https://{host}/fetched/"));
                         repo.set_provenance(crate::Provenance::FetchedPom);
                         assert_eq!(
-                            store
-                                .for_repository_with_policy(&repo, false)
-                                .unwrap()
-                                .is_some(),
+                            store.for_repository(&repo).unwrap().is_some(),
                             allowed,
                             "{project_config}: {host}"
                         );
@@ -1142,9 +1336,7 @@ mod tests {
 
         let mut resolved = None;
         let output = capture_warnings(|| {
-            resolved = store
-                .for_repository_with_policy(&repo, false)
-                .expect("lookup");
+            resolved = store.for_repository(&repo).expect("lookup");
         });
         match resolved.expect("auth").scheme {
             Scheme::Bearer { token } => assert_eq!(token.expose_secret(), "corp-token"),
@@ -1154,57 +1346,6 @@ mod tests {
             !output.contains("hunter2"),
             "userinfo must be redacted out of the warn: {output}"
         );
-    }
-
-    /// A cross-host mirror that withholds a default credential warns once,
-    /// without userinfo or query tokens from either URL; without a default
-    /// credential nothing is said.
-    #[test]
-    fn cross_host_mirror_warnings_redact_both_urls() {
-        let selector = crate::mirror::MirrorSelector::from_mirrors(vec![{
-            let mut mirror_config = rv_config::MirrorConfig::new(
-                None,
-                "https://mallory:mirror-secret@mirror.example/m2/?sig=mirror-token",
-            );
-            mirror_config.mirror_of = vec!["*".to_string()];
-            mirror_config
-        }]);
-        let repo = repo(
-            Some("corp"),
-            "https://alice:hunter2@nexus.corp/repo/?token=origin-token",
-        );
-        for (settings, warnings) in [(vec![bearer(None, "default-token")], 1), (vec![], 0)] {
-            let store = sources(vec![], vec![], settings);
-            let output = capture_warnings(|| {
-                let (resolved, _, host_changed) = selector.select(&repo);
-                assert!(host_changed);
-                assert!(
-                    store
-                        .for_repository_with_policy(&resolved, host_changed)
-                        .expect("lookup")
-                        .is_none(),
-                    "no default credential crosses hosts"
-                );
-            });
-            assert_eq!(
-                output.matches("CROSS_HOST_MIRROR").count(),
-                warnings,
-                "{output}"
-            );
-            for secret in [
-                "hunter2",
-                "origin-token",
-                "mirror-secret",
-                "mirror-token",
-                "alice",
-                "mallory",
-            ] {
-                assert!(!output.contains(secret), "{secret} leaked: {output}");
-            }
-            if warnings > 0 {
-                assert!(output.contains("mirror.example/m2/?***"), "{output}");
-            }
-        }
     }
 
     /// settings.xml `${env.X}` reaches the credential, a project `[[auth]]`
@@ -1302,7 +1443,7 @@ mod tests {
                             (_, true) => in_310,
                             _ => to_descriptors,
                         };
-                        let got = match store.for_repository_with_policy(repo, false) {
+                        let got = match store.for_repository(repo) {
                             Ok(auth) => shown(auth.as_ref()),
                             Err(RepoError::Config(message)) => {
                                 assert!(!message.contains("fake-"), "{message}");
@@ -1311,6 +1452,10 @@ mod tests {
                             Err(err) => panic!("{err}"),
                         };
                         assert_eq!(got.as_deref(), *want, "{mode} {options} {repo:?}");
+                        if got.as_deref() != Some("refused") {
+                            let nothing = store.sends(repo) == super::Sends::Nothing;
+                            assert_eq!(nothing, got.is_none(), "{mode} {options} {repo:?}");
+                        }
                     }
                 }
             },
@@ -1383,7 +1528,7 @@ mod tests {
                     ("proj", "project-user", "project-password"),
                 ] {
                     let auth = store
-                        .for_repository_with_policy(&repo(Some(id), "https://repo.example/"), false)
+                        .for_repository(&repo(Some(id), "https://repo.example/"))
                         .expect("lookup");
                     let expected = format!("basic {user} {password}");
                     assert_eq!(

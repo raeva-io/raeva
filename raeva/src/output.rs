@@ -55,10 +55,16 @@ struct Inner {
     command: String,
     /// `-v` was given.
     verbose: bool,
+    /// Whether the run this output is of is quiet, also for a step of it
+    /// that [`Output::quieted`] made quiet.
+    run_quiet: bool,
     style: Style,
     warnings: Arc<WarningCollector>,
     bars: MultiProgress,
     activity: progress::Activity,
+    /// What a step says before its first notice, and whether it has.
+    preface: std::sync::Mutex<Option<String>>,
+    prefaced: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Output {
@@ -85,11 +91,19 @@ impl Output {
             mode,
             command,
             verbose,
+            run_quiet: matches!(mode, Mode::Human { quiet: true } | Mode::Json),
             style: Style { color },
             warnings: Arc::default(),
             bars: MultiProgress::new(),
             activity: progress::Activity::default(),
+            preface: std::sync::Mutex::default(),
+            prefaced: std::sync::atomic::AtomicBool::default(),
         }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn json_for_tests() -> Self {
+        Self::with_color(Mode::Json, "sync".to_string(), false, false)
     }
 
     #[cfg(test)]
@@ -113,11 +127,44 @@ impl Output {
             mode,
             command: self.0.command.clone(),
             verbose: self.0.verbose,
+            run_quiet: self.0.run_quiet,
             style: self.0.style,
             warnings: Arc::clone(&self.0.warnings),
             bars: self.0.bars.clone(),
             activity: progress::Activity::default(),
+            preface: std::sync::Mutex::default(),
+            prefaced: std::sync::atomic::AtomicBool::default(),
         }))
+    }
+
+    /// [`Self::quieted`], for a step that says what it is, in `preface`,
+    /// only once it has a notice to give or [`Self::preface`] is called:
+    /// one that is quick says nothing.
+    pub(crate) fn quieted_with_preface(&self, preface: String) -> Self {
+        let output = self.quieted();
+        *output.0.preface.lock().unwrap_or_else(|e| e.into_inner()) = Some(preface);
+        output
+    }
+
+    /// Give the preface of [`Self::quieted_with_preface`] now, if it was
+    /// not given yet.
+    pub(crate) fn preface(&self) {
+        // Held while it prints, so that no other notice comes first.
+        let mut pending = self.0.preface.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(preface) = pending.take() {
+            self.0
+                .prefaced
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            if !self.0.run_quiet {
+                self.eprint(terminal_text(&preface));
+            }
+        }
+    }
+
+    /// Whether the preface of [`Self::quieted_with_preface`] was given,
+    /// shown or not.
+    pub(crate) fn prefaced(&self) -> bool {
+        self.0.prefaced.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(crate) fn is_json(&self) -> bool {
@@ -169,6 +216,29 @@ impl Output {
         self.0.warnings.push(warning);
     }
 
+    /// The warnings of `codes` the run has collected so far.
+    pub(crate) fn warnings_of(&self, codes: &[WarningCode]) -> Vec<Warning> {
+        self.0.warnings.of(codes)
+    }
+
+    /// A warning of what is about to happen, such as a build raeva starts:
+    /// on stderr now, or in the envelope.
+    pub(crate) fn warn_now(&self, warning: Warning) {
+        match self.0.mode {
+            Mode::Json => self.warn(warning),
+            Mode::Human { .. } => {
+                for line in warnings::summarize(&[warning], "") {
+                    self.eprint(self.style().warning(&line));
+                }
+            }
+        }
+    }
+
+    /// Drops the warnings of `code` the run has collected so far.
+    pub(crate) fn discard_warnings(&self, code: WarningCode) -> Vec<Warning> {
+        self.0.warnings.discard(code)
+    }
+
     #[cfg(test)]
     pub(crate) fn take_warnings(&self) -> Vec<Warning> {
         self.0.warnings.take()
@@ -188,6 +258,15 @@ impl Output {
 
     pub(crate) fn note(&self, text: &str) {
         self.note_styled(terminal_text(text).into_owned());
+    }
+
+    /// A note that a quieted step shows too, for a wait the run would not
+    /// explain otherwise.
+    pub(crate) fn notice(&self, text: &str) {
+        self.preface();
+        if !self.0.run_quiet {
+            self.eprint(terminal_text(text));
+        }
     }
 
     pub(crate) fn progress(&self) -> Arc<ProgressReporter> {
@@ -230,13 +309,23 @@ impl Output {
     ) -> ExitCode {
         self.0.activity.clear(self);
         let report = outcome.unwrap_or_else(Report::error);
+        let exit = report.exit;
         let mut failure = report.failure.map(|error| error.diagnose(hints));
         // `raeva vuln` and `raeva vuln triage` exit 1 for findings alone.
+        let vuln = self.0.command.split(' ').next() == Some("vuln");
         if let Some(failure) = &mut failure
-            && self.0.command.split(' ').next() == Some("vuln")
+            && vuln
             && failure.code != "VULNERABILITIES_FOUND"
         {
             failure.status = failure.status.of_failed_scan();
+        }
+        // The error says that raeva stopped where the warning says it went
+        // on with the stand-in JDK.
+        if failure
+            .as_ref()
+            .is_some_and(|failure| failure.code == "JDK_VERSION_UNNAMED")
+        {
+            self.discard_warnings(warnings::WarningCode::JavaVersionDefaulted);
         }
         let written = match report.body {
             Body::Document(text) => self.print_document(&text, failure.as_ref()),
@@ -250,6 +339,9 @@ impl Output {
             body => self.print_human(body, failure.as_ref()),
         };
         let status = failure.map_or(ExitStatus::Success, |failure| failure.status);
+        if let (ExitStatus::Success, Some(code)) = (status, exit) {
+            return ExitCode::from(code);
+        }
         match written {
             Ok(()) => status.into(),
             // A reader such as `head` that stops early is not a failure.
@@ -257,7 +349,10 @@ impl Output {
             Err(error) => {
                 self.print_error(&format!("cannot write the output: {error}"));
                 if status == ExitStatus::Success {
-                    ExitStatus::Failure.into()
+                    match vuln {
+                        true => ExitStatus::Failure.of_failed_scan().into(),
+                        false => ExitStatus::Failure.into(),
+                    }
                 } else {
                     status.into()
                 }

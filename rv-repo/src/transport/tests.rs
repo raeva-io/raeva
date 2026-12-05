@@ -131,7 +131,9 @@ fn redirect_test_client(trusted_origins: HashSet<String>) -> Routed {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap(),
+        fresh: None,
         redirects: Arc::new(origins_guard(trusted_origins)),
+        proxies: None,
     }
 }
 
@@ -422,6 +424,92 @@ async fn redirect_rejections_end_to_end() {
     assert_eq!(last.connections(), 0);
 }
 
+/// A refusal a redirect's target answers holds that target, not the
+/// origin that redirected there: another file of the origin is fetched, a
+/// later redirect to the target is not followed, and a request straight
+/// to the target is not sent. The target sees one request.
+#[tokio::test]
+async fn a_refusal_from_a_redirect_target_holds_the_target() {
+    let refused = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&refused);
+    let target = spawn_https_stubs(3, move |_| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            .to_vec()
+    });
+    let moved = target.url("/files/a.pom");
+    let origin = spawn_https_stubs(3, move |request| match request.starts_with("GET /a.pom ") {
+        true => redirect_response(moved.as_str()),
+        false => ok_response(b"ok"),
+    });
+    let client = redirect_test_client(origin_set([
+        origin.url("/").as_str(),
+        target.url("/").as_str(),
+    ]));
+    let config = FetchConfig {
+        retries: 1,
+        ..Default::default()
+    };
+    let fetch = |url: Url| {
+        let (client, config) = (&client, &config);
+        async move { fetch_bytes(client, &url, None, None, config, None).await }
+    };
+    let refusal = |result: &Result<Bytes>| {
+        matches!(result, Err(RepoError::HttpStatus { status, retry_after: Some(wait), .. })
+            if status.as_u16() == 429 && *wait == Duration::from_secs(600))
+    };
+    let first = fetch(origin.url("/a.pom")).await;
+    assert!(refusal(&first), "{first:?}");
+    let other = fetch(origin.url("/b.pom")).await;
+    assert_eq!(other.unwrap().as_ref(), b"ok");
+    let again = fetch(origin.url("/a.pom")).await;
+    assert!(refusal(&again), "{again:?}");
+    let direct = fetch(target.url("/c.pom")).await;
+    assert!(refusal(&direct), "{direct:?}");
+    assert_eq!(refused.load(Ordering::SeqCst), 1);
+}
+
+/// A proxy that answers each `CONNECT` with a 503 is not asked again at
+/// once to learn its answer: each `CONNECT` after the first comes after a
+/// retry wait, one per attempt, and the error names the 503.
+#[tokio::test]
+async fn a_busy_proxy_is_not_asked_again_at_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&asked);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            kept.lock().unwrap().push(tokio::time::Instant::now());
+            let _ = rv_test_support::http::read_request_head(&mut stream).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\n\r\n")
+                .await;
+        }
+    });
+    let proxies = environment_proxy_set(&[("HTTPS_PROXY", &format!("127.0.0.1:{port}"))]);
+    let client = proxied_set(origin_set(["https://repo.test"]), proxies);
+    let target = url("https://repo.test/a.jar");
+    let config = FetchConfig {
+        retries: 2,
+        ..Default::default()
+    };
+    let routed = client.client_for(&target).unwrap();
+    let error = fetch_bytes(&routed, &target, None, None, &config, None)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("503 Service Unavailable"),
+        "{error}"
+    );
+    let asked = asked.lock().unwrap().clone();
+    let gaps: Vec<_> = (asked.windows(2)).map(|pair| pair[1] - pair[0]).collect();
+    assert!(
+        asked.len() == 3 && (gaps.iter()).all(|gap| *gap >= Duration::from_millis(200)),
+        "{gaps:?}"
+    );
+}
+
 fn settings_bearer(token: &str) -> Auth {
     Auth {
         scheme: crate::auth::Scheme::Bearer {
@@ -432,6 +520,7 @@ fn settings_bearer(token: &str) -> Auth {
             file: crate::auth::CredentialFile::Settings,
             unset_variables: Vec::new(),
         },
+        urls: Vec::new(),
     }
 }
 
@@ -483,6 +572,76 @@ async fn a_userinfo_redirect_authenticates_its_origin_alone() {
     }
     let at_storage = head(&storage).to_ascii_lowercase();
     assert!(!at_storage.contains("authorization:"), "{at_storage}");
+}
+
+/// A credential whose `[[auth]]` entry lists its URLs goes with no hop
+/// outside them: neither to another path of the repository's origin nor to
+/// another origin, nor back within them after a hop that left, nor to a
+/// path under them with an encoded slash.
+#[tokio::test]
+async fn a_listed_credential_goes_with_no_hop_outside_its_urls() {
+    let storage = spawn_https_stub(|_| ok_response(b"artifact bytes"));
+    let storage_url = storage.url("/blob").to_string();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let heads = Arc::clone(&seen);
+    let repository = spawn_https_stubs(8, move |request| {
+        heads.lock().unwrap().push(request.to_ascii_lowercase());
+        if request.starts_with("GET /maven/d.jar") {
+            redirect_response("/maven/..%2Fd.jar")
+        } else if request.starts_with("GET /maven/c.jar") {
+            redirect_response("/other/c.jar")
+        } else if request.starts_with("GET /other/c.jar") {
+            redirect_response("/maven/z.jar")
+        } else if request.starts_with("GET /maven/a") {
+            redirect_response("/other/a.jar")
+        } else if request.starts_with("GET /maven/b") {
+            redirect_response(&storage_url)
+        } else {
+            ok_response(b"artifact bytes")
+        }
+    });
+    let client = redirect_test_client(origin_set([
+        repository.url("/").as_str(),
+        storage.url("/").as_str(),
+    ]));
+    let mut auth = settings_bearer("registry-secret");
+    auth.urls = vec![repository.url("/maven/").to_string()];
+    let config = FetchConfig {
+        retries: 0,
+        ..Default::default()
+    };
+    for path in [
+        "/maven/a.jar",
+        "/maven/b.jar",
+        "/maven/c.jar",
+        "/maven/d.jar",
+    ] {
+        let bytes = fetch_bytes(
+            &client,
+            &repository.url(path),
+            None,
+            Some(&auth),
+            &config,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bytes, Bytes::from_static(b"artifact bytes"));
+    }
+    let heads = seen.lock().unwrap().clone();
+    assert_eq!(heads.len(), 8, "{heads:?}");
+    for head in &heads {
+        let sent = head.contains("bearer registry-secret");
+        let listed = head.starts_with("get /maven/")
+            && !head.starts_with("get /maven/z")
+            && !head.contains("%2f");
+        assert_eq!(sent, listed, "{head}");
+    }
+    let at_storage = storage.request.lock().unwrap().clone().unwrap();
+    assert!(
+        !at_storage.to_ascii_lowercase().contains("authorization:"),
+        "{at_storage}"
+    );
 }
 
 /// A 401 from a redirect target names that target and what went to it:
@@ -548,6 +707,30 @@ async fn a_failing_redirect_target_is_named_by_its_origin() {
             assert!(shown.contains(repository_url.as_str()), "{status}: {shown}");
         }
     }
+}
+
+/// A redirect to a host a request found down earlier in the run is not
+/// followed, and holds the search as a redirect target that times out does.
+#[tokio::test]
+async fn a_redirect_to_a_host_found_down_is_not_followed() {
+    let target = rv_test_support::net::MutePort::bind();
+    let location = format!("https://{}/demo-1.0.jar", target.addr());
+    let repository = redirecting(&location);
+    let repository_url = repository.url("/maven/demo-1.0.jar");
+    let client = redirect_test_client(origin_set([repository_url.as_str(), location.as_str()]));
+    let config = FetchConfig {
+        retries: 0,
+        ..Default::default()
+    };
+    // One that moves on, unlike the error the hop gives.
+    let down = Arc::new(RepoError::NotFound("demo-1.0.jar".to_string().into()));
+    let origin = url(&location).origin().ascii_serialization();
+    config.unconnected.lock().unwrap().down.insert(origin, down);
+    let err = fetch_bytes(&client, &repository_url, None, None, &config, None)
+        .await
+        .unwrap_err();
+    assert!(err.holds_search(), "{err:?}");
+    assert!(target.connections().is_empty());
 }
 
 /// A redirect on the request's own origin, directly or after leaving it
@@ -995,22 +1178,30 @@ async fn environment_proxy_credentials_and_refusals() {
         "{heads:?}"
     );
 
-    // hyper-util tells a 407 apart only in an HTTP/1.1 answer.
-    for (answer, message, moves_on) in [
+    // hyper-util tells a 407 apart only in an HTTP/1.1 answer, so for any
+    // other refusal raeva asks the proxy again: two connections.
+    use crate::ErrorClass as C;
+    for (answer, class, message, moves_on, connects_made) in [
         (
             &b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n"[..],
-            "HTTPS_PROXY",
+            C::ProxyAuth,
+            "it wants credentials",
             true,
+            1,
         ),
         (
             b"HTTP/1.0 407 Proxy Authentication Required\r\n\r\n",
-            "refused the tunnel",
-            false,
+            C::ProxyAuth,
+            "it wants credentials",
+            true,
+            2,
         ),
         (
             b"HTTP/1.1 403 Forbidden\r\n\r\n",
-            "refused the tunnel",
+            C::Proxy,
+            "answered 403 Forbidden to the tunnel to https://repo.test/a.jar",
             false,
+            2,
         ),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1041,14 +1232,17 @@ async fn environment_proxy_credentials_and_refusals() {
         )
         .await
         .unwrap_err();
-        assert_eq!(error.class(), crate::ErrorClass::ProxyAuth, "{error}");
+        assert_eq!(error.class(), class, "{error}");
         assert!(
             !error.is_transient()
                 && error.moves_to_next_repository() == moves_on
+                && error
+                    .to_string()
+                    .contains(&format!("the proxy 127.0.0.1:{port} "))
                 && error.to_string().contains(message),
             "{error}"
         );
-        assert_eq!(connects.load(Ordering::SeqCst), 1);
+        assert_eq!(connects.load(Ordering::SeqCst), connects_made);
     }
 }
 
@@ -1561,8 +1755,8 @@ async fn a_redirect_is_followed_without_its_body() {
 
 /// A redirect that stays on the request's origin, back to the request URL
 /// or to another path, is no redirect for the refusal there: the origin
-/// refused the credential, and the refusal names the request URL alone, as
-/// 0.6.0 did, so it is kept across runs.
+/// refused the credential, and the refusal names the request URL alone,
+/// so it is kept across runs.
 #[tokio::test]
 async fn a_refusal_after_a_same_origin_round_trip_is_the_request_urls() {
     let asked = AtomicU32::new(0);

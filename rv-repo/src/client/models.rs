@@ -47,6 +47,7 @@ pub async fn announcing_poms<T>(arrival: PomArrival, read: impl Future<Output = 
 pub(super) struct MissKey {
     scope: String,
     endpoint: String,
+    credential: crate::auth::Sends,
     path: String,
 }
 
@@ -57,7 +58,8 @@ pub(super) type AbsentPaths = Arc<Mutex<HashMap<MissKey, (Miss, u64, bool)>>>;
 /// A remote answer the same request gets again in this run: a 404, a 401
 /// or 403 to the same credential, or a busy answer to the file itself, not
 /// its checksum, that outlasted its retries, which a speculative read and
-/// the read that joins it would otherwise each wait out.
+/// the read that joins it would otherwise each wait out. So is a request
+/// for the file the host took and never answered, through its retries.
 #[derive(Clone)]
 pub(super) enum Miss {
     Absent(crate::Missing),
@@ -66,6 +68,7 @@ pub(super) enum Miss {
         url: String,
         redirected_to: Option<String>,
         sent: Option<Box<SentCredential>>,
+        kept: bool,
     },
     Busy {
         status: reqwest::StatusCode,
@@ -75,10 +78,16 @@ pub(super) enum Miss {
         /// The attempts made, when there were retries.
         attempts: Option<usize>,
     },
+    Unanswered(Arc<RepoError>),
 }
 
 impl Miss {
     pub(super) fn of(err: &RepoError, path: &str) -> Option<Self> {
+        if let RepoError::Shared(shared) = err
+            && unanswered(shared, path)
+        {
+            return Some(Self::Unanswered(Arc::clone(shared)));
+        }
         match err.cause() {
             RepoError::NotFound(missing) => Some(Self::Absent(missing.clone())),
             RepoError::Unauthorized {
@@ -86,11 +95,13 @@ impl Miss {
                 url,
                 redirected_to,
                 sent,
+                kept,
             } if matches!(status.as_u16(), 401 | 403) => Some(Self::Refused {
                 status: *status,
                 url: url.clone(),
                 redirected_to: redirected_to.clone(),
                 sent: sent.clone(),
+                kept: *kept,
             }),
             RepoError::HttpStatus {
                 status,
@@ -124,13 +135,14 @@ impl Miss {
                 url,
                 redirected_to,
                 sent,
+                ..
             } => {
                 let requested = route.endpoint.url_for_path(path).ok().map(redact_url);
                 let routed = route.auth().ok().flatten().map(|auth| &auth.sent);
                 let direct = redirected_to.is_none() && requested.as_ref() == Some(url);
                 (direct && sent.as_deref() == routed).then_some(status.as_u16())
             }
-            Self::Busy { .. } => None,
+            Self::Busy { .. } | Self::Unanswered(_) => None,
         }
     }
 
@@ -145,6 +157,7 @@ impl Miss {
                 url,
                 redirected_to: None,
                 sent: sent.map(|auth| Box::new(auth.sent.clone())),
+                kept: true,
             }),
             _ => None,
         }
@@ -158,11 +171,13 @@ impl Miss {
                 url,
                 redirected_to,
                 sent,
+                kept,
             } => RepoError::Unauthorized {
                 status,
                 url,
                 redirected_to,
                 sent,
+                kept,
             },
             Self::Busy {
                 status,
@@ -185,8 +200,36 @@ impl Miss {
                     None => error,
                 }
             }
+            Self::Unanswered(shared) => RepoError::Shared(shared),
         }
     }
+}
+
+/// `err`, shared for a [`Miss::Unanswered`] when it is a request for
+/// `path`, not its checksum, that timed out waiting for the response head.
+/// A connect timeout is left to the origin write-off. The 10 s connect
+/// limit fires first only when the request's timeout is longer; with a
+/// shorter one, the request's own timer ends a connection the host never
+/// completes, and that miss is kept.
+pub(super) fn share_unanswered(err: RepoError, path: &str) -> RepoError {
+    match err {
+        RepoError::Shared(_) => err,
+        err if unanswered(&err, path) => RepoError::Shared(Arc::new(err)),
+        err => err,
+    }
+}
+
+fn unanswered(err: &RepoError, path: &str) -> bool {
+    let asked = match err.cause() {
+        RepoError::Http(http) if http.is_timeout() && http.is_request() && !http.is_connect() => {
+            http.url().map(Url::path)
+        }
+        RepoError::Transfer(io) => (io.get_ref())
+            .and_then(|io| io.downcast_ref::<crate::fetch::NoHeaders>())
+            .map(|timeout| timeout.path.as_str()),
+        _ => None,
+    };
+    asked.is_some_and(|asked| asked.ends_with(path))
 }
 
 /// One lock per remote metadata path, held while it is fetched, so that
@@ -401,7 +444,7 @@ impl RepoClient {
     /// for [`Self::prefetch_pom`], a fetched file is held in memory until
     /// `fetch_metadata` reads it. Offline, for a snapshot, once the held
     /// files fill their budget and on any failure this returns `None`; only
-    /// a 404 is kept, as a read keeps it.
+    /// a miss the run keeps is kept, as a read keeps it.
     pub async fn prefetch_metadata(&self, repo: &Repository, coord: &Coord) -> Option<Metadata> {
         let version = coord.version.to_string();
         if self.offline || is_snapshot_version(&version) || self.held().full() {
@@ -448,7 +491,7 @@ impl RepoClient {
         route: &Route<'_>,
         coord: &Coord,
         read: PomRead,
-        restored: Option<&Digest>,
+        restored: Option<&Sha256>,
     ) -> Result<SnapshotResolution> {
         let version = coord.version.to_string();
         self.ensure_repo_allows_version(&route.endpoint, &version)?;
@@ -574,6 +617,7 @@ impl RepoClient {
             // read on as without it.
             Err(RepoError::InvalidMetadata(reason)) => {
                 if read != PomRead::Prefetch {
+                    crate::unrepeated();
                     warn!(
                         sec_code = "POM_PROBLEM",
                         repository = %redact_url(&route.endpoint.url),
@@ -677,6 +721,15 @@ impl RepoClient {
         if self.offline || req.validate().is_err() || self.held().full() {
             return Ok(None);
         }
+        // Under the lock's choices a read takes only what the lock pins.
+        let pom = req.pom();
+        let path = pom.to_path_with_versions(&pom.version, &pom.version);
+        if self.holds_lock_choices()
+            && !is_snapshot_version(&pom.version)
+            && self.lock_pin(&path).is_none()
+        {
+            return Ok(None);
+        }
         let read = self.read_pom(repo, req, PomRead::Prefetch, None);
         let (bytes, _) = self.prefetching(read).await?;
         Ok(Some(bytes))
@@ -701,7 +754,7 @@ impl RepoClient {
         &self,
         repo: &Repository,
         req: &ArtifactRequest,
-        pin: &Digest,
+        pin: &Sha256,
     ) -> Result<(Bytes, String)> {
         req.validate().map_err(RepoError::InvalidCoord)?;
         self.read_pom(repo, req, PomRead::Use, Some(pin)).await
@@ -743,7 +796,7 @@ impl RepoClient {
                 let pom_req = req.pom();
                 let path = pom_req
                     .to_path_with_versions(&resolved_directory(&pom_req.version), &pom_req.version);
-                let locked = self.lock_pin(&path).and_then(Digest::as_sha256) == Some(pinned);
+                let locked = self.lock_pin(&path) == Some(pinned);
                 (locked && !Self::cache_scope_is_local(&scope)).then(|| {
                     let renewed = self.renew_before(CacheTable::Pom, &path);
                     (scope, path, pinned.clone(), renewed)
@@ -810,7 +863,7 @@ impl RepoClient {
         repo: &Repository,
         req: &ArtifactRequest,
         read: PomRead,
-        pin: Option<&Digest>,
+        pin: Option<&Sha256>,
     ) -> Result<(Bytes, String)> {
         // Bytes another read held failed their `.sha256` and are no longer
         // held, so reading again asks for the POM and fails as that read
@@ -828,7 +881,7 @@ impl RepoClient {
         repo: &Repository,
         req: &ArtifactRequest,
         read: PomRead,
-        pin: Option<&Digest>,
+        pin: Option<&Sha256>,
     ) -> Result<std::result::Result<(Bytes, String), Arc<RepoError>>> {
         let route = self.router.route(repo);
         self.ensure_repo_allows_version(&route.endpoint, &req.version)?;
@@ -1104,7 +1157,7 @@ impl RepoClient {
                 .await;
         // Bytes checked against their checksum file while a pin names the
         // path are other bytes than the pinned ones.
-        let pin = self.lock_pin(path).and_then(Digest::as_sha256);
+        let pin = self.lock_pin(path);
         if cached
             && expiry == Expiry::NEVER
             && (pin.is_none() || matches!(checked, Checked::Pinned(_)))
@@ -1151,7 +1204,7 @@ impl RepoClient {
         table: CacheTable,
         repo_url: &str,
         path: &str,
-        pin: Option<&Digest>,
+        pin: Option<&Sha256>,
         read: PomRead,
     ) -> Result<Option<(Bytes, i64)>> {
         // Local `file://` repositories are mutable by the user and cheap to
@@ -1161,6 +1214,15 @@ impl RepoClient {
         }
         let cache = self.cache.clone();
         let offline = self.offline;
+        // Under the lock's choices a version listing and a kept miss stand
+        // past their update policy, as offline. A file an earlier repository
+        // serves later cannot change the digest the lock records, but it
+        // can change which bytes an ordered resolution meets first, and this
+        // pass makes no new request to that repository to see it. A check
+        // that disagrees with the lock so checks again without them.
+        let current = offline
+            || (self.holds_lock_choices()
+                && matches!(table, CacheTable::VersionList | CacheTable::Miss));
         let require_checksum = self.require_checksums;
         // A miss row holds the answer, not the file a pin names.
         let pin = pin
@@ -1181,17 +1243,18 @@ impl RepoClient {
         let found = tokio::task::spawn_blocking(move || {
             // A copy that differs from the pin is a miss, so a repository
             // that once served other bytes does not wedge every later run.
-            let differs = |entry: &CacheEntry| {
-                pin.as_ref().is_some_and(|pin| match pin {
-                    Digest::Sha256(expected) => *expected != entry.sha256,
-                    _ => Digest::of_bytes(pin.algorithm(), &entry.content) != *pin,
-                })
-            };
-            // A row that matches a pin, of either algorithm, needs no
-            // checksum file, as a download the pin verifies needs none.
+            let differs = |entry: &CacheEntry| pin.as_ref().is_some_and(|pin| *pin != entry.sha256);
+            // A row that matches the pin needs no checksum file, as a
+            // download the pin verifies needs none.
             let unchecked =
                 |entry: &CacheEntry| require_checksum && !entry.checksum_checked && pin.is_none();
-            let entry = cache.get(table, &repo_url, &path).map_err(|err| {
+            // A guess leaves a damaged row for the read that uses it to
+            // report and drop.
+            let entry = match read {
+                PomRead::Use => cache.get(table, &repo_url, &path),
+                PomRead::Prefetch => cache.get_untouched(table, &repo_url, &path),
+            };
+            let entry = entry.map_err(|err| {
                 err.for_repository(&redact_url(crate::cache_scope_repository(&repo_url)))
             })?;
             match entry {
@@ -1211,7 +1274,7 @@ impl RepoClient {
                 }
                 Some(entry)
                     if unchecked(&entry)
-                        || (!offline
+                        || (!current
                             && MetadataCache::is_stale(
                                 entry.fetched_at,
                                 entry.expires_at,
@@ -1361,11 +1424,12 @@ impl RepoClient {
         Some(flight.lock_owned().await)
     }
 
-    /// Remember only authoritative remote misses and refusals, for this
-    /// client's clones, so a repository searched before the one that serves
-    /// a parent is asked for it once. Transient failures, rejected
-    /// redirects, and checksum errors must remain retryable. Local
-    /// repositories may gain files during this client's lifetime.
+    /// Remember a [`Miss`], for this client's clones, so a repository
+    /// searched before the one that serves a parent is asked for it once,
+    /// and a read that joins a prefetch does not wait out its failure
+    /// again. Other transient failures, rejected redirects, and checksum
+    /// errors must remain retryable. Local repositories may gain files
+    /// during this client's lifetime.
     ///
     /// A 404, 401 or 403 is also kept in the metadata cache for as long as
     /// the repository's update policy keeps a found file, under the
@@ -1378,7 +1442,7 @@ impl RepoClient {
         route: &Route<'_>,
         path: &str,
         version: &str,
-        pin: Option<&Digest>,
+        pin: Option<&Sha256>,
         warnings: &mut DeferredWarnings,
         read: PomRead,
     ) -> Result<(Bytes, Checked, Option<LateSha256>)> {
@@ -1408,11 +1472,17 @@ impl RepoClient {
                 .iter()
                 .any(|o| self.origins.matches(o, &route.origin))
         });
+        // A guess leaves a damaged kept miss to the read; a prefetch
+        // reports and drops it, as the read whose miss it keeps would.
+        let miss_read = match crate::fetch::is_guess() {
+            true => PomRead::Prefetch,
+            false => PomRead::Use,
+        };
         if let (Some(scope), Some(auth)) = (&miss_scope, sent)
             && !served
             && !self.updates()
-            && let Some(kept) = self
-                .cache_get_bytes(CacheTable::Miss, scope, path)
+            && let Some((kept, _)) = self
+                .cache_get_entry(CacheTable::Miss, scope, path, None, miss_read)
                 .await
                 .ok()
                 .flatten()
@@ -1424,10 +1494,15 @@ impl RepoClient {
             }
             return Err(miss);
         }
-        let result = self
+        let result = (self
             .fetch_with_checksums(route, path, version, pin, warnings)
-            .await;
-        if let (Some(key), Err(err)) = (key, &result) {
+            .await)
+            .map_err(|err| share_unanswered(err, path));
+        // A guess asks once, so what retries might get past is the read's
+        // to ask for.
+        if let (Some(key), Err(err)) = (key, &result)
+            && !(crate::fetch::is_guess() && err.is_transient())
+        {
             // A prefetch may ask a repository the read never reaches.
             let keep = read == PomRead::Use;
             self.record_miss(route, key, err, generation, !keep);
@@ -1443,7 +1518,7 @@ impl RepoClient {
     /// kept under [`Self::absence_scope`], whatever credential asked, as the
     /// proof an offline run takes that the file is missing; offline a stale
     /// row stands, so it is kept even when the policy keeps nothing.
-    async fn keep_miss(
+    pub(super) async fn keep_miss(
         &self,
         route: &Route<'_>,
         path: &str,
@@ -1451,8 +1526,11 @@ impl RepoClient {
         scope: Option<&str>,
         err: &RepoError,
     ) {
-        let Some(status) = Miss::of(err, path).and_then(|miss| miss.kept_status(route, path))
-        else {
+        let Some(miss) = Miss::of(err, path) else {
+            return;
+        };
+        let Some(status) = miss.kept_status(route, path) else {
+            crate::unrepeated();
             return;
         };
         let expiry = route.endpoint.update_policy_expiry(version);
@@ -1468,6 +1546,24 @@ impl RepoClient {
             )
             .await;
         }
+    }
+
+    /// The miss a read of `path` on `route` takes without asking, in a run
+    /// that holds the lock's choices: a 404, 401 or 403 kept for it, however
+    /// old, under the credential a request sends, unless raeva.lock records
+    /// the route as serving the file. A route a mirror moved has none.
+    pub(super) async fn kept_absent(&self, route: &Route<'_>, path: &str) -> Option<RepoError> {
+        if !self.holds_lock_choices() || route.endpoint.is_local() {
+            return None;
+        }
+        let served = (self.lock_pins.get(path)).is_some_and(|(_, origins)| {
+            (origins.iter()).any(|origin| self.origins.matches(origin, &route.origin))
+        });
+        let version = path.rsplit('/').nth(1).filter(|_| !served)?;
+        let sent = route.auth().ok()?;
+        let scope = self.miss_scope(route, version, sent)?;
+        let kept = (self.cache_get_bytes(CacheTable::Miss, &scope, path).await).ok()??;
+        Miss::kept(&kept, route, path, sent).map(|miss| miss.error())
     }
 
     /// The metadata cache scope of the 404s `route` answered, with no
@@ -1493,6 +1589,7 @@ impl RepoClient {
         (!route.endpoint.is_local() && !self.offline).then(|| MissKey {
             scope: route.scope.clone(),
             endpoint: route.endpoint.url.clone(),
+            credential: route.sends(),
             path: path.to_string(),
         })
     }
@@ -1546,7 +1643,12 @@ impl RepoClient {
     /// asked, the policies and the credential sent, so a miss recorded under
     /// one is not read under another. `None` when the credential has no
     /// keyed digest, so the miss is not kept.
-    fn miss_scope(&self, route: &Route<'_>, version: &str, sent: Option<&Auth>) -> Option<String> {
+    pub(super) fn miss_scope(
+        &self,
+        route: &Route<'_>,
+        version: &str,
+        sent: Option<&Auth>,
+    ) -> Option<String> {
         let auth = match sent {
             None => "none".to_string(),
             Some(auth) => auth.identity(&route.endpoint.url, self.cache.keyed_digest()?),
@@ -1643,8 +1745,9 @@ impl RepoClient {
     /// the settings that decide whether a row of it is usable.
     fn metadata_memo_keys(&self, scope: &str, path: &str) -> (String, String) {
         let read_key = format!(
-            "{} {} {}",
+            "{} {} {} {}",
             self.offline,
+            self.holds_lock_choices(),
             self.require_checksums,
             self.lock_pin(path)
                 .map(ToString::to_string)
@@ -1702,7 +1805,7 @@ impl RepoClient {
         route: &Route<'_>,
         req: &ArtifactRequest,
         read: PomRead,
-        pin: Option<&Digest>,
+        pin: Option<&Sha256>,
     ) -> Result<SnapshotPath> {
         if !req.is_snapshot() {
             return Ok(SnapshotPath {
@@ -1770,7 +1873,7 @@ impl RepoClient {
         route: &Route<'_>,
         path: &str,
         version: &str,
-        pin: Option<&Digest>,
+        pin: Option<&Sha256>,
         warnings: &mut DeferredWarnings,
     ) -> Result<(Bytes, Checked, Option<LateSha256>)> {
         let repo = &route.endpoint;
@@ -1786,9 +1889,7 @@ impl RepoClient {
         // raeva.lock's pin checks the file without its sidecar, which is
         // read only when the bytes do not match.
         let required_pin = pin.or_else(|| self.release_lock_pin(path));
-        let sha256 = pin
-            .or_else(|| self.lock_pin(path))
-            .and_then(Digest::as_sha256);
+        let sha256 = pin.or_else(|| self.lock_pin(path));
         for attempt in 0..=1 {
             // A publisher may update metadata and its sidecar separately, so refetch both.
             // A failed file request ends both and is the result, whichever
@@ -1829,6 +1930,7 @@ impl RepoClient {
                             expected: Digest::Sha256(pin.clone()),
                             actual: Digest::Sha256(actual),
                             check: IntegritySource::LockPin,
+                            served: Some(route.served(crate::Unlike::of_bytes(path, &bytes))),
                         });
                     }
                     (
@@ -1863,22 +1965,15 @@ impl RepoClient {
                     }
                 }
             };
-            // A pin of another algorithm than SHA-256 decides the bytes as a
-            // SHA-256 pin does, whatever their checksum file says.
-            if let Some(pin) = required_pin.filter(|pin| pin.as_sha256().is_none()) {
-                let actual = Digest::of_bytes(pin.algorithm(), &bytes);
-                if actual != *pin {
-                    return Err(RepoError::ChecksumMismatch {
-                        subject: path.to_string().into(),
-                        artifact: None,
-                        expected: pin.clone(),
-                        actual,
-                        check: IntegritySource::LockPin,
-                    });
-                }
-                return Ok((bytes, Checked::Pinned(false), None));
-            }
             warnings.append(probed);
+            // A checksum file that is missing, or unreadable as one, leaves
+            // the body to be the file asked for.
+            if !repo.is_local()
+                && matches!(checksum, Ok(None) | Err(RepoError::InvalidMetadata(_)))
+                && let Some(refused) = route.refuse(path, crate::Unlike::of_unvouched(path, &bytes))
+            {
+                return Err(refused);
+            }
             let checksum = checksum?;
             let checked = match checksum {
                 Some(checksum) => {
@@ -1932,7 +2027,10 @@ impl RepoClient {
                     return Err(RepoError::MissingMetadataChecksum(path.to_string()));
                 }
                 None if !repo.is_local() && self.require_checksums => {
-                    return Err(RepoError::MissingChecksum(path.to_string()));
+                    return Err(RepoError::MissingChecksum {
+                        path: path.to_string(),
+                        page: None,
+                    });
                 }
                 None => {
                     if !repo.is_local() {

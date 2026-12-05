@@ -17,6 +17,7 @@ pub(crate) struct Lineage {
     pub(crate) pom: Pom,
     pub(crate) ctx: ActivationContext,
     pub(crate) fetched: FetchedProperties,
+    root: bool,
 }
 
 impl Lineage {
@@ -49,7 +50,12 @@ impl Lineage {
         let (pom, fetched) =
             apply_inheritance_tracked(pom, source, policy, ParentLookup::Project, Some(&ctx))
                 .await?;
-        Ok(Self { pom, ctx, fetched })
+        Ok(Self {
+            pom,
+            ctx,
+            fetched,
+            root: policy.root,
+        })
     }
 
     pub(crate) fn activate(self) -> Result<Activated, PomError> {
@@ -57,6 +63,7 @@ impl Lineage {
             pom,
             ctx,
             mut fetched,
+            root,
         } = self;
         let properties = ctx.model_properties(&pom.properties);
         // Maven injects active settings.xml profiles as external profiles
@@ -70,6 +77,10 @@ impl Lineage {
         }
         let project =
             project_info(&pom, &properties, &ctx).map_err(|error| fetched.blame(error))?;
+        if root {
+            (properties.check_cycles(&project, &ctx.properties))
+                .map_err(|error| fetched.blame(error))?;
+        }
         Ok(Activated {
             pom,
             ctx,
@@ -113,17 +124,28 @@ pub(crate) fn project_info_in(
     system_properties: HashMap<String, String>,
     environment: &ModelEnvironment,
 ) -> Result<ProjectInfo, PomError> {
-    let parent_field = |value: &str| {
-        properties.interpolate_str_with_system_properties(value, &system_properties, environment)
+    // The model fields whose text a fetched POM wrote, then those whose
+    // value reads one.
+    let mut fetched_fields = pom.fetched_fields.clone();
+    let mut parent_field = |field: &'static str, value: &str| {
+        let (value, fetched) = properties.interpolate_fetched_with_system_properties(
+            value,
+            &system_properties,
+            environment,
+        )?;
+        if fetched {
+            fetched_fields.insert(field);
+        }
+        Ok::<_, PomError>(value)
     };
     let parent = pom
         .parent
         .as_ref()
         .map(|parent| -> Result<ParentInfo, PomError> {
             Ok(ParentInfo {
-                group_id: parent_field(&parent.group_id)?,
-                artifact_id: parent_field(&parent.artifact_id)?,
-                version: parent_field(&parent.version)?,
+                group_id: parent_field("parent.groupId", &parent.group_id)?,
+                artifact_id: parent_field("parent.artifactId", &parent.artifact_id)?,
+                version: parent_field("parent.version", &parent.version)?,
             })
         })
         .transpose()?;
@@ -166,11 +188,15 @@ pub(crate) fn project_info_in(
             pom,
             basedir.clone(),
         ))),
+        fetched_fields,
+        forward_reads: !crate::inheritance::is_fetched(pom),
     };
-    let interpolate = |raw: &str, project: &ProjectInfo| {
-        properties
-            .interpolate_str(raw, project)
-            .map(|value| value.trim().to_string())
+    let interpolate = |field: &'static str, raw: &str, project: &mut ProjectInfo| {
+        let (value, fetched) = properties.interpolate_str_fetched(raw, project)?;
+        if fetched {
+            project.fetched_fields.insert(field);
+        }
+        Ok::<_, PomError>(value.trim().to_string())
     };
     // What is left of a reference to the field being expanded, which no
     // property of its name defined.
@@ -184,7 +210,7 @@ pub(crate) fn project_info_in(
             })
     };
     project.group_id.clear();
-    let group_id = interpolate(raw_group_id, &project)?;
+    let group_id = interpolate("groupId", raw_group_id, &mut project)?;
     if group_id.is_empty() || names_itself(&group_id, "groupId") {
         return Err(PomError::InvalidModel(
             "groupId must not be empty".to_string(),
@@ -193,7 +219,7 @@ pub(crate) fn project_info_in(
     project.group_id = group_id;
 
     project.artifact_id.clear();
-    let artifact_id = interpolate(raw_artifact_id, &project)?;
+    let artifact_id = interpolate("artifactId", raw_artifact_id, &mut project)?;
     if artifact_id.is_empty() || names_itself(&artifact_id, "artifactId") {
         return Err(PomError::InvalidModel(
             "artifactId must not be empty".to_string(),
@@ -202,7 +228,7 @@ pub(crate) fn project_info_in(
     project.artifact_id = artifact_id;
 
     project.version.clear();
-    let version = interpolate(raw_version, &project)?;
+    let version = interpolate("version", raw_version, &mut project)?;
     if version.is_empty() || names_itself(&version, "version") {
         return Err(PomError::InvalidModel(
             "version must not be empty".to_string(),
@@ -241,6 +267,6 @@ pub(crate) fn project_info_in(
     }
 
     project.packaging.clear();
-    project.packaging = interpolate(raw_packaging, &project)?;
+    project.packaging = interpolate("packaging", raw_packaging, &mut project)?;
     Ok(project)
 }

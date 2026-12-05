@@ -107,7 +107,7 @@ pub fn assemble(
     resolutions: Vec<(PlatformModel<'_>, WorkspaceResolution)>,
 ) -> Result<AssembledLock, AssembleError> {
     let mut lock = Lockfile::new();
-    lock.maven = config.lock.maven.mode;
+    lock.maven = config.lock.maven.mode();
     let mut trusted_repositories: BTreeMap<(String, Option<String>), Repository> = BTreeMap::new();
     let mut support_poms: BTreeMap<String, AggregateSupportPom> = BTreeMap::new();
     let mut companion_poms: BTreeMap<Gav, AggregateCompanionPom> = BTreeMap::new();
@@ -279,7 +279,7 @@ pub fn assemble(
                 host_reads,
             ));
         }
-        if config.lock.maven.mode == MavenMode::Maven39 {
+        if config.lock.maven.mode() == MavenMode::Maven39 {
             refuse_shared_descriptors(&descriptors, &module_paths)?;
         }
 
@@ -303,17 +303,20 @@ pub fn assemble(
             let sha256 = provenance.sha256.parse().map_err(|err| {
                 ResolveError::InternalError(format!("support POM digest for {coord}: {err}"))
             })?;
-            if !provenance.repo_id.is_empty()
-                && is_recordable_repo_id(&provenance.repo_id)
-                && is_recordable_repo_id(&provenance.repo_url)
-                && order.origins.records_declaration(&provenance.repo_url)
-            {
-                repo_ids
-                    .entry(provenance.repo_url.clone())
-                    .or_default()
-                    .insert(provenance.repo_id);
+            let other_repo_urls = provenance.other_repo_urls();
+            let origins = std::iter::once((provenance.repo_url.clone(), provenance.repo_id))
+                .chain(provenance.other_origins);
+            for (url, id) in origins {
+                if !id.is_empty()
+                    && is_recordable_repo_id(&id)
+                    && is_recordable_repo_id(&url)
+                    && order.origins.records_declaration(&url)
+                {
+                    repo_ids.entry(url).or_default().insert(id);
+                }
             }
             let mut pin = SupportPom::new(provenance.repo_url, sha256);
+            pin.other_repo_urls = other_repo_urls;
             pin.snapshot = provenance.snapshot;
             entry.support_poms.insert(coord, pin);
         }
@@ -381,7 +384,7 @@ fn module_package(
         lock_package.scope = package.scope;
         lock_package.optional = package.optional;
         // A type raeva.lock cannot spell is left out, the row naming the
-        // extension, as 0.6.0 named every one.
+        // extension.
         lock_package.type_ =
             (package.type_.clone()).filter(|type_| rv_maven_types::lock_text_recordable(type_));
         lock_package.workspace_module = package.workspace_module.clone();
@@ -513,11 +516,27 @@ fn refuse_shared_descriptors(
         let [(first, reading), rest @ ..] = reads.as_slice() else {
             continue;
         };
-        if let Some((second, _)) = rest.iter().find(|(_, other)| other != reading) {
+        if let Some((second, other)) = rest.iter().find(|(_, other)| other != reading) {
+            // One POM each, or one and none, is named; a relocation's chain
+            // or a POM that gives Maven nothing is not.
+            let one = |reading: &PomReading| match reading {
+                PomReading::Bytes(blobs) => match blobs.as_slice() {
+                    [Some(blob)] => Some(Some(crate::pom_read(blob.as_ref(), None))),
+                    [None] => Some(None),
+                    _ => None,
+                },
+                PomReading::Empty => None,
+            };
+            let (first_pom, second_pom) = match (one(reading), one(other)) {
+                (Some(first), Some(second)) => (first, second),
+                _ => (None, None),
+            };
             return Err(ResolveError::SharedDescriptorDiffers {
                 coord: key.to_string(),
                 first: modules[*first].clone(),
                 second: modules[*second].clone(),
+                poms: Box::new((first_pom, second_pom)),
+                idle: None,
             });
         }
     }
@@ -617,11 +636,11 @@ fn merge_support_pom(
             })),
         ),
         Some(existing) => {
-            if existing.provenance.repo_id.is_empty()
+            let keep_module = !(existing.provenance.repo_id.is_empty()
                 && recordable
-                && !provenance.repo_id.is_empty()
-            {
-                existing.provenance = recorded();
+                && !provenance.repo_id.is_empty());
+            existing.provenance.absorb(coord, &recorded())?;
+            if !keep_module {
                 existing.module_path = module_path.to_string();
             }
             Ok(())

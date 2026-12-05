@@ -1,0 +1,32 @@
+{
+  "exit_code": 0,
+  "stdout": {
+    "data": {
+      "bytes": 0,
+      "dry_run": false,
+      "files": 0,
+      "keep_days": 0,
+      "kept_by_hard_link": {
+        "bytes": 0,
+        "files": 0
+      },
+      "left_in_trash": 0,
+      "projects": [
+        {
+          "bytes": 2175,
+          "files": 14,
+          "lock": "raeva.lock",
+          "path": "<tmp>/project"
+        }
+      ],
+      "recording_since": "<string>",
+      "recovered": 0,
+      "refused": [],
+      "removed": [],
+      "removes_from": "<null>",
+      "store": "<tmp>/home/store",
+      "warnings": []
+    },
+    "success": true
+  }
+}

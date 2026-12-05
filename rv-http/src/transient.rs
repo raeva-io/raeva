@@ -27,6 +27,59 @@ pub fn transport_is_transient(err: &reqwest::Error) -> bool {
         && !tls_cause(err).is_some_and(tls_failure_is_permanent)
 }
 
+/// The request failed after an HTTP/1.1 connection that was already set
+/// up took it and before the response head was complete, and the failure is
+/// not one of those a resend cannot fix: a timeout, an error of the caller's
+/// request, or a TLS failure of trust or protocol configuration
+/// ([`tls_failure_is_permanent`]). The commonest is a server, proxy or NAT
+/// that drops a kept-alive connection without saying so while the next
+/// request is on its way down it: the client sees a close, with or without
+/// TLS close_notify, or the reset the request draws. hyper tells no close
+/// before the first byte from one inside the head; either way nothing of
+/// the response was delivered. A connection that fails while it is set up,
+/// the TLS handshake and a proxy's tunnel included, has not taken the
+/// request, and a body cut off after the head is past this phase. Nor is an
+/// HTTP/2 connection that ends: it fails all its streams at once, and the
+/// retry rule takes them.
+pub fn transport_failed_unanswered(err: &reqwest::Error) -> bool {
+    failed_unanswered(err).is_some()
+}
+
+/// How the connection of [`transport_failed_unanswered`] failed, for a
+/// note: `reset` for a reset (`ConnectionAborted` on Windows), `closed` for
+/// a close, which takes in the broken pipe of a write to a connection
+/// already gone, else `failed`.
+pub(crate) fn failed_unanswered(err: &reqwest::Error) -> Option<&'static str> {
+    use std::io::ErrorKind;
+    if err.is_timeout() || err.is_connect() || tls_cause(err).is_some_and(tls_failure_is_permanent)
+    {
+        return None;
+    }
+    // hyper-util names the connection a request was handed to, only once
+    // it was set up. Errors from setting one up, and from a body after its
+    // head, come without that name.
+    let connection = causes(err)
+        .filter_map(|cause| cause.downcast_ref::<hyper_util::client::legacy::Error>())
+        .find_map(hyper_util::client::legacy::Error::connect_info)?;
+    if connection.is_negotiated_h2() {
+        return None;
+    }
+    // hyper-util's own refusal of a request, such as an HTTP/2 one for an
+    // HTTP/1.1 connection, names the connection too, but no hyper error.
+    let hyper = || causes(err).filter_map(|cause| cause.downcast_ref::<hyper::Error>());
+    if hyper().next().is_none() || hyper().any(hyper::Error::is_user) {
+        return None;
+    }
+    if hyper().any(hyper::Error::is_incomplete_message) {
+        return Some("closed");
+    }
+    Some(match io_kind(err) {
+        Some(ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted) => "reset",
+        Some(ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof) => "closed",
+        _ => "failed",
+    })
+}
+
 /// The transient failures worth retrying: all but an unreachable host and
 /// a proxy that refused the tunnel. A failed host name lookup is retried
 /// once ([`transport_is_lookup_failure`]).
@@ -52,6 +105,12 @@ pub fn tunnel_refusal(err: &reqwest::Error) -> Option<TunnelRefusal> {
         "tunnel error: unsuccessful" => Some(TunnelRefusal::Refused),
         _ => None,
     })
+}
+
+/// Whether the proxy closed the connection before it answered the
+/// `CONNECT` for an `https:` URL, recognised as [`tunnel_refusal`] is.
+pub fn tunnel_closed(err: &reqwest::Error) -> bool {
+    causes(err).any(|cause| cause.to_string() == "tunnel error: unexpected end of file")
 }
 
 /// What stopped a request that got no complete answer, in a few words: a
@@ -81,16 +140,18 @@ pub fn transport_detail(err: &reqwest::Error) -> Option<String> {
             .unwrap_or(&innermost);
         return Some(format!("host name lookup failed: {reason}"));
     }
-    let kind =
-        causes(err).find_map(|cause| cause.downcast_ref::<std::io::Error>().map(|io| io.kind()));
-    Some(match kind {
+    Some(match io_kind(err) {
         Some(ErrorKind::ConnectionRefused) => "connection refused".to_string(),
+        Some(ErrorKind::PermissionDenied) if err.is_connect() => {
+            "connection not permitted: a firewall rule or a sandbox denies it".to_string()
+        }
         Some(ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted) => {
             "connection reset".to_string()
         }
-        Some(ErrorKind::UnexpectedEof) => {
+        Some(ErrorKind::UnexpectedEof) if err.is_body() || err.is_decode() => {
             "connection closed before the whole response arrived".to_string()
         }
+        Some(ErrorKind::UnexpectedEof) => "connection closed before a response arrived".to_string(),
         _ => innermost,
     })
 }
@@ -104,6 +165,11 @@ fn without_goaway_data(text: String) -> String {
     }
 }
 
+/// The kind of the first I/O error behind `err`.
+fn io_kind(err: &reqwest::Error) -> Option<std::io::ErrorKind> {
+    causes(err).find_map(|cause| cause.downcast_ref::<std::io::Error>().map(|io| io.kind()))
+}
+
 /// `err` and the errors behind it, outermost first.
 fn causes<'a>(
     err: &'a (dyn std::error::Error + 'static),
@@ -112,30 +178,36 @@ fn causes<'a>(
 }
 
 /// A connection that failed before reaching a server: the host name did not
-/// resolve, or the connection was refused or had no route. A retry seconds
-/// later meets the same network, so it is not retried, as Maven's resolver
-/// does not retry an unknown host or a refused connection, except for a
-/// failed lookup ([`transport_is_lookup_failure`]). A connection that timed
-/// out, or that found no free local port, is not one of these.
+/// resolve, or the connection was refused, had no route, or was forbidden
+/// by the local system, such as a firewall or a sandbox. A retry seconds later
+/// meets the same network, so it is not retried, as Maven's resolver does
+/// not retry an unknown host or a refused connection, except for a failed
+/// lookup ([`transport_is_lookup_failure`]). A connection that timed out is
+/// not one of these.
 pub fn transport_is_unreachable(err: &reqwest::Error) -> bool {
-    use std::io::ErrorKind;
     if transport_is_lookup_failure(err) {
         return true;
     }
-    if !err.is_connect() {
-        return false;
-    }
-    has_io(err, |io| {
-        matches!(
-            io.kind(),
-            ErrorKind::ConnectionRefused
-                | ErrorKind::NetworkUnreachable
-                | ErrorKind::HostUnreachable
-                | ErrorKind::NetworkDown
-                // hyper-util synthesizes this when DNS returns no addresses.
-                | ErrorKind::NotConnected
-        )
-    })
+    err.is_connect() && has_io(err, |io| connect_is_unreachable(io.kind()))
+}
+
+/// Whether a connect that failed with `kind` failed for want of a way to
+/// the host. A firewall rule or a sandbox that denies the process the
+/// network gives `PermissionDenied`. `AddrNotAvailable` is left out: on
+/// Linux it is a connect that found no free local port, which a retry may
+/// find.
+fn connect_is_unreachable(kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        kind,
+        ErrorKind::ConnectionRefused
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::HostUnreachable
+            | ErrorKind::NetworkDown
+            | ErrorKind::PermissionDenied
+            // hyper-util synthesizes this when DNS returns no addresses.
+            | ErrorKind::NotConnected
+    )
 }
 
 /// The host name lookup failed. A flaky resolver, as on some CI runners,
@@ -185,14 +257,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_connect_without_a_way_to_the_host_is_unreachable() {
+        use std::io::ErrorKind;
+        for kind in [
+            ErrorKind::ConnectionRefused,
+            ErrorKind::NetworkUnreachable,
+            ErrorKind::HostUnreachable,
+            ErrorKind::NetworkDown,
+            ErrorKind::PermissionDenied,
+            ErrorKind::NotConnected,
+        ] {
+            assert!(connect_is_unreachable(kind), "{kind:?}");
+        }
+        for kind in [
+            ErrorKind::TimedOut,
+            ErrorKind::AddrNotAvailable,
+            ErrorKind::AddrInUse,
+            ErrorKind::ConnectionReset,
+            ErrorKind::Interrupted,
+        ] {
+            assert!(!connect_is_unreachable(kind), "{kind:?}");
+        }
+        // What a macOS sandbox that denies the network gives every connect:
+        // `Os { code: 1, kind: PermissionDenied, message: "Operation not
+        // permitted" }`, at once.
+        #[cfg(unix)]
+        {
+            let denied = std::io::Error::from_raw_os_error(1);
+            assert_eq!(denied.to_string(), "Operation not permitted (os error 1)");
+            assert!(connect_is_unreachable(denied.kind()));
+        }
+    }
+
     #[tokio::test]
     async fn an_unreachable_host_is_not_retried() {
-        let refused = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = listener.local_addr().unwrap().port();
-            drop(listener);
-            format!("http://127.0.0.1:{port}/")
-        };
+        let refusing = rv_test_support::net::RefusingPort::bind();
+        let refused = format!("http://{}/", refusing.addr());
         for url in [refused.as_str(), "http://repo.nonexistent.invalid/"] {
             let err = failure(url).await;
             assert!(transport_is_unreachable(&err), "{url}: {err:?}");
@@ -238,11 +339,8 @@ mod tests {
     #[tokio::test]
     async fn transport_detail_names_the_cause() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let port = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.local_addr().unwrap().port()
-        };
-        let refused = failure(&format!("http://127.0.0.1:{port}/")).await;
+        let refusing = rv_test_support::net::RefusingPort::bind();
+        let refused = failure(&format!("http://{}/", refusing.addr())).await;
         assert_eq!(
             transport_detail(&refused).as_deref(),
             Some("connection refused")
@@ -311,5 +409,22 @@ mod tests {
             assert_eq!(tunnel_refusal(&err), Some(refusal), "{err:?}");
             assert!(!transport_is_retryable(&err), "{err:?}");
         }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut [0u8; 1024]).await;
+        });
+        let proxy = reqwest::Proxy::https(format!("http://127.0.0.1:{port}")).unwrap();
+        let client = crate::client_builder().proxy(proxy).build().unwrap();
+        let err = client
+            .get("https://repo.example/")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            tunnel_closed(&err) && tunnel_refusal(&err).is_none(),
+            "{err:?}"
+        );
     }
 }

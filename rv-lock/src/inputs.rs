@@ -31,9 +31,6 @@ use crate::platform::Platform;
 /// per-platform `model_hash` inputs and never appear here.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResolutionInputs {
-    /// Effective `-P` selections from the command line and `.mvn/maven.config`,
-    /// in target order. User-property values belong only to `ambient` lookups.
-    pub profile_selections: Vec<String>,
     /// Resolved active configuration profile ids.
     pub active_profiles: Vec<String>,
     /// Resolved inactive configuration profile ids.
@@ -61,6 +58,10 @@ pub struct ResolutionInputs {
     /// The Maven line resolution follows. Hashed only when not 3.9, so a
     /// configuration that selects none keeps its hash.
     pub maven: MavenMode,
+    /// What the exact Maven release does otherwise than the line's release
+    /// raeva carries, beyond picking plugins, by name. Hashed only when not
+    /// empty.
+    pub maven_changes: Vec<String>,
     /// The settings.xml profiles whose activation depends on a condition,
     /// in settings order. Which of them apply is decided per target
     /// platform, so their content, not the outcome on this host, is the
@@ -81,6 +82,10 @@ pub struct ResolutionInputs {
     /// caller writes them. Hashed only when set, so a configuration without
     /// filters keeps its hash.
     pub repository_filters: Option<String>,
+    /// The SHA-256 of `.mvn/extensions.xml`, whose core extensions can map
+    /// a dependency's type and set `os.detected` properties. Hashed only
+    /// when the file exists.
+    pub extensions: Option<String>,
 }
 
 /// One conditionally activated settings.xml profile as `config_hash` covers
@@ -124,35 +129,26 @@ pub struct RepositoryInputs {
 ///
 /// Exact recipe (framed with labels and lengths):
 ///
-/// 1. effective `-P` selections from both option sources, in target order;
-/// 2. resolved active and inactive configuration profile ids;
-/// 3. configured repositories in precedence order: id, URL, release and
+/// 1. resolved active and inactive configuration profile ids;
+/// 2. configured repositories in precedence order: id, URL, release and
 ///    snapshot flags, update policies, and checksum policies, then, when
 ///    there are any, the settings.xml plugin repositories the same way;
-/// 4. the `[security]` settings, which decide what a POM may read from the
+/// 3. the `[security]` settings, which decide what a POM may read from the
 ///    environment and which transitive repositories are searched;
-/// 5. the Maven mode, when it is not 3.9;
-/// 6. when there are any, the conditionally activated settings profiles in
+/// 4. the Maven mode, when it is not 3.9;
+/// 5. when there are any, the conditionally activated settings profiles in
 ///    settings order, each framed with its id and content;
-/// 7. when there are any, the consulted host values in name order, each
+/// 6. when there are any, the consulted host values in name order, each
 ///    framed with its name and its value or an unset marker, except an unset
 ///    one that [`AmbientInput::is_property_name`]: each graph that read
 ///    such a name lists it in its module record, which a lock must list
 ///    too, so it needs no marker, and a branch that only consults another
 ///    unset name leaves the hash, and every graph digest bound to it,
 ///    unchanged;
-/// 8. when set, the remote repository filter text.
+/// 7. when set, the remote repository filter text.
 pub fn config_hash(inputs: &ResolutionInputs) -> String {
     let mut hasher = Sha256::new();
     hash_str(&mut hasher, "rv-config-hash-v7");
-    if !inputs.profile_selections.is_empty() {
-        hasher.update(b"profile_selections:");
-        hasher.update((inputs.profile_selections.len() as u64).to_le_bytes());
-        for argument in &inputs.profile_selections {
-            hash_str(&mut hasher, argument);
-        }
-    }
-
     hash_sorted_strings(&mut hasher, "active_profiles", &inputs.active_profiles);
     hash_sorted_strings(&mut hasher, "inactive_profiles", &inputs.inactive_profiles);
 
@@ -195,6 +191,14 @@ pub fn config_hash(inputs: &ResolutionInputs) -> String {
         hash_str(&mut hasher, inputs.maven.as_str());
     }
 
+    if !inputs.maven_changes.is_empty() {
+        hasher.update(b"maven_changes:");
+        hasher.update((inputs.maven_changes.len() as u64).to_le_bytes());
+        for change in &inputs.maven_changes {
+            hash_str(&mut hasher, change);
+        }
+    }
+
     if !inputs.settings_profiles.is_empty() {
         hasher.update(b"settings_profiles:");
         hasher.update((inputs.settings_profiles.len() as u64).to_le_bytes());
@@ -228,6 +232,10 @@ pub fn config_hash(inputs: &ResolutionInputs) -> String {
     if let Some(filters) = &inputs.repository_filters {
         hasher.update(b"repository_filters:");
         hash_str(&mut hasher, filters);
+    }
+    if let Some(extensions) = &inputs.extensions {
+        hasher.update(b"extensions:");
+        hash_str(&mut hasher, extensions);
     }
 
     hex::encode(hasher.finalize())

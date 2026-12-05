@@ -549,7 +549,8 @@ pub(crate) fn new_file_author<'a>(path: &Path, author: Option<&'a str>) -> Resul
         .filter(|author| !author.is_empty())
         .ok_or_else(|| {
             CliError::Usage(format!(
-                "{} does not exist; pass --author to create it",
+                "{} does not exist; give an existing VEX file with --vex to add to it, or pass \
+                 --author to create a new one",
                 path.display()
             ))
         })
@@ -1137,7 +1138,6 @@ mod tests {
 
     /// The file is replaced by a rename, so a reader never sees a partial
     /// document: a hard link to the old file keeps the old bytes.
-    #[cfg(unix)]
     #[test]
     fn record_replaces_the_file_atomically() {
         let dir = tempfile::TempDir::new().expect("temp");

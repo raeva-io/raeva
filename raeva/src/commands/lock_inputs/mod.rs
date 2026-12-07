@@ -19,6 +19,7 @@ use rv_lock::inputs::{
 };
 use rv_lock::{AmbientInput, HostCondition, Lockfile, PackageSource, Platform};
 use rv_maven_model::{HostInput, HostReads, HostSnapshot};
+use rv_maven_types::bounded;
 use rv_repo::Repository;
 use rv_resolver::{Workspace, WorkspaceError};
 
@@ -43,7 +44,6 @@ pub(crate) fn resolution_inputs(
     let user_properties = config.user_property_inputs(&names);
     let user_overrides = config.user_override_inputs(&overrides);
     let inputs = ResolutionInputs {
-        profile_selections: config.maven_profile_selections(),
         active_profiles: explicit.active_profiles().to_vec(),
         inactive_profiles: config.inactive_profiles.clone(),
         repositories: explicit
@@ -60,7 +60,8 @@ pub(crate) fn resolution_inputs(
         allow_env_substitution: config.security.allow_env_substitution.clone(),
         transitive_repository_allowlist: config.security.transitive_repository_allowlist.clone(),
         jdks: config.lock.jdks.clone(),
-        maven: config.lock.maven.mode,
+        maven: config.lock.maven.mode(),
+        maven_changes: config.lock.maven.release.graph_differences(),
         settings_profiles: config
             .conditional_settings_profiles()
             .into_iter()
@@ -80,8 +81,10 @@ pub(crate) fn resolution_inputs(
                             false => &user_overrides,
                         };
                         match inputs.get(property) {
-                            Some(inputs) => (inputs.hash_value(), inputs.defined()),
-                            None => (None, false),
+                            Some(inputs) if inputs.is_set() => {
+                                (inputs.hash_value(), inputs.defined())
+                            }
+                            _ => (maven_release_value(config, property), false),
                         }
                     }
                     None => (current_value(config, name), false),
@@ -96,8 +99,24 @@ pub(crate) fn resolution_inputs(
             })
             .collect(),
         repository_filters: filter_rule_input(config),
+        extensions: rv_config::read_optional_project_input(
+            &config.mvn_dir().join("extensions.xml"),
+        )?
+        .map(|bytes| rv_lock::inputs::text_sha256(&bytes).to_string()),
     };
     Ok(inputs)
+}
+
+/// The `maven.version` or `maven.build.version` of the exact Maven release
+/// a model reads where no `-D` sets it, so a lock whose POMs read either is
+/// resolved again under another release.
+fn maven_release_value(config: &Config, property: &str) -> Option<String> {
+    let release = &config.lock.maven.release;
+    match property {
+        "maven.version" => Some(release.version().to_string()),
+        "maven.build.version" => release.build_version().map(str::to_string),
+        _ => None,
+    }
 }
 
 /// What the configuration hash covers of the repository filters: the
@@ -158,17 +177,26 @@ fn with_filter_properties(
 
 /// The user properties in effect that resolution reads without a recorded
 /// read, as raeva.lock lists them: the remote repository filter properties
-/// it can list (`config_hash` covers the others by value), and a
+/// it can list (`config_hash` covers the others by value), a
 /// `path.separator` a `-D` or `.mvn/jvm.config` sets, which an `<os>`
-/// family `dos` or `unix` tests in place of the target platform's.
+/// family `dos` or `unix` tests in place of the target platform's, and in
+/// the 3.10 mode a set `maven.model.dependencyInterpolation.full`, which
+/// decides how every dependency's POM is read.
 fn filter_properties(config: &Config) -> impl Iterator<Item = AmbientInput> + '_ {
     const SEPARATOR: &str = "path.separator";
-    let separator = (config.user_property_inputs(&BTreeSet::from([SEPARATOR.to_string()])))
-        .values()
-        .any(rv_config::PropertyInputs::is_set)
-        .then_some(SEPARATOR);
+    const FULL: &str = "maven.model.dependencyInterpolation.full";
+    let set = |name: &'static str| {
+        (config.user_property_inputs(&BTreeSet::from([name.to_string()])))
+            .values()
+            .any(rv_config::PropertyInputs::is_set)
+            .then_some(name)
+    };
+    let full = (config.lock.maven.mode() == rv_maven_types::MavenMode::Maven310)
+        .then(|| set(FULL))
+        .flatten();
     (config.repository_filters().property_names())
-        .chain(separator)
+        .chain(set(SEPARATOR))
+        .chain(full)
         .filter_map(|name| AmbientInput::user_property(name).ok())
 }
 
@@ -235,17 +263,18 @@ pub(crate) fn recorded_ambient(lock: &Lockfile) -> BTreeSet<AmbientInput> {
     lock.resolution.ambient_inputs.clone()
 }
 
-/// Whether `lock` records a read of a variable that is now set where Maven
-/// reads it but hidden here. The lock records no value for it, so only a
+/// Whether `reads`, the host inputs a lock records, hold a read of a
+/// variable that is now set where Maven reads it but hidden here. The lock
+/// records no value for it, so only a
 /// resolution tells whether the value changes a profile's activation. A
 /// `<file>` path that takes `${env.JAVA_HOME}` reads the JDK's home
 /// instead, and the lookup it records keeps what the path tested; the bare
 /// read it also records is taken as that one wherever such a lookup is.
-pub(crate) fn reads_hidden_env(config: &Config, lock: &Lockfile) -> bool {
+pub(crate) fn reads_hidden_env(config: &Config, reads: &BTreeSet<AmbientInput>) -> bool {
     let environment = config.host().host_environment();
     let mut lookups = Vec::new();
     let mut names = Vec::new();
-    for input in &lock.resolution.ambient_inputs {
+    for input in reads {
         match input {
             AmbientInput::UserPropertyLookup(template) => {
                 lookups.extend(config.user_property_lookup_env_reads(template));
@@ -362,30 +391,34 @@ fn unnamed_jdk(config: &Config) -> bool {
     config.host().named_java_version().is_none() && config.lock.jdks.is_empty()
 }
 
-/// [`refuse_unnamed_jdk`] for a lock whose recorded inputs are `ambient`.
+/// [`refuse_unnamed_jdk`] for a lock whose recorded inputs are `ambient`,
+/// naming the first that reads the JDK version.
 pub(crate) fn refuse_unnamed_jdk_reads(
     config: &Config,
     ambient: &BTreeSet<AmbientInput>,
 ) -> Result<()> {
-    refuse_unnamed_jdk(config, reads_unnamed_jdk(config, ambient))
+    let read = ambient.iter().find(|input| reads_jdk(config, input));
+    refuse_unnamed_jdk(
+        config,
+        read.map(|input| format!("raeva.lock records {}", bounded(&input.to_string()))),
+    )
 }
 
-/// Refuse a resolution that `reads_version` of the JDK, a `<jdk>`
-/// condition, `java.version` or `java.specification.version`, where
+/// Refuse a resolution where `reader` reads the version of the JDK, a
+/// `<jdk>` condition, `java.version` or `java.specification.version`, and
 /// neither the JDK nor `JAVA_VERSION` names it: raeva would lock what the
-/// stand-in 17 selects where Maven reads the JDK it runs on.
-fn refuse_unnamed_jdk(config: &Config, reads_version: bool) -> Result<()> {
-    if !reads_version || !unnamed_jdk(config) {
+/// stand-in 17 selects where Maven reads the JDK it runs on. The error
+/// names the profile shown to read it, else `reader`, which says what
+/// reads it.
+fn refuse_unnamed_jdk(config: &Config, reader: Option<String>) -> Result<()> {
+    if reader.is_none() || !unnamed_jdk(config) {
         return Ok(());
     }
-    Err(CliError::InvalidProjectInput {
-        path: config.project_root.join("pom.xml"),
-        reason: "the resolution depends on the JDK version (a <jdk> condition, java.version or \
-                 java.specification.version), and neither the release file of the JDK from \
-                 JAVA_HOME or PATH nor JAVA_VERSION names it; set JAVA_HOME to the JDK the \
-                 build uses, or list the JDKs in [lock] jdks in raeva.toml"
-            .to_string(),
-    })
+    let shown = config.host().stand_in_jdk_reader();
+    let reader = shown
+        .map(|profile| format!("{profile} reads it"))
+        .or(reader);
+    Err(CliError::JdkVersionUnnamed { reader })
 }
 
 /// `consulted`, host inputs a model build read, as raeva.lock records
@@ -399,25 +432,28 @@ pub(crate) fn recorded_inputs(
     foldhash::HashMap<HostInput, AmbientInput>,
 )> {
     let host = config.host();
-    let reads_version = consulted.iter().any(|input| match input {
-        HostInput::JavaVersion | HostInput::Jdk(_) => true,
-        HostInput::Property { name, .. } => is_java_version_name(name),
-        HostInput::UserProperty(name) => config.user_property_reads_jdk(name),
-        _ => false,
+    let reads_version = consulted.iter().find_map(|input| match input {
+        HostInput::JavaVersion => Some("a POM or a -D value reads java.version".to_string()),
+        HostInput::Jdk(range) => Some(format!(
+            "a profile activates on <jdk>{}</jdk>",
+            bounded(range)
+        )),
+        HostInput::Property { name, .. } if is_java_version_name(name) => Some(format!(
+            "a profile activates on <property> {}",
+            bounded(name)
+        )),
+        HostInput::UserProperty(name) if config.user_property_reads_jdk(name) => Some(format!(
+            "the -D value of {} reads java.version",
+            bounded(name)
+        )),
+        _ => None,
     });
     refuse_unnamed_jdk(config, reads_version)?;
     let conditions = consulted
         .iter()
         .filter(|input| matches!(input, HostInput::Jdk(_) | HostInput::Property { .. }))
         .count();
-    // A short root and a module past `MAX_PATH` canonicalize to a plain and
-    // a `\\?\` path, so both are compared in their plain form.
-    let roots = [
-        Some(config.project_root.clone()),
-        dunce::canonicalize(&config.project_root)
-            .ok()
-            .map(|root| rv_fs::plain_path(&root)),
-    ];
+    let roots = project_roots(config);
     let refuse = |reason: String| CliError::InvalidProjectInput {
         path: config.project_root.join("pom.xml"),
         reason,
@@ -476,6 +512,7 @@ pub(crate) fn recorded_inputs(
                 default_packaging,
                 source,
             } => {
+                UNRECORDED_FILE_TESTED.store(true, std::sync::atomic::Ordering::Relaxed);
                 let base_dir = portable_base(base_dir)?;
                 Some(AmbientInput::file_lookup(
                     expression,
@@ -517,7 +554,11 @@ pub(crate) fn recorded_inputs(
                             .to_string(),
                     ));
                 }
-                file => file.flatten(),
+                None => {
+                    UNRECORDED_FILE_TESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    None
+                }
+                Some(file) => file,
             },
             HostInput::UserProperty(name) | HostInput::UserOverride(name) => {
                 let recorded = match input {
@@ -571,6 +612,37 @@ pub(crate) fn recorded_inputs(
         )));
     }
     Ok((ambient, by_input))
+}
+
+/// The project directory, as given and canonical.
+fn project_roots(config: &Config) -> [Option<PathBuf>; 2] {
+    // A short root and a module past `MAX_PATH` canonicalize to a plain and
+    // a `\\?\` path, so both are compared in their plain form.
+    [
+        Some(config.project_root.clone()),
+        dunce::canonicalize(&config.project_root)
+            .ok()
+            .map(|root| rv_fs::plain_path(&root)),
+    ]
+}
+
+/// Set once this process read, among the host inputs of a project's or a
+/// plugin's models, a `<file>` condition outside the project or one whose
+/// path a host value gives, whose result raeva.lock does not record.
+static UNRECORDED_FILE_TESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the models `config` built, or a plugin's this process read,
+/// tested a `<file>` condition whose result raeva.lock does not record:
+/// one outside the project, or one whose path a host value such as a `-D`
+/// gives. A later check cannot tell it changed.
+pub(crate) fn tests_unrecorded_files(config: &Config) -> bool {
+    let roots = project_roots(config);
+    UNRECORDED_FILE_TESTED.load(std::sync::atomic::Ordering::Relaxed)
+        || !config.host().consulted_file_lookups().is_empty()
+        || (config.host().consulted().iter()).any(
+            |input| matches!(input, HostInput::File(path) if project_file(&roots, path).is_none()),
+        )
 }
 
 /// The `<file>` condition on `text` as raeva.lock records it: `None` for a
@@ -775,10 +847,10 @@ fn condition_holds(config: &Config, condition: &HostCondition) -> Option<bool> {
     config.host().holds(&input)
 }
 
-/// The `-D` overrides of the user properties `ambient` lists and the `-P`
-/// options of the command line and `.mvn/maven.config` by name,
-/// as raeva.lock records them in `[resolution] command_line`. A name raeva.lock cannot hold is left
-/// out; `config_hash` still covers it.
+/// The `-D` overrides of the user properties `ambient` lists by name, as
+/// raeva.lock records them in `[resolution] command_line`. A name raeva.lock
+/// cannot hold is left out; `config_hash` still covers it. A `-P` counts by
+/// what the profiles it turns on or off change in the resolution.
 pub(crate) fn command_line_names(
     config: &Config,
     ambient: &BTreeSet<AmbientInput>,
@@ -806,24 +878,12 @@ fn option_names(
     names: &BTreeSet<String>,
     overrides: &BTreeSet<String>,
 ) -> BTreeSet<String> {
-    let command_line = config.maven_command_line();
     let mut properties = config.user_override_inputs(overrides);
     properties.extend(config.user_property_inputs(names));
-    let defines = properties
-        .iter()
+    let defines = (properties.iter())
         .filter(|(_, inputs)| inputs.is_set())
         .map(|(name, _)| format!("-D{name}"));
-    // As Maven reads them, so equivalent spellings record the same names.
-    let profiles = (command_line.profiles.iter())
-        .flat_map(|list| rv_config::maven_config::profile_actions(list))
-        .map(|(inactive, id)| {
-            format!(
-                "-P{}",
-                rv_config::maven_config::profile_action(inactive, id)
-            )
-        });
     defines
-        .chain(profiles)
         .filter(|option| rv_lock::is_command_line_name(option))
         .collect()
 }
@@ -859,14 +919,97 @@ fn command_line_change(config: &Config, lock: &Lockfile) -> Option<String> {
             list(removed)
         ));
     }
-    (!clauses.is_empty()).then(|| {
-        format!(
-            "{}; set them as raeva.lock was written (on the command line or in \
-             .mvn/maven.config, and -D options also in .mvn/jvm.config), or run 'raeva sync' to \
-             relock",
-            clauses.join(", and ")
-        )
-    })
+    (!clauses.is_empty()).then(|| clauses.join(", and "))
+}
+
+/// How to make a lock stale for its options fresh again.
+fn set_as_written() -> String {
+    format!(
+        "set the -D and -P options as raeva.lock was written (on the command line or in \
+         .mvn/maven.config, and -D options also in .mvn/jvm.config), or run '{}' with these to \
+         relock",
+        crate::output::command_line("sync")
+    )
+}
+
+/// `err`, a resolution again that found raeva.lock out of date, naming
+/// first the Maven profiles turned on or off since, whose resolution
+/// differs from the lock's.
+pub(crate) fn with_profile_change(
+    err: CliError,
+    lock: &Lockfile,
+    models: &[ReactorModel],
+) -> CliError {
+    let CliError::LockfileMismatch {
+        details,
+        hint,
+        unlocked_build,
+    } = err
+    else {
+        return err;
+    };
+    let details = match profile_change(lock, models) {
+        Some(profiles) => {
+            let rest = details.strip_prefix(OUT_OF_DATE).unwrap_or(&details);
+            format!("{OUT_OF_DATE}{profiles}, and with it {rest}")
+        }
+        None => details,
+    };
+    CliError::LockfileMismatch {
+        details,
+        hint,
+        unlocked_build,
+    }
+}
+
+const OUT_OF_DATE: &str = "raeva.lock is out of date: ";
+
+/// The Maven profiles active on a locked platform now and not when
+/// raeva.lock was written, and the other way round, by id.
+fn profile_change(lock: &Lockfile, models: &[ReactorModel]) -> Option<String> {
+    let (platform, locked, current) =
+        models
+            .iter()
+            .find_map(|model| match lock.model_drift(&[model.current(lock)])? {
+                rv_lock::inputs::ModelDrift::Profiles {
+                    platform,
+                    locked,
+                    current,
+                } => Some((platform, locked, current)),
+                _ => None,
+            })?;
+    let ids = |ids: Vec<&String>| {
+        let s = if ids.len() == 1 { "" } else { "s" };
+        let ids = ids
+            .into_iter()
+            .map(|id| rv_maven_types::bounded(id).to_string());
+        format!("Maven profile{s} {}", crate::commands::util::join_and(ids))
+    };
+    let added: Vec<&String> = current.iter().filter(|id| !locked.contains(id)).collect();
+    let removed: Vec<&String> = locked.iter().filter(|id| !current.contains(id)).collect();
+    if added.is_empty() && removed.is_empty() {
+        return None;
+    }
+    let mut clauses = Vec::new();
+    if !added.is_empty() {
+        let (is, was) = if added.len() == 1 {
+            ("is", "was")
+        } else {
+            ("are", "were")
+        };
+        clauses.push(format!(
+            "{} {is} active here and {was} not when raeva.lock was written",
+            ids(added)
+        ));
+    }
+    if !removed.is_empty() {
+        let is = if removed.len() == 1 { "is" } else { "are" };
+        clauses.push(format!(
+            "raeva.lock was written with {} active, which {is} not active here",
+            ids(removed)
+        ));
+    }
+    Some(format!("{} (platform {platform})", clauses.join(", and ")))
 }
 
 /// How many changed conditions a message names.
@@ -877,10 +1020,12 @@ const SHOWN_CONDITIONS: usize = 5;
 /// separate diagnostic hashes.
 pub(crate) fn config_changed(config: &Config, lock: &Lockfile, models: &[ReactorModel]) -> String {
     let selection = &config.lock.maven;
-    if lock.maven != selection.mode {
+    if lock.maven != selection.mode() {
         return format!(
             "{CONFIG_CHANGED}: raeva.lock was resolved as Maven {}, and {} selects Maven {}",
-            lock.maven, selection.source, selection.mode
+            lock.maven,
+            selection.source,
+            selection.mode()
         );
     }
     let flipped: Vec<String> = recorded_ambient(lock)
@@ -914,28 +1059,24 @@ pub(crate) fn config_changed(config: &Config, lock: &Lockfile, models: &[Reactor
         }
         changed.push(conditions);
     }
+    let profiles = profile_change(lock, models);
     if let Some(options) = options {
         changed.push(format!(
             "{COMMAND_LINE}, .mvn/jvm.config or a JVM option variable"
         ));
         return format!(
-            "{CONFIG_CHANGED} in {}: {options}",
-            crate::commands::util::join_and(changed)
+            "{CONFIG_CHANGED} in {}: {options}{}; {}",
+            crate::commands::util::join_and(changed),
+            profiles.map_or_else(String::new, |profiles| format!(", so {profiles}")),
+            set_as_written()
         );
     }
-    let current: Vec<CurrentModel> = models.iter().map(|model| model.current(lock)).collect();
-    let profiles = match lock.model_drift(&current) {
-        Some(drift @ rv_lock::inputs::ModelDrift::Profiles { .. }) => Some(drift.to_string()),
-        _ => None,
-    };
     match (changed.is_empty(), profiles) {
-        (true, Some(profiles)) => format!(
-            "{CONFIG_CHANGED}: {profiles}; check .mvn/jvm.config and the Maven profile options"
-        ),
+        (true, Some(profiles)) => format!("{CONFIG_CHANGED}: {profiles}; {}", set_as_written()),
         (true, None) => format!(
             "{CONFIG_CHANGED} since raeva.lock was written; raeva.lock covers the repositories, \
-             profiles, [lock] jdks, [security], .mvn/maven.config, .mvn/jvm.config, the remote \
-             repository filter files, {COMMAND_LINE} and {HOST_VALUES}"
+             profiles, [lock] jdks, [security], .mvn/maven.config, .mvn/jvm.config, \
+             .mvn/extensions.xml, the remote repository filter files, {COMMAND_LINE} and {HOST_VALUES}"
         ),
         (false, profiles) => format!(
             "{CONFIG_CHANGED} in {}{}",
@@ -985,6 +1126,38 @@ impl ReactorModel {
     /// never searched for in these.
     pub(crate) fn declared_plugin_repositories(&self) -> impl Iterator<Item = Repository> + '_ {
         (self.workspace.modules().iter())
+            .flat_map(|module| &module.descriptor.plugin_repositories)
+            .filter(|repo| repo.root_declared)
+            .map(Repository::from)
+    }
+
+    /// [`Self::declared_repositories`] that keep the project's standing
+    /// before a resolution reads the lineages; see
+    /// [`rv_resolver::WorkspaceModule::vouched_repositories`]. Only these
+    /// get it without one.
+    pub(crate) fn vouched_repositories(&self) -> impl Iterator<Item = Repository> + '_ {
+        (self.workspace.modules().iter())
+            .flat_map(|module| module.vouched_repositories(false))
+            .cloned()
+            .map(Repository::from)
+    }
+
+    /// [`Self::vouched_repositories`] of their `<pluginRepositories>`.
+    pub(crate) fn vouched_plugin_repositories(&self) -> impl Iterator<Item = Repository> + '_ {
+        (self.workspace.modules().iter())
+            .flat_map(|module| module.vouched_repositories(true))
+            .cloned()
+            .map(Repository::from)
+    }
+
+    /// [`Self::declared_plugin_repositories`] of the module whose POM is at
+    /// `pom_path`, as raeva.lock records it.
+    pub(crate) fn declared_plugin_repositories_of<'s>(
+        &'s self,
+        pom_path: &'s str,
+    ) -> impl Iterator<Item = Repository> + 's {
+        (self.workspace.modules().iter())
+            .filter(move |module| module.pom_path == pom_path)
             .flat_map(|module| &module.descriptor.plugin_repositories)
             .filter(|repo| repo.root_declared)
             .map(Repository::from)
@@ -1298,7 +1471,7 @@ fn warn_unknown_profiles(config: &Config, models: &[ReactorModel]) {
                 sec_code = "PROFILE_NOT_FOUND",
                 "requested profile '{}' is not defined in any project POM, its parents or \
                  settings.xml, so it activates nothing",
-                rv_maven_types::bounded(id)
+                rv_maven_types::bounded(&rv_config::redact_urls_in(id))
             );
         }
     }
@@ -1313,7 +1486,7 @@ pub(crate) fn discover_reactor_model(config: &Config, platform: &Platform) -> Re
         platform.jdk(),
     )]);
     let workspace = Workspace::discover_project(config, Some(platform))
-        .map_err(|err| discovery_error(&config.project_root, err))?;
+        .map_err(|err| discovery_error(config, err))?;
 
     let mut modules: Vec<_> = workspace.modules().iter().collect();
     modules.sort_by(|left, right| left.pom_path.cmp(&right.pom_path));
@@ -1384,7 +1557,37 @@ pub(crate) fn discover_reactor_model(config: &Config, platform: &Platform) -> Re
 
 /// A reactor that cannot be discovered is invalid project input, such as a
 /// module that does not exist, except when a file could not be read.
-fn discovery_error(project_root: &Path, err: WorkspaceError) -> CliError {
+fn discovery_error(config: &Config, err: WorkspaceError) -> CliError {
+    let project_root = &config.project_root;
+    // settings.xml takes a `-D` value in as it is read, so a cycle that
+    // value closes, naming a property of the cycle, looks like one of
+    // settings.xml alone.
+    if let WorkspaceError::InvalidPom {
+        source: rv_maven_model::PomError::SettingsPropertyCycle(names),
+        ..
+    } = &err
+    {
+        let reading = config.settings_properties_reading_defines();
+        let closes =
+            |value: &str| (names.iter()).any(|name| value.contains(&format!("${{{name}}}")));
+        if let Some((name, defines)) = (names.iter()).find_map(|name| {
+            let defines: Vec<_> = (reading.get(name)?.iter())
+                .filter(|(_, value)| closes(value))
+                .map(|(define, _)| rv_maven_types::bounded(define).to_string())
+                .collect();
+            (!defines.is_empty()).then_some((name, defines))
+        }) {
+            return CliError::Config(rv_config::ConfigError::Invalid {
+                origin: rv_config::ConfigOrigin::CommandLine,
+                message: format!(
+                    "{}, through the -D value of {} that the settings.xml property {} reads",
+                    rv_maven_model::PomError::PropertyCycle(names.clone()),
+                    defines.join(", "),
+                    rv_maven_types::bounded(name)
+                ),
+            });
+        }
+    }
     match err {
         WorkspaceError::Io { path, source } if source.kind() == std::io::ErrorKind::NotFound => {
             CliError::InvalidProjectInput {
@@ -1404,6 +1607,15 @@ fn discovery_error(project_root: &Path, err: WorkspaceError) -> CliError {
                 None => err.to_string(),
             },
         },
+        WorkspaceError::InvalidPom {
+            source: source @ rv_maven_model::PomError::SettingsPropertyCycle(_),
+            ..
+        } => CliError::Config(rv_config::ConfigError::Invalid {
+            origin: rv_config::ConfigOrigin::MavenSettings(
+                config.settings_path.clone().unwrap_or_default(),
+            ),
+            message: source.to_string(),
+        }),
         WorkspaceError::InvalidPom { path, source } => CliError::InvalidProjectInput {
             path: path.into(),
             reason: source.to_string(),
@@ -1546,7 +1758,8 @@ pub(crate) fn model_change_note(
         )
     };
     Some(format!(
-        "{changed}, without changing the dependencies; a plain 'raeva sync' records its new hash."
+        "{changed}, without changing the dependencies; a plain '{}' records its new hash.",
+        crate::output::command_line("sync")
     ))
 }
 
@@ -1576,7 +1789,7 @@ pub(crate) fn check_recorded_freshness(
     unrecorded: &str,
 ) -> Result<()> {
     // `config_hash` covers the configured line, not the lock's record of it.
-    if lock.maven != config.lock.maven.mode {
+    if lock.maven != config.lock.maven.mode() {
         return Err(config_mismatch(config, lock, models));
     }
     let ambient = recorded_ambient(lock);
@@ -1620,11 +1833,12 @@ pub(crate) async fn read_fresh_lockfile(
     let platforms: Vec<Platform> = (lock.platforms.iter())
         .map(|platform| platform.platform.clone())
         .collect();
-    let config = config.for_platforms(
+    let mut config = config.for_platforms(
         platforms
             .iter()
             .map(|platform| (platform.os(), platform.arch(), platform.jdk())),
     );
+    crate::commands::sync::follow_recorded_release(&mut config, &lock)?;
     config.settings_activation()?;
     let models = discover_reactor_models(&config, &platforms)?;
     let models_match = frozen_models_match(&lock, &models);
@@ -1678,7 +1892,8 @@ pub(crate) async fn read_fresh_lockfile(
             crate::commands::sync::check_resolved_plugins(
                 &config, store, client, &lock, &models, &platforms,
             )
-            .await?;
+            .await
+            .map_err(|err| with_profile_change(err, &lock, &models))?;
         }
         // Reports name the modules as the POMs do now.
         lock.adopt_module_versions(&fresh);
@@ -1695,7 +1910,8 @@ pub(crate) const CONFIG_CHANGED: &str = "raeva.lock is out of date: the configur
 
 /// The mismatch [`config_changed`] describes, with [`jdk_hint`], or a
 /// hint naming `[lock] jdks` when raeva.lock records `java.version` and the
-/// host values may be what changed.
+/// host values may be what changed; without either, a lock whose plugin
+/// tables, as its dependencies, are of another configuration.
 pub(crate) fn config_mismatch(
     config: &Config,
     lock: &Lockfile,
@@ -1714,7 +1930,13 @@ pub(crate) fn config_mismatch(
     });
     match hint {
         Some(hint) => CliError::lockfile_mismatch_with(details, hint),
-        None => CliError::lockfile_mismatch(details),
+        None => CliError::unlocked_build(
+            details,
+            format!(
+                "Run '{}' to update raeva.lock",
+                crate::output::command_line("sync")
+            ),
+        ),
     }
 }
 
@@ -1746,6 +1968,7 @@ pub(crate) fn jdk_hint(config: &Config, lock: &Lockfile) -> Option<String> {
 fn jdk_advice(cause: &str) -> String {
     format!(
         "{cause}. Run on the JDK raeva.lock was written with, or list every JDK the build uses \
-         in [lock] jdks in raeva.toml and run 'raeva sync'"
+         in [lock] jdks in raeva.toml and run '{}'",
+        crate::output::command_line("sync")
     )
 }

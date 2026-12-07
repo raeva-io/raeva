@@ -11,7 +11,7 @@ use rv_config::{Config, redact_url};
 use url::Url;
 
 use crate::error::{RepoError, Result};
-use crate::proxy::ProxySet;
+use crate::proxy::{ProxyEndpoint, ProxySet};
 use crate::repository::Repository;
 
 pub(crate) use guard::redirect_rejection_from_reqwest;
@@ -27,16 +27,56 @@ use guard::{
 #[derive(Clone, Debug)]
 pub(crate) struct Routed {
     pub(crate) client: Client,
+    /// What [`Self::fresh`] builds `client`'s twin with.
+    fresh: Option<Arc<Fresh>>,
     redirects: Arc<RedirectGuard>,
+    /// The proxies the client's requests may go through.
+    proxies: Option<Arc<ProxySet>>,
+}
+
+/// The twin of a [`Routed`] client that keeps no idle connections, built on
+/// first use by the function that built the client.
+struct Fresh {
+    build: Box<dyn Fn() -> Result<Client> + Send + Sync>,
+    /// Behind a lock so that the requests a closing server cut off at once
+    /// do not each build one.
+    built: Mutex<Option<Client>>,
+}
+
+impl std::fmt::Debug for Fresh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Fresh")
+    }
 }
 
 impl Routed {
     /// A client whose requests follow redirects within their own origin.
+    #[cfg(test)]
     pub(crate) fn same_origin(client: Client) -> Self {
         Self {
             client,
+            fresh: None,
             redirects: Arc::default(),
+            proxies: None,
         }
+    }
+
+    /// `client` as it was built but with no idle connections, so a request
+    /// it sends goes out on a connection opened for that request. `None`
+    /// for a test client built outside [`BuildOptions`], and if building it
+    /// fails.
+    pub(crate) fn fresh(&self) -> Option<Client> {
+        let fresh = self.fresh.as_deref()?;
+        let mut built = fresh.built.lock().unwrap_or_else(|e| e.into_inner());
+        if built.is_none() {
+            *built = rv_maven_model::held::unheld(|| (fresh.build)()).ok();
+        }
+        built.clone()
+    }
+
+    /// The proxy a request of this client for `url` goes through.
+    pub(crate) fn proxy_for(&self, url: &Url) -> Option<&ProxyEndpoint> {
+        self.proxies.as_deref()?.endpoint_for(url)
     }
 
     /// Whether a request that went to `previous`, in order, may follow a
@@ -221,6 +261,12 @@ impl ClientSet {
     /// internet is refused unless its origin is exempt. A root issuer's client
     /// exempts its own host, so its literal passes too.
     pub(crate) fn client_for(&self, url: &Url) -> Result<Routed> {
+        let mut routed = self.routed_for(url)?;
+        routed.proxies = Some(Arc::clone(&self.proxies));
+        Ok(routed)
+    }
+
+    fn routed_for(&self, url: &Url) -> Result<Routed> {
         if let Some(client) = self.root_redirects.client_for(url)? {
             return Ok(client);
         }
@@ -326,19 +372,19 @@ impl LazyClients {
         // the target and the policy relaxes accordingly. Proxies come from the
         // configuration, the variables' included, which is the path both
         // guards are told about.
+        let same_origin = Arc::<RedirectGuard>::default;
         let clients = Clients {
-            configured: Routed {
-                client: options.client(self.guard.exempt_hosts.clone(), &self.proxies)?,
-                redirects: Arc::new(self.guard.clone()),
-            },
+            configured: options.routed(
+                self.guard.exempt_hosts.clone(),
+                &self.proxies,
+                Arc::new(self.guard.clone()),
+            )?,
             // Same-origin only, so nothing this client dials can be
             // redirected anywhere its live exemption set has not already
             // been asked about.
-            runtime: Routed::same_origin(
-                options.client(self.trusted_hosts.clone(), &self.proxies)?,
-            ),
-            screened: Routed::same_origin(options.client(self.proxy_hosts.clone(), &self.proxies)?),
-            direct: Routed::same_origin(options.client(ConfiguredHosts::default(), &[])?),
+            runtime: options.routed(self.trusted_hosts.clone(), &self.proxies, same_origin())?,
+            screened: options.routed(self.proxy_hosts.clone(), &self.proxies, same_origin())?,
+            direct: options.routed(ConfiguredHosts::default(), &[], same_origin())?,
         };
         Ok(clients)
     }
@@ -410,26 +456,53 @@ struct BuildOptions {
 
 impl BuildOptions {
     fn builder(self) -> reqwest::ClientBuilder {
-        // No cap on idle connections per host: the fetch concurrency bounds
-        // how many there can be, and a cap below it closes connections that
-        // the next requests then reopen.
         let builder = rv_http::client_defaults()
             .tcp_keepalive(Duration::from_secs(30))
             .pool_idle_timeout(Duration::from_secs(75));
+        #[cfg(any(test, feature = "testing"))]
+        let builder = match (std::env::var(crate::fetch::CONNECT_TIMEOUT_TEST_ENV).ok())
+            .and_then(|millis| millis.parse().ok())
+        {
+            Some(millis) => builder.connect_timeout(Duration::from_millis(millis)),
+            None => builder,
+        };
         #[cfg(test)]
         let builder = builder.danger_accept_invalid_certs(self.accept_invalid_certs);
         builder
     }
 
-    fn client(self, exempt_hosts: impl ExemptHosts, proxies: &[reqwest::Proxy]) -> Result<Client> {
-        let builder = self
-            .builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .dns_resolver(Arc::new(GlobalOnlyResolver { exempt_hosts }));
-        let builder = proxies
-            .iter()
-            .fold(builder, |builder, proxy| builder.proxy(proxy.clone()));
-        Ok(builder.build()?)
+    /// The client, and the function that builds its [`Routed::fresh`] twin:
+    /// one function builds both, so they differ only in the pool.
+    fn routed(
+        self,
+        exempt_hosts: impl ExemptHosts,
+        proxies: &[reqwest::Proxy],
+        redirects: Arc<RedirectGuard>,
+    ) -> Result<Routed> {
+        let resolver = Arc::new(GlobalOnlyResolver { exempt_hosts });
+        let proxies = proxies.to_vec();
+        let build = move |max_idle: usize| -> Result<Client> {
+            let builder = self
+                .builder()
+                .pool_max_idle_per_host(max_idle)
+                .redirect(reqwest::redirect::Policy::none())
+                .dns_resolver(Arc::clone(&resolver));
+            let builder =
+                (proxies.iter()).fold(builder, |builder, proxy| builder.proxy(proxy.clone()));
+            Ok(builder.build()?)
+        };
+        Ok(Routed {
+            // No cap on idle connections per host: the fetch concurrency
+            // bounds how many there can be, and a cap below it closes
+            // connections that the next requests then reopen.
+            client: build(usize::MAX)?,
+            fresh: Some(Arc::new(Fresh {
+                build: Box::new(move || build(0)),
+                built: Mutex::new(None),
+            })),
+            redirects,
+            proxies: None,
+        })
     }
 }
 
@@ -473,14 +546,11 @@ impl RootRedirectClients {
                 .cloned()
                 .chain(url.host_str().map(str::to_owned)),
         );
+        let exempt_hosts = guard.exempt_hosts.clone();
         let client = rv_maven_model::held::unheld(|| {
             self.options
-                .client(guard.exempt_hosts.clone(), &self.proxies)
+                .routed(exempt_hosts, &self.proxies, Arc::new(guard))
         })?;
-        let client = Routed {
-            client,
-            redirects: Arc::new(guard),
-        };
         *entry = Some(client.clone());
         Ok(Some(client))
     }

@@ -1,0 +1,13 @@
+{
+  "exit_code": 2,
+  "stdout": {
+    "code": "USAGE",
+    "data": {
+      "warnings": []
+    },
+    "error": "raeva mvn cannot run Maven with these arguments: -Dmaven.repo.local sets the local repository, which raeva mvn sets itself, to a repository of the files raeva.lock pins; remove it",
+    "exit_code": 2,
+    "hints": [],
+    "success": false
+  }
+}

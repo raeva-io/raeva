@@ -55,10 +55,6 @@ pub(crate) struct Define {
 #[derive(Debug, Default)]
 pub(crate) struct JvmOptions {
     defines: HashMap<String, Define>,
-    /// The `-D` values of `.mvn/jvm.config` and the option files it names,
-    /// each as the JVM reads it there whatever a later channel sets, a
-    /// value the shell may glob as written.
-    jvm_config: HashMap<String, String>,
     /// The names a later channel may set in a way raeva does not read,
     /// with the channel and why, `{name}` standing for the name.
     unread: HashMap<String, (String, String)>,
@@ -88,11 +84,6 @@ impl JvmOptions {
             })
     }
 
-    /// The last `-D` value of each name `.mvn/jvm.config` gives.
-    pub(crate) fn jvm_config(&self) -> &HashMap<String, String> {
-        &self.jvm_config
-    }
-
     /// The names whose value raeva cannot tell.
     pub(crate) fn unread_names(&self) -> impl Iterator<Item = &str> {
         let not_utf8 = (self.defines.iter())
@@ -102,35 +93,13 @@ impl JvmOptions {
     }
 
     fn take(&mut self, token: &[u8], channel: &'static str) {
-        let Some((name, value)) = self.note_jvm_config(token, channel) else {
+        let Some((name, value)) = define_parts(token) else {
             return;
         };
         self.unread.remove(name);
         let value = value.to_vec();
         self.defines
             .insert(name.to_string(), Define { value, channel });
-    }
-
-    /// The name and value of the `-D` option `token`, noted as
-    /// `.mvn/jvm.config`'s when `channel` is.
-    fn note_jvm_config<'a>(
-        &mut self,
-        token: &'a [u8],
-        channel: &'static str,
-    ) -> Option<(&'a str, &'a [u8])> {
-        let define = token
-            .strip_prefix(b"-D")
-            .filter(|define| !define.is_empty())?;
-        let (name, value) = match define.iter().position(|&byte| byte == b'=') {
-            Some(at) => (&define[..at], &define[at + 1..]),
-            None => (define, &b""[..]),
-        };
-        let name = std::str::from_utf8(name).ok()?;
-        if channel == JVM_CONFIG {
-            let value = String::from_utf8_lossy(value).into_owned();
-            self.jvm_config.insert(name.to_string(), value);
-        }
-        Some((name, value))
     }
 
     /// Mark the names `text` may set as unread, for `channel` and `why`.
@@ -304,7 +273,6 @@ fn read_channel(
             let lossy = String::from_utf8_lossy(word);
             if crate::user_home::shell_may_expand(&lossy, host.working_dir) {
                 refuse_glob(channel, &lossy)?;
-                options.note_jvm_config(word, channel);
                 let why = "sets {name} to a pattern the shell may expand";
                 options.taint(word, channel, why);
                 continue;
@@ -600,3 +568,15 @@ fn mentioned(text: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests;
+
+/// The name and value of the `-D` option `token`.
+fn define_parts(token: &[u8]) -> Option<(&str, &[u8])> {
+    let define = token
+        .strip_prefix(b"-D")
+        .filter(|define| !define.is_empty())?;
+    let (name, value) = match define.iter().position(|&byte| byte == b'=') {
+        Some(at) => (&define[..at], &define[at + 1..]),
+        None => (define, &b""[..]),
+    };
+    Some((std::str::from_utf8(name).ok()?, value))
+}

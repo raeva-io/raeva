@@ -66,7 +66,7 @@ pub fn listing_mirror(config: &rv_config::Config, repo: &Repository) -> Option<(
         return Some((id, mirror.blocked));
     }
     (http_blocker_applies(config.mirrors())
-        && is_external_http_repo(&repo.url)
+        && is_external_http_repo(repo.declared_url())
         && !own_urls(config).contains(&normalize_repo_url(&repo.url)))
     .then(|| (HTTP_BLOCKER_ID.to_string(), true))
 }
@@ -117,7 +117,7 @@ impl MirrorSelector {
         defaults: impl Iterator<Item = Repository>,
     ) -> Self {
         let blocked = (defaults.filter(|_| http_blocker_applies(&mirrors)))
-            .filter(|repo| is_external_http_repo(&repo.url))
+            .filter(|repo| is_external_http_repo(repo.declared_url()))
             .map(|repo| normalize_repo_url(&repo.url))
             .collect();
         Self { mirrors, blocked }
@@ -131,19 +131,32 @@ impl MirrorSelector {
         Self::new(mirrors, std::iter::empty())
     }
 
-    /// The repository that serves `repo`, the mirror that replaced it, and
-    /// whether the replacement changed scheme, host or effective port. Logs
-    /// the substitution, so [`crate::routing::Router::route`] is its only
+    /// The repository that serves `repo`, the mirror that replaced it,
+    /// whether the replacement changed scheme, host or effective port, and
+    /// whether a configured mirror took it. Logs the substitution, with
+    /// [`log_redirect`], so [`crate::routing::Router::route`] is its only
     /// production caller.
     pub(crate) fn select(
         &self,
         repo: &Repository,
-    ) -> (Repository, Option<rv_config::MirrorConfig>, bool) {
+    ) -> (Repository, Option<rv_config::MirrorConfig>, bool, bool) {
         let (resolved, mirror, host_changed) = resolve_mirror_impl(&self.mirrors, repo, true);
         if mirror.is_none() && self.blocked.contains(&normalize_repo_url(&repo.url)) {
-            return (resolved, Some(http_blocker()), false);
+            return (resolved, Some(http_blocker()), false, false);
         }
-        (resolved, mirror.cloned(), host_changed)
+        (resolved, mirror.cloned(), host_changed, mirror.is_some())
+    }
+
+    /// Whether no selection warns: no `<mirrorOf>` names a pseudo-pattern
+    /// Maven does not know.
+    pub(crate) fn selects_quietly(&self) -> bool {
+        !(self.mirrors.iter())
+            .flat_map(|mirror| &mirror.mirror_of)
+            .flat_map(|pattern| pattern.split(','))
+            .any(|entry| {
+                !matches!(entry, "external:*" | "external:http:*")
+                    && (entry.starts_with("external:") || entry.starts_with("internal:"))
+            })
     }
 }
 
@@ -219,19 +232,29 @@ fn resolve_mirror_impl<'a>(
         id => id,
     };
     if diagnostics {
-        tracing::debug!(
-            original_url = %rv_config::redact_repository_url(&repo.url),
-            mirror_url = %rv_config::redact_url(&mirror.url),
-            mirror_id = ?id,
-            host_changed,
-            "redirecting to mirror"
-        );
+        log_redirect(repo, mirror, &id, host_changed);
     }
     // A mirror changes the endpoint, not the origin's policies.
     let mut resolved = repo.clone();
     resolved.id = id;
     resolved.set_mirror_url(mirror);
     (resolved, Some(mirror), host_changed)
+}
+
+/// Log that `mirror`, under `id`, serves the requests for `repo`.
+pub(crate) fn log_redirect(
+    repo: &Repository,
+    mirror: &rv_config::MirrorConfig,
+    id: &Option<String>,
+    host_changed: bool,
+) {
+    tracing::debug!(
+        original_url = %rv_config::redact_repository_url(&repo.url),
+        mirror_url = %rv_config::redact_url(&mirror.url),
+        mirror_id = ?id,
+        host_changed,
+        "redirecting to mirror"
+    );
 }
 
 /// Maven Resolver 1.9's `DefaultMirrorSelector.findMirror`: a mirror whose
@@ -325,10 +348,10 @@ fn serves_layout(mirror: &rv_config::MirrorConfig, layout: &str) -> bool {
 /// Returns `true` when the URLs resolve to different origins. Comparing the
 /// host alone is not enough: `http://nexus.corp:8081/` and
 /// `https://nexus.corp/` are different endpoints, and treating them as the
-/// same would forward origin credentials to a plaintext or otherwise
-/// unrelated listener. If either URL fails to parse (or has no host or
-/// derivable port), this returns `true` defensively so the caller treats it
-/// as an origin change and declines to forward default credentials.
+/// same would give a mirror without its own id the repository's id, and its
+/// credential, on a plaintext or otherwise unrelated listener. If either URL
+/// fails to parse (or has no host or derivable port), this returns `true`
+/// so the caller treats it as an origin change.
 pub(crate) fn origins_differ(original: &str, resolved: &str) -> bool {
     fn origin(url: &str) -> Option<(String, String, u16)> {
         let parsed = Url::parse(url).ok()?;
@@ -439,7 +462,7 @@ mod tests {
                 .map(|(id, of)| mirror_config(Some(id), "https://mirror.example/", &[of]))
                 .collect();
             let selector = MirrorSelector::new(mirrors, std::iter::once(default.clone()));
-            let (_, mirror, _) = selector.select(repo);
+            let (_, mirror, _, _) = selector.select(repo);
             mirror.map(|mirror| (mirror.id.unwrap(), mirror.blocked))
         };
         let served_by =
@@ -508,7 +531,7 @@ mod tests {
                     "https://mirror.example/",
                     &[pattern],
                 )]);
-                let (_, mirror, _) = selector.select(&repo);
+                let (_, mirror, _, _) = selector.select(&repo);
                 assert_eq!(mirror.is_some(), matched, "{pattern}: {url:?}");
             }
         }
@@ -628,7 +651,7 @@ mod tests {
                 .collect();
             let repo = Repository::new(id.map(str::to_string), *url, true, true);
             let selector = MirrorSelector::from_mirrors(mirrors);
-            let (resolved, _, host_changed) = selector.select(&repo);
+            let (resolved, _, host_changed, _) = selector.select(&repo);
             assert_eq!(resolved.url, *expected_url, "case {index}");
             assert_eq!(resolved.id.as_deref(), *expected_id, "case {index}");
             assert_eq!(host_changed, *changed, "case {index}");
@@ -685,7 +708,7 @@ mod tests {
             let mut mirror = mirror_config(Some("m"), "https://mirror.example/", &["*"]);
             mirror.mirror_of_layouts = layouts.map(str::to_string);
             let repo = Repository::new(Some("central".into()), "https://repo.example/", true, true);
-            let (resolved, _, _) = MirrorSelector::from_mirrors(vec![mirror]).select(&repo);
+            let (resolved, ..) = MirrorSelector::from_mirrors(vec![mirror]).select(&repo);
             assert_eq!(
                 resolved.url == "https://mirror.example/",
                 serves,

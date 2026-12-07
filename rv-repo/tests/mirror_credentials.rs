@@ -130,26 +130,28 @@ async fn restore(
     (results, headers)
 }
 
-/// The default (id-less) token does not cross to a mirror on another host,
-/// but still reaches a mirror on the origin of a configured repository; and
-/// the mirror's id, not the mirrored repository's, selects an id-scoped
+/// A token without an id reaches a mirror only when its entry lists the
+/// mirror's URL, not the URL of the repository the mirror replaces; and the
+/// mirror's id, not the mirrored repository's, selects an id-scoped
 /// credential.
 #[tokio::test]
 async fn mirror_credentials_follow_the_mirror() {
-    let default_token = "[[auth]]\ntoken = \"corp-secret-token\"\n";
+    let listing =
+        |url: &str| format!("[[auth]]\ntoken = \"corp-secret-token\"\nurls = [\"{url}\"]\n");
     let by_id = "[[auth]]\nid = \"central\"\ntoken = \"central-token\"\n\n\
                  [[auth]]\nid = \"cdn\"\ntoken = \"cdn-token\"\n";
-    for (same_host, auth, expected) in [
-        (false, default_token, None),
-        (true, default_token, Some("corp-secret-token")),
-        (false, by_id, Some("cdn-token")),
+    for (case, expected) in [
+        ("repository", None),
+        ("mirror", Some("corp-secret-token")),
+        ("id", Some("cdn-token")),
     ] {
         let server = mirror_stub();
         let addr = server.addr();
-        let repo_url = if same_host {
-            format!("http://{addr}/repo/")
-        } else {
-            CENTRAL.to_string()
+        let repo_url = CENTRAL.to_string();
+        let auth = match case {
+            "repository" => listing(&repo_url),
+            "mirror" => listing(&format!("http://{addr}/maven/")),
+            _ => by_id.to_string(),
         };
         let config = format!(
             "[[repositories]]\nid = \"central\"\nurl = \"{repo_url}\"\n\n\

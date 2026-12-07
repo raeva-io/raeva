@@ -266,11 +266,26 @@ fn artifact_sources(lock: &toml::Value, name: &str) -> Vec<String> {
                 .next()
                 .expect("repository")
                 .to_string();
+            // The fixtures name the directory of the file, which is not the
+            // `SNAPSHOT` asked for when maven-resolver reads its build as
+            // a release.
+            let version = coordinate["version"].as_str().expect("version");
+            let directory = match artifact.get("snapshot") {
+                Some(stamp) => {
+                    let file = format!(
+                        "{}{}-{}",
+                        version.strip_suffix("SNAPSHOT").expect("a SNAPSHOT"),
+                        stamp["timestamp"].as_str().expect("timestamp"),
+                        stamp["build_number"].as_integer().expect("build_number"),
+                    );
+                    rv_maven_types::snapshot_base_version(&file).unwrap_or(file)
+                }
+                None => version.to_string(),
+            };
             format!(
-                "{}:{}:{}:{repository}",
+                "{}:{}:{directory}:{repository}",
                 coordinate["group"].as_str().expect("group"),
                 coordinate["artifact"].as_str().expect("artifact"),
-                coordinate["version"].as_str().expect("version"),
             )
         })
         .collect()

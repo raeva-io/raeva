@@ -359,9 +359,11 @@ impl Build {
 
     /// Fill each field `self` does not set from `parent`, as Maven's
     /// inheritance does.
-    pub(crate) fn inherit(&mut self, parent: &Build) {
+    /// Inherit `parent`'s fields, and name those taken from it.
+    pub(crate) fn inherit(&mut self, parent: &Build) -> Vec<&'static str> {
         let organization = !self.organization && parent.organization;
         let fields = self.fields_mut().into_iter().zip(parent.fields());
+        let mut taken = Vec::new();
         for ((own, inherited), field) in fields.zip(&Self::FIELDS) {
             let take = match field.inherited {
                 Inheritance::Inherited => own.is_none(),
@@ -370,9 +372,11 @@ impl Build {
             };
             if take {
                 own.clone_from(inherited);
+                taken.push(field.name);
             }
         }
         self.organization |= parent.organization;
+        taken
     }
 
     /// This build without the plain text fields, which a replayed lookup
@@ -535,6 +539,35 @@ pub(crate) struct Prerequisites {
     pub maven: Option<String>,
 }
 
+/// The `(groupId, artifactId)` of the build plugins and extensions a POM
+/// declares without a version, and whether it declares a build extension.
+pub type UnversionedPlugins = (Vec<(String, String)>, bool);
+
+/// A coordinate [`Pom::fill_coordinate`] fills in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Coordinate {
+    /// `groupId`.
+    GroupId,
+    /// `artifactId`.
+    ArtifactId,
+    /// `version`.
+    Version,
+}
+
+impl Coordinate {
+    /// Every coordinate.
+    pub const ALL: [Self; 3] = [Self::GroupId, Self::ArtifactId, Self::Version];
+
+    /// The model field's name.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::GroupId => "groupId",
+            Self::ArtifactId => "artifactId",
+            Self::Version => "version",
+        }
+    }
+}
+
 /// A raw parsed POM (pom.xml) before inheritance or property resolution.
 ///
 /// Use [`crate::Project::build`] to compute the effective model with parent inheritance,
@@ -632,6 +665,16 @@ pub struct Pom {
     /// `<parent>` element.
     #[serde(skip)]
     pub(crate) unread_parent: Option<bool>,
+    /// The model fields whose text, once inherited, a POM fetched from a
+    /// repository wrote, in the project's own model: the coordinates,
+    /// `prerequisites.maven` and those of [`Build::FIELDS`], and the
+    /// coordinates [`Self::fill_coordinate`] gave a value such a POM chose.
+    #[serde(skip)]
+    pub(crate) fetched_fields: std::collections::BTreeSet<&'static str>,
+    /// The coordinates [`Self::fill_coordinate`] gave this POM that it
+    /// leaves out, which take their parent's mark as if inherited.
+    #[serde(skip)]
+    pub(crate) filled_coordinates: std::collections::BTreeSet<&'static str>,
     /// The `<relativePath>` as written, `Some` once
     /// [`Self::anchor_relative_path`] replaced it with a resolved path.
     #[serde(skip)]
@@ -708,6 +751,11 @@ impl Pom {
         }
     }
 
+    /// Whether this POM's own `<distributionManagement>` names a relocation.
+    pub fn relocates(&self) -> bool {
+        (self.distribution_management.as_ref()).is_some_and(|dm| dm.relocation.is_some())
+    }
+
     /// Whether this POM keeps its plugin sections, read or not.
     pub fn keeps_plugin_sections(&self) -> bool {
         !matches!(self.plugin_source, PluginSource::Dropped)
@@ -735,8 +783,10 @@ impl Pom {
 
     /// The `(groupId, artifactId)`, as written, of each build plugin and
     /// build extension this POM or one of its profiles declares without a
-    /// version; `None` for a POM read without its plugin sections.
-    pub fn unversioned_plugins(&self) -> Result<Option<Vec<(String, String)>>, PomError> {
+    /// version, and whether it declares a build extension at all, whose
+    /// lifecycle mapping may bind plugins without one; `None` for a POM
+    /// read without its plugin sections.
+    pub fn unversioned_plugins(&self) -> Result<Option<UnversionedPlugins>, PomError> {
         let read;
         let sections: Vec<&BuildPlugins> = match &self.plugin_source {
             PluginSource::Dropped => return Ok(None),
@@ -755,7 +805,9 @@ impl Pom {
             }
         };
         let mut unversioned = Vec::new();
+        let mut extensions = false;
         for section in sections {
+            extensions |= !section.extensions.is_empty();
             let plugins = (section.plugins.iter())
                 .filter(|plugin| plugin.version.is_none())
                 .map(|plugin| (plugin.group_id.clone(), plugin.artifact_id.clone()));
@@ -764,7 +816,7 @@ impl Pom {
                 .map(|extension| (extension.group_id.clone(), extension.artifact_id.clone()));
             unversioned.extend(plugins.chain(extensions));
         }
-        Ok(Some(unversioned))
+        Ok(Some((unversioned, extensions)))
     }
 
     /// Where this POM was read from, when its loader recorded it.
@@ -801,6 +853,27 @@ impl Pom {
         self.own_properties.as_ref().unwrap_or(&self.properties)
     }
 
+    /// Give this POM the effective coordinate a reactor
+    /// computed for it, with whether a POM fetched from a repository wrote
+    /// or read that value. A value the POM leaves out is still inherited for
+    /// the trust of a repository whose URL reads it: a fetched parent's
+    /// value stays that parent's.
+    pub fn fill_coordinate(&mut self, field: Coordinate, value: String, fetched: bool) {
+        let name = field.name();
+        let slot = match field {
+            Coordinate::GroupId => &mut self.group_id,
+            Coordinate::ArtifactId => &mut self.artifact_id,
+            Coordinate::Version => &mut self.version,
+        };
+        if slot.is_none() {
+            self.filled_coordinates.insert(name);
+        }
+        if fetched {
+            self.fetched_fields.insert(name);
+        }
+        *slot = Some(value);
+    }
+
     /// Mark declarations loaded from a user-owned POM. Call only at the local
     /// model boundary, never when decoding repository or lockfile payloads.
     pub fn mark_root_repositories(&mut self) {
@@ -820,7 +893,7 @@ impl Pom {
     /// Upper bound on parseable POM size. Real-world POMs sit well under
     /// 200 KiB; 5 MiB is generous headroom that still keeps a hostile or
     /// malformed input from exhausting memory.
-    pub(crate) const MAX_SIZE: usize = 5 * 1024 * 1024;
+    pub const MAX_SIZE: usize = 5 * 1024 * 1024;
 
     /// Upper bound on the number of `<properties>` entries accepted from a
     /// single POM. A 5 MiB POM stuffed with `<p>val</p>` entries can produce

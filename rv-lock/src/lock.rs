@@ -22,7 +22,7 @@ use crate::platform::Platform;
 
 /// The only schema this build reads and writes. A lock of any other schema
 /// is refused, and a plain `raeva sync` regenerates it.
-pub const LOCKFILE_SCHEMA_VERSION: u32 = 10;
+pub const LOCKFILE_SCHEMA_VERSION: u32 = 11;
 
 /// Model hash given to a platform built in memory without one (see
 /// [`LockPlatform::single_module`]). `raeva sync` always records the real hash.
@@ -79,6 +79,10 @@ pub struct Lockfile {
     /// every graph digest cover. Written as the top-level `maven`, left out
     /// for Maven 3.9.
     pub maven: MavenMode,
+    /// The Maven release the plugin tables were resolved for, and the
+    /// SHA-256 of the jars its data came from. Written as the top-level
+    /// `[maven_release]` table, only with plugin tables.
+    pub maven_release: Option<rv_maven_types::MavenFingerprint>,
     /// The host inputs the resolution consulted. Written as the
     /// `[resolution]` table, omitted when empty.
     pub resolution: LockResolution,
@@ -116,36 +120,12 @@ impl Lockfile {
         Self::default()
     }
 
-    /// The digest this lockfile pins for each file, by the file's path below
-    /// a Maven repository root: every artifact row, its companion POM,
+    /// The SHA-256 this lockfile pins for each file, by the file's path
+    /// below a Maven repository root: every artifact row, its companion POM,
     /// every support POM and every release build extension jar. With it,
-    /// the origins the lockfile records as serving the file, spelled as
-    /// `repo_url` is. A file a row pins only by SHA-1 is held to that,
-    /// unless another row pins it by SHA-256.
-    pub fn pinned_paths(&self) -> HashMap<String, (Digest, BTreeSet<String>)> {
-        let mut files: HashMap<String, (Digest, BTreeSet<String>)> = (self.sha256_pins())
-            .into_iter()
-            .map(|(path, (pin, origins))| (path, (Digest::Sha256(pin), origins)))
-            .collect();
-        for (path, pin) in self.sha1_pins() {
-            files.entry(path).or_insert(pin);
-        }
-        files
-    }
-
-    fn sha1_pins(&self) -> HashMap<String, (Digest, BTreeSet<String>)> {
-        let mut sha1: HashMap<String, (Digest, BTreeSet<String>)> = HashMap::new();
-        for file in self.platforms.iter().flat_map(LockPlatform::pinned_files) {
-            if let Digest::Sha1(_) = file.pin {
-                let entry = (sha1.entry(file.path()))
-                    .or_insert_with(|| (file.pin.clone(), BTreeSet::new()));
-                entry.1.extend(file.origins.into_iter().map(str::to_string));
-            }
-        }
-        sha1
-    }
-
-    fn sha256_pins(&self) -> HashMap<String, (Sha256, BTreeSet<String>)> {
+    /// the origins the lockfile records as serving the file, its plugin
+    /// tables' among them, spelled as `repo_url` is.
+    pub fn pinned_paths(&self) -> HashMap<String, (Sha256, BTreeSet<String>)> {
         let mut files: HashMap<String, (Sha256, BTreeSet<String>)> = HashMap::new();
         for (path, pin, served) in self.sha256_files() {
             let file = files
@@ -158,27 +138,18 @@ impl Lockfile {
     }
 
     /// Each release file or timestamped snapshot build `fresh` pins that
-    /// this lockfile pins too, by path, with this lockfile's pin and then
-    /// `fresh`'s, when the two may name other bytes: a SHA-256 pin that
-    /// differs, or a pin by another algorithm, which only the bytes can
-    /// settle. Other bytes under the same path are a replaced file. Only
-    /// non-unique snapshot filenames can be redeployed and are left out. A
-    /// SHA-1 pin is listed even when another row pins the file by SHA-256,
-    /// as a conflict side or a platform of a lock may.
-    pub fn repinned_releases(&self, fresh: &Lockfile) -> Vec<(String, Digest, Sha256)> {
+    /// this lockfile pins to other bytes, by path, with this lockfile's pin
+    /// and then `fresh`'s. Other bytes under the same path are a replaced
+    /// file. Only non-unique snapshot filenames can be redeployed and are
+    /// left out.
+    pub fn repinned_releases(&self, fresh: &Lockfile) -> Vec<(String, Sha256, Sha256)> {
         let pinned = self.pinned_paths();
-        let sha1 = self.sha1_pins();
         let mut repinned: Vec<_> = fresh
             .sha256_files()
             .filter(|(path, ..)| !rv_maven_types::layout::is_mutable_snapshot_path(path))
-            .flat_map(|(path, pin, _)| {
-                let changed = (pinned.get(&path))
-                    .filter(|(locked, _)| locked.as_sha256() != Some(&pin))
-                    .map(|(locked, _)| locked);
-                let sha1 = sha1.get(&path).map(|(locked, _)| locked);
-                (changed.into_iter().chain(sha1))
-                    .map(|locked| (path.clone(), locked.clone(), pin.clone()))
-                    .collect::<Vec<_>>()
+            .filter_map(|(path, pin, _)| {
+                let (locked, _) = pinned.get(&path).filter(|(locked, _)| *locked != pin)?;
+                Some((path, locked.clone(), pin))
             })
             .collect();
         repinned.sort_by(|a, b| a.0.cmp(&b.0));
@@ -186,16 +157,16 @@ impl Lockfile {
         repinned
     }
 
-    /// Each file the platforms pin by SHA-256, by path, as often as rows
-    /// pin it, and each release build extension jar.
+    /// Each file the platforms pin, by path, as often as rows pin it, and
+    /// each release build extension jar.
     fn sha256_files(&self) -> impl Iterator<Item = (String, Sha256, Vec<&str>)> {
-        let rows =
-            (self.platforms.iter().flat_map(LockPlatform::pinned_files)).filter_map(|file| {
-                let Digest::Sha256(pin) = &file.pin else {
-                    return None;
-                };
-                Some((file.path(), pin.clone(), file.origins))
-            });
+        // An origin the plugin tables record for a file serves it too.
+        let rows = (self.platforms.iter()).flat_map(|platform| {
+            platform.pinned_files().map(move |mut file| {
+                file.origins.extend(platform.table_origins(file.row));
+                (file.path(), file.pin, file.origins)
+            })
+        });
         // A build extension's jar records no origin.
         let extensions = (self.platforms.iter().flat_map(LockPlatform::extension_jars))
             .map(|(path, jar)| (path, jar.sha256.clone(), Vec::new()));
@@ -250,11 +221,18 @@ impl Lockfile {
                     && is_snapshot_version(version)
                 {
                     let gav = Gav::new(group, artifact, version);
+                    // The plugin sets read the same build through their own.
+                    let shared = (platform.plugins.iter())
+                        .filter_map(|tables| tables.shared_pom_origins.get(coord))
+                        .flatten();
+                    let origins: Vec<String> = (pin.origins().chain(shared.map(String::as_str)))
+                        .map(str::to_string)
+                        .collect();
                     builds.entry(gav).or_default().insert(PinnedSnapshot {
                         build: pin.snapshot.clone(),
                         pom: pin.snapshot.clone(),
-                        file_origins: vec![pin.repo_url.clone()],
-                        pom_origins: vec![pin.repo_url.clone()],
+                        file_origins: origins.clone(),
+                        pom_origins: origins,
                         file: None,
                     });
                 }
@@ -302,6 +280,7 @@ impl Lockfile {
         Ok(Cow::Owned(Lockfile {
             config_hash: self.config_hash.clone(),
             maven: self.maven,
+            maven_release: self.maven_release.clone(),
             resolution: self.resolution.clone(),
             platforms: selected,
             repo_ids: self.repo_ids.clone(),
@@ -382,23 +361,19 @@ impl Lockfile {
             .flat_map(|platform| platform.artifacts.iter_mut())
         {
             or_none(&mut artifact.repo_url);
+            artifact.repo_url = origins.recorded(&artifact.repo_url)?;
             for origin in (artifact.other_repo_urls.iter_mut()).chain(&mut artifact.pom_repo_urls) {
                 or_none(origin);
+                *origin = origins.recorded(origin)?;
             }
+            // Two spellings of one directory, as through a link and not,
+            // are recorded as one origin.
             let own = artifact.repo_url.clone();
             artifact.other_repo_urls.retain(|origin| *origin != own);
             artifact.other_repo_urls.sort();
             artifact.other_repo_urls.dedup();
             artifact.pom_repo_urls.sort();
             artifact.pom_repo_urls.dedup();
-            artifact.repo_url = origins.recorded(&artifact.repo_url)?;
-            for origin in artifact
-                .other_repo_urls
-                .iter_mut()
-                .chain(artifact.pom_repo_urls.iter_mut())
-            {
-                *origin = origins.recorded(origin)?;
-            }
         }
         for pin in self
             .platforms
@@ -407,6 +382,14 @@ impl Lockfile {
         {
             or_none(&mut pin.repo_url);
             pin.repo_url = origins.recorded(&pin.repo_url)?;
+            for origin in &mut pin.other_repo_urls {
+                or_none(origin);
+                *origin = origins.recorded(origin)?;
+            }
+            let own = pin.repo_url.clone();
+            pin.other_repo_urls.retain(|origin| *origin != own);
+            pin.other_repo_urls.sort();
+            pin.other_repo_urls.dedup();
         }
         let mode = self.maven;
         for module in (self.platforms.iter_mut()).flat_map(|platform| &mut platform.modules) {
@@ -480,7 +463,8 @@ impl Lockfile {
             .platforms
             .iter()
             .flat_map(|platform| platform.support_poms.values())
-            .map(|pin| pin.repo_url.clone());
+            .flat_map(SupportPom::origins)
+            .map(str::to_string);
         let id_origins = self.repo_ids.keys().cloned();
         let plugin_origins = (self.platforms.iter())
             .flat_map(|platform| &platform.plugins)
@@ -534,7 +518,7 @@ impl Lockfile {
             .platforms
             .iter()
             .flat_map(|platform| platform.support_poms.values())
-            .map(|pin| pin.repo_url.as_str());
+            .flat_map(SupportPom::origins);
         let artifact_origins = self
             .platforms
             .iter()
@@ -789,14 +773,16 @@ impl Lockfile {
             })
         });
         let support = self.platforms.iter().flat_map(|platform| {
-            platform.support_poms.iter().map(move |(coord, pin)| {
-                (
-                    pin.repo_url.as_str(),
-                    format!(
-                        "repo_url of support POM '{coord}' on platform '{}'",
-                        platform.platform
-                    ),
-                )
+            platform.support_poms.iter().flat_map(move |(coord, pin)| {
+                pin.origins().map(move |origin| {
+                    (
+                        origin,
+                        format!(
+                            "repo_url of support POM '{coord}' on platform '{}'",
+                            platform.platform
+                        ),
+                    )
+                })
             })
         });
         let ids = self
@@ -955,11 +941,9 @@ fn conflicting_extension_jar<P: std::borrow::Borrow<LockPlatform>>(
         }
     }
     let rows = platforms().flat_map(|platform| &platform.artifacts);
-    rows.filter_map(|row| match row.pin() {
-        Some(Digest::Sha256(pin)) => jars
-            .get(&row.repository_path())
-            .filter(|jar| jar.sha256 != *pin),
-        _ => None,
+    rows.filter_map(|row| {
+        let pin = row.sha256()?;
+        (jars.get(&row.repository_path())).filter(|jar| jar.sha256 != *pin)
     })
     .map(ToString::to_string)
     .next()
@@ -1107,9 +1091,9 @@ fn validate_platform(platform: &LockPlatform) -> Result<(), LockError> {
                 artifact.coordinate, platform.platform
             )));
         }
-        if artifact.checksums.is_empty() {
+        if artifact.sha256().is_none() {
             return Err(LockError::Invalid(format!(
-                "artifact '{}' on platform '{}' has no checksum",
+                "artifact '{}' on platform '{}' has no sha256 checksum",
                 artifact.coordinate, platform.platform
             )));
         }
@@ -1157,8 +1141,8 @@ fn validate_platform(platform: &LockPlatform) -> Result<(), LockError> {
         // pin. `raeva sync` refuses to write such a row; this catches a
         // hand-edited one. Only the classifier-less row names that file (a
         // classified `.pom` is its own artifact). The graph digests cover
-        // `pom_sha256` alone, so the payload must be that one sha256: a sha1
-        // pin, or none in `pom_sha256`, would let an edit choose the bytes.
+        // `pom_sha256` alone, so the payload must be that one sha256: another
+        // digest, or none in `pom_sha256`, would let an edit choose the bytes.
         let pom_digest = artifact.pom_sha256.as_ref();
         if own_pom
             && pom_digest.is_none_or(|pom| artifact.checksums != [Digest::Sha256(pom.clone())])
@@ -1388,7 +1372,9 @@ fn check_lock_fields(lock: &Lockfile) -> Result<(), LockError> {
 pub(crate) fn check_support_pom(coord: &str, pin: &SupportPom, on: &str) -> Result<(), LockError> {
     validate_support_pom_coord(coord)?;
     let row = || format!("support POM '{coord}' {on}");
-    check_origin_text(&pin.repo_url, &row)?;
+    for origin in pin.origins() {
+        check_origin_text(origin, &row)?;
+    }
     if pin.snapshot.is_some() && pin.file_gav(coord).is_none() {
         return Err(LockError::Invalid(format!(
             "{} records a snapshot build, but its version is not a SNAPSHOT",
@@ -1707,6 +1693,7 @@ impl Lockfile {
                     .zip(key.splitn(3, ':'))
                     .collect();
                 fields.push(("repo_url", &pin.repo_url));
+                fields.extend((pin.other_repo_urls.iter()).map(|url| ("other_repo_urls", &**url)));
                 scan(on, &|| format!("support POM {key}"), &fields);
             }
             for module in &platform.modules {
@@ -1767,6 +1754,7 @@ impl Lockfile {
                     &origins.collect::<Vec<_>>(),
                 );
                 let shared = (tables.shared_origins.values().flatten())
+                    .chain(tables.shared_pom_origins.values().flatten())
                     .map(|origin| ("origin", origin.as_str()));
                 scan(
                     on,
@@ -2171,8 +2159,8 @@ pub struct LockArtifact {
     /// served this file to a module, sorted. Maven records each in
     /// `_remote.repositories`. Written as `other_repo_urls` when not empty.
     pub other_repo_urls: Vec<String>,
-    /// The file's digests, at most one per algorithm (`sha256`, `sha1`).
-    /// Written as `checksums`, a sorted list of `algorithm` and `digest`
+    /// The file's digests, at most one per algorithm: the `sha256` that
+    /// pins it, and a `sha1` beside it. Written as `checksums`, a sorted list of `algorithm` and `digest`
     /// pairs.
     pub checksums: Vec<Digest>,
     /// The deployed build a `SNAPSHOT` coordinate resolved to.
@@ -2266,14 +2254,14 @@ impl LockArtifact {
     }
 
     /// Whether `other`, a row for the same coordinate, names another file:
-    /// another snapshot build, another [`LockArtifact::pin`], or another
+    /// another snapshot build, another [`LockArtifact::sha256`], or another
     /// digest for an algorithm both rows record.
     pub(crate) fn conflicts_with(&self, other: &LockArtifact) -> bool {
         self.snapshot != other.snapshot || self.bytes_differ(other)
     }
 
     fn bytes_differ(&self, other: &LockArtifact) -> bool {
-        self.pin() != other.pin()
+        self.sha256() != other.sha256()
             || self.checksums.iter().any(|mine| {
                 other
                     .checksums
@@ -2288,13 +2276,9 @@ impl LockArtifact {
         matches!(self.checksums.as_slice(), [Digest::Sha256(_)])
     }
 
-    /// The checksum a download of this file is checked against: the
-    /// SHA-256 when the row records one, otherwise its first checksum.
-    pub fn pin(&self) -> Option<&Digest> {
-        self.checksums
-            .iter()
-            .find(|checksum| checksum.algorithm() == HashAlgorithm::Sha256)
-            .or_else(|| self.checksums.first())
+    /// The SHA-256 a download of this file is checked against.
+    pub fn sha256(&self) -> Option<&Sha256> {
+        self.checksums.iter().find_map(Digest::as_sha256)
     }
 
     /// The version in the file name: the timestamped build of a snapshot,
@@ -2884,6 +2868,12 @@ pub struct SupportPom {
     /// The origin of the repository that served the POM, spelled as an
     /// artifact row's `repo_url` is. Written as `repo_url`.
     pub repo_url: String,
+    /// The origins of the other repositories that served the same bytes to
+    /// a module or plugin, sorted, as [`LockArtifact::other_repo_urls`]:
+    /// Maven takes a parent from its local repository only through a
+    /// repository `_remote.repositories` names for it. Written as
+    /// `other_repo_urls` when not empty.
+    pub other_repo_urls: Vec<String>,
     /// SHA-256 of the exact bytes. Written as `sha256`.
     pub sha256: Sha256,
     /// The deployed build a `SNAPSHOT` version resolved to. Written as
@@ -2900,9 +2890,24 @@ impl SupportPom {
     pub fn new(repo_url: impl Into<String>, sha256: Sha256) -> Self {
         Self {
             repo_url: repo_url.into(),
+            other_repo_urls: Vec::new(),
             sha256,
             snapshot: None,
             missing_checksum: false,
+        }
+    }
+
+    /// `repo_url`, then `other_repo_urls`: the origins that served the POM.
+    pub fn origins(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.repo_url.as_str())
+            .chain(self.other_repo_urls.iter().map(String::as_str))
+    }
+
+    /// Add `origin` to the origins that served the POM.
+    pub fn add_origin(&mut self, origin: &str) {
+        if origin != self.repo_url && !self.other_repo_urls.iter().any(|known| known == origin) {
+            self.other_repo_urls.push(origin.to_string());
+            self.other_repo_urls.sort();
         }
     }
 
@@ -3196,36 +3201,6 @@ mod tests {
         }
     }
 
-    /// One map holds every pin: SHA-256 where any row has one, else the
-    /// SHA-1 a row pins.
-    #[test]
-    fn pinned_paths_hold_sha1_pins_under_sha256_ones() {
-        let sha1 = |digest: char| {
-            rv_maven_types::Digest::parse("sha1", &digest.to_string().repeat(40)).expect("sha1")
-        };
-        let mut shared = package("shared", "1.0", 'a');
-        shared.checksums.push(sha1('d'));
-        let mut only = package("only", "1.0", 'a');
-        only.checksums = vec![sha1('e')];
-        let mut weak = package("shared", "1.0", 'a');
-        weak.checksums = vec![sha1('f')];
-        let lock = lock(vec![
-            locked_platform("linux-x86_64", vec![shared, only], 'b'),
-            locked_platform("macos-aarch64", vec![weak], 'b'),
-        ]);
-        let pins = lock.pinned_paths();
-        let pin = |path: &str| pins.get(path).map(|(pin, _)| pin.clone());
-        let sha256 = |digest: char| {
-            rv_maven_types::Digest::parse("sha256", &digest.to_string().repeat(64)).expect("sha256")
-        };
-        assert_eq!(
-            pin("com/example/shared/1.0/shared-1.0.jar"),
-            Some(sha256('a'))
-        );
-        assert_eq!(pin("com/example/only/1.0/only-1.0.jar"), Some(sha1('e')));
-        assert_eq!(pin("com/example/only/1.0/only-1.0.pom"), Some(sha256('b')));
-    }
-
     /// A release build extension's jar is pinned; a lock lists each
     /// extension of a module once.
     #[test]
@@ -3256,6 +3231,40 @@ mod tests {
         assert!(lock(vec![rows]).check().is_err(), "a row of the jar");
         entry.modules[0].extensions = vec![jar("ext", "1", 'c'), jar("ext", "1", 'e')];
         assert!(lock(vec![entry]).check().is_err());
+    }
+
+    /// The origins a platform's plugin tables record for a file serve it as
+    /// the row's do, so a frozen plugin resolution takes no kept 404 from
+    /// them; a companion POM leaves out those that served the sets the file
+    /// without it.
+    #[test]
+    fn pinned_paths_take_the_origins_the_plugin_tables_record() {
+        let mut lock = crate::test_lock::linux_lock("1.0", 'a');
+        let parent = "com.example:parent:1";
+        crate::test_lock::set_support_pom(&mut lock, parent, 'e');
+        let (shared, without) = ("https://plugins.example/", "https://jars.example/");
+        let platform = &mut lock.platforms[0];
+        let row = &platform.artifacts[0];
+        let (coordinate, jar, pom) = (
+            row.coordinate.clone(),
+            row.repository_path(),
+            row.pom_path(),
+        );
+        let support = platform.support_poms[parent]
+            .repository_path(parent)
+            .unwrap();
+        let mut tables = PluginFiles::new("f".repeat(64).parse().unwrap()).tables;
+        let both = BTreeSet::from([shared.to_string(), without.to_string()]);
+        tables.shared_origins.insert(coordinate.clone(), both);
+        (tables.shared_without_pom).insert(coordinate, BTreeSet::from([without.to_string()]));
+        (tables.shared_pom_origins)
+            .insert(parent.to_string(), BTreeSet::from([shared.to_string()]));
+        platform.plugins = Some(tables);
+        let pins = lock.pinned_paths();
+        let origins = |path: &str| &pins[path].1;
+        assert!(origins(&jar).contains(shared) && origins(&jar).contains(without));
+        assert!(origins(&pom).contains(shared) && !origins(&pom).contains(without));
+        assert!(origins(&support).contains(shared));
     }
 
     /// A classified jar of an extension's realm is pinned at its own path
@@ -3471,5 +3480,162 @@ mod tests {
             .pom_repo_urls
             .push("https://f00007.example/".to_string());
         assert_eq!(artifact.origins().count(), 100_001);
+    }
+}
+
+#[cfg(test)]
+mod support_pom_origin_tests {
+    use super::*;
+
+    /// Origins inside and beside the project sort apart once recorded, and
+    /// the lock written reads back.
+    #[test]
+    fn recorded_origins_round_trip_in_the_order_the_lock_reads() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dir = dunce::canonicalize(dir.path()).unwrap();
+        let root = dir.join("p");
+        std::fs::create_dir_all(&root).unwrap();
+        let inside = format!("file://{}/a/", root.display());
+        let beside = format!("file://{}/z/", dir.display());
+        let mut lock = crate::test_lock::linux_lock("1", 'a');
+        let mut pin = SupportPom::new("https://repo.example/", Sha256::from_bytes(b"pom"));
+        pin.other_repo_urls = vec![inside.clone(), beside.clone()];
+        (lock.platforms[0].support_poms).insert("com.example:parent:1".to_string(), pin);
+        let artifact = &mut lock.platforms[0].artifacts[0];
+        artifact.other_repo_urls = vec![inside, beside];
+        lock.relativize_origins(&LockOrigins::for_root(&root))
+            .unwrap();
+        let pin = &lock.platforms[0].support_poms["com.example:parent:1"];
+        assert_eq!(pin.other_repo_urls, ["../z/", "./a/"]);
+        let read = Lockfile::from_toml(&lock.to_toml().unwrap()).unwrap();
+        assert_eq!(
+            read.platforms[0].support_poms,
+            lock.platforms[0].support_poms
+        );
+        assert_eq!(read.platforms[0].artifacts, lock.platforms[0].artifacts);
+    }
+
+    /// A directory declared through a link and as the path it leads to is
+    /// one origin once recorded, as a row's own or another, and the lock
+    /// written reads back.
+    #[cfg(unix)]
+    #[test]
+    fn two_spellings_of_one_directory_are_recorded_as_one_origin() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dir = dunce::canonicalize(dir.path()).unwrap();
+        let root = dir.join("p");
+        std::fs::create_dir_all(root.join("repository")).unwrap();
+        std::os::unix::fs::symlink(&dir, dir.join("via")).unwrap();
+        let resolved = format!("file://{}/repository/", root.display());
+        let linked = format!("file://{}/via/p/repository/", dir.display());
+        let mut lock = crate::test_lock::linux_lock("1", 'a');
+        let mut pin = SupportPom::new(&resolved, Sha256::from_bytes(b"pom"));
+        pin.other_repo_urls = vec![linked.clone()];
+        (lock.platforms[0].support_poms).insert("com.example:parent:1".to_string(), pin);
+        let artifact = &mut lock.platforms[0].artifacts[0];
+        artifact.repo_url = resolved;
+        artifact.other_repo_urls = vec![linked.clone()];
+        artifact.pom_repo_urls = vec![linked.clone(), linked.replace("/via/", "/")];
+        lock.relativize_origins(&LockOrigins::for_root(&dir.join("via/p")))
+            .unwrap();
+        let pin = &lock.platforms[0].support_poms["com.example:parent:1"];
+        assert_eq!(
+            (pin.repo_url.as_str(), pin.other_repo_urls.len()),
+            ("./repository/", 0)
+        );
+        let artifact = &lock.platforms[0].artifacts[0];
+        assert_eq!(artifact.repo_url, "./repository/");
+        assert!(artifact.other_repo_urls.is_empty());
+        assert_eq!(artifact.pom_repo_urls, ["./repository/"]);
+        Lockfile::from_toml(&lock.to_toml().unwrap()).unwrap();
+    }
+
+    /// A missing directory beside the project, declared through the link
+    /// the run reached the project by, is the origin the path the link leads
+    /// to records, as it is once the directory exists.
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_directory_through_a_link_is_recorded_where_the_link_leads() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let dir = dunce::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(dir.join("real/p")).unwrap();
+        std::os::unix::fs::symlink("real", dir.join("via")).unwrap();
+        let origins = LockOrigins::for_root(&dir.join("via/p"));
+        for spelling in ["via", "real"] {
+            let url = format!("file://{}/{spelling}/shared/", dir.display());
+            assert_eq!(
+                origins.declared(&url).as_deref(),
+                Some("../shared/"),
+                "{url}"
+            );
+        }
+    }
+
+    /// Spellings of one directory without a link, two slashes or an
+    /// escaped letter, are one origin once recorded too.
+    #[test]
+    fn spellings_of_one_directory_are_recorded_as_one_origin() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("repository")).unwrap();
+        let url = url::Url::from_directory_path(root.join("repository")).unwrap();
+        let plain = url.to_string();
+        let spellings = ["//repository/", "/repositor%79/"]
+            .map(|spelling| plain.replace("/repository/", spelling));
+        let mut lock = crate::test_lock::linux_lock("1", 'a');
+        let mut pin = SupportPom::new(&plain, Sha256::from_bytes(b"pom"));
+        pin.other_repo_urls = spellings.to_vec();
+        (lock.platforms[0].support_poms).insert("com.example:parent:1".to_string(), pin);
+        let artifact = &mut lock.platforms[0].artifacts[0];
+        artifact.repo_url = plain;
+        artifact.other_repo_urls = spellings.to_vec();
+        lock.relativize_origins(&LockOrigins::for_root(&root))
+            .unwrap();
+        let pin = &lock.platforms[0].support_poms["com.example:parent:1"];
+        assert_eq!(
+            (pin.repo_url.as_str(), pin.other_repo_urls.len()),
+            ("./repository/", 0)
+        );
+        assert!(lock.platforms[0].artifacts[0].other_repo_urls.is_empty());
+        Lockfile::from_toml(&lock.to_toml().unwrap()).unwrap();
+    }
+
+    /// Each origin of a support POM is checked as its first is: a
+    /// project-relative one must name a directory.
+    #[test]
+    fn a_support_pom_s_other_origin_must_be_a_valid_project_relative_origin() {
+        for (other, valid) in [("./missing-trailing-slash", false), ("./repo/", true)] {
+            let mut lock = crate::test_lock::linux_lock("1", 'a');
+            let mut pin = SupportPom::new("https://repo.example/", Sha256::from_bytes(b"pom"));
+            pin.other_repo_urls = vec![other.to_string()];
+            (lock.platforms[0].support_poms).insert("com.example:parent:1".to_string(), pin);
+            assert_eq!(lock.check().is_ok(), valid, "{other}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod pinned_snapshot_tests {
+    use super::*;
+
+    /// A SNAPSHOT parent the modules and a plugin read through other
+    /// repositories is held at its build through the plugin's too.
+    #[test]
+    fn a_pinned_snapshot_parent_takes_the_plugin_tables_origins() {
+        let mut lock = crate::test_lock::linux_lock("1", 'a');
+        let mut pin = SupportPom::new("https://a.example/", Sha256::from_bytes(b"pom"));
+        pin.snapshot = Some(SnapshotStamp::new("20240101.000000", 1).unwrap());
+        let coord = "com.example:parent:1-SNAPSHOT".to_string();
+        lock.platforms[0].support_poms.insert(coord.clone(), pin);
+        let mut tables = crate::PluginFiles::new(Sha256::from_bytes(b"inputs")).tables;
+        (tables.shared_pom_origins).insert(coord, ["https://b.example/".to_string()].into());
+        lock.platforms[0].plugins = Some(tables);
+        let pins = lock.pinned_snapshots();
+        let pins = &pins[&Gav::new("com.example", "parent", "1-SNAPSHOT")];
+        let pin = pins.iter().next().unwrap();
+        assert_eq!(
+            pin.pom_origins,
+            ["https://a.example/", "https://b.example/"]
+        );
     }
 }

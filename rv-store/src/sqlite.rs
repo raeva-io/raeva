@@ -28,10 +28,10 @@ pub(crate) struct Spec {
     /// [`Spec::init`] ran. A file of a later generation was written by a
     /// newer raeva, which this one may misread as damaged: it neither opens
     /// nor recreates it, and a handle open on it writes nothing more (see
-    /// [`write_transaction`]). A raeva that changes the schema or the
-    /// meaning of its rows in a way an older one cannot read bumps it,
-    /// under the bootstrap lock and in a transaction that holds the write
-    /// lock, with the change.
+    /// [`write_transaction`]). A file of an earlier one is recreated empty,
+    /// as a damaged one is. A raeva that changes the schema or the meaning
+    /// of its rows bumps it, under the bootstrap lock and in a transaction
+    /// that holds the write lock, with the change.
     pub(crate) generation: i64,
     /// Creates the schema, on open and again after a recreate.
     pub(crate) init: fn(&rusqlite::Connection) -> Result<()>,
@@ -452,7 +452,7 @@ fn epoch(users: &File, path: &Path) -> Result<u64> {
     }
 }
 
-/// Deletes the damaged database at `path` with its `-wal` and `-shm` files,
+/// Deletes the damaged or older database at `path` with its `-wal` and `-shm` files,
 /// creates it anew, and bumps its [`epoch`], which it returns. The caller
 /// holds the exclusive lock on `users`. A file that still names a later
 /// generation than `generation` is kept: a newer raeva wrote it.
@@ -482,7 +482,7 @@ fn recreate_files(
     tracing::warn!(
         sec_code = "DATABASE_RECREATED",
         path = %path.display(),
-        "deleted a damaged database and started a new one: {err}"
+        "deleted a damaged or older database and started a new one: {err}"
     );
     open_wal(path, generation)?;
     // Bumped once the new file is set up, so a peer that sees the new epoch
@@ -592,8 +592,24 @@ pub(crate) fn write_transaction<'a>(
 
 /// Runs `spec.init` on `conn` to the database at `path`, then stamps it
 /// with the spec's generation, unless a newer raeva's generation is there.
+/// A file with tables of an earlier generation fails as damaged, so the
+/// caller recreates it.
 fn set_up(conn: &rusqlite::Connection, path: &Path, spec: Spec) -> Result<()> {
     let found = check_generation(conn, path, spec.generation)?;
+    if found < spec.generation {
+        let tables: i64 = conn
+            .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+            .db_context(|| format!("failed to read the schema of {}", path.display()))?;
+        if tables > 0 {
+            let older = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT);
+            let generations = format!(
+                "schema generation {found}, this raeva writes {}",
+                spec.generation
+            );
+            return Err(rusqlite::Error::SqliteFailure(older, Some(generations)))
+                .db_context(|| format!("{} was written by an older raeva", path.display()));
+        }
+    }
     (spec.init)(conn)?;
     if found < spec.generation {
         conn.pragma_update(None, "user_version", spec.generation)
@@ -871,7 +887,7 @@ mod tests {
                     peer.lock().unwrap();
                     recreate_files(&path, 1, &peer, &"peer").unwrap();
                     let conn = rusqlite::Connection::open(&path).unwrap();
-                    (SPEC.init)(&conn).unwrap();
+                    set_up(&conn, &path, SPEC).unwrap();
                     conn.execute("INSERT INTO t VALUES (x'00')", []).unwrap();
                     drop(conn);
                     if newer {

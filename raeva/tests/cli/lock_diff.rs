@@ -53,7 +53,8 @@ fn identical_locks_exit_zero_and_keep_supplied_paths() {
         data,
         json!({
             "old": "old.lock", "new": "./new.lock", "changed": false, "causes": [],
-            "changes": [], "edge_changes": [], "pom_changes": [], "plugin_changes": [], "checksum_markers": [], "changed_inputs": [],
+            "changes": [], "edge_changes": [], "pom_changes": [], "plugin_changes": [], "checksum_markers": [], "maven_release": null,
+            "changed_inputs": [],
             "platforms_added": [], "platforms_removed": [],
             "module_changes": [], "profile_changes": [],
             "via_limited": false, "warnings": [],
@@ -102,8 +103,9 @@ fn fixture_version_change_has_a_new_lock_path_and_grouped_text() {
     );
     assert!(!stdout.contains("via org.golden:core"), "{stdout}");
     assert_eq!(stdout.matches("checksum changed").count(), 1);
+    assert!(stdout.starts_with("Lockfile diff\n"), "{stdout}");
     assert!(
-        String::from_utf8(text.stderr)
+        !String::from_utf8(text.stderr)
             .unwrap()
             .contains("Lockfile diff")
     );
@@ -427,6 +429,70 @@ fn malformed_or_conflicted_second_lock_uses_the_strict_reader() {
     }
 }
 
+/// A lock of a newer schema that is not the project's raeva.lock is named
+/// by its path, as OLD and as NEW.
+#[test]
+fn a_newer_schema_input_is_named_by_its_path() {
+    let (project, home) = temp_project();
+    stage(
+        project.path(),
+        "lock-golden/round-trip/raeva.lock",
+        "old.lock",
+    );
+    let text = fs::read_to_string(project.path().join("old.lock")).unwrap();
+    let schema = format!("schema_version = {}", rv_lock::LOCKFILE_SCHEMA_VERSION);
+    let newer = rv_lock::LOCKFILE_SCHEMA_VERSION + 1;
+    assert!(text.contains(&schema));
+    let other = text.replace(&schema, &format!("schema_version = {newer}"));
+    fs::write(project.path().join("other.lock"), other).unwrap();
+    for (old, new) in [("other.lock", "old.lock"), ("old.lock", "other.lock")] {
+        let output = diff(project.path(), home.path(), old, Some(new));
+        assert_status(&output, 3, "a newer schema");
+        let envelope: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["code"], "LOCKFILE_INVALID", "{envelope}");
+        let error = envelope["error"].as_str().unwrap();
+        assert!(
+            error.starts_with(&format!("other.lock has schema version {newer}"))
+                && !error.contains("raeva.lock"),
+            "{envelope}"
+        );
+    }
+}
+
+/// The project's raeva.lock named as NEW is the one a sync repairs, and
+/// gets the hint it gets where `lock diff` finds it.
+#[test]
+fn the_project_lock_named_as_new_keeps_its_repair_hint() {
+    let (project, home) = temp_project();
+    stage(
+        project.path(),
+        "lock-golden/round-trip/raeva.lock",
+        "old.lock",
+    );
+    fs::write(project.path().join("raeva.lock"), "not valid TOML").unwrap();
+    let envelope = |new: Option<&str>| {
+        let output = diff(project.path(), home.path(), "old.lock", new);
+        assert_status(&output, 3, "an unusable project lock");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let found = envelope(None);
+    assert_eq!(found["code"], "LOCKFILE_INVALID", "{found}");
+    assert!(
+        found["hints"]
+            .as_array()
+            .is_some_and(|hints| !hints.is_empty()),
+        "{found}"
+    );
+    for named in ["raeva.lock", "./raeva.lock"] {
+        let named_envelope = envelope(Some(named));
+        assert_eq!(named_envelope["code"], found["code"], "{named}");
+        assert_eq!(
+            named_envelope["hints"], found["hints"],
+            "{named}: {named_envelope}"
+        );
+    }
+}
+
 #[test]
 fn omitted_new_uses_the_project_lock_selected_by_c() {
     let (project, home) = temp_project();
@@ -521,7 +587,7 @@ fn snapshot_origin_lists_change_the_json_and_text_diff() {
             };
             assert!(output.contains(before), "{output}");
             assert!(output.contains("https://moved.example/"), "{output}");
-            assert!(output.contains("pom:"), "{output}");
+            assert!(output.contains("(pom: https://poms.example/)"), "{output}");
         }
     }
 }

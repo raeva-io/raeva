@@ -204,6 +204,57 @@ fn a_missing_pom_and_jar_name_the_ignored_repository_on_the_path() {
     );
 }
 
+/// Where raeva.toml declares `central` at another URL, Maven Central that a
+/// dependency's POM declares is suggested under an id of its own, which
+/// adds it rather than replace that `central`.
+#[test]
+fn an_ignored_central_beside_a_replaced_central_is_suggested_under_its_own_id() {
+    let server = StubServer::start(|request| {
+        with_sha1(
+            &request.path,
+            [
+                (
+                    "/r1/t/a/1/a-1.pom",
+                    pom(
+                        "a",
+                        &format!(
+                            "<repositories><repository><id>mc</id>\
+<url>https://repo.maven.apache.org/maven2/</url></repository></repositories>\
+<dependencies>{}</dependencies>",
+                            dependency("b", "")
+                        ),
+                    ),
+                ),
+                ("/r1/t/a/1/a-1.jar", "a jar".to_string()),
+            ],
+        )
+    });
+    let project = tempfile::tempdir().expect("project");
+    let home = tempfile::tempdir().expect("home");
+    std::fs::write(
+        project.path().join("pom.xml"),
+        pom(
+            "app",
+            &format!("<dependencies>{}</dependencies>", dependency("a", "")),
+        ),
+    )
+    .expect("write pom.xml");
+    write_repo_toml(
+        project.path(),
+        "r1",
+        &format!("http://{}/r1/", server.addr()),
+    );
+    let output = run_raeva(project.path(), home.path(), &["sync"]);
+    assert_status(&output, 5, "missing POM and jar");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "id = \"repo-maven2\"\n      url = \"https://repo.maven.apache.org/maven2/\""
+        ) && !stderr.contains("id = \"central\""),
+        "{stderr}"
+    );
+}
+
 /// An admitted transitive repository serves the declaring POM's own
 /// subtree, and not a sibling's dependencies, as in Maven.
 #[test]
@@ -1225,16 +1276,16 @@ fn a_parent_only_a_module_sorted_before_read_is_taken() {
     }
 }
 
-/// Maven 3.9 keeps the first build of an imported BOM in its session cache
+/// Maven keeps the first build of an imported BOM in its session cache
 /// for every later import of the coordinates. `bom` manages `lib` at
 /// `${lib.version}`, 1 in `bom` and 2 in `.mvn/maven.config`: `a`'s project
 /// build imports it with the user property, and `wrapper`, which `b`
 /// depends on, takes that build, so Maven 3.9.12 locks `lib:2` whichever
-/// module is listed first and 3.10.0, which builds the import again
-/// without user properties, `lib:1`. `pbom` manages `lib2` at 2 under a
-/// profile on the `pom` packaging: the pom-packaged `c` builds it first,
-/// so `d` takes `lib2:2` in Maven 3.9.12, and so does `e` through `d`'s
-/// model; 3.10.0 builds `d`'s own, `lib2:1`. The reactor BOM `rb` that
+/// module is listed first and 3.10.0, which reads the BOM without user
+/// properties, `lib:1`. `pbom` manages `lib2` at 2 under a profile on the
+/// `pom` packaging: the pom-packaged `c` builds it first, so `d` takes
+/// `lib2:2` in Maven 3.9.12, and so does `e` through `d`'s model; in
+/// 3.10.0 no BOM's profile sees the packaging, so `lib2:1`. The reactor BOM `rb` that
 /// `wrapper3` imports is read through an external POM, so an edit to it
 /// changes the record of `b2`, which depends on `wrapper3`.
 #[test]
@@ -1645,7 +1696,9 @@ debian</os.detection.classifierWithLikes></properties>";
     )
     .expect("write pom.xml");
     let nat = "<dependencies><dependency><groupId>t</groupId><artifactId>nat</artifactId>\
-<version>1</version><classifier>${os.detected.classifier}</classifier></dependency></dependencies>";
+<version>1</version><classifier>${os.detected.classifier}</classifier></dependency></dependencies>\
+<build><extensions><extension><groupId>kr.motd.maven</groupId><artifactId>os-maven-plugin</artifactId>\
+<version>1.7.1</version></extension></extensions></build>";
     fs::create_dir_all(root.join("m1")).expect("mkdir module");
     fs::write(
         root.join("m1/pom.xml"),

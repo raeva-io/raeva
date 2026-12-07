@@ -93,8 +93,8 @@ pub fn read_env_roots() {
 
 /// The roots named by `SSL_CERT_FILE` or `SSL_CERT_DIR`, read once per
 /// process. Either variable being set, even to an empty value, replaces the
-/// platform's roots, as OpenSSL and raeva 0.4.1 did: a configuration that names
-/// its roots never falls back to the system trust store.
+/// platform's roots, as in OpenSSL: a configuration that names its roots
+/// never falls back to the system trust store.
 fn env_roots() -> Option<&'static [rustls::pki_types::CertificateDer<'static>]> {
     static ROOTS: LazyLock<Option<Vec<rustls::pki_types::CertificateDer<'static>>>> =
         LazyLock::new(|| {

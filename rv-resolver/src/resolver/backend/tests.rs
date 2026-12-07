@@ -457,6 +457,7 @@ fn snapshot_fallback_names_both_mirrors_and_requires_served_metadata() {
                             url: "https://mirror.example/g/a/1-SNAPSHOT/maven-metadata.xml".into(),
                             redirected_to: None,
                             sent: None,
+                            kept: false,
                         },
                     )
                     .unwrap();
@@ -1118,9 +1119,9 @@ async fn refusals_do_not_hide_later_poms_or_metadata() {
 }
 
 /// A version listing names a repository it left out while another
-/// answered: through a fallback warning for an auth or server failure,
-/// otherwise through `LISTING_REPO_SKIPPED`. A repository that failed a
-/// retried request, such as a 502, fails the listing instead.
+/// answered, through a fallback warning for an auth refusal or any other
+/// failure the search passes over. A repository that failed a retried
+/// request, such as a 502, fails the listing instead.
 #[test]
 fn listings_report_the_repositories_they_left_out() {
     use crate::resolver::pom_source::MemoryPomSource;
@@ -1137,10 +1138,7 @@ fn listings_report_the_repositories_they_left_out() {
         (403, "AUTH_FALLBACK"),
         (500, "REPOSITORY_FALLBACK"),
         (501, "REPOSITORY_FALLBACK"),
-        (
-            418,
-            "the versions of g:a were listed without repository 'first'",
-        ),
+        (418, "REPOSITORY_FALLBACK"),
         (502, ""),
     ] {
         let source = Arc::new(
@@ -1360,7 +1358,7 @@ fn maven_310_drops_metadata_with_an_invalid_version() {
         let store = Arc::new(Store::open(store_tmp.path()).unwrap());
         let platform = rv_lock::Platform::new("linux", "x86_64").unwrap();
         let mut config = test_config();
-        config.lock.maven.mode = mode;
+        config.lock.maven.release = rv_maven_model::MavenRelease::builtin(mode);
         let ctx = ResolveContext::new(config, Vec::new(), store, platform, None)
             .with_pom_source(Arc::new(source));
         let repos = ["first", "second"].map(|host| repo(host, &format!("https://{host}.example/")));
@@ -1407,7 +1405,7 @@ fn maven_310_refuses_metadata_per_resolver() {
         let store = Arc::new(Store::open(store_tmp.path()).unwrap());
         let platform = rv_lock::Platform::new("linux", "x86_64").unwrap();
         let mut config = test_config();
-        config.lock.maven.mode = mode;
+        config.lock.maven.release = rv_maven_model::MavenRelease::builtin(mode);
         let ctx = ResolveContext::new(config, Vec::new(), store, platform, None)
             .with_pom_source(Arc::new(source));
         let backend = ModelService::new(&ctx, vec![repo("only", "https://only.example/")]);
@@ -1490,6 +1488,7 @@ fn exhausted_auth_search_keeps_refusals_and_coordinate() {
                     url: repo.url.clone(),
                     redirected_to: None,
                     sent: None,
+                    kept: false,
                 }
             };
             search.failed(&source, &repo, &coord, error).unwrap();
@@ -1538,6 +1537,7 @@ fn an_auth_refusal_does_not_relax_checksum_enforcement() {
                     url: repo.url.clone(),
                     redirected_to: None,
                     sent: None,
+                    kept: false,
                 },
             )
             .unwrap();
@@ -1547,6 +1547,7 @@ fn an_auth_refusal_does_not_relax_checksum_enforcement() {
             expected: Digest::of_bytes(HashAlgorithm::Sha256, b"expected"),
             actual: Digest::of_bytes(HashAlgorithm::Sha256, b"wrong"),
             check,
+            served: None,
         };
         let err = search.failed(&source, &repo, &coord, mismatch).unwrap_err();
         let ResolveError::Repo {
@@ -1574,6 +1575,10 @@ fn backend_in(
 ) -> ModelService {
     let mut config = test_config();
     secure(&mut config.security);
+    service(config, store_root, initial)
+}
+
+fn service(config: Config, store_root: &std::path::Path, initial: Vec<Repository>) -> ModelService {
     let store = Arc::new(Store::open(store_root).expect("store"));
     let platform = rv_lock::Platform::new("linux", "x86_64").unwrap();
     let ctx = ResolveContext::new(config, Vec::new(), store, platform, None);
@@ -1581,8 +1586,11 @@ fn backend_in(
 }
 
 fn backend(secure: impl FnOnce(&mut SecurityConfig)) -> ModelService {
-    let store_tmp = tempfile::tempdir().unwrap();
-    backend_in(store_tmp.path(), secure, Vec::new())
+    let mut config = test_config();
+    secure(&mut config.security);
+    // In the test home, which the context's config holds and drops after the store.
+    let store_root = config.paths.store_dir.clone();
+    service(config, &store_root, Vec::new())
 }
 
 fn repo(id: &str, url: &str) -> Repository {
@@ -1610,6 +1618,7 @@ fn provenance(repo_id: &str, bytes: &[u8]) -> SupportPomProvenance {
     SupportPomProvenance {
         repo_id: repo_id.to_string(),
         repo_url: support_repo(Some(repo_id).filter(|id| !id.is_empty())).url,
+        other_origins: Default::default(),
         snapshot: None,
         sha256: BlobId::from_bytes(bytes).to_string(),
     }
@@ -1621,6 +1630,16 @@ fn support_repo(id: Option<&str>) -> Repository {
 }
 
 const PARENT_PATH: &str = "com/example/theparent/2.0/theparent-2.0.pom";
+
+/// The endpoint the support POMs of these tests are read through.
+fn endpoint() -> Repository {
+    Repository::new(
+        Some("endpoint".into()),
+        "https://endpoint.example/",
+        true,
+        true,
+    )
+}
 
 /// A module records a reused support POM once while every coordinate in the
 /// reactor's buffer has one blob, and on every reuse from the record that
@@ -1642,7 +1661,7 @@ async fn a_reused_support_pom_is_recorded_once_until_a_coordinate_has_two_blobs(
     let pom = Arc::new(SupportPom::new(
         &coord,
         &support_repo(None),
-        "https://endpoint.example/",
+        &endpoint(),
         PARENT_PATH,
         Bytes::from_static(b"<project/>"),
     ));
@@ -1669,7 +1688,7 @@ async fn a_reused_support_pom_is_recorded_once_until_a_coordinate_has_two_blobs(
         SupportPom::new(
             &sibling,
             &support_repo(None),
-            "https://endpoint.example/",
+            &endpoint(),
             sibling_path,
             Bytes::from_static(bytes),
         )
@@ -1687,8 +1706,9 @@ async fn a_reused_support_pom_is_recorded_once_until_a_coordinate_has_two_blobs(
 
 /// Support-POM provenance keys on the bare `g:a:v` the export side looks
 /// up, pins the SHA-256 of the persisted bytes, lets a known repository id
-/// replace an id-less record of the same bytes but not the reverse, and
-/// refuses different bytes for one coordinate, since the lock pins one.
+/// replace an id-less record of the same bytes but not the reverse, keeping
+/// the other as one more origin, and refuses different bytes for one
+/// coordinate, since the lock pins one.
 #[tokio::test]
 async fn persist_support_pom_records_one_pin_per_coordinate() {
     let coord = Coord {
@@ -1699,10 +1719,12 @@ async fn persist_support_pom_records_one_pin_per_coordinate() {
         classifier: None,
     };
     let recorded = |repo_id: &str| {
-        vec![(
-            "com.example:theparent:2.0".to_string(),
-            provenance(repo_id, b"<project/>"),
-        )]
+        let mut provenance = provenance(repo_id, b"<project/>");
+        if !repo_id.is_empty() {
+            let anonymous = support_repo(None).url;
+            provenance.other_origins.insert((anonymous, String::new()));
+        }
+        vec![("com.example:theparent:2.0".to_string(), provenance)]
     };
     let store_tmp = tempfile::tempdir().unwrap();
     let backend = backend_in(store_tmp.path(), |_| {}, Vec::new());
@@ -1711,7 +1733,7 @@ async fn persist_support_pom_records_one_pin_per_coordinate() {
             .persist_support_pom(&SupportPom::new(
                 &coord,
                 &support_repo(repo_id),
-                "https://endpoint.example/",
+                &endpoint(),
                 PARENT_PATH,
                 Bytes::from_static(b"<project/>"),
             ))
@@ -1730,11 +1752,10 @@ async fn persist_support_pom_records_one_pin_per_coordinate() {
         .await
         .unwrap();
     served.sort();
-    let route = |repo: &str| {
-        (
-            format!("https://{repo}.example/"),
-            "https://endpoint.example/".into(),
-        )
+    let route = |repo: &str| rv_store::ServedRoute {
+        repo_url: format!("https://{repo}.example/"),
+        endpoint_url: "https://endpoint.example/".into(),
+        endpoint_id: "endpoint".into(),
     };
     assert_eq!(served, [route("anonymous"), route("corp")]);
 
@@ -1742,7 +1763,7 @@ async fn persist_support_pom_records_one_pin_per_coordinate() {
         .persist_support_pom(&SupportPom::new(
             &coord,
             &support_repo(Some("corp")),
-            "https://endpoint.example/",
+            &endpoint(),
             PARENT_PATH,
             Bytes::from_static(b"<project>second</project>"),
         ))
@@ -1761,7 +1782,7 @@ async fn persist_support_pom_records_one_pin_per_coordinate() {
         SupportPom::new(
             &snapshot,
             &support_repo(Some("corp")),
-            "https://endpoint.example/",
+            &endpoint(),
             &format!("com/example/snap/1.0-SNAPSHOT/snap-{file}.pom"),
             Bytes::from_static(b"<project/>"),
         )
@@ -1778,7 +1799,7 @@ async fn persist_support_pom_records_one_pin_per_coordinate() {
     let build = SupportPom::new(
         &snapshot,
         &support_repo(Some("corp")),
-        "https://endpoint.example/",
+        &endpoint(),
         "com/example/snap/1.0-SNAPSHOT/snap-1.0-20240101.010101-7.pom",
         Bytes::from_static(b"<project>build</project>"),
     );
@@ -1794,7 +1815,7 @@ async fn persist_support_pom_records_one_pin_per_coordinate() {
     let plain = SupportPom::new(
         &plain,
         &support_repo(Some("corp")),
-        "https://endpoint.example/",
+        &endpoint(),
         "com/example/snap/1.0SNAPSHOT/snap-1.020240101.010101-7.pom",
         Bytes::from_static(b"<project/>"),
     );
@@ -1807,7 +1828,7 @@ async fn persist_support_pom_records_one_pin_per_coordinate() {
     let explicit = SupportPom::new(
         &pinned,
         &support_repo(Some("corp")),
-        "https://endpoint.example/",
+        &endpoint(),
         "com/example/snap/1.0-SNAPSHOT/snap-1.0-20240101.010101-7.pom",
         Bytes::from_static(b"<project/>"),
     );
@@ -1824,7 +1845,7 @@ async fn persist_support_pom_records_one_pin_per_coordinate() {
         .persist_support_pom(&SupportPom::new(
             &coord,
             &support_repo(Some("corp")),
-            "https://endpoint.example/",
+            &endpoint(),
             PARENT_PATH,
             Bytes::from_static(b"<project/>"),
         ))
@@ -1887,6 +1908,42 @@ fn central_and_unusable_snapshot_repositories_drop_quietly() {
     assert_eq!(lock(&backend.dropped_repos).len(), 6);
 }
 
+/// Central's path in another case names another repository, which a
+/// dependency's POM declares as any other: dropped with a warning. Its host
+/// in another case, or with the default port, is Central.
+#[test]
+fn central_with_its_path_in_another_case_drops_with_a_warning() {
+    let backend = backend(|_| {});
+    let quiet = [repo("c", "https://REPO1.maven.org:443/maven2")];
+    let warned = warnings(|| backend.extend_repos(quiet, Some("g:a:1")));
+    assert!(warned.is_empty(), "{warned:?}");
+    let other = "https://repo1.maven.org/Maven2/";
+    let warned = warnings(|| backend.extend_repos([repo("c", other)], Some("g:a:1")));
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].contains("TRANSITIVE_REPO_DROPPED"), "{warned:?}");
+}
+
+/// Listings of one id at Central and at Central's path in another case are
+/// two URLs, which a read that takes them differently refuses.
+#[test]
+fn central_with_its_path_in_another_case_is_another_listing_url() {
+    let listings = IdListings::default();
+    let mut one = Metadata::default();
+    one.versions = vec!["1".to_string()];
+    one.release = Some("1".to_string());
+    let mut two = Metadata::default();
+    two.versions = vec!["1".to_string(), "2".to_string()];
+    two.release = Some("2".to_string());
+    for (url, metadata) in [
+        ("https://repo1.maven.org/maven2/", &one),
+        ("https://repo1.maven.org/Maven2/", &two),
+    ] {
+        let repo = Repository::new(Some("central".to_string()), url, true, false);
+        record_listing(&listings, &repo, ("g", "a"), ListingRead::Range, metadata);
+    }
+    assert!(refuse_split_listings(&listings, MavenMode::Maven39).is_err());
+}
+
 /// The root project's own `<repositories>` merge even under the
 /// default-deny policy, without a warning, and every extension
 /// deduplicates by id and URL, also against the starting repositories.
@@ -1944,6 +2001,32 @@ fn project_repositories_precede_the_defaults() {
     assert_eq!(urls(&backend), [corp, central_proxy, fetched]);
     backend.extend_root_lineage_repos([(repo("extra", extra), false)]);
     assert_eq!(urls(&backend), [corp, central_proxy, extra, fetched]);
+}
+
+/// A project's repository on a default's URL under another id is a
+/// repository of its own, as Maven keeps one that declares Central's URL
+/// under `repo1`, and goes before the defaults with the others.
+#[test]
+fn a_project_repository_on_a_defaults_url_under_another_id_precedes_it() {
+    let central = "https://repo1.maven.org/maven2/";
+    let store_tmp = tempfile::tempdir().unwrap();
+    let config = test_config();
+    let defaults = config.repositories().iter().map(Repository::from);
+    let backend = backend_in(
+        store_tmp.path(),
+        |_| {},
+        defaults.chain([repo("repo1", central)]).collect(),
+    );
+    let listed: Vec<_> = (backend.effective_repos_snapshot().into_iter())
+        .map(|repo| (repo.id.unwrap_or_default(), repo.url))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("repo1".to_string(), central.to_string()),
+            ("central".to_string(), central.to_string())
+        ]
+    );
 }
 
 /// The project's repositories are one per id, as Maven's model merges
@@ -2089,11 +2172,8 @@ fn a_mirror_of_one_central_keeps_the_other() {
         mirror.mirror_of = vec![mirror_of.into()];
         let config = test_config().with_mirrors(vec![mirror]);
         let defaults = config.repositories().iter().map(Repository::from).collect();
-        let store_tmp = tempfile::tempdir().unwrap();
-        let store = Arc::new(Store::open(store_tmp.path()).expect("store"));
-        let platform = rv_lock::Platform::new("linux", "x86_64").unwrap();
-        let ctx = ResolveContext::new(config, Vec::new(), store, platform, None);
-        ModelService::new(&ctx, defaults)
+        let store_root = config.paths.store_dir.clone();
+        service(config, &store_root, defaults)
     };
     let central_at = |url: &str, local: bool| {
         let mut pom = Pom::parse(&format!(
@@ -2578,6 +2658,8 @@ async fn runtime_repo_trust_reaches_the_http_client() {
     use rv_repo::RepoClient;
 
     let mut config = test_config();
+    // The test home, kept until the client, which has a file open in it, is gone.
+    let _home = config.paths.clone();
     config
         .security
         .transitive_repository_allowlist
@@ -3021,7 +3103,7 @@ fn a_reactor_version_stands_in_for_a_marker_in_the_modes_order() {
             let store = Arc::new(Store::open(store_tmp.path()).unwrap());
             let platform = rv_lock::Platform::new("linux", "x86_64").unwrap();
             let mut config = test_config();
-            config.lock.maven.mode = mode;
+            config.lock.maven.release = rv_maven_model::MavenRelease::builtin(mode);
             let ctx = ResolveContext::new(config, Vec::new(), store, platform, None);
             let backend =
                 ModelService::new(&ctx, Vec::new()).with_workspace(Arc::clone(&workspace));
@@ -3187,7 +3269,7 @@ fn a_range_lists_its_versions_in_the_modes_order() {
         let store = Arc::new(Store::open(store_tmp.path()).unwrap());
         let platform = rv_lock::Platform::new("linux", "x86_64").unwrap();
         let mut config = test_config();
-        config.lock.maven.mode = mode;
+        config.lock.maven.release = rv_maven_model::MavenRelease::builtin(mode);
         let ctx = ResolveContext::new(config, Vec::new(), store, platform, None)
             .with_pom_source(Arc::new(source));
         let backend = ModelService::new(&ctx, vec![repo("first", "https://first.example/")]);
@@ -3395,4 +3477,21 @@ fn split_listings_need_two_urls_of_one_id_read_differently() {
             "{error}"
         );
     }
+}
+
+/// The same bytes read at another SNAPSHOT build sit at another path, so
+/// that build's repository is no origin of the one kept.
+#[test]
+fn a_parent_read_at_another_build_lends_no_origin() {
+    let build =
+        |number| Some(rv_maven_types::SnapshotStamp::new("20240101.000000", number).unwrap());
+    let mut first = provenance("a", b"<project>same</project>");
+    first.snapshot = build(1);
+    let mut second = provenance("b", b"<project>same</project>");
+    second.snapshot = build(2);
+    first.absorb("t:parent:1-SNAPSHOT", &second).unwrap();
+    assert!(first.other_origins.is_empty(), "{:?}", first.other_origins);
+    second.snapshot = build(1);
+    first.absorb("t:parent:1-SNAPSHOT", &second).unwrap();
+    assert_eq!(first.other_repo_urls(), ["https://b.example/"]);
 }

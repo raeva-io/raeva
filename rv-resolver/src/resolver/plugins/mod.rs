@@ -14,11 +14,12 @@ mod closure;
 pub(super) mod jar;
 mod prefix;
 mod providers;
+pub(crate) mod release;
 mod request;
 mod table;
 mod versions;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
@@ -28,6 +29,7 @@ use rv_maven_types::Sha256;
 
 use super::PlatformResolver;
 use super::backend::{ModelCache, ReadModels, WorkspaceSupportPomBuffer};
+use super::reactor_models::KeptImports;
 use super::scope::ModelScope;
 use crate::context::{ResolveContext, ResolveState};
 use crate::error::{ResolveError, Result};
@@ -120,6 +122,10 @@ pub struct SetReads {
     pub poms: rv_lock::PomReads,
     /// The reactor modules it reaches that Maven 3.9 may build after it.
     pub reactor_later: Vec<String>,
+    /// Whether every module declares the plugin with no execution, no
+    /// `<extensions>` and no binding from its packaging, so Maven reads it
+    /// only for a goal that names it or a goal's prefix lookup.
+    pub idle: bool,
 }
 
 /// The files one plugin, extension or processor path resolves to.
@@ -154,6 +160,10 @@ pub(crate) struct ResolvedPluginSet {
     /// The reactor modules a plugin reaches that Maven 3.9 does not build
     /// before it ([`closure::unordered_reactor_files`]).
     pub(crate) reactor_later: Vec<String>,
+    /// Whether every module declares the plugin with no execution, no
+    /// `<extensions>` and no binding from its packaging, so Maven reads it
+    /// only for a goal that names it or a goal's prefix lookup.
+    pub(crate) idle: bool,
 }
 
 /// A plugin prefix a goal named, which `mvn -o` finds in the group
@@ -200,11 +210,30 @@ impl Resolver {
         ctx.version_caps = self.caps_of(platform);
         let misses = Arc::clone(&ctx.model_misses);
         let listings = Arc::clone(&ctx.id_listings);
-        let mut resolution = PlatformResolver::new(ctx)
-            .resolve_plugins(Arc::new(workspace.clone()), request)
-            .await
-            .map_err(|error| ResolveContext::naming_model_searches(&misses, error))?;
-        let mode = self.config.lock.maven.mode;
+        let workspace = Arc::new(workspace.clone());
+        let pass = |ctx: ResolveContext| {
+            let workspace = Arc::clone(&workspace);
+            let misses = Arc::clone(&misses);
+            async move {
+                (PlatformResolver::new(ctx)
+                    .resolve_plugins(workspace, request)
+                    .await)
+                    .map_err(|error| ResolveContext::naming_model_searches(&misses, error))
+            }
+        };
+        let mut outcome = Box::pin(pass(ctx.clone())).await;
+        // Only os-maven-plugin sets `os.detected.*`, as the dependency
+        // resolution finds out: a pass that looked one up runs again where
+        // the build loads the plugin.
+        if ctx.os_detection().read() {
+            let discarded = WorkspaceSupportPomBuffer::default();
+            let probe = PlatformResolver::new(ctx.clone());
+            if probe.loads_os_maven_plugin(&workspace, &discarded).await? {
+                outcome = Box::pin(pass(ctx.knowing_os(true))).await;
+            }
+        }
+        let mut resolution = outcome?;
+        let mode = self.config.lock.maven.mode();
         super::backend::refuse_split_listings(&listings, mode)?;
         let split_id = workspace.split_repository_id(&self.config).is_some();
         resolution.refuse_descriptor_reads(mode == rv_maven_types::MavenMode::Maven39, split_id)?;
@@ -216,6 +245,7 @@ impl Resolver {
                 role: set.role,
                 poms: set.pom_reads.clone(),
                 reactor_later: set.reactor_later.clone(),
+                idle: set.idle,
             })
             .collect();
         Ok((resolution.into_files(inputs)?, host_reads, set_reads))
@@ -223,12 +253,14 @@ impl Resolver {
 
     /// The `group:artifact` of each build plugin and build extension of
     /// `workspace`'s modules on `platform` that no POM gives a version,
-    /// which Maven takes from the plugin repositories' metadata.
+    /// which Maven takes from the plugin repositories' metadata, with why
+    /// the lifecycle mapping of a module's build extensions, which may bind
+    /// more, could not be read.
     pub async fn unversioned_plugins(
         &self,
         workspace: &Workspace,
         platform: &Platform,
-    ) -> Result<BTreeSet<(String, String)>> {
+    ) -> Result<(BTreeSet<(String, String)>, Option<ResolveError>)> {
         let config =
             (self.config).for_platforms([(platform.os(), platform.arch(), platform.jdk())]);
         let client = self.client.for_platform(&config);
@@ -244,7 +276,9 @@ impl Resolver {
         let resolver = PlatformResolver::new(ctx);
         let lineages = resolver.read_lineages(&workspace, None, None, workspace.len(), |_| false);
         let (models, _) = lineages.await?;
-        let mut unversioned = BTreeSet::new();
+        let (mut unversioned, mut unmapped) = (BTreeSet::new(), None);
+        let request = PluginRequest::new(Vec::new());
+        let imports = Arc::<KeptImports>::default();
         for module in workspace.modules() {
             let path = module.pom_file().to_path_buf();
             let module_resolver =
@@ -255,23 +289,40 @@ impl Resolver {
                 ModelPolicy::PROJECT_PLUGINS,
                 None,
                 Some(Arc::clone(&models)),
+                &imports,
             ))
             .await
             .map_err(|error| error.in_module(&module.pom_path))?;
             let Some(model) = project.plugins()? else {
                 continue;
             };
-            let plugins = (model.plugins.iter())
-                .filter(|plugin| plugin.version.is_none())
-                .map(|plugin| (plugin.group_id.clone(), plugin.artifact_id.clone()));
-            let extensions = (model.extensions.iter())
-                .filter(|extension| extension.version.is_none())
-                .map(|extension| (extension.group_id.clone(), extension.artifact_id.clone()));
-            unversioned.extend(plugins.chain(extensions));
+            let unversioned_in = |model: &rv_maven_model::EffectivePlugins| {
+                let plugins = (model.plugins.iter())
+                    .filter(|plugin| plugin.version.is_none())
+                    .map(|plugin| (plugin.group_id.clone(), plugin.artifact_id.clone()));
+                let extensions = (model.extensions.iter())
+                    .filter(|extension| extension.version.is_none())
+                    .map(|extension| (extension.group_id.clone(), extension.artifact_id.clone()));
+                plugins.chain(extensions).collect::<Vec<_>>()
+            };
+            unversioned.extend(unversioned_in(&model));
+            if model.build_extensions().is_empty() {
+                continue;
+            }
+            let mut planner = request::Planner::new(&module_resolver, &workspace, &request);
+            let repos = planner.plugin_repos(&model.plugin_repositories);
+            let mapped = planner.with_extension_mapping(&module.pom_path, &project, model, &repos);
+            match mapped.await {
+                Ok((model, _, _)) => unversioned.extend(unversioned_in(&model)),
+                Err(error) => unmapped = unmapped.or(Some(error.in_module(&module.pom_path))),
+            }
         }
-        Ok(unversioned)
+        Ok((unversioned, unmapped))
     }
 }
+
+/// os-maven-plugin's `groupId` and `artifactId`.
+pub(crate) const OS_MAVEN_PLUGIN: (&str, &str) = ("kr.motd.maven", "os-maven-plugin");
 
 impl PlatformResolver {
     async fn resolve_plugins(
@@ -288,6 +339,7 @@ impl PlatformResolver {
         let lineages = self.read_lineages(&workspace, None, None, workspace.len(), |_| false);
         let (models, _) = lineages.await?;
         planner.models = Arc::clone(&models);
+        let imports = Arc::<KeptImports>::default();
         for (index, module) in workspace.modules().iter().enumerate() {
             let path = module.pom_file().to_path_buf();
             // The module's own state: its repositories decide what is missing.
@@ -299,6 +351,7 @@ impl PlatformResolver {
                     ModelPolicy::PROJECT_PLUGINS,
                     None,
                     Some(Arc::clone(&models)),
+                    &imports,
                 )
                 .await
                 .map_err(|error| error.in_module(&module.pom_path))?;
@@ -310,9 +363,9 @@ impl PlatformResolver {
             host_reads.extend(reads);
             modules.push(keys);
         }
-        let (requests, metadata, resolved, mut metadata_versions) = planner.finish();
+        let (requests, metadata, resolved, mut metadata_versions, idle) = planner.finish();
         let built = lock(&models).clone();
-        let resolved_sets = futures::stream::iter(requests)
+        let mut resolved_sets = futures::stream::iter(requests)
             .map(|(key, request)| {
                 let workspace = &workspace;
                 let resolved = &resolved;
@@ -323,24 +376,31 @@ impl PlatformResolver {
                 };
                 async move {
                     let set = match resolved.get(&key) {
-                        Some(set) => set.clone(),
-                        None => self
-                            .resolve_set(&request, workspace, models, None, None)
+                        Some(set) => Ok(set.clone()),
+                        None => (self.resolve_set(&request, workspace, models, None, None))
                             .await
-                            .map_err(|error| {
-                                plugin_error(&request.module, request.failed(error))
-                            })?,
+                            .map_err(|error| plugin_error(&request.module, request.failed(error))),
                     };
-                    Ok::<_, ResolveError>((key, set))
+                    (key, set)
                 }
             })
             .buffer_unordered(SET_CONCURRENCY)
             .collect::<Vec<_>>()
             .await;
+        // The failure reported is the first in the build's order, whichever
+        // came back first.
+        let mut order = HashMap::new();
+        for key in modules.iter().flat_map(|planned| &planned.keys) {
+            let next = order.len();
+            order.entry(key.clone()).or_insert(next);
+        }
+        let rank = |key: &String| (order.get(key).copied().unwrap_or(usize::MAX), key.clone());
+        resolved_sets.sort_by_key(|(key, _)| rank(key));
         let mut by_key = BTreeMap::new();
-        for set in resolved_sets {
-            let (key, set) = set?;
+        for (key, set) in resolved_sets {
+            let mut set = set?;
             metadata_versions.extend(set.metadata_versions.iter().cloned());
+            set.idle = idle.get(&key).copied().unwrap_or(false);
             by_key.insert(key, set);
         }
         let index: BTreeMap<String, usize> = (by_key.keys().cloned())
@@ -373,6 +433,7 @@ impl PlatformResolver {
         workspace: Arc<Workspace>,
         support_poms: Option<&WorkspaceSupportPomBuffer>,
         models: Arc<ModelCache>,
+        imports: &Arc<KeptImports>,
     ) -> Result<(
         Vec<request::ExtensionHandlers>,
         Vec<(String, SupportPomProvenance)>,
@@ -388,6 +449,7 @@ impl PlatformResolver {
                 ModelPolicy::PROJECT_EXTENSIONS,
                 support_poms,
                 Some(Arc::clone(&models)),
+                imports,
             )
             .await?;
         let model = (project.plugins())
@@ -404,6 +466,71 @@ impl PlatformResolver {
         planner.extension_handlers(pom_path, &model).await
     }
 
+    /// Whether the build loads os-maven-plugin, which sets `os.detected.*`
+    /// once Maven has read the projects, for every model of the build: as a
+    /// core extension in `.mvn/extensions.xml`, or as a build extension of
+    /// any module, declared or inherited, in `<extensions>` or as a plugin
+    /// with `<extensions>true</extensions>`.
+    pub(super) async fn loads_os_maven_plugin(
+        &self,
+        workspace: &Arc<Workspace>,
+        support_poms: &WorkspaceSupportPomBuffer,
+    ) -> Result<bool> {
+        let is_plugin = |group: &str, artifact: &str| {
+            group.trim() == OS_MAVEN_PLUGIN.0 && artifact.trim() == OS_MAVEN_PLUGIN.1
+        };
+        let core = self.ctx.config.mvn_dir().join("extensions.xml");
+        if let Some(text) = rv_config::read_optional_project_input_string(&core)? {
+            let extensions = rv_maven_model::parse_core_extensions(&text).map_err(|source| {
+                ResolveError::LocalPom {
+                    path: core.display().to_string(),
+                    source,
+                }
+            })?;
+            if (extensions.iter()).any(|core| is_plugin(&core.group_id, &core.artifact_id)) {
+                return Ok(true);
+            }
+        }
+        let resolver = Self::new(self.ctx.with_plugin_sections());
+        // Maven builds the projects in turn with one model cache, after
+        // every lineage, and loads a project's build extensions as it builds
+        // it.
+        let lineages =
+            resolver.read_lineages(workspace, Some(support_poms), None, workspace.len(), |_| {
+                false
+            });
+        let (models, _) = lineages.await?;
+        let imports = Arc::<KeptImports>::default();
+        for module in workspace.modules() {
+            let path = module.pom_file();
+            let module_resolver = Self::new(resolver.ctx.for_module(resolver.ctx.config.clone()));
+            let (project, _) = module_resolver
+                .plugin_project(
+                    path,
+                    Arc::clone(workspace),
+                    ModelPolicy::PROJECT_EXTENSIONS,
+                    Some(support_poms),
+                    Some(Arc::clone(&models)),
+                    &imports,
+                )
+                .await
+                .map_err(|error| error.in_module(&module.pom_path))?;
+            let model = (project.plugins())
+                .map_err(|error| super::project_model_error(error.into(), path))?
+                .ok_or_else(|| {
+                    ResolveError::InternalError("a plugins build keeps a plugin model".to_string())
+                })?;
+            self.ctx
+                .record_reads(&Arc::new(model.extension_reads.clone()));
+            if (model.build_extensions().iter())
+                .any(|plugin| is_plugin(&plugin.group_id, &plugin.artifact_id))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The project at `path`, built as a sync builds it, with its plugin
     /// model kept.
     async fn plugin_project(
@@ -413,9 +540,17 @@ impl PlatformResolver {
         policy: ModelPolicy,
         support_poms: Option<&WorkspaceSupportPomBuffer>,
         models: Option<ReadModels>,
+        imports: &Arc<KeptImports>,
     ) -> Result<(Project, ActivationContext)> {
         let (pom, activation, mut backend, local_parents) = self
-            .root_model_inputs(path, &self.ctx.repos, workspace, support_poms, None, None)
+            .root_model_inputs(
+                path,
+                &self.ctx.repos,
+                workspace,
+                support_poms,
+                Some(imports),
+                None,
+            )
             .await?;
         if let Some(models) = models {
             backend.read_models = models;
@@ -426,8 +561,10 @@ impl PlatformResolver {
             policy,
             &activation,
         )
-        .await
-        .map_err(|error| super::project_model_error(error, path))?;
+        .await;
+        // The next project builds again what logged, logging as its own.
+        imports.forget_logged();
+        let project = project.map_err(|error| super::project_model_error(error, path))?;
         Ok((project, activation))
     }
 }
@@ -450,5 +587,106 @@ fn plugin_error(module: &str, error: ResolveError) -> ResolveError {
             error: Box::new(error),
         },
         error => error.in_module(module),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use rv_config::{Config, RepoConfig, ResolvedPaths};
+    use rv_lock::Platform;
+    use rv_repo::Repository;
+    use rv_store::Store;
+
+    use super::PluginRequest;
+    use crate::context::ResolveContext;
+    use crate::resolver::PlatformResolver;
+    use crate::resolver::pom_source::MemoryPomSource;
+    use crate::resolver::reactor_models::KeptImports;
+    use crate::workspace::Workspace;
+
+    /// A module of the plugin pass takes the first module's build of a BOM,
+    /// as Maven's session cache gives it, so the build logs once. Modules
+    /// whose build extensions' handlers a dependency pass reads share the
+    /// BOM builds of one store, but each builds again one whose build
+    /// logged, and logs it as its own.
+    #[test]
+    fn each_module_logs_a_shared_bom_build_that_logged() {
+        const REPO: &str = "https://repo.example/maven2/";
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // Refusing a repository the BOM declares logs.
+        let bom = "<project><groupId>t</groupId><artifactId>bom</artifactId><version>1</version>\
+                   <packaging>pom</packaging><repositories><repository><id>r</id>\
+                   <url>ftp://r.example/</url></repository></repositories></project>";
+        let files = HashMap::from([("t/bom/1/bom-1.pom".to_string(), bom.as_bytes().to_vec())]);
+        let module = |artifact: &str| {
+            format!(
+                "<project><modelVersion>4.0.0</modelVersion><parent><groupId>t</groupId>\
+                 <artifactId>root</artifactId><version>1</version></parent>\
+                 <artifactId>{artifact}</artifactId><packaging>pom</packaging>\
+                 <dependencyManagement><dependencies><dependency><groupId>t</groupId>\
+                 <artifactId>bom</artifactId><version>1</version><type>pom</type>\
+                 <scope>import</scope></dependency></dependencies></dependencyManagement>\
+                 </project>"
+            )
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for (path, contents) in [
+            (
+                "pom.xml",
+                "<project><modelVersion>4.0.0</modelVersion><groupId>t</groupId>\
+                 <artifactId>root</artifactId><version>1</version><packaging>pom</packaging>\
+                 <modules><module>m1</module><module>m2</module></modules></project>"
+                    .to_string(),
+            ),
+            ("m1/pom.xml", module("m1")),
+            ("m2/pom.xml", module("m2")),
+        ] {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        let workspace = Arc::new(Workspace::discover(dir.path()).unwrap());
+        let paths = ResolvedPaths::for_testing().unwrap();
+        let mut repo = RepoConfig::new(Some("fixture"), REPO);
+        repo.releases = Some(true);
+        let config = Config::for_testing_with_repos(dir.path().to_path_buf(), paths, vec![repo]);
+        let source = MemoryPomSource::new(config.security.clone()).with_files(REPO, &files);
+        let repos = config.repositories().iter().map(Repository::from).collect();
+        let store_dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(store_dir.path()).unwrap());
+        let platform = Platform::new("linux", "x86_64").unwrap();
+        let ctx = ResolveContext::new(config, repos, store, platform, None)
+            .with_pom_source(Arc::new(source));
+        let refusals = |log: String| log.matches("FETCHED_POM_REPO_REFUSED").count();
+        let resolver = PlatformResolver::new(ctx.with_plugin_sections());
+        let plugins = rv_test_support::capture_warnings(|| {
+            // The lifecycle plugins' sets are not served; the module builds
+            // before them are what logs.
+            let request = PluginRequest::default();
+            let _ = runtime.block_on(resolver.resolve_plugins(Arc::clone(&workspace), &request));
+        });
+        assert_eq!(refusals(plugins), 1);
+        let resolver = PlatformResolver::new(ctx);
+        let imports = Arc::<KeptImports>::default();
+        let handlers = rv_test_support::capture_warnings(|| {
+            for module in workspace.modules() {
+                let read = resolver.extension_handlers(
+                    module.pom_file(),
+                    &module.pom_path,
+                    Arc::clone(&workspace),
+                    None,
+                    Arc::default(),
+                    &imports,
+                );
+                runtime.block_on(read).unwrap();
+            }
+        });
+        assert_eq!(refusals(handlers), 2);
     }
 }

@@ -21,6 +21,7 @@
           "affected_modules": [
             "pom.xml"
           ],
+          "direct": false,
           "findings": [
             {
               "fixed": null,
@@ -29,6 +30,9 @@
             }
           ],
           "purl": "pkg:maven/org.golden/util@1.0",
+          "scopes": [
+            "compile"
+          ],
           "suppressed": [
             "GOLDEN-2024-1"
           ],
@@ -39,6 +43,15 @@
               "justification": "inline_mitigations_already_exist",
               "module": "pom.xml",
               "status": "not_affected"
+            }
+          ],
+          "via": [
+            {
+              "module": "pom.xml",
+              "path": [
+                "org.golden:core:1.1:jar",
+                "org.golden:util:1.0:jar"
+              ]
             }
           ],
           "vulnerabilities": [
@@ -75,17 +88,20 @@
         }
       ],
       "summary": {
-        "critical": 0,
-        "findings_at_or_above_threshold": 0,
-        "high": 0,
-        "low": 0,
-        "medium": 0,
-        "none": 0,
-        "suppressed": 1,
+        "all_findings": {
+          "at_or_above_threshold": 0,
+          "critical": 0,
+          "high": 0,
+          "low": 0,
+          "medium": 0,
+          "none": 0,
+          "suppressed": 1,
+          "total": 1,
+          "unknown": 0
+        },
+        "new_findings": null,
         "test_only_dependencies": 2,
         "total_dependencies": 7,
-        "total_vulnerabilities": 1,
-        "unknown": 0,
         "vulnerable_dependencies": 1
       },
       "targets": [

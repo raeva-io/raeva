@@ -100,7 +100,7 @@ pub(super) fn blocked(config: &rv_config::Config, repo: &Repository) -> bool {
 /// Where a request through `repo` goes, Central's two names as one.
 fn endpoint(config: &rv_config::Config, repo: &Repository) -> String {
     let url = rv_repo::mirrored_repository(config, repo).url;
-    if super::backend::is_central(&url) {
+    if rv_lock::is_central_origin(&url) {
         String::new()
     } else {
         url
@@ -191,7 +191,7 @@ pub(super) fn replay(
 
 /// Whether `repo`, a request entry, is the request's Central.
 fn is_request_central(repo: &Repository) -> bool {
-    repo.id.as_deref() == Some("central") && super::backend::is_central(&repo.url)
+    repo.id.as_deref() == Some("central") && rv_lock::is_central_origin(&repo.url)
 }
 
 /// Where Maven searches a POM of one exact version, as far as raeva reads.
@@ -279,6 +279,20 @@ mod tests {
             reach: Reach::Read,
             implied: false,
         }));
+    }
+
+    /// A request's `central` at Central's path in another case is not
+    /// Central, nor one endpoint with it; its host in another case is.
+    #[test]
+    fn central_with_its_path_in_another_case_is_not_the_request_central() {
+        let config = config();
+        let central = repo(Some("central"), "https://repo1.maven.org/maven2/");
+        let host = repo(Some("central"), "https://Repo1.Maven.org/maven2");
+        let path = repo(Some("central"), "https://repo1.maven.org/Maven2/");
+        assert!(is_request_central(&central) && is_request_central(&host));
+        assert!(!is_request_central(&path));
+        assert_eq!(endpoint(&config, &central), endpoint(&config, &host));
+        assert_ne!(endpoint(&config, &central), endpoint(&config, &path));
     }
 
     /// A release past an entry only Maven reads may come from the request's

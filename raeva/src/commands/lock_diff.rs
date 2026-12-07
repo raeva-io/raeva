@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clap::Args;
-use rv_lock::{LockArtifact, LockModule, LockPlatform, Lockfile, Platform, PluginRole, Scope};
+use rv_lock::{
+    LockArtifact, LockModule, LockPlatform, Lockfile, Platform, PluginRole, Scope, SupportPom,
+};
 use rv_maven_types::{ManagedKind, ManagedSource};
 use serde::Serialize;
 
@@ -13,6 +15,8 @@ use crate::commands::{path_to_forward_slashes, why};
 use crate::error::{CliError, Result};
 use crate::output::{CommandOutput, Human, Report};
 use crate::session::Session;
+
+mod check;
 
 const VIA_CHANGE_CAP: usize = 500;
 const VIA_PATH_CAP: usize = 3;
@@ -25,6 +29,10 @@ const VIA_PATH_CAP: usize = 3;
         ("lock diff old.lock", "old.lock against the project's raeva.lock"),
         ("lock diff old.lock new.lock", ""),
         ("-v lock diff old.lock", "also list each support POM added or removed"),
+        (
+            "lock diff --check --policy base.toml base.lock raeva.lock",
+            "fail on changed release bytes or repository origins",
+        ),
     ])
 ))]
 pub(crate) struct LockDiffArgs {
@@ -34,6 +42,16 @@ pub(crate) struct LockDiffArgs {
     /// New lockfile (defaults to the project raeva.lock)
     #[arg(value_name = "NEW")]
     new: Option<PathBuf>,
+    /// Fail when NEW changes the bytes of a release file OLD pins, or takes
+    /// a file from another or a new repository origin
+    #[arg(long)]
+    check: bool,
+    /// The raeva.toml whose [policy] the check applies, from the same
+    /// trusted revision as OLD; the working tree's [policy] is never used.
+    /// Without it, every rule is on with no exception
+    #[allow(rustdoc::broken_intra_doc_links)]
+    #[arg(long, value_name = "FILE", requires = "check")]
+    policy: Option<PathBuf>,
 }
 
 pub(super) fn run(args: &LockDiffArgs, session: &Session) -> Result<Report> {
@@ -42,7 +60,10 @@ pub(super) fn run(args: &LockDiffArgs, session: &Session) -> Result<Report> {
         return Err(rv_config::ConfigError::ProjectRootMissing(root.to_path_buf()).into());
     }
     let new = (args.new.clone()).unwrap_or_else(|| root.join("raeva.lock"));
-    // Only the project's own raeva.lock is one 'raeva sync' creates.
+    // The project's own raeva.lock, however NEW names it, is the one
+    // 'raeva sync' creates and repairs.
+    let project_new =
+        (args.new.as_deref()).is_none_or(|named| same_file(named, &root.join("raeva.lock")));
     let read = |path: &PathBuf, project: bool| {
         super::util::read_lockfile_at(path).map_err(|err| match err {
             CliError::LockfileMissing {
@@ -54,18 +75,115 @@ pub(super) fn run(args: &LockDiffArgs, session: &Session) -> Result<Report> {
                 sync_creates: project && sync_creates,
                 reactor,
             },
+            CliError::LockfileIncompatible { reason, .. }
+            | CliError::LockfileUnreplaced { reason, .. }
+            | CliError::LockfileDefect { details: reason }
+                if !project =>
+            {
+                CliError::LockDiffInput {
+                    path: path.clone(),
+                    reason,
+                }
+            }
+            CliError::LockfileTooNew {
+                found, expected, ..
+            } if !project => CliError::LockfileTooNew {
+                found,
+                expected,
+                path: Some(path.clone()),
+            },
             err => err,
         })
     };
-    let old_lock = read(&args.old, false)?;
-    let new_lock = read(&new, args.new.is_none())?;
-    Ok(Report::data(LockDiffReport::between(
-        path_to_forward_slashes(&args.old),
-        path_to_forward_slashes(&new),
-        &old_lock,
-        &new_lock,
-        session.output().is_verbose(),
-    )?))
+    if !args.check {
+        let old_lock = read(&args.old, false)?;
+        let new_lock = read(&new, project_new)?;
+        return Ok(Report::data(LockDiffReport::between(
+            path_to_forward_slashes(&args.old),
+            path_to_forward_slashes(&new),
+            &old_lock,
+            &new_lock,
+            session.output().is_verbose(),
+        )?));
+    }
+    let checked = || -> Result<Report> {
+        let policy = match &args.policy {
+            Some(path) => rv_config::load_policy(path)?,
+            None => rv_config::LockPolicy::default(),
+        };
+        // A base lock of another schema is no lock this raeva can compare
+        // with, which a reader must not take for a pass or a first lock.
+        // The checks of a missing path or one that is no regular file.
+        if !args.old.is_file() {
+            read(&args.old, false)?;
+        }
+        let base = path_to_forward_slashes(&args.old);
+        let old_lock = match rv_lock::Lockfile::read(&args.old) {
+            Ok(lock) => lock,
+            Err(rv_lock::LockError::UnsupportedSchema { found, expected }) => {
+                return Err(CliError::BaseLockSchema {
+                    lock: base,
+                    found,
+                    expected,
+                });
+            }
+            // Read again for the message the other commands give. A file
+            // that reads now was replaced, and the first error stands.
+            Err(err) => match read(&args.old, false) {
+                Err(CliError::LockfileTooNew {
+                    found, expected, ..
+                }) => {
+                    return Err(CliError::BaseLockSchema {
+                        lock: base,
+                        found,
+                        expected,
+                    });
+                }
+                Err(mapped) => return Err(mapped),
+                Ok(_) => return Err(CliError::Lock(err)),
+            },
+        };
+        let new_lock = read(&new, project_new)?;
+        // Every sync records a platform, with its modules, for a project
+        // without dependencies too: a lock without one pins nothing to
+        // check, which must not read as a pass.
+        for (path, lock, base) in [(&args.old, &old_lock, true), (&new, &new_lock, false)] {
+            if lock.platforms.is_empty() {
+                return Err(CliError::CheckLockWithoutPlatform {
+                    lock: path_to_forward_slashes(path),
+                    base,
+                    project: !base && project_new,
+                });
+            }
+        }
+        let mut report = LockDiffReport::between(
+            path_to_forward_slashes(&args.old),
+            path_to_forward_slashes(&new),
+            &old_lock,
+            &new_lock,
+            session.output().is_verbose(),
+        )?;
+        let found = check::check(
+            &old_lock,
+            &new_lock,
+            &policy,
+            args.policy.as_deref().map(path_to_forward_slashes),
+            &report,
+        );
+        let violations = found.failed();
+        report.check = Some(found);
+        let report = Report::data(report);
+        Ok(match violations {
+            0 => report,
+            // The hint names the file as the shell does; the JSON report
+            // keeps forward slashes.
+            violations => report.failed(CliError::LockCheckFailed {
+                violations,
+                policy: (args.policy.as_deref()).map(|path| path.display().to_string()),
+            }),
+        })
+    };
+    checked().map_err(|err| CliError::LockCheck(Box::new(err)))
 }
 
 #[derive(Serialize)]
@@ -83,8 +201,12 @@ struct LockDiffReport {
     pom_changes: Vec<PomChange>,
     plugin_changes: Vec<PluginChange>,
     checksum_markers: Vec<ChecksumMarker>,
+    maven_release: Option<MavenReleaseChange>,
     changed_inputs: Vec<String>,
     via_limited: bool,
+    /// The rules of `--check` and what broke them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    check: Option<check::CheckReport>,
     #[serde(skip)]
     host_inputs: Vec<String>,
     /// Each text line, with the indexes into `changes` of the packages it
@@ -131,40 +253,103 @@ impl ModuleChange {
     }
 }
 
+/// The `[maven_release]` the plugin tables were resolved for, where the
+/// locks record different ones.
+#[derive(Serialize)]
+struct MavenReleaseChange {
+    old: Option<MavenReleaseRecord>,
+    new: Option<MavenReleaseRecord>,
+}
+
+#[derive(Serialize)]
+struct MavenReleaseRecord {
+    version: String,
+    maven_core_sha256: String,
+    maven_model_builder_sha256: String,
+}
+
+impl MavenReleaseChange {
+    fn between(old: &Lockfile, new: &Lockfile) -> Option<Self> {
+        let record = |lock: &Lockfile| {
+            (lock.maven_release.as_ref()).map(|record| MavenReleaseRecord {
+                version: record.version.clone(),
+                maven_core_sha256: record.maven_core_sha256.clone(),
+                maven_model_builder_sha256: record.maven_model_builder_sha256.clone(),
+            })
+        };
+        (old.maven_release != new.maven_release).then(|| Self {
+            old: record(old),
+            new: record(new),
+        })
+    }
+
+    fn line(&self) -> String {
+        let short = |sha256: &str| sha256.get(..12).unwrap_or(sha256).to_string();
+        match (&self.old, &self.new) {
+            (Some(old), Some(new)) if old.version == new.version => format!(
+                "  Maven release {}: other jars, maven-core sha256 {} -> {}, \
+                 maven-model-builder sha256 {} -> {}",
+                new.version,
+                short(&old.maven_core_sha256),
+                short(&new.maven_core_sha256),
+                short(&old.maven_model_builder_sha256),
+                short(&new.maven_model_builder_sha256)
+            ),
+            (Some(old), Some(new)) => {
+                format!("  Maven release: {} -> {}", old.version, new.version)
+            }
+            (None, Some(new)) => format!("  Maven release {} recorded", new.version),
+            (Some(old), None) => format!("  Maven release {} no longer recorded", old.version),
+            (None, None) => String::new(),
+        }
+    }
+}
+
 /// A locked file that `--allow-missing-checksums` accepted without a
 /// checksum file in the new lock only, or whose marker the new lock drops.
 #[derive(Serialize)]
 struct ChecksumMarker {
+    platform: String,
     path: String,
     change: &'static str,
 }
 
 impl ChecksumMarker {
     fn between(old: &Lockfile, new: &Lockfile) -> Vec<Self> {
-        let (was, now) = (old.missing_checksum_files(), new.missing_checksum_files());
-        let pinned = new.pinned_paths();
-        let marked = (now.keys())
-            .filter(|path| !was.contains_key(*path))
-            .map(|path| (path, "marked"));
-        let cleared = (was.keys())
-            .filter(|path| !now.contains_key(*path) && pinned.contains_key(*path))
-            .map(|path| (path, "cleared"));
+        // Each row has its own marker: by platform and path.
+        let files = |lock: &Lockfile, marked: bool| -> BTreeSet<(String, String)> {
+            (lock.platforms.iter())
+                .flat_map(|entry| {
+                    let platform = entry.platform.to_string();
+                    (entry.pinned_files())
+                        .filter(move |file| !marked || file.missing_checksum())
+                        .map(move |file| (platform.clone(), file.path()))
+                })
+                .collect()
+        };
+        let (was, now, pinned) = (files(old, true), files(new, true), files(new, false));
+        let marked = (now.difference(&was)).map(|file| (file, "marked"));
+        let cleared = (was.difference(&now))
+            .filter(|file| pinned.contains(*file))
+            .map(|file| (file, "cleared"));
         let mut markers: Vec<Self> = marked
             .chain(cleared)
-            .map(|(path, change)| Self {
+            .map(|((platform, path), change)| Self {
+                platform: platform.clone(),
                 path: path.clone(),
                 change,
             })
             .collect();
-        markers.sort_by(|a, b| a.path.cmp(&b.path));
+        markers.sort_by(|a, b| (&a.path, &a.platform).cmp(&(&b.path, &b.platform)));
         markers
     }
 
     fn line(&self) -> String {
-        match self.change {
-            "marked" => format!("  accepted without a checksum file: {}", self.path),
-            _ => format!("  now verified by a checksum file: {}", self.path),
-        }
+        let what = match self.change {
+            "marked" => "accepted without a checksum file",
+            _ => "no longer marked as accepted without a checksum file",
+        };
+        format!("  {what}: {} (on {})", self.path, self.platform)
     }
 }
 
@@ -539,6 +724,9 @@ struct PackageChange {
     module: String,
     coordinate: String,
     kind: &'static str,
+    /// The package as `raeva vuln` names it, of the new lock but for a
+    /// package that went.
+    purl: Option<String>,
     change: &'static str,
     old_version: Option<String>,
     new_version: Option<String>,
@@ -582,6 +770,8 @@ impl LockDiffReport {
                     DepKind::Workspace => "workspace",
                     DepKind::System => "system",
                 },
+                purl: (diff.new_map.get(key).or_else(|| diff.old_map.get(key)))
+                    .and_then(|entry| entry.purl.clone()),
                 change: name,
                 old_version: diff.old_map.get(key).map(DepEntry::version),
                 new_version: diff.new_map.get(key).map(DepEntry::version),
@@ -665,6 +855,8 @@ impl LockDiffReport {
         let mut lines = diff.lines(detail);
         let checksum_markers = ChecksumMarker::between(old_lock, new_lock);
         lines.extend((checksum_markers.iter()).map(|marker| (marker.line(), vec![])));
+        let maven_release = MavenReleaseChange::between(old_lock, new_lock);
+        lines.extend((maven_release.iter()).map(|change| (change.line(), vec![])));
         Ok(Self {
             old,
             new,
@@ -680,9 +872,11 @@ impl LockDiffReport {
             pom_changes: diff.pom_changes,
             plugin_changes: diff.plugin_changes,
             checksum_markers,
+            maven_release,
             changed_inputs: diff.changed_inputs,
             host_inputs: diff.host_inputs,
             lines,
+            check: None,
         })
     }
 }
@@ -693,6 +887,16 @@ impl CommandOutput for LockDiffReport {
     }
 
     fn render_human(&self, human: &mut Human<'_>) -> io::Result<()> {
+        self.render_diff(human)?;
+        match &self.check {
+            Some(check) => check.render(human),
+            None => Ok(()),
+        }
+    }
+}
+
+impl LockDiffReport {
+    fn render_diff(&self, human: &mut Human<'_>) -> io::Result<()> {
         human.heading("Lockfile diff")?;
         if !self.changed {
             return human.line(match inputs_line(&self.changed_inputs, &self.host_inputs) {
@@ -887,6 +1091,7 @@ struct DepEntry {
     direct_scope: Option<Scope>,
     scope: Scope,
     managed: Option<Arc<ManagedSource>>,
+    purl: Option<String>,
 }
 
 impl DepEntry {
@@ -927,6 +1132,10 @@ struct LockChanges {
 impl LockChanges {
     fn between(old: &Lockfile, new: &Lockfile, allowed: Option<&HashSet<String>>) -> Self {
         let plugin_changes = plugin_changes(old, new, allowed);
+        let plugin_ranges = pom_pin_changes(old, new, allowed);
+        let plugin_ranges = plugin_ranges.into_iter().filter(|change| {
+            change.change == "range_listing" && change.module.as_deref() == Some(PLUGINS)
+        });
         // The plugin tables' rows are compared as their sets.
         let (old, new) = (&old.without_plugins(), &new.without_plugins());
         let old_map = dep_map(old, allowed);
@@ -974,7 +1183,9 @@ impl LockChanges {
             module_changes,
             profile_changes,
             edge_changes,
-            pom_changes: pom_pin_changes(old, new, allowed),
+            pom_changes: (pom_pin_changes(old, new, allowed).into_iter())
+                .chain(plugin_ranges)
+                .collect(),
             plugin_changes,
             causes,
             changed_inputs: changed_inputs(old, new, allowed),
@@ -1013,10 +1224,13 @@ impl LockChanges {
                 .into_iter()
                 .map(|(line, platforms)| {
                     let line = if platforms.len() < compared.len() {
-                        format!(
-                            "{line} (on {})",
-                            join_and(platforms.into_iter().map(str::to_string))
-                        )
+                        // The note ends the line's first row, above its details.
+                        let (head, details) = line.split_once('\n').unwrap_or((&line, ""));
+                        let on = join_and(platforms.into_iter().map(str::to_string));
+                        match details {
+                            "" => format!("{head} (on {on})"),
+                            details => format!("{head} (on {on})\n{details}"),
+                        }
                     } else {
                         line
                     };
@@ -1139,8 +1353,9 @@ pub(super) fn format_frozen_diff(old: &Lockfile, new: &Lockfile) -> String {
     }
     if total > FROZEN_DIFF_DISPLAY_CAP {
         out.push_str(&format!(
-            "  ... and {} more; 'raeva sync' lists every change\n",
-            total - FROZEN_DIFF_DISPLAY_CAP
+            "  ... and {} more; '{}' lists every change\n",
+            total - FROZEN_DIFF_DISPLAY_CAP,
+            crate::output::command_line("sync")
         ));
     }
     out
@@ -1201,6 +1416,7 @@ fn dep_map(lock: &Lockfile, allowed: Option<&HashSet<String>>) -> HashMap<DepKey
                     direct_scope: package.direct_scope,
                     scope: package.scope,
                     managed: package.managed.clone(),
+                    purl: crate::commands::lock_adapter::vulnerability_purl(package),
                 };
                 map.insert(key, entry);
             }
@@ -1272,9 +1488,7 @@ impl Change {
         } else if rv_lock::drift::checksum_drifted(&old.artifact, &new.artifact) {
             Some(Self::Checksum { version })
         } else if key.package.kind != DepKind::Workspace
-            && (old.artifact.repo_url != new.artifact.repo_url
-                || old.artifact.other_repo_urls != new.artifact.other_repo_urls
-                || old.artifact.pom_repo_urls != new.artifact.pom_repo_urls)
+            && origins_differ(key.package.kind, &old.artifact, &new.artifact)
         {
             let origin = |artifact: &LockArtifact| {
                 if key.package.kind == DepKind::System {
@@ -1294,7 +1508,7 @@ impl Change {
                             .map(|url| rv_lock::redact_origin(url))
                             .collect::<Vec<_>>()
                             .join(", ");
-                        format!("{files}; pom: {poms}")
+                        format!("{files} (pom: {poms})")
                     }
                 }
             };
@@ -1336,6 +1550,23 @@ impl Change {
 /// in parentheses the modules of a multi-module project and the platforms it
 /// applies to, when it is not all of them. `indent` leads each line, and
 /// `via` keeps the changes' indexes for the text's `via` line.
+/// Whether a row's origins changed, compared as the lock check compares
+/// them: by recorded key, and the lists as sets. A system file's path is
+/// the project's, compared as written.
+fn origins_differ(kind: DepKind, old: &LockArtifact, new: &LockArtifact) -> bool {
+    if kind == DepKind::System {
+        return old.repo_url != new.repo_url
+            || old.other_repo_urls != new.other_repo_urls
+            || old.pom_repo_urls != new.pom_repo_urls;
+    }
+    let keys = |urls: &[String]| -> BTreeSet<String> {
+        urls.iter().map(|url| rv_lock::recorded_key(url)).collect()
+    };
+    rv_lock::recorded_key(&old.repo_url) != rv_lock::recorded_key(&new.repo_url)
+        || keys(&old.other_repo_urls) != keys(&new.other_repo_urls)
+        || keys(&old.pom_repo_urls) != keys(&new.pom_repo_urls)
+}
+
 fn change_lines(
     diff: &LockChanges,
     indexes: &[usize],
@@ -1684,6 +1915,12 @@ impl PomChange {
                 self.old.as_deref().unwrap_or("none"),
                 self.new.as_deref().unwrap_or("none"),
             ),
+            ("range_listing", _) => format!(
+                "  range versions listed for {coordinate} in {}: {} -> {}",
+                self.module.as_deref().unwrap_or_default(),
+                self.old.as_deref().unwrap_or("none"),
+                self.new.as_deref().unwrap_or("none"),
+            ),
             ("pom", _) => format!(
                 "  POM changed for {coordinate}: {}{} -> {}{}",
                 short(&self.old),
@@ -1772,7 +2009,16 @@ fn pom_pin_changes(
             let old_line = previous_poms.get(coord);
             let pin_changed = old_line.map(|line| (&line.sha256, &line.snapshot))
                 != Some((&new_line.sha256, &new_line.snapshot));
-            let origin_changed = old_line.is_some_and(|line| line.repo_url != new_line.repo_url);
+            // Each as the lock check compares origins, the first one first.
+            let keys = |line: &rv_lock::SupportPom| -> Vec<String> {
+                line.origins().map(rv_lock::recorded_key).collect()
+            };
+            let origin_changed = old_line.is_some_and(|line| keys(line) != keys(new_line));
+            let origins = |line: &rv_lock::SupportPom| {
+                (line.origins().map(rv_lock::redact_origin))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
             if pin_changed || origin_changed {
                 changes.push(PomChange {
                     module: None,
@@ -1788,13 +2034,13 @@ fn pom_pin_changes(
                         if pin_changed {
                             line.sha256.to_string()
                         } else {
-                            rv_lock::redact_origin(&line.repo_url)
+                            origins(line)
                         }
                     }),
                     new: Some(if pin_changed {
                         new_line.sha256.to_string()
                     } else {
-                        rv_lock::redact_origin(&new_line.repo_url)
+                        origins(new_line)
                     }),
                     old_snapshot: old_line
                         .and_then(|line| line.snapshot.as_ref())
@@ -1817,6 +2063,24 @@ fn pom_pin_changes(
                     new_snapshot: None,
                 });
             }
+        }
+        let (before, after) = (range_listings(previous), range_listings(platform));
+        for key in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
+            let (old, new) = (before.get(key), after.get(key));
+            if old == new {
+                continue;
+            }
+            changes.push(PomChange {
+                platform: platform.platform.to_string(),
+                coordinate: key.1.clone(),
+                module: Some(key.0.to_string()),
+                model: None,
+                change: "range_listing",
+                old: old.map(|lines| lines.join(", ")),
+                new: new.map(|lines| lines.join(", ")),
+                old_snapshot: None,
+                new_snapshot: None,
+            });
         }
         let before = parent_range_selections(previous);
         let after = parent_range_selections(platform);
@@ -1862,12 +2126,90 @@ struct PluginChange {
     change: &'static str,
     old: Option<String>,
     new: Option<String>,
+    /// For a change of `files`, each file added, removed or changed.
+    files: Vec<PluginFileChange>,
+}
+
+/// A file of a plugin set that one lock pins and the other does not, or
+/// pins otherwise.
+#[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
+struct PluginFileChange {
+    /// `group:artifact:extension[:classifier]`.
+    coordinate: String,
+    /// `file` for an artifact's file, `support_pom` for a parent or BOM.
+    file: &'static str,
+    /// `added`, `removed`, `version`, `checksum`, `pom_checksum`,
+    /// `snapshot` or `origins`.
+    change: &'static str,
+    old_version: Option<String>,
+    new_version: Option<String>,
+    /// The SHA-256, snapshot build or origins on each side of a change of
+    /// the file at one version.
+    old: Option<String>,
+    new: Option<String>,
+}
+
+/// The files a plugin change line names before it counts the rest.
+const PLUGIN_FILES_LISTED: usize = 5;
+
+impl PluginFileChange {
+    /// `group:artifact` for a jar, the coordinate otherwise, then the
+    /// version and what changed.
+    fn line(&self) -> String {
+        let shown = |value: &Option<String>| value.clone().unwrap_or_else(|| "none".to_string());
+        let short = |value: &Option<String>| {
+            let value = shown(value);
+            value.get(..8).map_or(value.clone(), str::to_string)
+        };
+        let version = shown(&self.new_version.clone().or(self.old_version.clone()));
+        // A parent or BOM by its `group:artifact:version`, as the support
+        // POM lines name one.
+        let (name, version) = match (self.file, self.coordinate.rsplit_once(':')) {
+            ("support_pom", Some((name, _))) if self.change != "version" => {
+                (format!("{name}:{version} (POM)"), String::new())
+            }
+            ("support_pom", Some((name, _))) => (format!("{name} (POM)"), version),
+            (_, Some((name, "jar"))) if name.matches(':').count() == 1 => {
+                (name.to_string(), format!(" {version}"))
+            }
+            _ => (self.coordinate.clone(), format!(" {version}")),
+        };
+        match self.change {
+            "added" => format!("{name}{version} (added)"),
+            "removed" => format!("{name}{version} (removed)"),
+            "version" => format!(
+                "{name} {} -> {}",
+                shown(&self.old_version),
+                shown(&self.new_version)
+            ),
+            "checksum" => format!(
+                "{name}{version}, sha256 {} -> {}",
+                short(&self.old),
+                short(&self.new)
+            ),
+            "pom_checksum" => format!(
+                "{name}{version}, POM sha256 {} -> {}",
+                short(&self.old),
+                short(&self.new)
+            ),
+            "snapshot" => format!(
+                "{name}{version}, build {} -> {}",
+                shown(&self.old),
+                shown(&self.new)
+            ),
+            _ => format!(
+                "{name}{version}, origins {} -> {}",
+                shown(&self.old),
+                shown(&self.new)
+            ),
+        }
+    }
 }
 
 impl PluginChange {
     fn line(&self) -> String {
         let role = match self.role {
-            PluginRole::Trace => "plugin trace",
+            PluginRole::Record => "plugin recording",
             role => &role.as_str().replace('-', " "),
         };
         let side = |value: &Option<String>| value.as_deref().unwrap_or("none").to_string();
@@ -1880,7 +2222,44 @@ impl PluginChange {
                 side(&self.old),
                 side(&self.new)
             ),
-            _ => format!("  {role} {}: its files changed", self.name),
+            _ if self.files.is_empty() => format!("  {role} {}: its files changed", self.name),
+            _ => {
+                let count = |changed: bool, change: &str| {
+                    (self.files.iter())
+                        .filter(|file| match changed {
+                            true => !matches!(file.change, "added" | "removed"),
+                            false => file.change == change,
+                        })
+                        .map(|file| (&file.coordinate, file.file))
+                        .collect::<BTreeSet<_>>()
+                        .len()
+                };
+                let counts = [
+                    (count(false, "added"), "added"),
+                    (count(false, "removed"), "removed"),
+                    (count(true, ""), "changed"),
+                ];
+                let counts: Vec<String> = (counts.into_iter())
+                    .filter(|(count, _)| *count > 0)
+                    .enumerate()
+                    .map(|(index, (count, word))| match index {
+                        0 => format!("{} {word}", plural(count, "file", "files")),
+                        _ => format!("{count} {word}"),
+                    })
+                    .collect();
+                let mut text = format!("  {role} {}: {}", self.name, counts.join(", "));
+                for file in self.files.iter().take(PLUGIN_FILES_LISTED) {
+                    text.push_str(&format!("\n      {}", file.line()));
+                }
+                if self.files.len() > PLUGIN_FILES_LISTED {
+                    let more = self.files.len() - PLUGIN_FILES_LISTED;
+                    text.push_str(&format!(
+                        "\n      and {}; --json lists them",
+                        plural(more, "more change", "more changes")
+                    ));
+                }
+                text
+            }
         }
     }
 }
@@ -1894,8 +2273,39 @@ fn role_name<S: serde::Serializer>(
     serializer.serialize_str(role.as_str())
 }
 
-fn plugin_sets(entry: &LockPlatform) -> BTreeMap<(PluginRole, String), Vec<Vec<String>>> {
-    let mut sets: BTreeMap<(PluginRole, String), Vec<Vec<String>>> = BTreeMap::new();
+/// One file of a plugin set as the diff compares it.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct PluginFile {
+    /// `group:artifact:extension[:classifier]`.
+    name: String,
+    support: bool,
+    version: String,
+    sha256: String,
+    pom_sha256: String,
+    build: String,
+    /// The origins of a support POM, as recorded.
+    origins: Vec<String>,
+}
+
+impl PluginFile {
+    /// The parts that make the file another, by their change names.
+    fn parts(&self) -> [(&'static str, String); 4] {
+        [
+            ("checksum", self.sha256.clone()),
+            ("pom_checksum", self.pom_sha256.clone()),
+            ("snapshot", self.build.clone()),
+            (
+                "origins",
+                (self.origins.iter().map(|o| rv_lock::redact_origin(o)))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+        ]
+    }
+}
+
+fn plugin_sets(entry: &LockPlatform) -> BTreeMap<(PluginRole, String), Vec<Vec<PluginFile>>> {
+    let mut sets: BTreeMap<(PluginRole, String), Vec<Vec<PluginFile>>> = BTreeMap::new();
     let Some(files) = entry.plugin_files() else {
         return sets;
     };
@@ -1907,20 +2317,66 @@ fn plugin_sets(entry: &LockPlatform) -> BTreeMap<(PluginRole, String), Vec<Vec<S
             true => set.key.clone(),
             false => set.coordinates.join(", "),
         };
-        let mut pinned: Vec<String> = (set.artifacts.iter())
+        let mut pinned: Vec<PluginFile> = (set.artifacts.iter())
             .map(|coordinate| {
                 let artifact = pins.get(coordinate);
-                let pin = artifact.and_then(|row| row.pin()).map(ToString::to_string);
-                let pom = artifact.and_then(|row| row.pom_sha256.as_ref());
-                format!(
-                    "{coordinate} {} {}",
-                    pin.unwrap_or_default(),
-                    pom.map(ToString::to_string).unwrap_or_default()
-                )
+                let shown = |value: Option<String>| value.unwrap_or_default();
+                let mut name = format!(
+                    "{}:{}:{}",
+                    coordinate.group_id(),
+                    coordinate.artifact_id(),
+                    coordinate.extension()
+                );
+                if let Some(classifier) = coordinate.classifier() {
+                    name = format!("{name}:{classifier}");
+                }
+                PluginFile {
+                    name,
+                    support: false,
+                    version: coordinate.version().to_string(),
+                    sha256: shown(
+                        artifact
+                            .and_then(|row| row.sha256())
+                            .map(|pin| pin.to_string()),
+                    ),
+                    pom_sha256: shown(
+                        (artifact.and_then(|row| row.pom_sha256.as_ref()))
+                            .map(|pin| pin.to_string()),
+                    ),
+                    build: shown(
+                        (artifact.and_then(|row| row.snapshot.as_ref()))
+                            .map(|build| build.to_string()),
+                    ),
+                    origins: Vec::new(),
+                }
             })
             .chain(set.poms.iter().map(|pom| {
-                let pin = files.poms.get(pom).map(|row| row.sha256.to_string());
-                format!("{pom} {}", pin.unwrap_or_default())
+                let row = files.poms.get(pom);
+                // The origins `mvn -o` finds it under, the modules' too.
+                let mut origins: Vec<String> = (row.into_iter())
+                    .flat_map(SupportPom::origins)
+                    .map(str::to_string)
+                    .collect();
+                origins.extend(
+                    (files.tables.shared_pom_origins.get(pom).into_iter())
+                        .flatten()
+                        .cloned(),
+                );
+                origins.sort_unstable();
+                origins.dedup();
+                let (name, version) = match pom.rsplit_once(':') {
+                    Some((name, version)) => (format!("{name}:pom"), version.to_string()),
+                    None => (pom.clone(), String::new()),
+                };
+                PluginFile {
+                    name,
+                    support: true,
+                    version,
+                    sha256: row.map(|row| row.sha256.to_string()).unwrap_or_default(),
+                    pom_sha256: String::new(),
+                    build: String::new(),
+                    origins,
+                }
             }))
             .collect();
         pinned.sort();
@@ -1952,12 +2408,17 @@ fn plugin_changes(
             change,
             old,
             new,
+            files: Vec::new(),
         };
         let mut added = Vec::new();
         let mut removed = Vec::new();
         for key in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
             match (before.get(key), after.get(key)) {
-                (Some(a), Some(b)) if a != b => changes.push(change(key, "files", None, None)),
+                (Some(a), Some(b)) if a != b => {
+                    let mut files = change(key, "files", None, None);
+                    files.files = plugin_file_changes(a, b);
+                    changes.push(files);
+                }
                 (Some(_), None) => removed.push(key),
                 (None, Some(_)) => added.push(key),
                 _ => {}
@@ -1966,7 +2427,7 @@ fn plugin_changes(
         // One version of a plugin on each side is a version change.
         let split_version = |(role, name): &(PluginRole, String)| {
             let parts: Vec<&str> = name.split(':').collect();
-            let versioned = !matches!(role, PluginRole::Trace | PluginRole::ProcessorPath);
+            let versioned = !matches!(role, PluginRole::Record | PluginRole::ProcessorPath);
             (parts.len() == 3 && versioned).then(|| {
                 let base = format!("{}:{}", parts[0], parts[1]);
                 (*role, base, parts[2].to_string())
@@ -2008,6 +2469,134 @@ fn plugin_changes(
     }
     changes.sort_by(|a, b| (&a.platform, &a.role, &a.name).cmp(&(&b.platform, &b.role, &b.name)));
     changes
+}
+
+/// The files the copies of one plugin set pin in `before` and not in
+/// `after`, or the other way, or pin otherwise: a file at one version on
+/// each side that moved to the other is a version change.
+fn plugin_file_changes(
+    before: &[Vec<PluginFile>],
+    after: &[Vec<PluginFile>],
+) -> Vec<PluginFileChange> {
+    let index = |copies: &'_ [Vec<PluginFile>]| -> BTreeMap<(String, bool), BTreeMap<String, BTreeSet<PluginFile>>> {
+        let mut found: BTreeMap<(String, bool), BTreeMap<String, BTreeSet<PluginFile>>> =
+            BTreeMap::new();
+        for file in copies.iter().flatten() {
+            (found.entry((file.name.clone(), file.support)).or_default())
+                .entry(file.version.clone())
+                .or_default()
+                .insert(file.clone());
+        }
+        found
+    };
+    let (old, new) = (index(before), index(after));
+    let empty = BTreeMap::new();
+    let mut changes = Vec::new();
+    for key in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
+        let (was, is) = (
+            old.get(key).unwrap_or(&empty),
+            new.get(key).unwrap_or(&empty),
+        );
+        let entry = |change,
+                     old_version: Option<&String>,
+                     new_version: Option<&String>,
+                     sides: Option<(String, String)>| {
+            let (old, new) = sides.map_or((None, None), |(old, new)| (Some(old), Some(new)));
+            PluginFileChange {
+                coordinate: key.0.clone(),
+                file: if key.1 { "support_pom" } else { "file" },
+                change,
+                old_version: old_version.cloned(),
+                new_version: new_version.cloned(),
+                old,
+                new,
+            }
+        };
+        let gone: Vec<&String> = was
+            .keys()
+            .filter(|version| !is.contains_key(*version))
+            .collect();
+        let came: Vec<&String> = is
+            .keys()
+            .filter(|version| !was.contains_key(*version))
+            .collect();
+        if let ([old_version], [new_version]) = (&gone[..], &came[..]) {
+            changes.push(entry("version", Some(old_version), Some(new_version), None));
+        } else {
+            changes.extend(
+                gone.iter()
+                    .map(|version| entry("removed", Some(version), None, None)),
+            );
+            changes.extend(
+                came.iter()
+                    .map(|version| entry("added", None, Some(version), None)),
+            );
+        }
+        for (version, files) in was {
+            let Some(now) = is.get(version).filter(|now| *now != files) else {
+                continue;
+            };
+            let (Some(first), Some(second)) =
+                (files.difference(now).next(), now.difference(files).next())
+            else {
+                continue;
+            };
+            for ((change, old), (_, new)) in first.parts().into_iter().zip(second.parts()) {
+                if old != new {
+                    changes.push(entry(
+                        change,
+                        Some(version),
+                        Some(version),
+                        Some((old, new)),
+                    ));
+                }
+            }
+        }
+    }
+    changes
+}
+
+/// What each module's ranges listed, by module and `group:artifact`: the
+/// version each range took and the versions of each range that lost, with
+/// the repository whose list named them, and under `plugins` what the
+/// plugin sets' ranges took. The export lists these for `mvn -o`.
+/// The `module` a `range_listing` change of the plugin tables names.
+const PLUGINS: &str = "plugins";
+
+fn range_listings(platform: &LockPlatform) -> BTreeMap<(&str, String), Vec<String>> {
+    let mut listings: BTreeMap<(&str, String), Vec<String>> = BTreeMap::new();
+    for taken in (platform.plugins.iter()).flat_map(|tables| &tables.range_versions) {
+        let key = (PLUGINS, format!("{}:{}", taken.group, taken.artifact));
+        let origin = rv_lock::redact_origin(&taken.origin);
+        listings
+            .entry(key)
+            .or_default()
+            .push(format!("{} ({origin})", taken.version));
+    }
+    for module in &platform.modules {
+        for taken in &module.range_versions {
+            let key = (
+                module.path.as_str(),
+                format!("{}:{}", taken.group, taken.artifact),
+            );
+            let origin = rv_lock::redact_origin(&taken.origin);
+            listings
+                .entry(key)
+                .or_default()
+                .push(format!("{} ({origin})", taken.version));
+        }
+        for lost in &module.evicted_ranges {
+            let key = (
+                module.path.as_str(),
+                format!("{}:{}", lost.group, lost.artifact),
+            );
+            let origin = rv_lock::redact_origin(&lost.origin);
+            let versions = lost.versions.join(" ");
+            let line = format!("{} lost [{versions}] ({origin})", lost.range);
+            listings.entry(key).or_default().push(line);
+        }
+    }
+    listings
 }
 
 fn parent_range_selections(
@@ -2107,9 +2696,11 @@ pub(super) fn lock_diff(
     let allowed: HashSet<String> = platforms.iter().map(ToString::to_string).collect();
     let diff = LockChanges::between(old, new, Some(&allowed));
     let markers = ChecksumMarker::between(old, new);
+    let release = MavenReleaseChange::between(old, new);
     let lines: Vec<String> = (diff.lines(detail).into_iter())
         .map(|(line, _)| line)
         .chain(markers.iter().map(ChecksumMarker::line))
+        .chain(release.iter().map(MavenReleaseChange::line))
         .collect();
     if lines.is_empty() {
         inputs_line(&diff.changed_inputs, &diff.host_inputs)
@@ -2118,6 +2709,20 @@ pub(super) fn lock_diff(
     } else {
         lines
     }
+}
+
+/// Whether `a` and `b` name one file, by the canonical paths of their
+/// directories: neither need exist as a file.
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let canonical = |path: &std::path::Path| -> Option<PathBuf> {
+        let path = std::path::absolute(path).ok()?;
+        Some(
+            dunce::canonicalize(path.parent()?)
+                .ok()?
+                .join(path.file_name()?),
+        )
+    };
+    canonical(a).is_some_and(|a| canonical(b) == Some(a))
 }
 
 #[cfg(test)]
@@ -2157,14 +2762,14 @@ mod tests {
                 "old": "old.lock", "new": "new.lock", "changed": false, "causes": [],
                 "platforms_added": [], "platforms_removed": [], "module_changes": [], "profile_changes": [],
                 "changes": [], "edge_changes": [], "pom_changes": [], "plugin_changes": [],
-                "checksum_markers": [],
+                "checksum_markers": [], "maven_release": null,
                 "changed_inputs": [],
                 "via_limited": false,
             })
         );
         let (stdout, stderr) = render(false, |human| report.render_human(human));
-        assert_eq!(stdout, "  no dependency changes\n");
-        assert_eq!(stderr, "Lockfile diff\n");
+        assert_eq!(stdout, "Lockfile diff\n  no dependency changes\n");
+        assert_eq!(stderr, "");
     }
 
     /// A package whose type stays while its handler's extension changes is
@@ -2498,7 +3103,8 @@ mod tests {
             json["changes"][0],
             json!({
                 "platform": "linux-x86_64", "module": "api/pom.xml", "coordinate": "org.golden:util:jar",
-                "kind": "external", "change": "scope", "old_version": "2.0", "new_version": "2.0",
+                "kind": "external", "purl": "pkg:maven/org.golden/util@2.0", "change": "scope",
+                "old_version": "2.0", "new_version": "2.0",
                 "old": "compile", "new": "test", "via": [["org.golden:util:2.0:jar"]], "via_truncated": false,
             })
         );
@@ -2521,7 +3127,7 @@ mod tests {
         let (stdout, _) = render(false, |human| report.render_human(human));
         assert_eq!(stdout.matches("checksum changed").count(), 1);
         assert!(!stdout.contains("via org.golden:core"), "{stdout}");
-        let without_via = stdout
+        let without_via = (stdout.strip_prefix("Lockfile diff\n").unwrap())
             .lines()
             .filter(|line| !line.starts_with("      via "))
             .collect::<Vec<_>>()
@@ -2790,6 +3396,197 @@ mod tests {
         lock
     }
 
+    /// A plugin set whose files changed names each: a dependency at another
+    /// version, other bytes, one added and one removed, the first five and
+    /// a count of the rest, in text and in full in JSON.
+    #[test]
+    fn a_plugin_s_changed_files_are_named() {
+        use rv_maven_types::{Digest, Sha256};
+        let set = |files: &[(&str, &[u8])]| {
+            let mut lock = lock_from("https://repo.example/");
+            let mut tables = rv_lock::PluginFiles::new(Sha256::from_bytes(b"inputs"));
+            let key = format!("sha256:{}", "1".repeat(64));
+            let mut set = rv_lock::PluginSet::new(&key, "plugin".parse().unwrap());
+            set.coordinates = vec!["p:x:1".to_string()];
+            set.modules = vec!["pom.xml".to_string()];
+            for (gav, bytes) in files {
+                let parts: Vec<&str> = gav.split(':').collect();
+                let coordinate = ArtifactCoord::new(parts[0], parts[1], parts[2], "jar", None);
+                set.artifacts.push(coordinate.clone());
+                let mut row = LockArtifact::new(coordinate, "https://repo.example/".to_string());
+                row.checksums = vec![Digest::Sha256(Sha256::from_bytes(bytes))];
+                tables.artifacts.push(row);
+            }
+            tables.tables.sets.push(set);
+            lock.platforms[0]
+                .set_plugins(tables, &rv_lock::RepoIds::new())
+                .unwrap();
+            lock
+        };
+        let old = set(&[
+            ("p:x:1", b"x"),
+            ("d:a:1", b"a"),
+            ("d:b:1", b"b"),
+            ("d:c:1", b"c"),
+            ("d:e:1", b"e"),
+            ("d:f:1", b"f"),
+        ]);
+        let new = set(&[
+            ("p:x:1", b"x"),
+            ("d:a:2", b"a2"),
+            ("d:c:1", b"c2"),
+            ("d:e:1", b"e2"),
+            ("d:f:1", b"f2"),
+            ("d:n:1", b"n"),
+        ]);
+        let report = report(&old, &new);
+        let lines: Vec<&str> = (report.lines.iter())
+            .map(|(line, _)| line.as_str())
+            .collect();
+        let sha = |bytes: &[u8]| Sha256::from_bytes(bytes).to_string()[..8].to_string();
+        assert_eq!(
+            lines,
+            [format!(
+                "  plugin p:x:1: 1 file added, 1 removed, 4 changed\n      \
+                 d:a 1 -> 2\n      \
+                 d:b 1 (removed)\n      \
+                 d:c 1, sha256 {} -> {}\n      \
+                 d:e 1, sha256 {} -> {}\n      \
+                 d:f 1, sha256 {} -> {}\n      \
+                 and 1 more change; --json lists them",
+                sha(b"c"),
+                sha(b"c2"),
+                sha(b"e"),
+                sha(b"e2"),
+                sha(b"f"),
+                sha(b"f2"),
+            )]
+        );
+        let json = report.to_json().unwrap();
+        let files = &json["plugin_changes"][0]["files"];
+        assert_eq!(files.as_array().unwrap().len(), 6, "{files}");
+        assert_eq!(
+            files[0],
+            json!({
+                "coordinate": "d:a:jar", "file": "file", "change": "version",
+                "old_version": "1", "new_version": "2", "old": null, "new": null,
+            })
+        );
+        assert_eq!(
+            files[5],
+            json!({
+                "coordinate": "d:n:jar", "file": "file", "change": "added",
+                "old_version": null, "new_version": "1", "old": null, "new": null,
+            })
+        );
+    }
+
+    /// A plugin set's files change with a repository its parent is read
+    /// through, which `mvn -o` finds the parent under, or another build of a
+    /// SNAPSHOT with the same bytes.
+    #[test]
+    fn a_plugin_parent_s_repositories_and_a_snapshot_build_change_its_files() {
+        let old = with_plugins(&[("plugin", "p:jar:1", b"a")]);
+        let mut new = old.clone();
+        let tables = new.platforms[0].plugins.as_mut().unwrap();
+        tables.sets[0].poms = vec!["p:parent:1".to_string()];
+        let mut with_parent = new.clone();
+        let mut pin = rv_lock::SupportPom::new(
+            "https://repo.example/",
+            rv_maven_types::Sha256::from_bytes(b"pom"),
+        );
+        (with_parent.platforms[0].support_poms).insert("p:parent:1".to_string(), pin.clone());
+        let mut shared = with_parent.clone();
+        (shared.platforms[0]
+            .plugins
+            .as_mut()
+            .unwrap()
+            .shared_pom_origins)
+            .insert(
+                "p:parent:1".to_string(),
+                ["https://b.example/".to_string()].into(),
+            );
+        assert!(report(&with_parent, &shared).changed);
+        pin.add_origin("https://b.example/");
+        let mut other = with_parent.clone();
+        (other.platforms[0].support_poms).insert("p:parent:1".to_string(), pin);
+        assert!(report(&with_parent, &other).changed);
+        let mut built = old.clone();
+        built.platforms[0].artifacts[0].snapshot =
+            Some(rv_maven_types::SnapshotStamp::new("20240101.000000", 1).unwrap());
+        assert!(report(&old, &built).changed);
+    }
+
+    /// What a module's or the plugin sets' ranges listed changes the
+    /// export, so a row added to `range_versions` or `evicted_ranges` is a
+    /// change.
+    #[test]
+    fn a_range_s_listing_is_a_change() {
+        let old = lock_from("https://repo.example/");
+        let mut taken = old.clone();
+        taken.platforms[0].modules[0]
+            .range_versions
+            .push(rv_lock::RangeVersion {
+                group: "g".to_string(),
+                artifact: "core".to_string(),
+                version: "1".to_string(),
+                origin: "https://repo.example/".to_string(),
+            });
+        let found = report(&old, &taken);
+        assert!(found.changed);
+        let line = &found.pom_changes[0];
+        assert_eq!(
+            (line.change, line.coordinate.as_str()),
+            ("range_listing", "g:core")
+        );
+        assert_eq!(line.new.as_deref(), Some("1 (https://repo.example/)"));
+        let mut lost = old.clone();
+        lost.platforms[0].modules[0]
+            .evicted_ranges
+            .push(rv_lock::EvictedRange {
+                group: "g".to_string(),
+                artifact: "core".to_string(),
+                range: "[1,3)".to_string(),
+                origin: "https://repo.example/".to_string(),
+                versions: vec!["1".to_string(), "2".to_string()],
+            });
+        assert!(report(&old, &lost).changed);
+        assert!(!report(&taken, &taken).changed);
+        let old = with_plugins(&[("plugin", "p:jar:1", b"a")]);
+        let mut plugins = old.clone();
+        (plugins.platforms[0]
+            .plugins
+            .as_mut()
+            .unwrap()
+            .range_versions)
+            .push(rv_lock::RangeVersion {
+                group: "g".to_string(),
+                artifact: "core".to_string(),
+                version: "1".to_string(),
+                origin: "https://repo.example/".to_string(),
+            });
+        let found = report(&old, &plugins);
+        assert!(found.changed);
+        assert_eq!(found.pom_changes[0].module.as_deref(), Some("plugins"));
+    }
+
+    /// A `version-check` set, which the versions plugin reads its lists
+    /// through, is a plugin set as any other.
+    #[test]
+    fn a_version_check_set_is_a_plugin_change() {
+        let old = with_plugins(&[("plugin", "p:jar:1", b"a")]);
+        let new = with_plugins(&[
+            ("plugin", "p:jar:1", b"a"),
+            ("version-check", "v:versions:1", b"b"),
+        ]);
+        let found = report(&old, &new);
+        assert!(found.changed);
+        let roles: Vec<_> = (found.plugin_changes.iter())
+            .map(|change| (change.role.as_str(), change.change))
+            .collect();
+        assert_eq!(roles, [("version-check", "added")]);
+    }
+
     /// A plugin's sets show as plugin changes, its version paired, and
     /// their rows as no dependency or POM change.
     #[test]
@@ -2816,7 +3613,7 @@ mod tests {
             [
                 "  build extension e:new:1 added",
                 "  core extension e:old:1 removed",
-                "  plugin p:jar:1: its files changed",
+                "  plugin p:jar:1: 1 file changed\n      p:jar 1, sha256 ca978112 -> 3e23e816",
                 "  plugin p:surefire: 1 -> 2",
             ]
         );
@@ -2827,6 +3624,61 @@ mod tests {
         let added = self::report(&bare, &old);
         assert_eq!(added.plugin_changes.len(), 3);
         assert_eq!(added.to_json().unwrap()["changes"], json!([]));
+    }
+
+    /// A marker one platform's row drops while another platform's row for
+    /// the same file keeps it is a change: each row has its own marker.
+    #[test]
+    fn a_checksum_marker_one_platform_drops_is_listed() {
+        let mut old = lock_from("https://repo.example/");
+        let artifact = &mut old.platforms[0].artifacts[0];
+        artifact.checksums = vec![rv_maven_types::Digest::Sha256(
+            "a".repeat(64).parse().unwrap(),
+        )];
+        artifact.missing_checksum = true;
+        let mut windows = old.platforms[0].clone();
+        windows.platform = Platform::new("windows", "x86_64").unwrap();
+        old.platforms.push(windows);
+        let mut new = old.clone();
+        new.platforms[1].artifacts[0].missing_checksum = false;
+        let report = report(&old, &new);
+        assert!(report.changed);
+        assert_eq!(
+            report.to_json().unwrap()["checksum_markers"][0]["change"],
+            "cleared"
+        );
+    }
+
+    /// A marker that goes because the row now names a `file:` repository
+    /// beside the project, which no checksum file verified, is listed as
+    /// cleared, and the text does not say a checksum file verified it.
+    #[test]
+    fn a_checksum_marker_a_moved_row_drops_is_not_called_verified() {
+        let lock = |url: &str, marked: bool| {
+            let mut lock = lock_from(url);
+            let artifact = &mut lock.platforms[0].artifacts[0];
+            artifact.checksums = vec![rv_maven_types::Digest::Sha256(
+                "a".repeat(64).parse().unwrap(),
+            )];
+            artifact.missing_checksum = marked;
+            lock
+        };
+        let report = report(
+            &lock("https://repo.example/", true),
+            &lock("./repo/", false),
+        );
+        assert_eq!(
+            report.to_json().unwrap()["checksum_markers"],
+            json!([{"platform": "linux-x86_64", "path": "com/example/lib/1.0/lib-1.0.jar", "change": "cleared"}])
+        );
+        let (stdout, _) = render(false, |human| report.render_human(human));
+        assert!(
+            stdout.contains(
+                "  no longer marked as accepted without a checksum file: \
+                 com/example/lib/1.0/lib-1.0.jar (on linux-x86_64)\n"
+            ),
+            "{stdout}"
+        );
     }
 
     #[test]
@@ -2848,15 +3700,16 @@ mod tests {
         assert_eq!(
             json["checksum_markers"],
             json!([
-                {"path": "com/example/lib/1.0/lib-1.0.jar", "change": "marked"},
-                {"path": "com/example/lib/1.0/lib-1.0.pom", "change": "cleared"},
+                {"platform": "linux-x86_64", "path": "com/example/lib/1.0/lib-1.0.jar", "change": "marked"},
+                {"platform": "linux-x86_64", "path": "com/example/lib/1.0/lib-1.0.pom", "change": "cleared"},
             ])
         );
         let (stdout, _) = render(false, |human| report.render_human(human));
         assert_eq!(
             stdout,
-            "  accepted without a checksum file: com/example/lib/1.0/lib-1.0.jar\n  \
-             now verified by a checksum file: com/example/lib/1.0/lib-1.0.pom\n"
+            "Lockfile diff\n  accepted without a checksum file: com/example/lib/1.0/lib-1.0.jar \
+             (on linux-x86_64)\n  no longer marked as accepted without a checksum file: \
+             com/example/lib/1.0/lib-1.0.pom (on linux-x86_64)\n"
         );
         let removed = lock_from("https://repo.example/");
         let json = super::LockDiffReport::between(
@@ -2898,10 +3751,10 @@ mod tests {
         let (stdout, stderr) = render(false, |human| report.render_human(human));
         assert_eq!(
             stdout,
-            "  no dependency changes; changed inputs: the configuration (config_hash) and \
-             app/pom.xml\n"
+            "Lockfile diff\n  no dependency changes; changed inputs: the configuration \
+             (config_hash) and app/pom.xml\n"
         );
-        assert_eq!(stderr, "Lockfile diff\n");
+        assert_eq!(stderr, "");
         let sync = super::lock_diff(
             &with_hash("a", "c"),
             &with_hash("b", "c"),
@@ -2911,8 +3764,8 @@ mod tests {
         assert_eq!(sync, ["  changed inputs: app/pom.xml"]);
     }
 
-    /// A host input a resolution no longer reads, as the 0.5.0 Linux
-    /// classifier likes, rewrites the lock with no dependency change; the
+    /// A host input a resolution no longer reads, as a Linux classifier
+    /// input, rewrites the lock with no dependency change; the
     /// diff and the sync summary name it instead of saying nothing changed.
     #[test]
     fn host_inputs_read_or_no_longer_read_are_named() {
@@ -2936,7 +3789,9 @@ mod tests {
         let (stdout, _) = render(false, |human| report.render_human(human));
         assert_eq!(
             stdout,
-            format!("  no dependency changes; changed inputs: the host input {likes}\n")
+            format!(
+                "Lockfile diff\n  no dependency changes; changed inputs: the host input {likes}\n"
+            )
         );
         let sync = super::lock_diff(
             &old,
@@ -3002,6 +3857,62 @@ mod tests {
         for secret in ["alice", "s3cret", "t0k"] {
             assert!(!diff.contains(secret), "{diff}");
         }
+    }
+
+    /// Origins compare as the lock check compares them: a host's case and
+    /// a default port written out name one repository, so no origin
+    /// change is shown.
+    #[test]
+    fn spellings_of_one_origin_are_no_change() {
+        let same = report(
+            &lock_from("https://Repo.example:443/m2/"),
+            &lock_from("https://repo.example/m2/"),
+        );
+        assert!(same.changes.is_empty(), "{:?}", same.lines);
+        for pom in [false, true] {
+            let with = |url: &str| {
+                let mut lock = lock_from("https://repo.example/");
+                let row = &mut lock.platforms[0].artifacts[0];
+                match pom {
+                    true => row.pom_repo_urls = vec![url.into()],
+                    false => row.other_repo_urls = vec![url.into()],
+                }
+                lock
+            };
+            let same = report(
+                &with("HTTP://Other.example:80/m2"),
+                &with("http://other.example/m2/"),
+            );
+            assert!(same.changes.is_empty(), "pom {pom}: {:?}", same.lines);
+        }
+        let with_parent = |url: &str| {
+            let mut lock = lock_from("https://repo.example/");
+            let pin = SupportPom::new(url, "a".repeat(64).parse().unwrap());
+            lock.platforms[0]
+                .support_poms
+                .insert("g:parent:1".into(), pin);
+            lock
+        };
+        let same = report(
+            &with_parent("https://Repo.example:443/m2/"),
+            &with_parent("https://repo.example/m2/"),
+        );
+        assert!(same.pom_changes.is_empty(), "{:?}", same.lines);
+        // The first origin of a support POM is where its bytes come from.
+        let first = |url: &str, other: &str| {
+            let mut lock = with_parent(url);
+            let pin = lock.platforms[0]
+                .support_poms
+                .get_mut("g:parent:1")
+                .unwrap();
+            pin.other_repo_urls = vec![other.into()];
+            lock
+        };
+        let swapped = report(
+            &first("https://a.example/", "https://b.example/"),
+            &first("https://b.example/", "https://a.example/"),
+        );
+        assert_eq!(swapped.pom_changes.len(), 1, "{:?}", swapped.lines);
     }
 
     #[test]

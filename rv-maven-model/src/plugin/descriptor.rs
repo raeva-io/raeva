@@ -88,11 +88,27 @@ pub struct MappedMojo {
     pub goal: String,
 }
 
+/// A packaging's `LifecycleMapping`: the mojos of each standard lifecycle
+/// in the order Maven binds them. A lifecycle the mapping leaves out keeps
+/// Maven's own bindings, which for `default` are none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LifecycleMapping {
+    /// The `clean` lifecycle's mojos, where the mapping has it.
+    pub clean: Option<Vec<MappedMojo>>,
+    /// The `default` lifecycle's mojos.
+    pub default: Vec<MappedMojo>,
+    /// The `site` lifecycle's mojos, where the mapping has it.
+    pub site: Option<Vec<MappedMojo>>,
+}
+
 /// The `LifecycleMapping` components of a `META-INF/plexus/components.xml`,
-/// by packaging (the role hint): the mojos of the `default` lifecycle in
-/// the order Maven binds them. Maven 3.9 reads either a `<lifecycles>` list or, from
-/// Maven 2 mappings, bare `<phases>`.
-pub fn parse_lifecycle_mappings(xml: &str) -> Result<Vec<(String, Vec<MappedMojo>)>, PomError> {
+/// by packaging (the role hint). Maven 3.9 and 3.10 read either a
+/// `<lifecycles>` list, into a map by `<id>` where a later lifecycle
+/// replaces one of the same id and one without an id is none of the
+/// standard ones, or, from Maven 2 mappings, bare `<phases>` of the
+/// `default` lifecycle.
+pub fn parse_lifecycle_mappings(xml: &str) -> Result<Vec<(String, LifecycleMapping)>, PomError> {
     let set = root(xml, "components.xml")?;
     let mut mappings = Vec::new();
     let components = (set.child("components").into_iter()).flat_map(|list| &list.children);
@@ -108,56 +124,70 @@ pub fn parse_lifecycle_mappings(xml: &str) -> Result<Vec<(String, Vec<MappedMojo
         let Some(configuration) = component.child("configuration") else {
             continue;
         };
-        let phases = match configuration.child("lifecycles") {
-            Some(lifecycles) => (lifecycles.children.iter())
-                .find(|lifecycle| lifecycle.child_value("id").is_none_or(|id| id == "default"))
-                .and_then(|lifecycle| lifecycle.child("phases")),
-            None => configuration.child("phases"),
-        };
-        // Plexus reads the phases into a HashMap, a repeated phase
-        // replacing the earlier value, and Maven binds them in its order.
-        let mut ordered: Vec<(&str, Option<&String>)> = Vec::new();
-        for phase in phases.into_iter().flat_map(|phases| &phases.children) {
-            match ordered.iter_mut().find(|(name, _)| *name == phase.name) {
-                Some(entry) => entry.1 = phase.value.as_ref(),
-                None => ordered.push((&phase.name, phase.value.as_ref())),
-            }
-        }
-        java_set_order(&mut ordered, |(name, _)| java_string_hash(name));
-        let mut mojos = Vec::new();
-        for (phase, value) in ordered {
-            let Some(value) = value else {
-                continue;
-            };
-            for spec in value
-                .split(',')
-                .map(str::trim)
-                .filter(|spec| !spec.is_empty())
-            {
-                // Maven splits on `:` without empty parts and ignores, with
-                // a warning, a spec that is not `g:a[:v]:goal`.
-                let parts: Vec<&str> = (spec.split(':').map(str::trim))
-                    .filter(|part| !part.is_empty())
-                    .collect();
-                let (group_id, artifact_id, version, goal) = match parts[..] {
-                    [group_id, artifact_id, goal] => (group_id, artifact_id, None, goal),
-                    [group_id, artifact_id, version, goal] => {
-                        (group_id, artifact_id, Some(version), goal)
+        let mut mapping = LifecycleMapping::default();
+        match configuration.child("lifecycles") {
+            Some(lifecycles) => {
+                for lifecycle in &lifecycles.children {
+                    let mojos = mapped_mojos(lifecycle.child("phases"));
+                    match lifecycle.child_value("id") {
+                        Some("clean") => mapping.clean = Some(mojos),
+                        Some("default") => mapping.default = mojos,
+                        Some("site") => mapping.site = Some(mojos),
+                        _ => {}
                     }
-                    _ => continue,
-                };
-                mojos.push(MappedMojo {
-                    phase: phase.to_string(),
-                    group_id: group_id.to_string(),
-                    artifact_id: artifact_id.to_string(),
-                    version: version.map(str::to_string),
-                    goal: goal.to_string(),
-                });
+                }
             }
+            None => mapping.default = mapped_mojos(configuration.child("phases")),
         }
-        mappings.push((hint, mojos));
+        mappings.push((hint, mapping));
     }
     Ok(mappings)
+}
+
+/// The mojos of a lifecycle's `<phases>`.
+fn mapped_mojos(phases: Option<&ConfigNode>) -> Vec<MappedMojo> {
+    // Plexus reads the phases into a HashMap, a repeated phase replacing
+    // the earlier value, and Maven binds them in its order.
+    let mut ordered: Vec<(&str, Option<&String>)> = Vec::new();
+    for phase in phases.into_iter().flat_map(|phases| &phases.children) {
+        match ordered.iter_mut().find(|(name, _)| *name == phase.name) {
+            Some(entry) => entry.1 = phase.value.as_ref(),
+            None => ordered.push((&phase.name, phase.value.as_ref())),
+        }
+    }
+    java_set_order(&mut ordered, |(name, _)| java_string_hash(name));
+    let mut mojos = Vec::new();
+    for (phase, value) in ordered {
+        let Some(value) = value else {
+            continue;
+        };
+        for spec in value
+            .split(',')
+            .map(str::trim)
+            .filter(|spec| !spec.is_empty())
+        {
+            // Maven splits on `:` without empty parts and ignores, with a
+            // warning, a spec that is not `g:a[:v]:goal`.
+            let parts: Vec<&str> = (spec.split(':').map(str::trim))
+                .filter(|part| !part.is_empty())
+                .collect();
+            let (group_id, artifact_id, version, goal) = match parts[..] {
+                [group_id, artifact_id, goal] => (group_id, artifact_id, None, goal),
+                [group_id, artifact_id, version, goal] => {
+                    (group_id, artifact_id, Some(version), goal)
+                }
+                _ => continue,
+            };
+            mojos.push(MappedMojo {
+                phase: phase.to_string(),
+                group_id: group_id.to_string(),
+                artifact_id: artifact_id.to_string(),
+                version: version.map(str::to_string),
+                goal: goal.to_string(),
+            });
+        }
+    }
+    mojos
 }
 
 /// The `<exportedArtifacts>` of a `META-INF/maven/extension.xml`, each
@@ -219,7 +249,7 @@ mod tests {
         .unwrap();
         let summary: Vec<String> = (mappings.iter())
             .flat_map(|(hint, mojos)| {
-                mojos.iter().map(move |mojo| {
+                mojos.default.iter().map(move |mojo| {
                     format!(
                         "{hint} {} {}:{}:{}:{}",
                         mojo.phase,

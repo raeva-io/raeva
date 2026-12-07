@@ -34,7 +34,15 @@ impl Redactor {
     /// no input answered, is no secret's value.
     pub fn register(&mut self, value: &str) {
         let reference = value.starts_with("${") && value.find('}') == Some(value.len() - 1);
-        if value.trim().is_empty() || reference {
+        if !reference {
+            self.register_literal(value);
+        }
+    }
+
+    /// Hide `value`, which is a secret's own text, whatever its shape, from
+    /// now on. Blank text is no secret's value.
+    pub fn register_literal(&mut self, value: &str) {
+        if value.trim().is_empty() {
             return;
         }
         let base = || Url::parse("http://h/").expect("base URL parses");
@@ -129,8 +137,15 @@ impl Redactor {
     }
 
     /// `text` with each registered value in it written as `***`, the
-    /// longest at each place.
+    /// longest at each place, and the userinfo of each URL in it dropped.
     pub fn redact<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        match self.redact_values(text) {
+            Cow::Borrowed(text) => redact_userinfo(text),
+            Cow::Owned(text) => Cow::Owned(redact_userinfo(&text).into_owned()),
+        }
+    }
+
+    fn redact_values<'a>(&self, text: &'a str) -> Cow<'a, str> {
         if !self.holds(text) {
             return Cow::Borrowed(text);
         }
@@ -167,7 +182,7 @@ impl Redactor {
     /// so the document still parses to the same shape whatever a value
     /// matches, as `e` or `true` would.
     pub fn redact_json<'a>(&self, json: &'a str) -> Cow<'a, str> {
-        if self.spellings.is_empty() {
+        if self.spellings.is_empty() && !json.contains("://") {
             return Cow::Borrowed(json);
         }
         let bytes = json.as_bytes();
@@ -205,6 +220,77 @@ impl Redactor {
         out.push_str(&json[copied..]);
         Cow::Owned(out)
     }
+}
+
+/// What a serde message says it found, the part before its ", expected
+/// ...", without the value it quotes: a value in the wrong place may be a
+/// secret, such as a numeric `password`, so only its type is named.
+pub fn serde_found_type(found: &str) -> &str {
+    match found.split_once(['`', '"']) {
+        Some((kind, _))
+            if ["invalid type: ", "invalid value: ", "unknown variant "]
+                .iter()
+                .any(|start| found.starts_with(start)) =>
+        {
+            kind.trim_end()
+        }
+        _ => found,
+    }
+}
+
+/// `text` with each URL in it that has an `@` after its `://` written as
+/// [`redact_url`] writes it, so that no message shows a credential a value
+/// of raeva.lock, raeva.toml or settings.xml carries, wherever the message
+/// quotes the value. A URL runs from its scheme to white space, `"`, a
+/// backtick, `\`, `<` or `>`, without the punctuation, `'` among it, that
+/// may end a sentence or a quotation.
+fn redact_userinfo(text: &str) -> Cow<'_, str> {
+    redact_urls_where(text, |rest| rest.contains('@'))
+}
+
+/// `text` with each URL in it that has userinfo, a query or a fragment
+/// written as [`redact_url`] writes it, for a message that quotes a value
+/// of raeva.lock, raeva.toml or settings.xml, where such a URL is never a
+/// repository's.
+pub fn redact_urls_in(text: &str) -> Cow<'_, str> {
+    redact_urls_where(text, |rest| rest.contains(['@', '?', '#']))
+}
+
+/// `text` with each URL whose text after its `://` `secret` holds written
+/// as [`redact_url`] writes it; see [`redact_userinfo`].
+fn redact_urls_where(text: &str, secret: impl Fn(&str) -> bool) -> Cow<'_, str> {
+    let is_scheme = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
+    // `'` may stand in userinfo, so a URL a message quotes in `'` keeps it
+    // as trailing punctuation.
+    let ends = |c: char| c.is_whitespace() || matches!(c, '"' | '`' | '\\' | '<' | '>');
+    let mut out = String::new();
+    let (mut copied, mut search) = (0, 0);
+    while let Some(found) = text[search..].find("://") {
+        let at = search + found;
+        let mut end = text[at..].find(ends).map_or(text.len(), |len| at + len);
+        // Another URL starts the next, as in `'a://x','b://u:p@y'`, unless
+        // it stands in this one's query or fragment.
+        let next = (text[at + 3..end].find("://"))
+            .filter(|&next| !text[at + 3..at + 3 + next].contains(['?', '#']));
+        if let Some(next) = next {
+            let scheme = text[..at + 3 + next].trim_end_matches(is_scheme).len();
+            end = scheme.max(at + 3);
+        }
+        search = end.max(at + 3);
+        let start = text[..at].trim_end_matches(is_scheme).len().max(copied);
+        let url = text[start..end].trim_end_matches(['.', ',', ';', ')', ']', '\'']);
+        if !url.get(at - start..).is_some_and(&secret) {
+            continue;
+        }
+        out.push_str(&text[copied..start]);
+        out.push_str(&redact_url(url));
+        copied = start + url.len();
+    }
+    if copied == 0 {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(&text[copied..]);
+    Cow::Owned(out)
 }
 
 /// Whether `c` may be part of base64 text, in the standard or the URL-safe
@@ -361,6 +447,13 @@ fn starts_with_spelling(text: &[u8], spelling: &str) -> bool {
 /// output: [`redact_secrets`] writes it as `***`.
 pub fn register_secret(value: &str) {
     (SECRETS.write().unwrap_or_else(PoisonError::into_inner)).register(value);
+}
+
+/// Hide `value`, a secret raeva reads from the environment as it is, from
+/// every output, whatever its shape: unlike [`register_secret`], a value
+/// spelled as a `${...}` reference is hidden too.
+pub fn register_literal_secret(value: &str) {
+    (SECRETS.write().unwrap_or_else(PoisonError::into_inner)).register_literal(value);
 }
 
 /// Hide `value`, the value of an input raeva takes for a secret by its name
@@ -1076,7 +1169,7 @@ fn strip_misread_userinfo(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Redactor, option_secrets, ordinary_value, redact_url};
+    use super::{Redactor, option_secrets, ordinary_value, redact_url, redact_urls_in};
 
     #[test]
     fn a_secret_is_hidden_as_messages_and_logs_spell_it() {
@@ -1216,6 +1309,54 @@ mod tests {
     }
 
     #[test]
+    fn the_userinfo_of_a_url_in_any_text_is_hidden() {
+        let redactor = Redactor::new();
+        assert_eq!(
+            redactor
+                .redact("group \"https://ci:pw@repo.example/m2/\" is invalid, see https://h/x@y."),
+            "group \"https://repo.example/m2/\" is invalid, see https://h/x@y."
+        );
+        assert_eq!(
+            redactor.redact("'s3://k:pw@bucket/', (http://pw@h/)"),
+            "'s3://bucket/', (http://h/)"
+        );
+        assert_eq!(redactor.redact("no URL @ here://"), "no URL @ here://");
+        // A URL in another's query stays in that query.
+        let nested = "see https://h/?next=https://b/path&password=pw now";
+        assert!(
+            !redact_urls_in(nested).contains("pw"),
+            "{}",
+            redact_urls_in(nested)
+        );
+        // `'` may stand in userinfo, and ends no URL of two in a row.
+        assert!(
+            !redactor
+                .redact("mirrors 'https://h/x','https://ci:pw@b.example/' and 'http://u:pw@c/'")
+                .contains("pw"),
+            "{}",
+            redactor
+                .redact("mirrors 'https://h/x','https://ci:pw@b.example/' and 'http://u:pw@c/'")
+        );
+        assert_eq!(
+            redactor.redact("unknown field `https://ci:pa'ss@repo.example/m2`, see 'http://h/'."),
+            "unknown field `https://repo.example/m2`, see 'http://h/'."
+        );
+        // A URL without userinfo keeps its query and an `@` in its path.
+        let advisory = "see https://lists.apache.org/thread/r1@%3Cdev.x.apache.org%3E and \
+                        https://h.example/m2/?token=t";
+        assert_eq!(redactor.redact(advisory), advisory);
+        assert_eq!(
+            redact_urls_in("key \"https://h.example/m2/?token=t\" and 'https://h/#t'"),
+            "key \"https://h.example/m2/?***\" and 'https://h/'"
+        );
+        let json = r#"{"error":"bad \"https://ci:pw@h.example/\"\n","n":1}"#;
+        let redacted = redactor.redact_json(json);
+        assert!(!redacted.contains("pw"), "{redacted}");
+        let value: serde_json::Value = serde_json::from_str(&redacted).unwrap();
+        assert_eq!(value["error"], "bad \"https://h.example/\"\n");
+    }
+
+    #[test]
     fn a_secret_of_any_length_is_hidden_wherever_it_occurs() {
         let redactor = redactor(&["QzWj"]);
         assert_eq!(
@@ -1249,7 +1390,11 @@ mod tests {
                 !redacted.contains("m^k") && !redacted.contains("m%5ek"),
                 "{shown}"
             );
-            assert!(redacted.contains("***"), "{shown}");
+            // A URL's userinfo goes whole.
+            assert!(
+                redacted.contains("***") || redacted == "http://h/",
+                "{shown}"
+            );
         }
     }
 

@@ -24,11 +24,13 @@ rv-maven-model.workspace = true
 rv-maven-types.workspace = true
 rv-store.workspace = true
 
+base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 futures.workspace = true
 futures-core.workspace = true
 hex.workspace = true
+miniz_oxide.workspace = true
 quick-xml.workspace = true
 reqwest.workspace = true
 rustls.workspace = true

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use futures_core::Stream;
 use futures_util::StreamExt;
-use rv_maven_types::{ArtifactCoord, BlobId, Digest, HashAlgorithm, Sha1};
+use rv_maven_types::{ArtifactCoord, BlobId, Digest, HashAlgorithm, Sha1, Sha256};
 use sha2::Digest as _;
 use tempfile::NamedTempFile;
 use tokio::fs as tokio_fs;
@@ -24,17 +24,8 @@ use crate::store::{
 pub struct Expect<'a> {
     /// The checksum the repository published next to the file.
     pub sidecar: Option<&'a Digest>,
-    /// The checksum raeva.lock pins.
-    pub pin: Option<&'a Digest>,
-}
-
-impl Expect<'_> {
-    fn needs_sha1(&self) -> bool {
-        [self.sidecar, self.pin]
-            .into_iter()
-            .flatten()
-            .any(|digest| digest.algorithm() == HashAlgorithm::Sha1)
-    }
+    /// The SHA-256 raeva.lock pins.
+    pub pin: Option<&'a Sha256>,
 }
 
 /// Which of the [`Expect`] checksums the bytes failed.
@@ -107,6 +98,20 @@ impl Staged {
     pub fn sha1(&self) -> Option<&Sha1> {
         self.sha1.as_ref()
     }
+
+    /// The first `head` bytes and the last `tail`, overlapping in a short
+    /// file.
+    pub async fn ends(&self, head: u64, tail: u64) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        let mut file = tokio::fs::File::open(&self.temp_path).await?;
+        let mut start = Vec::new();
+        (&mut file).take(head).read_to_end(&mut start).await?;
+        file.seek(std::io::SeekFrom::Start(self.size.saturating_sub(tail)))
+            .await?;
+        let mut end = Vec::new();
+        file.take(tail).read_to_end(&mut end).await?;
+        Ok((start, end))
+    }
 }
 
 impl Store {
@@ -124,7 +129,10 @@ impl Store {
     where
         S: Stream<Item = Result<Bytes, E>>,
     {
-        let staged = self.stage_stream(stream, expect.needs_sha1()).await?;
+        let sha1 = expect
+            .sidecar
+            .is_some_and(|sidecar| sidecar.algorithm() == HashAlgorithm::Sha1);
+        let staged = self.stage_stream(stream, sha1).await?;
         self.publish_staged(staged, expect, index).await
     }
 
@@ -139,7 +147,7 @@ impl Store {
         tokio_fs::create_dir_all(&tmp_dir)
             .await
             .io_context(|| format!("failed to create temp directory {}", tmp_dir.display()))?;
-        let temp_file = blocking(move || {
+        let temp_file = blocking(&self.hold, move || {
             NamedTempFile::new_in(&tmp_dir).io_context(|| "failed to create temp file".to_string())
         })
         .await?;
@@ -206,12 +214,16 @@ impl Store {
         } = staged;
         // The pin decides first, so bytes that differ from raeva.lock are
         // reported as that, whatever their checksum file says.
-        let checks = [
-            (Expectation::Pin, expect.pin),
-            (Expectation::Sidecar, expect.sidecar),
-        ];
-        for (against, expected) in checks {
-            let Some(expected) = expected else { continue };
+        if let Some(pin) = expect.pin
+            && *pin != blob
+        {
+            return Err(PutError::Mismatch {
+                against: Expectation::Pin,
+                expected: Digest::Sha256(pin.clone()),
+                actual: Digest::Sha256(blob),
+            });
+        }
+        if let Some(expected) = expect.sidecar {
             let actual = match (expected.algorithm(), &sha1) {
                 (HashAlgorithm::Sha256, _) => Digest::Sha256(blob.clone()),
                 (HashAlgorithm::Sha1, Some(sha1)) => Digest::Sha1(sha1.clone()),
@@ -219,7 +231,7 @@ impl Store {
                 // a rare `.md5`-only sidecar, is hashed from the file.
                 (algorithm, _) => {
                     let path = temp_path.to_path_buf();
-                    blocking(move || {
+                    blocking(&self.hold, move || {
                         Digest::of_file(algorithm, &path)
                             .io_context(|| format!("failed to hash {}", path.display()))
                     })
@@ -229,7 +241,7 @@ impl Store {
             if &actual != expected {
                 // Dropping the path deletes the temporary copy.
                 return Err(PutError::Mismatch {
-                    against,
+                    against: Expectation::Sidecar,
                     expected: expected.clone(),
                     actual,
                 });
@@ -241,7 +253,7 @@ impl Store {
         let pool = Arc::clone(&self.pool);
         let key = index.cloned();
         let id = blob.clone();
-        blocking(move || {
+        blocking(&self.hold, move || {
             let (ticket, _) = publish_blob(&root, temp_path, &id)?;
             let Some(key) = key else {
                 return Ok(());

@@ -460,7 +460,7 @@ fn a_row_without_a_pom_agrees_with_its_own_support_pom() {
     );
 }
 
-/// Codex's counterexamples: a kept row without a POM agrees with a fresh
+/// A kept row without a POM agrees with a fresh
 /// support POM only where the previous lock pinned it from the same
 /// repository, and never with a fresh row that pins it, since its own
 /// repository may serve the POM now.

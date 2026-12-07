@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use thiserror::Error;
 
@@ -29,21 +30,15 @@ pub enum StoreError {
     /// its bytes hash to another id or its file is missing.
     #[error("integrity error: {0}")]
     IntegrityError(String),
-    /// The store lock was not acquired before the timeout.
-    #[error(
-        "lock timeout acquiring {path}\n\nAnother raeva process holds the store lock. \
-         Wait for it to finish or terminate the holder process before retrying. \
-         Do NOT delete the lock file while a process may still be running: with \
-         advisory file locks, removing the file creates a new inode that a fresh \
-         process can lock independently of the existing holder, breaking mutual \
-         exclusion.\n\nLock holder info: {holder_info}"
-    )]
+    /// A lock of the store was not acquired before the timeout.
+    #[error("{}", lock_timeout(path, *.waited, holder))]
     LockTimeout {
-        /// The lock file.
+        /// The lock file, or for [`LockHolder::IndexRebuild`] the index.
         path: PathBuf,
-        /// What the lock file says about its holder (`unknown` when it is
-        /// empty), or that another thread of this process holds the lock.
-        holder_info: String,
+        /// How long the wait was.
+        waited: Duration,
+        /// Who holds the lock.
+        holder: LockHolder,
     },
     /// SQLite did not switch the index to WAL journal mode.
     #[error(
@@ -75,6 +70,53 @@ pub enum StoreError {
 }
 
 pub(crate) type Result<T> = std::result::Result<T, StoreError>;
+
+/// Who held a lock of the store through a [`StoreError::LockTimeout`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LockHolder {
+    /// `raeva store gc`, which holds the store while it removes files.
+    Gc,
+    /// The raeva commands that use the store, which a GC waits for.
+    StoreUsers,
+    /// Another raeva process, with what its lock file says about it.
+    Process(String),
+    /// Another thread of this process.
+    Thread,
+    /// A raeva command that replaces the damaged store index.
+    IndexRebuild,
+}
+
+fn lock_timeout(path: &Path, waited: Duration, holder: &LockHolder) -> String {
+    let secs = waited.as_secs();
+    let store = path.parent().unwrap_or(path).display();
+    let path = path.display();
+    match holder {
+        LockHolder::Gc => format!(
+            "`raeva store gc` was still removing files from the store at {store} after \
+             {secs} seconds; run this command again once it has finished"
+        ),
+        LockHolder::StoreUsers => format!(
+            "other raeva commands were still using the store at {store} after {secs} \
+             seconds, so `raeva store gc` removed nothing; run it again once they have \
+             finished"
+        ),
+        LockHolder::Process(info) => format!(
+            "another raeva process ({info}) still held the store lock {path} after {secs} \
+             seconds. Wait for that process to finish, or stop it, and retry. Do not \
+             delete the lock file while that process runs: a new process would lock a \
+             new file at the same path, and both would proceed at once."
+        ),
+        LockHolder::Thread => format!(
+            "another thread of this raeva still held the store lock {path} after {secs} \
+             seconds"
+        ),
+        LockHolder::IndexRebuild => format!(
+            "a raeva command was still replacing the damaged store index {path} after \
+             {secs} seconds; run this command again once it has finished"
+        ),
+    }
+}
 
 /// What a failed SQLite call says about the database, from its result code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,7 +211,9 @@ where
                 .chain()
                 .find_map(|cause| cause.downcast_ref::<std::io::Error>().map(|io| io.kind()))
                 .unwrap_or(std::io::ErrorKind::Other);
-            StoreError::IoError(std::io::Error::new(kind, err))
+            // The message carries the cause, which a reader of the error's
+            // own text would not see.
+            StoreError::IoError(std::io::Error::new(kind, format!("{err:#}")))
         })
     }
 }
@@ -194,7 +238,9 @@ pub(crate) fn pool_error(ctx: &str, err: r2d2::Error) -> StoreError {
 
 #[cfg(test)]
 mod tests {
-    use super::{DbFailure, DbResultExt, StoreError};
+    use std::time::Duration;
+
+    use super::{DbFailure, DbResultExt, LockHolder, StoreError};
 
     #[test]
     fn classifies_database_errors_by_code() {
@@ -221,16 +267,39 @@ mod tests {
         assert_eq!(StoreError::PoolError("timed out".into()).db_failure(), None);
     }
 
-    /// With advisory locks, deleting the lock file would let a second
-    /// process lock a fresh inode next to the holder.
+    /// A lock wait that ran out says who held the store and what to do,
+    /// in words true on every platform.
     #[test]
-    fn lock_timeout_names_the_holder_and_does_not_advise_deleting_the_lock() {
-        let msg = StoreError::LockTimeout {
-            path: "/tmp/store/.lock".into(),
-            holder_info: "pid=12345 time=1234567890".to_string(),
+    fn a_lock_timeout_says_who_held_the_store_and_what_to_do() {
+        let message = |path: &str, holder| {
+            StoreError::LockTimeout {
+                path: path.into(),
+                waited: Duration::from_secs(60),
+                holder,
+            }
+            .to_string()
+        };
+        let users = message("/s/store/gc.lock", LockHolder::StoreUsers);
+        assert!(users.starts_with("other raeva commands were still using the store at /s/store after 60 seconds, so `raeva store gc` removed nothing"), "{users}");
+        let gc = message("/s/store/gc.lock", LockHolder::Gc);
+        assert!(
+            gc.contains("store at /s/store after 60 seconds") && !gc.contains("gc.lock"),
+            "{gc}"
+        );
+        let process = message("/s/store/.lock", LockHolder::Process("pid=12345".into()));
+        assert!(process.contains("(pid=12345)") && process.contains("Do not delete the lock file"));
+        for holder in [
+            LockHolder::Gc,
+            LockHolder::StoreUsers,
+            LockHolder::Process("pid=1".into()),
+            LockHolder::Thread,
+            LockHolder::IndexRebuild,
+        ] {
+            let text = message("/s/store/.lock", holder).to_lowercase();
+            assert!(
+                !text.contains("inode") && !text.contains("advisory"),
+                "{text}"
+            );
         }
-        .to_string();
-        assert!(msg.contains("/tmp/store/.lock") && msg.contains("pid=12345"));
-        assert!(msg.contains("Do NOT delete the lock file"));
     }
 }

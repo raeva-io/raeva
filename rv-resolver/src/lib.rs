@@ -32,11 +32,13 @@ mod workspace;
 
 pub use error::{
     ConflictingPom, CredentialTarget, DroppedRepo, RepoSearchStatus, RepoStatus, ResolveError,
+    pom_read,
 };
 pub use output::{ModuleResolution, ResolvedArtifact, ResolvedPackage};
 pub use resolver::{
     PluginRequest, Resolver, RootRepositories, SetReads, SupportPomProvenance,
-    WorkspaceModuleResolution, WorkspaceResolution, locked_artifact_types, plugin_goals,
+    WorkspaceModuleResolution, WorkspaceResolution, fetch_maven_release, locked_artifact_types,
+    plugin_goals, read_maven_home, read_maven_jars, stored_maven_release,
 };
 pub use rv_config::maven_config::MavenConfigError;
 pub use workspace::{ModuleContext, Workspace, WorkspaceError, WorkspaceModule};

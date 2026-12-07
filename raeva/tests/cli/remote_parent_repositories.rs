@@ -14,7 +14,9 @@ use tempfile::TempDir;
 
 const LIB_POM: &str = "<project><modelVersion>4.0.0</modelVersion>\
 <groupId>org.example</groupId><artifactId>lib</artifactId><version>1.0</version></project>";
-const LIB_JAR: &str = "lib jar";
+/// A zip archive without entries, its comment naming it: a jar raeva takes
+/// without a checksum file.
+const LIB_JAR: &str = "PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x07\0lib jar";
 
 fn spawn_declared_repository() -> StubServer {
     StubServer::start(|request| {
@@ -298,9 +300,723 @@ fn a_project_repository_url_through_a_local_model_field_gets_the_parents_trust()
     }
 }
 
+/// `settings.xml` with a credential for the project's repository `own`.
+fn home_with_own_credential() -> TempDir {
+    let home = tempfile::tempdir().expect("home");
+    std::fs::create_dir(home.path().join(".m2")).expect("create .m2");
+    std::fs::write(
+        home.path().join(".m2/settings.xml"),
+        "<settings><servers><server><id>own</id><username>ci</username>\
+         <password>private-password</password></server></servers></settings>",
+    )
+    .expect("write settings.xml");
+    home
+}
+
+fn write_file(project: &TempDir, path: &str, contents: &str) {
+    let path = project.path().join(path);
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("create directory");
+    std::fs::write(path, contents).expect("write file");
+}
+
+/// A repository the project's own POM declares whose URL reads a value the
+/// remote parent defines, whichever value of the user's or the project's
+/// leads there, has that parent's trust: the private address is refused,
+/// the credential stays unsent, and nothing is locked. A `.mvn/jvm.config`
+/// or `MAVEN_OPTS` value that reads the parent's property, a field a local
+/// parent does not pass on, and a parent's property that reads a user
+/// value all count.
+#[test]
+fn a_project_repository_url_reading_a_remote_parents_value_gets_the_parents_trust() {
+    let declared = spawn_declared_repository();
+    let host = format!("localhost:{}", declared.addr().port());
+    for shape in [
+        "property",
+        "jvm.config",
+        "MAVEN_OPTS",
+        "local parent",
+        "reverse",
+    ] {
+        let properties = match shape {
+            "reverse" => "<mirror.url>http://${host}/declared/</mirror.url>".to_string(),
+            "local parent" => format!("<project.name>{host}</project.name>"),
+            "property" => format!("<host>{host}</host>"),
+            _ => format!("<parent.host>{host}</parent.host>"),
+        };
+        let configured = spawn_parent_repository(&[], &properties);
+        let url = match shape {
+            "reverse" => "${mirror.url}",
+            "local parent" => "http://${project.name}/declared/",
+            _ => "http://${host}/declared/",
+        };
+        let project = project(&format!("http://{}/maven/", configured.addr()), Some(url));
+        let home = home_with_own_credential();
+        let mut command = raeva_command(project.path(), home.path());
+        match shape {
+            "property" => {}
+            "jvm.config" => write_file(&project, ".mvn/jvm.config", "-Dhost=${parent.host}\n"),
+            "MAVEN_OPTS" => {
+                crate::common::isolate_maven_user_home(
+                    &mut command,
+                    home.path(),
+                    "-Dhost=${parent.host}",
+                );
+            }
+            "reverse" => write_file(&project, ".mvn/maven.config", &format!("-Dhost={host}\n")),
+            _ => {
+                write_file(
+                    &project,
+                    "parent/pom.xml",
+                    "<project><modelVersion>4.0.0</modelVersion><parent>\
+                     <groupId>com.example</groupId><artifactId>corp-parent</artifactId>\
+                     <version>1.0</version><relativePath/></parent><artifactId>local</artifactId>\
+                     <packaging>pom</packaging><name>safe</name></project>",
+                );
+                let pom = project.path().join("pom.xml");
+                let written = std::fs::read_to_string(&pom).expect("read pom.xml");
+                let written = written
+                    .replace("corp-parent", "local")
+                    .replace(
+                        "<relativePath/>",
+                        "<relativePath>parent/pom.xml</relativePath>",
+                    )
+                    .replace(
+                        "<artifactId>app</artifactId>",
+                        "<groupId>com.example</groupId><artifactId>app</artifactId>",
+                    );
+                std::fs::write(&pom, written).expect("write pom.xml");
+            }
+        }
+        let output = command
+            .env("RAEVA_RETRIES", "0")
+            .arg("sync")
+            .output()
+            .expect("run raeva sync");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_status(&output, 5, shape);
+        for warning in [
+            "PROJECT_REPO_URL_FROM_FETCHED_POM",
+            "ID_CREDENTIAL_WITHHELD",
+        ] {
+            assert!(stderr.contains(warning), "{shape}: {stderr}");
+        }
+        assert!(
+            stderr.contains("target address is not globally routable"),
+            "{shape}: {stderr}"
+        );
+        assert!(
+            (declared.requests().iter()).all(|request| request.header("authorization").is_none()),
+            "{shape}: {stderr}"
+        );
+        assert!(
+            !project.path().join("raeva.lock").exists(),
+            "{shape}: {stderr}"
+        );
+    }
+    assert_eq!(declared.answered(), 0);
+}
+
+/// A user value that replaces the value a remote parent gives a property
+/// keeps the project's trust: the repository on a private address is
+/// used with its credential, and the lock records the URL.
+#[test]
+fn a_user_value_in_place_of_a_remote_parents_keeps_the_projects_trust() {
+    let declared = spawn_declared_repository();
+    let host = format!("localhost:{}", declared.addr().port());
+    let configured = spawn_parent_repository(&[], "<host>parent.invalid</host>");
+    let project = project(
+        &format!("http://{}/maven/", configured.addr()),
+        Some("http://${host}/declared/"),
+    );
+    write_file(&project, ".mvn/maven.config", &format!("-Dhost={host}\n"));
+    let home = home_with_own_credential();
+
+    let output = sync(&project, &home);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_success(&output, "user value in place of the parent's");
+    assert!(
+        !stderr.contains("PROJECT_REPO_URL_FROM_FETCHED_POM"),
+        "{stderr}"
+    );
+    assert!(
+        (declared.requests().iter()).any(|request| request.header("authorization").is_some()),
+        "{stderr}"
+    );
+    let lock = rv_lock::Lockfile::read(&project.path().join("raeva.lock")).expect("lock");
+    let urls: Vec<_> = (lock.platforms.iter())
+        .flat_map(|platform| &platform.artifacts)
+        .map(|artifact| artifact.repo_url.as_str())
+        .collect();
+    let declared_url = format!("http://{host}/declared/");
+    assert_eq!(urls, [declared_url.as_str()], "{stderr}");
+}
+
+/// A reactor module the project imports as a BOM keeps the remote
+/// parent's trust for a repository whose URL reads that parent's value,
+/// as its own build does: the private address is refused, its credential
+/// stays unsent, and nothing is locked. The same module reached as a
+/// dependency is not a row: its repository is refused there with or
+/// without the trace of its parent's values.
+#[test]
+fn a_reactor_bom_repository_reading_a_remote_parents_value_gets_the_parents_trust() {
+    const INNER: &str = "<project><modelVersion>4.0.0</modelVersion>\
+<groupId>org.example</groupId><artifactId>inner</artifactId><version>1.0</version>\
+<packaging>pom</packaging></project>";
+    let declared = StubServer::start(|request| {
+        with_sha1(
+            &request.path,
+            [("/declared/org/example/inner/1.0/inner-1.0.pom", INNER)],
+        )
+    });
+    let host = format!("localhost:{}", declared.addr().port());
+    let configured = spawn_parent_repository(&[], &format!("<host>{host}</host>"));
+    let project = tempfile::tempdir().expect("project dir");
+    let import = |group: &str, artifact: &str, version: &str| {
+        format!(
+            "<dependencyManagement><dependencies><dependency><groupId>{group}</groupId>\
+             <artifactId>{artifact}</artifactId><version>{version}</version><type>pom</type>\
+             <scope>import</scope></dependency></dependencies></dependencyManagement>"
+        )
+    };
+    write_file(
+        &project,
+        "pom.xml",
+        "<project><modelVersion>4.0.0</modelVersion><groupId>com.example</groupId>\
+         <artifactId>root</artifactId><version>1</version><packaging>pom</packaging>\
+         <modules><module>app</module><module>bom</module></modules></project>",
+    );
+    write_file(
+        &project,
+        "app/pom.xml",
+        &format!(
+            "<project><modelVersion>4.0.0</modelVersion><parent><groupId>com.example</groupId>\
+             <artifactId>root</artifactId><version>1</version></parent><artifactId>app</artifactId>\
+             {}</project>",
+            import("com.example", "bom", "1")
+        ),
+    );
+    write_file(
+        &project,
+        "bom/pom.xml",
+        &format!(
+            "<project><modelVersion>4.0.0</modelVersion><parent><groupId>com.example</groupId>\
+             <artifactId>corp-parent</artifactId><version>1.0</version><relativePath/></parent>\
+             <artifactId>bom</artifactId><version>1</version><packaging>pom</packaging>\
+             <repositories><repository><id>own</id><url>http://${{host}}/declared/</url>\
+             </repository></repositories>{}</project>",
+            import("org.example", "inner", "1.0")
+        ),
+    );
+    write_repo_toml(
+        project.path(),
+        "configured",
+        &format!("http://{}/maven/", configured.addr()),
+    );
+    let home = home_with_own_credential();
+
+    let output = sync(&project, &home);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_status(&output, 5, "reactor BOM");
+    for warning in [
+        "PROJECT_REPO_URL_FROM_FETCHED_POM",
+        "ID_CREDENTIAL_WITHHELD",
+    ] {
+        assert!(stderr.contains(warning), "{stderr}");
+    }
+    assert!(
+        stderr.contains("target address is not globally routable"),
+        "{stderr}"
+    );
+    assert!(
+        (declared.requests().iter()).all(|request| request.header("authorization").is_none()),
+        "{stderr}"
+    );
+    assert_eq!(declared.answered(), 0, "{stderr}");
+    assert!(!project.path().join("raeva.lock").exists(), "{stderr}");
+}
+
+/// The POM text of `group:artifact:version`, packaging `pom`, after `head`
+/// and with `body`.
+fn pom_project(head: &str, coordinates: &str, body: &str) -> String {
+    format!(
+        "<project><modelVersion>4.0.0</modelVersion>{head}{coordinates}\
+         <packaging>pom</packaging>{body}</project>"
+    )
+}
+
+fn bom_import(group: &str, artifact: &str, version: &str) -> String {
+    format!(
+        "<dependencyManagement><dependencies><dependency><groupId>{group}</groupId>\
+         <artifactId>{artifact}</artifactId><version>{version}</version><type>pom</type>\
+         <scope>import</scope></dependency></dependencies></dependencyManagement>"
+    )
+}
+
+/// A repository of an imported BOM whose URL reads a coordinate or other
+/// model field gets the project's trust only when the project's own files
+/// decide its value. A value a POM fetched from a repository writes, or a
+/// property it sets reads, also where a module or its local parent writes
+/// `${revision}` and the reactor fills the version in for the import, gives
+/// it the fetched POM's trust: the private address is refused, the
+/// credential stays unsent and nothing is locked. A module that writes its
+/// coordinates or takes them from a local parent, a `${revision}` one
+/// included, keeps the project's trust, also under a fetched parent.
+#[test]
+fn an_imported_bom_repository_reading_a_coordinate_gets_its_writers_trust() {
+    const INNER: &str = "<project><modelVersion>4.0.0</modelVersion>\
+<groupId>org.example</groupId><artifactId>inner</artifactId><version>1.0</version>\
+<packaging>pom</packaging></project>";
+    let inner = "org/example/inner/1.0/inner-1.0.pom";
+    let declared = StubServer::start(move |request| {
+        with_sha1(
+            &request.path,
+            ["/m/", "/d/", "/d-1.0/"].map(|base| (format!("{base}{inner}"), INNER)),
+        )
+    });
+    let port = declared.addr().port();
+    let fetched_bom = |version: &str, prerequisites: &str| {
+        pom_project(
+            "<parent><groupId>com.example</groupId><artifactId>base</artifactId>\
+             <version>1</version></parent>",
+            &format!(
+                "<groupId>org.example</groupId><artifactId>localhost</artifactId>\
+                 <version>{version}</version>{prerequisites}"
+            ),
+            &bom_import("org.example", "inner", "1.0"),
+        )
+    };
+    let prerequisites = format!("<prerequisites><maven>localhost:{port}</maven></prerequisites>");
+    let fetched_boms = [fetched_bom("2.0", ""), fetched_bom("4.0", &prerequisites)];
+    let configured = StubServer::start(move |request| {
+        with_sha1(
+            &request.path,
+            [
+                (
+                    "/maven/com/example/corp-parent/1.0/corp-parent-1.0.pom",
+                    pom_project(
+                        "",
+                        "<groupId>com.example</groupId><artifactId>corp-parent</artifactId>\
+                         <version>1.0</version>",
+                        "",
+                    ),
+                ),
+                (
+                    "/maven/localhost/corp-parent/1.0/corp-parent-1.0.pom",
+                    pom_project(
+                        "",
+                        "<groupId>localhost</groupId><artifactId>corp-parent</artifactId>\
+                         <version>1.0</version>",
+                        "",
+                    ),
+                ),
+                (
+                    "/maven/com/example/rev-parent/1.0/rev-parent-1.0.pom",
+                    pom_project(
+                        "",
+                        "<groupId>com.example</groupId><artifactId>rev-parent</artifactId>\
+                         <version>1.0</version>",
+                        "<properties><revision>1.0</revision></properties>",
+                    ),
+                ),
+                (
+                    "/maven/com/example/name-parent/1.0/name-parent-1.0.pom",
+                    pom_project(
+                        "",
+                        "<groupId>com.example</groupId><artifactId>name-parent</artifactId>\
+                         <version>1.0</version>",
+                        "<properties><bom.name>d</bom.name></properties>",
+                    ),
+                ),
+                (
+                    "/maven/org/example/localhost/2.0/localhost-2.0.pom",
+                    fetched_boms[0].clone(),
+                ),
+                (
+                    "/maven/org/example/localhost/4.0/localhost-4.0.pom",
+                    fetched_boms[1].clone(),
+                ),
+            ],
+        )
+    });
+    let repository = |url: &str| {
+        format!(
+            "<repositories><repository><id>own</id><url>{url}</url></repository></repositories>"
+        )
+    };
+    let inner_import = bom_import("org.example", "inner", "1.0");
+    let root = |group: &str, version: &str, module: &str, properties: &str| {
+        pom_project(
+            "",
+            &format!(
+                "<groupId>{group}</groupId><artifactId>root</artifactId><version>{version}</version>"
+            ),
+            &format!(
+                "{properties}<modules><module>app</module><module>{module}</module></modules>"
+            ),
+        )
+    };
+    let parent = |group: &str, artifact: &str, version: &str, path: &str| {
+        format!(
+            "<parent><groupId>{group}</groupId><artifactId>{artifact}</artifactId>\
+             <version>{version}</version>{path}</parent>"
+        )
+    };
+    // Each row: the root POM, the other module's path and POM, what the
+    // app imports, the URL the repository reaches, and whether it keeps
+    // the project's trust.
+    let rows = [
+        (
+            "a fetched BOM's artifactId",
+            root("com.example", "1", "base", ""),
+            "base",
+            pom_project(
+                "",
+                "<groupId>com.example</groupId><artifactId>base</artifactId><version>1</version>",
+                &repository(&format!("http://${{project.artifactId}}:{port}/m/")),
+            ),
+            bom_import("org.example", "localhost", "2.0"),
+            "/m/",
+            false,
+        ),
+        (
+            "a fetched parent's version",
+            root("com.example", "1", "bom", ""),
+            "bom",
+            pom_project(
+                &parent("com.example", "corp-parent", "1.0", "<relativePath/>"),
+                "<artifactId>bom</artifactId>",
+                &(repository(&format!("http://localhost:{port}/d-${{project.version}}/"))
+                    + &inner_import),
+            ),
+            bom_import("com.example", "bom", "1.0"),
+            "/d-1.0/",
+            false,
+        ),
+        (
+            "a fetched parent's group",
+            root("com.example", "1", "bom", ""),
+            "bom",
+            pom_project(
+                &parent("localhost", "corp-parent", "1.0", "<relativePath/>"),
+                "<artifactId>bom</artifactId>",
+                &(repository(&format!("http://${{project.groupId}}:{port}/d/")) + &inner_import),
+            ),
+            bom_import("localhost", "bom", "1.0"),
+            "/d/",
+            false,
+        ),
+        (
+            "a ${revision} a fetched parent sets",
+            root("com.example", "1", "bom", ""),
+            "bom",
+            pom_project(
+                &parent("com.example", "rev-parent", "1.0", "<relativePath/>"),
+                "<artifactId>bom</artifactId><version>${revision}</version>",
+                &(repository(&format!("http://localhost:{port}/d-${{project.version}}/"))
+                    + &inner_import),
+            ),
+            bom_import("com.example", "bom", "1.0"),
+            "/d-1.0/",
+            false,
+        ),
+        (
+            "a local parent's ${revision} a fetched grandparent sets",
+            pom_project(
+                &parent("com.example", "rev-parent", "1.0", "<relativePath/>"),
+                "<artifactId>root</artifactId><version>${revision}</version>",
+                "<modules><module>app</module><module>bom</module></modules>",
+            ),
+            "bom",
+            pom_project(
+                &parent("com.example", "root", "${revision}", ""),
+                "<artifactId>bom</artifactId>",
+                &(repository(&format!("http://localhost:{port}/d-${{project.version}}/"))
+                    + &inner_import),
+            ),
+            bom_import("com.example", "bom", "1.0"),
+            "/d-1.0/",
+            false,
+        ),
+        (
+            "a ${revision} a local parent redefines",
+            pom_project(
+                &parent("com.example", "rev-parent", "1.0", "<relativePath/>"),
+                "<artifactId>root</artifactId><version>${revision}</version>",
+                "<properties><revision>1.0</revision></properties>\
+                 <modules><module>app</module><module>bom</module></modules>",
+            ),
+            "bom",
+            pom_project(
+                &parent("com.example", "root", "${revision}", ""),
+                "<artifactId>bom</artifactId>",
+                &(repository(&format!("http://localhost:{port}/d-${{project.version}}/"))
+                    + &inner_import),
+            ),
+            bom_import("com.example", "bom", "1.0"),
+            "/d-1.0/",
+            true,
+        ),
+        (
+            "a fetched parent's property in the artifactId",
+            root("com.example", "1", "bom", ""),
+            "bom",
+            pom_project(
+                &parent("com.example", "name-parent", "1.0", "<relativePath/>"),
+                "<artifactId>${bom.name}</artifactId><version>1.0</version>",
+                &(repository(&format!("http://localhost:{port}/${{project.artifactId}}/"))
+                    + &inner_import),
+            ),
+            bom_import("com.example", "d", "1.0"),
+            "/d/",
+            false,
+        ),
+        (
+            "a fetched BOM's prerequisite",
+            root("com.example", "1", "base", ""),
+            "base",
+            pom_project(
+                "",
+                "<groupId>com.example</groupId><artifactId>base</artifactId><version>1</version>",
+                &repository("http://${project.prerequisites.maven}/m/"),
+            ),
+            bom_import("org.example", "localhost", "4.0"),
+            "/m/",
+            false,
+        ),
+        (
+            "a literal URL under a fetched parent",
+            root("com.example", "1", "bom", ""),
+            "bom",
+            pom_project(
+                &parent("com.example", "corp-parent", "1.0", "<relativePath/>"),
+                "<artifactId>bom</artifactId><version>1.0</version>",
+                &(repository(&format!("http://localhost:{port}/d/")) + &inner_import),
+            ),
+            bom_import("com.example", "bom", "1.0"),
+            "/d/",
+            true,
+        ),
+        (
+            "a literal version under a fetched parent",
+            root("com.example", "1", "bom", ""),
+            "bom",
+            pom_project(
+                &parent("com.example", "corp-parent", "1.0", "<relativePath/>"),
+                "<artifactId>bom</artifactId><version>1.0</version>",
+                &(repository(&format!("http://localhost:{port}/d-${{project.version}}/"))
+                    + &inner_import),
+            ),
+            bom_import("com.example", "bom", "1.0"),
+            "/d-1.0/",
+            true,
+        ),
+        (
+            "a ${revision} parent's version",
+            root(
+                "com.example",
+                "${revision}",
+                "bom",
+                "<properties><revision>1.0</revision></properties>",
+            ),
+            "bom",
+            pom_project(
+                &parent("com.example", "root", "${revision}", ""),
+                "<artifactId>bom</artifactId>",
+                &(repository(&format!("http://localhost:{port}/d-${{project.version}}/"))
+                    + &inner_import),
+            ),
+            bom_import("com.example", "bom", "1.0"),
+            "/d-1.0/",
+            true,
+        ),
+        (
+            "a local parent's group",
+            root("localhost", "1.0", "bom", ""),
+            "bom",
+            pom_project(
+                &parent("localhost", "root", "1.0", ""),
+                "<artifactId>bom</artifactId>",
+                &(repository(&format!("http://${{project.groupId}}:{port}/d/")) + &inner_import),
+            ),
+            bom_import("localhost", "bom", "1.0"),
+            "/d/",
+            true,
+        ),
+    ];
+    for (row, root_pom, module, module_pom, import, path, kept) in rows {
+        let project = tempfile::tempdir().expect("project dir");
+        write_file(&project, "pom.xml", &root_pom);
+        write_file(&project, &format!("{module}/pom.xml"), &module_pom);
+        let (group, version) = {
+            // The root's own coordinates, or its parent's where it has none.
+            let own = root_pom.split("</parent>").last().expect("root");
+            let text = |tag: &str| {
+                let open = format!("<{tag}>");
+                let after = |pom: &str| {
+                    pom.find(&open)
+                        .map(|start| pom[start + open.len()..].to_string())
+                };
+                let rest = after(own).or_else(|| after(&root_pom)).expect(tag);
+                rest.split('<').next().expect(tag).to_string()
+            };
+            (text("groupId"), text("version"))
+        };
+        write_file(
+            &project,
+            "app/pom.xml",
+            &format!(
+                "<project><modelVersion>4.0.0</modelVersion>{}<artifactId>app</artifactId>\
+                 {import}</project>",
+                parent(&group, "root", &version, "")
+            ),
+        );
+        write_repo_toml(
+            project.path(),
+            "configured",
+            &format!("http://{}/maven/", configured.addr()),
+        );
+        let home = home_with_own_credential();
+        let before = declared.requests().len();
+
+        let output = sync(&project, &home);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let requests = declared.requests().split_off(before);
+        if kept {
+            assert_success(&output, row);
+            for warning in [
+                "PROJECT_REPO_URL_FROM_FETCHED_POM",
+                "ID_CREDENTIAL_WITHHELD",
+            ] {
+                assert!(!stderr.contains(warning), "{row}: {stderr}");
+            }
+            assert!(!requests.is_empty(), "{row}: {stderr}");
+            // `ci:private-password`, the `own` server of the settings.
+            let sent = Some("Basic Y2k6cHJpdmF0ZS1wYXNzd29yZA==");
+            assert!(
+                (requests.iter()).all(|request| request.header("authorization") == sent),
+                "{row}: {stderr}"
+            );
+            let lock = std::fs::read_to_string(project.path().join("raeva.lock")).expect("lock");
+            let url = format!("repo_url = \"http://localhost:{port}{path}\"");
+            assert!(lock.contains(&url), "{row}: {lock}");
+        } else {
+            assert_status(&output, 5, row);
+            for warning in [
+                "PROJECT_REPO_URL_FROM_FETCHED_POM",
+                "ID_CREDENTIAL_WITHHELD",
+            ] {
+                assert!(stderr.contains(warning), "{row}: {stderr}");
+            }
+            assert!(
+                stderr.contains("target address is not globally routable"),
+                "{row}: {stderr}"
+            );
+            assert!(requests.is_empty(), "{row}: {stderr}");
+            assert!(
+                !project.path().join("raeva.lock").exists(),
+                "{row}: {stderr}"
+            );
+        }
+    }
+}
+
 /// A fresh clone's plain sync restores a lock whose artifact comes from a
 /// repository only the remote parent declares, and does not resolve it
 /// again: a newer version in range does not replace the locked one.
+/// A fetched BOM that inherits a module's repository reads its own
+/// `prerequisites.maven` into the path, so the repository has the BOM's
+/// trust; the module's own declaration names the origin, so the credential
+/// goes there, and no warning says it is withheld, also when a build ahead
+/// of the module's turn imports the BOM first.
+#[test]
+fn a_credential_for_an_origin_a_module_names_is_not_reported_withheld() {
+    const INNER: &str = "<project><modelVersion>4.0.0</modelVersion>\
+<groupId>org.example</groupId><artifactId>inner</artifactId><version>1.0</version>\
+<packaging>pom</packaging></project>";
+    let declared = StubServer::start(|request| {
+        with_sha1(
+            &request.path,
+            [(
+                "/3.9.0/org/example/inner/1.0/inner-1.0.pom".to_string(),
+                INNER,
+            )],
+        )
+    });
+    let port = declared.addr().port();
+    let bom = pom_project(
+        "<parent><groupId>com.example</groupId><artifactId>base</artifactId>\
+         <version>1</version></parent>",
+        "<groupId>org.example</groupId><artifactId>localhost</artifactId><version>3.0</version>\
+         <prerequisites><maven>3.9.0</maven></prerequisites>",
+        &bom_import("org.example", "inner", "1.0"),
+    );
+    let configured = StubServer::start(move |request| {
+        with_sha1(
+            &request.path,
+            [(
+                "/maven/org/example/localhost/3.0/localhost-3.0.pom".to_string(),
+                bom.clone(),
+            )],
+        )
+    });
+    let project = tempfile::tempdir().expect("project dir");
+    write_file(
+        &project,
+        "pom.xml",
+        &pom_project(
+            "",
+            "<groupId>com.example</groupId><artifactId>root</artifactId><version>1</version>",
+            "<modules><module>app</module><module>base</module></modules>",
+        ),
+    );
+    write_file(
+        &project,
+        "app/pom.xml",
+        &format!(
+            "<project><modelVersion>4.0.0</modelVersion><parent><groupId>com.example</groupId>\
+             <artifactId>root</artifactId><version>1</version></parent>\
+             <artifactId>app</artifactId>{}</project>",
+            bom_import("org.example", "localhost", "3.0")
+        ),
+    );
+    write_file(
+        &project,
+        "base/pom.xml",
+        &pom_project(
+            "",
+            "<groupId>com.example</groupId><artifactId>base</artifactId><version>1</version>",
+            &format!(
+                "<repositories><repository><id>own</id>\
+                 <url>http://localhost:{port}/${{project.prerequisites.maven}}/</url>\
+                 </repository></repositories>"
+            ),
+        ),
+    );
+    write_repo_toml(
+        project.path(),
+        "configured",
+        &format!("http://{}/maven/", configured.addr()),
+    );
+    let home = home_with_own_credential();
+
+    let output = sync(&project, &home);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_success(&output, "sync");
+    assert!(
+        stderr.contains("PROJECT_REPO_URL_FROM_FETCHED_POM"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("ID_CREDENTIAL_WITHHELD"), "{stderr}");
+    let requests = declared.requests();
+    assert!(!requests.is_empty(), "{stderr}");
+    // `ci:private-password`, the `own` server of the settings.
+    let sent = Some("Basic Y2k6cHJpdmF0ZS1wYXNzd29yZA==");
+    assert!(
+        (requests.iter()).all(|request| request.header("authorization") == sent),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn a_fresh_clone_keeps_a_lock_from_a_remote_parents_repository() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -388,11 +1104,9 @@ fn a_fresh_clone_keeps_a_lock_from_a_remote_parents_repository() {
 /// A locked release that moves from its repository, configured or declared
 /// in the project's POM, to one only the remote parent declares, with the
 /// same bytes, still restores into a fresh home: Maven searches the
-/// parent's repositories too. So does one whose first repository now
-/// serves other bytes for the jar alone, through the resolution that finds
-/// its POM in the parent's repository, as `lock verify --download` makes
-/// it too, but a restore of the lock alone, as `--module` narrows verify to
-/// one, stops at those bytes.
+/// parent's repositories too. One whose first repository now serves other
+/// bytes for the jar alone stops at those bytes: the jar is asked of the
+/// repositories in order, as Maven asks it, whichever serves its POM.
 #[test]
 fn a_release_moved_to_a_remote_parents_repository_restores() {
     for (own, replaced) in [(false, false), (true, false), (false, true)] {
@@ -428,7 +1142,8 @@ fn check_release_moved_to_the_parents_repository(own: bool, replaced: bool) {
             (format!("{lib}.jar"), LIB_JAR.to_string()),
         ];
         if moved && replaced {
-            files.push((stale, "other jar".to_string()));
+            let other = "PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x09\0other jar";
+            files.push((stale, other.to_string()));
         }
         with_sha1(
             &request.path,
@@ -463,13 +1178,19 @@ fn check_release_moved_to_the_parents_repository(own: bool, replaced: bool) {
             .output()
             .expect("run raeva");
         let context = format!("own={own} replaced={replaced} {args:?}");
-        if replaced && args.contains(&"--module") {
-            assert_eq!(output.status.code(), Some(7), "{context}");
-            assert!(
-                String::from_utf8_lossy(&output.stderr)
-                    .contains("do not match the recorded checksum"),
-                "{context}"
-            );
+        if replaced {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            // `lock verify --download` warns that the resolution stopped at
+            // those bytes, then fails to restore the POM the lock records
+            // under the first repository, which lacks it now; so does a
+            // restore of the lock alone, as `--module` narrows verify to one.
+            let (code, said) = match args {
+                ["lock", "verify", "--download"] => (5, "checksum mismatch"),
+                ["lock", "verify", ..] => (5, "lib-1.0.pom (HTTP 404)"),
+                _ => (7, "do not match"),
+            };
+            assert_eq!(output.status.code(), Some(code), "{context}: {stderr}");
+            assert!(stderr.contains(said), "{context}: {stderr}");
             continue;
         }
         assert_success(&output, &context);

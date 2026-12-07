@@ -42,8 +42,10 @@ impl Style {
     }
 }
 
-/// Where a command's report goes in text mode: its result on stdout, and
-/// headings, notes and findings on stderr, which `--quiet` silences.
+/// Where a command's report goes in text mode: its result on stdout, with
+/// the headings of it, and notes and findings on stderr, which `--quiet`
+/// silences. A heading goes to the stream of its body, so the two read in
+/// order where both streams go to one log.
 pub(crate) struct Human<'a> {
     stdout: &'a mut dyn Write,
     stderr: &'a mut dyn Write,
@@ -116,9 +118,12 @@ impl<'a> Human<'a> {
         self.styled(&text)
     }
 
+    /// A heading of what follows on stdout, bold where stdout shows colour.
     pub(crate) fn heading(&mut self, text: impl AsRef<str>) -> io::Result<()> {
-        let text = self.style.heading(text.as_ref());
-        self.styled(&text)
+        let style = Style {
+            color: self.stdout_color,
+        };
+        writeln!(self.stdout, "{}", style.heading(text.as_ref()))
     }
 
     pub(crate) fn success(&mut self, text: impl AsRef<str>) -> io::Result<()> {
@@ -190,7 +195,30 @@ mod tests {
         });
         assert!(!stdout.contains('\u{1b}'), "{stdout:?}");
         assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
-        assert_eq!(stdout, "a\\u{1b}[2Jb\n");
-        assert_eq!(stderr.matches("a\\u{1b}[2Jb").count(), 6, "{stderr:?}");
+        assert_eq!(stdout, "a\\u{1b}[2Jb\na\\u{1b}[2Jb\n");
+        assert_eq!(stderr.matches("a\\u{1b}[2Jb").count(), 5, "{stderr:?}");
+    }
+
+    /// A heading is part of the report on stdout, which `--quiet` keeps,
+    /// in bold only where stdout shows colour.
+    #[test]
+    fn a_heading_goes_with_its_body() {
+        let (stdout, stderr) = render(true, |h| {
+            h.heading("Lock check")?;
+            h.line("  body")?;
+            h.note("a note")
+        });
+        assert_eq!(stdout, "Lock check\n  body\n");
+        assert_eq!(stderr, "");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut human =
+            super::Human::new(&mut out, &mut err, super::Style { color: true }, false, 80);
+        human.heading("plain").unwrap();
+        human.stdout_color = true;
+        human.heading("bold").unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with("plain\n\u{1b}[1mbold"), "{out:?}");
+        assert!(err.is_empty());
     }
 }

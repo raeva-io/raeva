@@ -1,6 +1,7 @@
 //! `raeva seed`: carry the store's copies of the locked files between CI
 //! jobs, checked against raeva.lock's pins when they come back.
 
+use rv_store::ServedRoute;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
@@ -27,12 +28,12 @@ use crate::session::Session;
 
 /// Bumped when the manifest, the key material or what a row's expiry
 /// means changes.
-const FORMAT: u32 = 3;
+const FORMAT: u32 = 4;
 const MANIFEST: &str = "seed.json";
 const BLOBS: &str = "blobs";
 const METADATA: &str = "metadata";
-/// No POM or version listing comes near this size.
-const ROW_LIMIT: u64 = 16 << 20;
+/// The largest POM or version listing a download takes.
+const ROW_LIMIT: u64 = rv_repo::MAX_METADATA_SIZE;
 /// No lock pins so many files that its manifest comes near this.
 const MANIFEST_LIMIT: u64 = 64 << 20;
 /// The bytes of all the rows one restore writes into the metadata cache; a
@@ -125,10 +126,10 @@ impl RowTable {
 struct SeedFile {
     coordinate: String,
     sha256: String,
-    /// The (repository, endpoint) pairs the store records as having served
-    /// these bytes for the coordinate, one inside the project as raeva.lock
-    /// records it, so the seed restores in another checkout.
-    served: Vec<(String, String)>,
+    /// The (repository, endpoint, id) routes the store records as having
+    /// served these bytes for the coordinate, one inside the project as
+    /// raeva.lock records it, so the seed restores in another checkout.
+    served: Vec<(String, String, String)>,
 }
 
 pub(crate) async fn run(args: &SeedArgs, session: &Session) -> Result<Report> {
@@ -139,12 +140,57 @@ pub(crate) async fn run(args: &SeedArgs, session: &Session) -> Result<Report> {
     let mut files = lock.pinned_files();
     add_plugin_origins(&lock, &mut files);
     add_extension_jars(&lock, &mut files);
-    let key = seed_key(&config, &lock, &files)?;
+    let unrouted = unrouted_pins(&lock, &files);
+    let key = seed_key(&config, &lock, &files, &unrouted)?;
     match &args.command {
         SeedCommand::Key => Ok(Report::data(KeyReport { key })),
-        SeedCommand::Save { dir } => save(&config, &lock, &files, key, dir).await,
-        SeedCommand::Restore { dir } => restore(&config, &lock, &files, key, dir).await,
+        SeedCommand::Save { dir } => save(&config, &lock, &files, &unrouted, key, dir).await,
+        SeedCommand::Restore { dir } => restore(&config, &lock, &files, &unrouted, key, dir).await,
     }
+}
+
+/// A file the store keeps for a lock that no repository serves to the
+/// frozen check, which reads it by its pin alone, such as a
+/// `[maven_release]` jar: a seed carries its bytes without a route.
+struct Unrouted {
+    key: ArtifactCoord,
+    pin: BlobId,
+    /// Whether the frozen check reads it. The check of a release whose
+    /// data raeva carries, from the jars the lock records, reads neither,
+    /// and a store need not hold them.
+    required: bool,
+}
+
+/// The files of [`Unrouted`] for `lock`, beside `files`. A plain
+/// `-SNAPSHOT` extension jar is left out, as [`add_extension_jars`] says.
+fn unrouted_pins(lock: &Lockfile, files: &PinnedFiles<'_>) -> Vec<Unrouted> {
+    let snapshots: HashSet<(ArtifactCoord, BlobId)> = (lock.platforms.iter())
+        .flat_map(|entry| &entry.modules)
+        .flat_map(|module| &module.extensions)
+        .filter(|jar| rv_maven_types::resolves_through_snapshot_metadata(jar.gav.version()))
+        .map(|jar| (jar.coord(), jar.sha256.clone()))
+        .collect();
+    let release: HashSet<ArtifactCoord> = (lock.maven_release.iter())
+        .flat_map(|record| {
+            ["maven-core", "maven-model-builder"].map(|artifact| {
+                let gav = rv_maven_types::Gav::new("org.apache.maven", artifact, &record.version);
+                ArtifactCoord::of(gav, "jar", None)
+            })
+        })
+        .collect();
+    let carried = (lock.maven_release.as_ref()).is_some_and(|record| {
+        rv_maven_model::MavenRelease::of_version(&record.version)
+            .is_some_and(|release| release.fingerprint() == Some(record))
+    });
+    (lock.store_pins().into_iter())
+        .filter(|pin| !files.contains_key(pin))
+        .filter(|pin| !snapshots.contains(pin))
+        .map(|(key, pin)| Unrouted {
+            required: !(carried && release.contains(&key)),
+            key,
+            pin,
+        })
+        .collect()
 }
 
 /// Of the routes `served` names for each of `files`, those a restore takes:
@@ -161,9 +207,9 @@ async fn admitted(
     store: &Store,
     lock: &Lockfile,
     files: &PinnedFiles<'_>,
-    served: &[Vec<(String, String)>],
+    served: &[Vec<ServedRoute>],
     before_resolving: impl AsyncFnOnce() -> Result<()>,
-) -> Result<(Vec<Vec<(String, String)>>, Option<CliError>)> {
+) -> Result<(Vec<Vec<ServedRoute>>, Option<CliError>)> {
     use crate::commands::sync;
     let platforms: Vec<Platform> = (lock.platforms.iter())
         .map(|entry| entry.platform.clone())
@@ -187,6 +233,7 @@ async fn admitted(
         .map(|(((key, pin), _), served)| (key, pin, served.as_slice()))
         .collect();
     let support_poms = only_support_poms(lock);
+    let plugin_routes = plugin_routes(lock, &configs, &clients, models.as_deref());
     let judge = |trusted: &[rv_repo::Repository], imports: &[(String, rv_repo::Repository)]| {
         let contexts = sync::restore_contexts(&configs, &platforms, &clients, trusted);
         let mut found = rv_repo::admitted_routes(&store, lock, &contexts, &inputs);
@@ -219,11 +266,11 @@ async fn admitted(
                 found[at] = rv_repo::admitted_routes(&store, lock, &contexts, input).remove(0);
             }
         }
-        (files.values().zip(served).zip(found))
-            .map(|((origins, served), found)| {
-                let recorded = recorded_routes(&lock_origins, origins, served);
+        (files.keys().zip(served).zip(found))
+            .map(|((file, served), found)| {
+                let plugin = plugin_routes.get(file).map_or(&[][..], Vec::as_slice);
                 (served.iter())
-                    .filter(|route| recorded.contains(route) || found.contains(route))
+                    .filter(|route| found.contains(route) || takes(&lock_origins, plugin, route))
                     .cloned()
                     .collect()
             })
@@ -259,7 +306,7 @@ fn only_support_poms(lock: &Lockfile) -> HashMap<ArtifactCoord, String> {
 /// from: its offline resolution takes the file as one of them served it,
 /// which need not be the repository the file's row records.
 fn add_plugin_origins<'a>(lock: &'a Lockfile, files: &mut PinnedFiles<'a>) {
-    let mut read: BTreeMap<(ArtifactCoord, Digest), BTreeSet<&str>> = BTreeMap::new();
+    let mut read: BTreeMap<(ArtifactCoord, BlobId), BTreeSet<&str>> = BTreeMap::new();
     for platform in &lock.platforms {
         let Some(tables) = &platform.plugins else {
             continue;
@@ -318,7 +365,7 @@ fn add_extension_jars<'a>(lock: &'a Lockfile, files: &mut PinnedFiles<'a>) {
         for jar in jars {
             let key = jar.coord();
             let in_table = rows.get(&key).is_some_and(|row| tabled.contains(row));
-            let origins = files.entry((key, Digest::Sha256(jar.sha256.clone())));
+            let origins = files.entry((key, jar.sha256.clone()));
             let origins = origins.or_default();
             if !in_table {
                 origins.insert(ANY_REPOSITORY);
@@ -331,7 +378,12 @@ fn add_extension_jars<'a>(lock: &'a Lockfile, files: &mut PinnedFiles<'a>) {
 /// raeva reads and exports them, for which platform, and the repositories
 /// and mirrors that decide which endpoint a locked file comes from, on any
 /// platform the lock records, as the frozen check evaluates them.
-fn seed_key(config: &Config, lock: &Lockfile, files: &PinnedFiles<'_>) -> Result<String> {
+fn seed_key(
+    config: &Config,
+    lock: &Lockfile,
+    files: &PinnedFiles<'_>,
+    unrouted: &[Unrouted],
+) -> Result<String> {
     fn of(platform: &Platform) -> (&str, &str, Option<&str>) {
         (platform.os(), platform.arch(), platform.jdk())
     }
@@ -377,6 +429,9 @@ fn seed_key(config: &Config, lock: &Lockfile, files: &PinnedFiles<'_>) -> Result
         "target": target,
         "config": lock.config_hash,
         "pins": pins,
+        "unrouted": (unrouted.iter())
+            .map(|file| (file.key.to_string(), file.pin.to_string()))
+            .collect::<Vec<_>>(),
         // Each platform's own profiles: merged, one id would keep only the
         // last profile's repository.
         "repositories": (each.iter())
@@ -397,11 +452,42 @@ fn seed_key(config: &Config, lock: &Lockfile, files: &PinnedFiles<'_>) -> Result
     ))
 }
 
-fn not_held(details: String, hint: &str) -> CliError {
-    CliError::LockfileMismatch {
-        details,
-        hint: Some(hint.to_string()),
-    }
+fn not_held(details: String, hint: impl Into<String>) -> CliError {
+    CliError::lockfile_mismatch_with(details, hint)
+}
+
+/// Whether `key` has the shape [`seed_key`] gives one:
+/// `raeva-seed-{format}-{version}-{os}-{arch}-{digest}`, where only the
+/// version can hold a `-`.
+fn well_formed(key: &str) -> bool {
+    let Some((head, digest)) =
+        (key.strip_prefix("raeva-seed-")).and_then(|rest| rest.rsplit_once('-'))
+    else {
+        return false;
+    };
+    let parts: Vec<&str> = head.split('-').collect();
+    digest.len() == 32
+        && digest
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        && parts.len() >= 4
+        && parts.iter().all(|part| !part.is_empty())
+        && parts[0].bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn save_again() -> String {
+    format!(
+        "Delete the seed and save it again with '{}' after '{}'",
+        crate::output::command_line("seed save"),
+        crate::output::command_line("sync --frozen")
+    )
+}
+
+fn changed_seed() -> String {
+    format!(
+        "Delete the seed: someone changed it after it was saved. '{}' downloads the files",
+        crate::output::command_line("sync --frozen")
+    )
 }
 
 /// Names the first few `files`, and how many more there are.
@@ -417,6 +503,7 @@ async fn save(
     config: &Config,
     lock: &Lockfile,
     files: &PinnedFiles<'_>,
+    unrouted: &[Unrouted],
     key: String,
     dir: &Path,
 ) -> Result<Report> {
@@ -448,18 +535,15 @@ async fn save(
         .map(|(key, pin)| {
             let store = &store;
             async move {
-                let blob = match pin.as_sha256() {
-                    Some(blob) => Some(blob.clone()),
-                    None => store.lookup_artifact(key).await?,
-                };
-                let Some(blob) = blob else {
+                if store
+                    .check_pin_async(pin, &Digest::Sha256(pin.clone()))
+                    .await?
+                    != PinCheck::Match
+                {
                     return Ok::<_, CliError>(None);
-                };
-                if store.check_pin_async(&blob, pin).await? != PinCheck::Match {
-                    return Ok(None);
                 }
-                let served = store.served_by(key, &blob).await?;
-                Ok(Some((blob, served)))
+                let served = store.served_by(key, pin).await?;
+                Ok(Some((pin.clone(), served)))
             }
         })
         .buffered(config.network.fetch_concurrency())
@@ -488,7 +572,14 @@ async fn save(
     let mut lacked = HashSet::new();
     for ((key, _), (check, routes)) in files.keys().zip(checks.into_iter().zip(routes)) {
         let named: Vec<_> = (routes.iter())
-            .filter_map(|(repo, endpoint)| Some((relative(repo, repo)?, relative(repo, endpoint)?)))
+            .filter_map(|route| {
+                let repo = &route.repo_url;
+                Some((
+                    relative(repo, repo)?,
+                    relative(repo, &route.endpoint_url)?,
+                    route.endpoint_id.clone(),
+                ))
+            })
             .collect();
         match check {
             None => {
@@ -500,6 +591,19 @@ async fn save(
             Some((blob, _)) => seeded.push((key, blob, named)),
         }
     }
+    let mut left_out = Vec::new();
+    for file in unrouted {
+        let held = store
+            .check_pin_async(&file.pin, &Digest::Sha256(file.pin.clone()))
+            .await?;
+        if held == PinCheck::Match {
+            seeded.push((&file.key, file.pin.clone(), Vec::new()));
+        } else if file.required {
+            lacking.push(file.key.to_string());
+        } else {
+            left_out.push(&file.key);
+        }
+    }
     if !lacking.is_empty() {
         // A `--frozen --platforms` check restores only its platforms, so
         // name those whose files a seed still lacks.
@@ -509,13 +613,18 @@ async fn save(
             .collect();
         let hint = match platforms.as_slice() {
             platforms if platforms.is_empty() || platforms.len() == lock.platforms.len() => {
-                "Run 'raeva sync --frozen' first, then 'raeva seed save' again".to_string()
+                format!(
+                    "Run '{}' first, then '{}' again",
+                    crate::output::command_line("sync --frozen"),
+                    crate::output::command_line("seed save")
+                )
             }
             platforms => format!(
-                "A seed holds the files of every platform raeva.lock records; run 'raeva sync \
-                 --frozen' without --platforms, which restores those of {} too, then 'raeva \
-                 seed save' again",
-                platforms.join(", ")
+                "A seed holds the files of every platform raeva.lock records; run '{}' without \
+                 --platforms, which restores those of {} too, then '{}' again",
+                crate::output::command_line("sync --frozen"),
+                platforms.join(", "),
+                crate::output::command_line("seed save")
             ),
         };
         return Err(not_held(
@@ -586,6 +695,8 @@ async fn save(
     };
     // Written last: a directory without it is not a seed.
     crate::commands::write_atomic(&dir.join(MANIFEST), &serde_json::to_vec(&manifest)?)?;
+    crate::restore::keep([]);
+    crate::commands::util::record_use(config, &store, lock, []).await?;
     Ok(Report::data(SeedReport {
         action: "Saved",
         key,
@@ -594,6 +705,7 @@ async fn save(
         bytes,
         metadata: manifest.metadata.len(),
         dir: dir.display().to_string(),
+        left_out: left_out.into_iter().cloned().collect(),
     }))
 }
 
@@ -614,7 +726,8 @@ async fn save_metadata(config: &Config, mirrors: Mirrors, dir: &Path) -> Result<
                 .map_err(rv_repo::RepoError::from)?;
             for (scope, path, entry) in entries {
                 let origin = rv_repo::cache_scope_repository(&scope);
-                // A row an earlier raeva wrote may hold a repository's text.
+                // A row whose repository is no http, https or file URL may
+                // hold a secret in that text, so it is not seeded.
                 if rv_config::stored_repository(origin) != origin {
                     continue;
                 }
@@ -762,34 +875,103 @@ impl Mirrors {
     }
 }
 
-fn recorded_routes(
-    lock_origins: &LockOrigins,
-    origins: &BTreeSet<&str>,
-    served: &[(String, String)],
-) -> Vec<(String, String)> {
-    // A repository no lock records may hold a secret in its URL.
-    let any = |repo: &str| {
-        let unrecorded = rv_config::stored_repository(repo) == rv_config::UNRECORDED_REPOSITORY;
-        origins.contains(ANY_REPOSITORY) && (unrecorded || !rv_config::url_holds_secret(repo))
-    };
-    (served.iter())
-        .filter(|(repo, _)| {
-            any(repo) || (origins.iter()).any(|origin| lock_origins.matches(origin, repo))
-        })
-        .cloned()
-        .collect()
+/// For each plugin file and build extension jar of `lock`, the routes
+/// `sync --frozen` takes a stored copy through: those of the plugin
+/// repositories it asks for the file, each platform with its own
+/// configuration and client. An extension jar the plugin tables do not
+/// hold is asked of every plugin repository the platform declares.
+fn plugin_routes(
+    lock: &Lockfile,
+    configs: &[Config],
+    clients: &[rv_repo::RepoClient],
+    models: Option<&[crate::commands::lock_inputs::ReactorModel]>,
+) -> HashMap<(ArtifactCoord, BlobId), Vec<ServedRoute>> {
+    let mut routes: HashMap<_, Vec<ServedRoute>> = HashMap::new();
+    for ((entry, config), client) in lock.platforms.iter().zip(configs).zip(clients) {
+        let policy = client.policy();
+        let repositories = crate::commands::sync::PluginRepositories::new(
+            config,
+            policy,
+            models.unwrap_or_default(),
+            &entry.platform,
+            None,
+        );
+        let mut add = |key: (ArtifactCoord, BlobId), repos: &[rv_repo::Repository]| {
+            let known = routes.entry(key).or_default();
+            known.extend(repos.iter().map(|repo| {
+                let route = client.served_route(repo);
+                ServedRoute {
+                    repo_url: rv_config::stored_repository(&repo.url).to_string(),
+                    ..route
+                }
+            }));
+        };
+        if let Some(tables) = &entry.plugins {
+            let reads = crate::commands::sync::ReadingSets::of(&tables.sets);
+            for file in entry.pinned_files() {
+                if reads.of_file(&file).next().is_none() {
+                    continue;
+                }
+                let candidates = repositories.candidates(policy, &tables.repo_ids, &reads, &file);
+                let key = (file.key.clone(), file.pin.clone());
+                add(key.clone(), &candidates.unwrap_or_default());
+                // A repository only a POM of a plugin's closure declares
+                // serves under the ids the tables record at its URL, as the
+                // resolution the frozen check runs reads it.
+                let recorded = (tables.repo_ids.iter())
+                    .filter(|(url, _)| !rv_lock::is_project_relative_origin(url));
+                let read = recorded.flat_map(|(url, ids)| {
+                    (ids.iter())
+                        .map(move |id| rv_repo::Repository::new(Some(id.clone()), url, true, false))
+                });
+                let admitted = policy
+                    .admit(read, rv_repo::Declaration::RemoteParent)
+                    .admitted;
+                add(key, &admitted);
+            }
+        }
+        let jars = (entry.modules.iter()).flat_map(|module| &module.extensions);
+        for jar in jars {
+            add((jar.coord(), jar.sha256.clone()), repositories.known());
+        }
+    }
+    routes
+}
+
+/// Whether `route` is one of `routes`, as the frozen check compares them.
+fn takes(origins: &LockOrigins, routes: &[ServedRoute], route: &ServedRoute) -> bool {
+    (routes.iter()).any(|known| rv_repo::same_route(origins, route, known))
+}
+
+/// The manifest entry for the file `key` pinned at `pin`. One coordinate
+/// may name files of other bytes, such as a dependency's `maven-core`
+/// beside the release jar the lock records, so the entry with those bytes
+/// is taken. Else a `required` file takes another entry of its coordinate,
+/// which its pin then refuses; an optional file the seed lacks has none.
+fn seed_entry<'a>(
+    entries: &BTreeMap<&str, Vec<&'a SeedFile>>,
+    key: &ArtifactCoord,
+    pin: &BlobId,
+    required: bool,
+) -> Option<&'a SeedFile> {
+    let found = entries.get(key.to_string().as_str())?;
+    let exact = (found.iter()).find(|file| file.sha256.eq_ignore_ascii_case(pin.as_str()));
+    exact.or(found.first().filter(|_| required)).copied()
 }
 
 /// Why a seed file is not restored.
 enum Refused {
     Missing,
     Mismatch,
+    /// Larger than [`rv_config::NetworkConfig::max_artifact_size`].
+    TooLarge,
 }
 
 async fn restore(
     config: &Config,
     lock: &Lockfile,
     files: &PinnedFiles<'_>,
+    unrouted: &[Unrouted],
     key: String,
     dir: &Path,
 ) -> Result<Report> {
@@ -801,9 +983,43 @@ async fn restore(
                 "{} holds no seed this raeva reads ({MANIFEST} is missing or of another format)",
                 dir.display()
             ),
-            "Save a seed with 'raeva seed save' after 'raeva sync --frozen'",
+            format!(
+                "Save a seed with '{}' after '{}'",
+                crate::output::command_line("seed save"),
+                crate::output::command_line("sync --frozen")
+            ),
         ));
     };
+    if !well_formed(&manifest.key) {
+        return Err(not_held(
+            format!(
+                "the seed in {} has a key that is not a valid seed key: {}",
+                dir.display(),
+                rv_maven_types::bounded(&manifest.key)
+            ),
+            save_again(),
+        ));
+    }
+    // The key starts `raeva-seed-{FORMAT}-{version}-{target}-`; only its
+    // last part is a digest.
+    let saved_here = key.rsplit_once('-').map(|(head, _)| format!("{head}-"));
+    if manifest.key.starts_with(&format!("raeva-seed-{FORMAT}-"))
+        && saved_here.is_some_and(|head| !manifest.key.starts_with(&head))
+    {
+        return Err(not_held(
+            format!(
+                "the seed in {} was saved by another raeva release or on another platform: its \
+                 key is {}, and this one's is {key}",
+                dir.display(),
+                rv_maven_types::bounded(&manifest.key)
+            ),
+            format!(
+                "Save a seed with this raeva: '{}' after '{}'",
+                crate::output::command_line("seed save"),
+                crate::output::command_line("sync --frozen")
+            ),
+        ));
+    }
     if manifest.key != key {
         return Err(not_held(
             format!(
@@ -812,20 +1028,30 @@ async fn restore(
                 dir.display(),
                 rv_maven_types::bounded(&manifest.key)
             ),
-            "Restore the seed saved under this lock's key, or save one with 'raeva seed save' \
-             after 'raeva sync --frozen'",
+            format!(
+                "Restore the seed saved under this lock's key, or save one with '{}' after '{}'",
+                crate::output::command_line("seed save"),
+                crate::output::command_line("sync --frozen")
+            ),
         ));
     }
-    let entries: BTreeMap<&str, &SeedFile> = (manifest.files.iter())
-        .map(|file| (file.coordinate.as_str(), file))
-        .collect();
+    let mut entries: BTreeMap<&str, Vec<&SeedFile>> = BTreeMap::new();
+    for file in &manifest.files {
+        entries
+            .entry(file.coordinate.as_str())
+            .or_default()
+            .push(file);
+    }
+    let entry = |key: &ArtifactCoord, pin: &BlobId, required: bool| {
+        seed_entry(&entries, key, pin, required)
+    };
     let blobs = dir.join(BLOBS);
     // A blob path is opened without following its last component only, so
     // the directory above it must be the seed's own.
     if !fs::symlink_metadata(&blobs).is_ok_and(|meta| meta.is_dir()) {
         return Err(not_held(
             format!("the seed in {} has no {BLOBS} directory", dir.display()),
-            "Delete the seed and save it again with 'raeva seed save' after 'raeva sync --frozen'",
+            save_again(),
         ));
     }
     let store = Store::open(&config.paths.store_dir)?;
@@ -835,7 +1061,7 @@ async fn restore(
         .map(|(key, pin)| {
             let (store, blobs, lock_origins) = (&store, &blobs, &lock_origins);
             let mirrors = &mirrors;
-            let entry = entries.get(key.to_string().as_str()).copied();
+            let entry = entry(key, pin, true);
             async move {
                 let Some(entry) = entry else {
                     return Ok::<_, CliError>(Err(Refused::Missing));
@@ -847,23 +1073,68 @@ async fn restore(
                     false => mirrors.restored(url),
                 };
                 let served: Vec<_> = (entry.served.iter())
-                    .filter_map(|(repo, endpoint)| Some((absolute(repo)?, absolute(endpoint)?)))
+                    .filter_map(|(repo, endpoint, id)| {
+                        Some(ServedRoute {
+                            repo_url: absolute(repo)?,
+                            endpoint_url: absolute(endpoint)?,
+                            endpoint_id: id.clone(),
+                        })
+                    })
                     .collect();
-                let restored = restore_file(store, blobs, key, pin, entry).await?;
+                let limit = config.network.max_artifact_size;
+                let restored = restore_file(store, blobs, key, pin, entry, limit).await?;
                 Ok(restored.map(|(blob, size)| (blob, size, served)))
             }
         })
         .buffered(config.network.fetch_concurrency())
         .collect::<Vec<_>>()
         .await;
-    let (mut missing, mut mismatched) = (Vec::new(), Vec::new());
+    let (mut missing, mut mismatched, mut too_large) = (Vec::new(), Vec::new(), Vec::new());
     let mut restored = Vec::new();
     for ((key, _), outcome) in files.keys().zip(outcomes) {
         match outcome? {
             Ok((blob, size, served)) => restored.push((key, blob, size, served)),
             Err(Refused::Missing) => missing.push(key.to_string()),
             Err(Refused::Mismatch) => mismatched.push(key.to_string()),
+            Err(Refused::TooLarge) => too_large.push(key.to_string()),
         }
+    }
+    let mut bare = Vec::new();
+    let mut left_out = Vec::new();
+    for file in unrouted {
+        let outcome = match entry(&file.key, &file.pin, file.required) {
+            Some(entry) => {
+                let limit = config.network.max_artifact_size;
+                restore_file(&store, &blobs, &file.key, &file.pin, entry, limit).await?
+            }
+            None if file.required => Err(Refused::Missing),
+            None => {
+                left_out.push(&file.key);
+                continue;
+            }
+        };
+        match outcome {
+            Ok((blob, size)) => bare.push((blob, size)),
+            Err(Refused::Missing) => missing.push(file.key.to_string()),
+            Err(Refused::Mismatch) => mismatched.push(file.key.to_string()),
+            Err(Refused::TooLarge) => too_large.push(file.key.to_string()),
+        }
+    }
+    if !too_large.is_empty() {
+        return Err(not_held(
+            format!(
+                "the seed in {} holds files over the size limit of {} bytes for {}",
+                dir.display(),
+                config.network.max_artifact_size,
+                listed(&too_large)
+            ),
+            format!(
+                "Raise the limit with {} if the files are that large, else delete the seed: \
+                 '{}' downloads the files",
+                rv_config::MAX_ARTIFACT_SIZE_ENV,
+                crate::output::command_line("sync --frozen")
+            ),
+        ));
     }
     if !mismatched.is_empty() {
         return Err(not_held(
@@ -872,8 +1143,7 @@ async fn restore(
                 dir.display(),
                 listed(&mismatched)
             ),
-            "Delete the seed: someone changed it after it was saved. 'raeva sync --frozen' \
-             downloads the files",
+            changed_seed(),
         ));
     }
     let lacks = |missing: &[String]| {
@@ -884,7 +1154,7 @@ async fn restore(
                 dir.display(),
                 listed(missing)
             ),
-            "Delete the seed and save it again with 'raeva seed save' after 'raeva sync --frozen'",
+            save_again(),
         )
     };
     if !missing.is_empty() {
@@ -911,19 +1181,15 @@ async fn restore(
     // refused seed leaves blobs no restore takes without a download.
     let (mut served, mut origins) = (Vec::new(), Vec::new());
     for ((key, blob, ..), routes) in restored.iter().zip(&routes) {
-        for (repo_url, endpoint_url) in routes {
-            served.push((
-                (*key).clone(),
-                blob.clone(),
-                repo_url.clone(),
-                endpoint_url.clone(),
-            ));
+        for route in routes {
+            served.push(((*key).clone(), blob.clone(), route.clone()));
             // As a restore from the lock records them: the pin, not the
             // route, vouches for the bytes, so a resolving sync takes them
             // only while raeva.lock pins them.
             let origin = rv_store::Origin {
-                repo_url: repo_url.clone(),
-                endpoint_url: endpoint_url.clone(),
+                repo_url: route.repo_url.clone(),
+                endpoint_url: route.endpoint_url.clone(),
+                endpoint_id: route.endpoint_id.clone(),
                 checksum_verified: false,
                 served: false,
             };
@@ -936,20 +1202,21 @@ async fn restore(
     if let Some(metadata) = metadata {
         write_metadata(config, metadata).await?;
     }
-    let blobs: BTreeSet<_> = restored.iter().map(|(_, blob, _, _)| blob).collect();
-    let bytes = (restored.iter())
+    let sizes: BTreeMap<_, _> = (restored.iter())
         .map(|(_, blob, size, _)| (blob, *size))
-        .collect::<BTreeMap<_, _>>()
-        .values()
-        .sum();
+        .chain(bare.iter().map(|(blob, size)| (blob, *size)))
+        .collect();
+    let (blobs, bytes) = (sizes.len(), sizes.values().sum());
+    crate::commands::util::record_use(config, &store, lock, []).await?;
     Ok(Report::data(SeedReport {
         action: "Restored",
         key,
-        files: restored.len(),
-        blobs: blobs.len(),
+        files: restored.len() + bare.len(),
+        blobs,
         bytes,
         metadata: rows,
         dir: dir.display().to_string(),
+        left_out: left_out.into_iter().cloned().collect(),
     }))
 }
 
@@ -1011,8 +1278,7 @@ async fn check_metadata(
                     seed.display(),
                     rv_maven_types::bounded(path)
                 ),
-                "Delete the seed: someone changed it after it was saved. 'raeva sync --frozen' \
-                 downloads the files",
+                changed_seed(),
             )
         };
         if !rows.is_empty() && !fs::symlink_metadata(&dir).is_ok_and(|meta| meta.is_dir()) {
@@ -1050,7 +1316,7 @@ async fn check_metadata(
                 }
             };
             if let (RowTable::Pom, Some((pin, origins))) = (row.table, pins.get(&row.path))
-                && Digest::of_bytes(pin.algorithm(), &content) != *pin
+                && rv_maven_types::Sha256::from_bytes(&content) != *pin
             {
                 let repo = rv_repo::cache_scope_repository(&row.scope);
                 if origins.is_empty()
@@ -1133,18 +1399,19 @@ async fn write_metadata(config: &Config, rows: Vec<CheckedRow>) -> Result<()> {
 }
 
 /// Put the seed's copy of `key` into the store, which takes it only when it
-/// matches `pin`.
+/// matches `pin`, reading no more than `limit` bytes and one chunk.
 async fn restore_file(
     store: &Store,
     blobs: &Path,
     key: &ArtifactCoord,
-    pin: &Digest,
+    pin: &BlobId,
     entry: &SeedFile,
+    limit: u64,
 ) -> Result<std::result::Result<(BlobId, u64), Refused>> {
     let Ok(blob) = BlobId::from_str(&entry.sha256) else {
         return Ok(Err(Refused::Mismatch));
     };
-    if pin.as_sha256().is_some_and(|pinned| *pinned != blob) {
+    if *pin != blob {
         return Ok(Err(Refused::Mismatch));
     }
     let path = blobs.join(blob.as_str());
@@ -1159,11 +1426,18 @@ async fn restore_file(
     let Some(file) = file else {
         return Ok(Err(Refused::Missing));
     };
-    let chunks = stream::try_unfold(tokio::fs::File::from_std(file), |mut file| async move {
+    let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let start = (tokio::fs::File::from_std(file), 0_u64, over.clone());
+    let chunks = stream::try_unfold(start, move |(mut file, total, over)| async move {
         let mut chunk = vec![0; 1 << 20];
         let read = file.read(&mut chunk).await?;
         chunk.truncate(read);
-        Ok::<_, io::Error>((read > 0).then(|| (chunk.into(), file)))
+        let total = total + read as u64;
+        if total > limit {
+            over.store(true, std::sync::atomic::Ordering::Relaxed);
+            return Err(io::Error::other("over the size limit"));
+        }
+        Ok::<_, io::Error>((read > 0).then(|| (chunk.into(), (file, total, over))))
     });
     let expect = Expect {
         sidecar: None,
@@ -1172,6 +1446,9 @@ async fn restore_file(
     match store.put_stream_verified(chunks, expect, Some(key)).await {
         Ok(verified) if verified.blob == blob => Ok(Ok((verified.blob, verified.size))),
         Ok(_) | Err(PutError::Mismatch { .. }) => Ok(Err(Refused::Mismatch)),
+        Err(PutError::Stream(_)) if over.load(std::sync::atomic::Ordering::Relaxed) => {
+            Ok(Err(Refused::TooLarge))
+        }
         Err(PutError::Stream(err)) => Err(CliError::io_at(&path)(err)),
         Err(PutError::Store(err)) => Err(err.into()),
     }
@@ -1199,6 +1476,27 @@ struct SeedReport {
     bytes: u64,
     metadata: usize,
     dir: String,
+    /// The jars of a Maven release whose data raeva carries that the seed
+    /// does not hold, which `raeva mvn` counts among the lock's files.
+    left_out: Vec<ArtifactCoord>,
+}
+
+/// How a report names `left_out`, the `[maven_release]` jars a seed does
+/// not hold: no check reads them, as raeva carries that release's data.
+fn left_out_note(left_out: &[ArtifactCoord]) -> Option<String> {
+    let version = left_out.first()?.version().to_string();
+    let jars: Vec<String> = (left_out.iter())
+        .map(|key| key.artifact_id().to_string())
+        .collect();
+    let (jar, them) = match left_out.len() {
+        1 => ("jar", "it"),
+        _ => ("jars", "them"),
+    };
+    Some(format!(
+        "raeva.lock also pins the {} {jar} of Maven {version}, which raeva carries the data \
+         of, so no check reads {them} and the seed leaves {them} out",
+        crate::commands::util::join_and(jars),
+    ))
 }
 
 impl CommandOutput for SeedReport {
@@ -1210,6 +1508,7 @@ impl CommandOutput for SeedReport {
             "bytes": self.bytes,
             "metadata": self.metadata,
             "path": self.dir,
+            "left_out": (self.left_out.iter()).map(ToString::to_string).collect::<Vec<_>>(),
         }))
     }
 
@@ -1222,7 +1521,11 @@ impl CommandOutput for SeedReport {
                 self.files, self.blobs, self.bytes, self.metadata, self.dir
             ),
         )?;
-        human.line(&self.key)
+        human.line(&self.key)?;
+        match left_out_note(&self.left_out) {
+            Some(note) => human.note(note),
+            None => Ok(()),
+        }
     }
 }
 
@@ -1260,6 +1563,31 @@ mod tests {
         assert!(Arc::ptr_eq(&rows[0].content, &rows[1].content));
     }
 
+    /// A version listing as large as a download takes, over 16 MiB, is
+    /// restored from the seed that saved it.
+    #[tokio::test]
+    async fn a_listing_as_large_as_a_download_takes_is_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let content = vec![b'x'; 17 << 20];
+        let sha256 = rv_maven_types::Sha256::from_bytes(&content);
+        std::fs::create_dir(dir.path().join(super::METADATA)).unwrap();
+        std::fs::write(dir.path().join("metadata").join(sha256.as_str()), &content).unwrap();
+        let row = SeedRow {
+            table: RowTable::VersionList,
+            scope: "https://repo.example/\u{1f}https://repo.example/\u{1f}id=r".to_string(),
+            path: "g/a/maven-metadata.xml".to_string(),
+            sha256: sha256.as_str().to_string(),
+            fetched_at: 0,
+            expires_at: 0,
+            checksum_checked: false,
+        };
+        let lock = rv_lock::Lockfile::new();
+        let origins = rv_lock::LockOrigins::for_root(dir.path());
+        let mirrors = super::Mirrors::default();
+        let rows = check_metadata(&lock, origins, mirrors, dir.path(), vec![row]).await;
+        assert_eq!(rows.unwrap().len(), 1);
+    }
+
     /// Rows that share one file still count once each toward what a
     /// restore writes, so a seed that repeats a large row is refused.
     #[tokio::test]
@@ -1285,6 +1613,47 @@ mod tests {
         let mirrors = super::Mirrors::default();
         let checked = check_metadata(&lock, origins, mirrors, dir.path(), rows).await;
         assert!(checked.is_err());
+    }
+
+    /// Of two manifest entries for one coordinate, a file takes the one
+    /// with its bytes; an optional file the seed lacks takes neither, and a
+    /// required one another, which its pin refuses.
+    #[test]
+    fn a_seed_entry_is_found_by_coordinate_and_digest() {
+        use rv_maven_types::{ArtifactCoord, Sha256};
+        let key = ArtifactCoord::new("org.apache.maven", "maven-core", "3.9.16", "jar", None);
+        let (dependency, release) = (Sha256::from_bytes(b"dep"), Sha256::from_bytes(b"rel"));
+        let file = |sha256: &Sha256| super::SeedFile {
+            coordinate: key.to_string(),
+            sha256: sha256.to_string(),
+            served: Vec::new(),
+        };
+        let files = [file(&dependency), file(&release)];
+        let mut entries = std::collections::BTreeMap::new();
+        entries.insert(key.to_string(), files.iter().collect::<Vec<_>>());
+        let entries = (entries.iter())
+            .map(|(coordinate, found)| (coordinate.as_str(), found.clone()))
+            .collect();
+        let found = |pin: &Sha256, required| {
+            super::seed_entry(&entries, &key, pin, required).map(|entry| entry.sha256.clone())
+        };
+        assert_eq!(found(&release, false), Some(release.to_string()));
+        assert_eq!(found(&dependency, true), Some(dependency.to_string()));
+        let absent = Sha256::from_bytes(b"absent");
+        assert_eq!(found(&absent, false), None);
+        assert_eq!(found(&absent, true), Some(dependency.to_string()));
+        // A digest the manifest spells in upper case is the same digest.
+        let upper = super::SeedFile {
+            coordinate: key.to_string(),
+            sha256: release.to_string().to_ascii_uppercase(),
+            served: Vec::new(),
+        };
+        let entries = std::collections::BTreeMap::from([(key.to_string(), vec![&upper])]);
+        let entries = (entries.iter())
+            .map(|(coordinate, found)| (coordinate.as_str(), found.clone()))
+            .collect();
+        let found = super::seed_entry(&entries, &key, &release, false);
+        assert!(found.is_some());
     }
 
     /// A mirror keeps its name beside a mirror of the same URL with none.

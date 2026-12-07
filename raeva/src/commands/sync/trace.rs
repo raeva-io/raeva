@@ -1,5 +1,5 @@
-//! The plugin trace: what a build's mojos resolve while they run, which no
-//! model names. Maven runs the build raeva.toml's `[plugins] trace` names
+//! The plugin recording: what a build's mojos resolve while they run, which no
+//! model names. Maven runs the build raeva.toml's `[plugins] record` names
 //! once, online, on a local repository that holds what the plugin tables
 //! lock; each file it adds is fetched again by raeva, checked against
 //! Maven's bytes, and pinned in a `trace` set keyed by the build's launcher
@@ -18,65 +18,29 @@ use rv_maven_types::{ArtifactCoord, BlobId, Digest, Sha1, Sha256};
 use rv_repo::{ArtifactRequest, FetchArtifact, RepoClient, RepoError, Repository};
 use rv_store::{Origin, Store};
 
+use super::put_back::PutBack;
 use crate::commands::lock_inputs::ReactorModel;
 use crate::error::{CliError, Result};
 use crate::session::Session;
 
-/// The `sha256:` the trace set is keyed by: the launcher, arguments and
-/// forwarded options of the build `config` traces, and the static sets it
-/// ran with; `None` when it traces none. Another value means the trace is
-/// stale.
+/// The `sha256:` the trace set is keyed by: the launcher and arguments of
+/// the build `config` traces, and the static sets it ran with; `None` when
+/// it traces none. Another value means the trace is stale. The `-D` and
+/// `-P` options are not in it: what they change in the resolution makes
+/// the static sets stale, and a file a plugin then misses fails the
+/// offline build, which says to record it again.
 pub(crate) fn trace_key(config: &Config, tables: &PluginTables) -> Option<String> {
     let trace = config.plugin_trace()?;
-    let mvn = trace.mvn.as_deref().unwrap_or("mvn");
+    let mvn = rv_config::project_launcher_name(&config.project_root, config.plugin_launcher());
     let mut text = "trace\n".to_string();
-    push_line(&mut text, "mvn", &[mvn]);
+    push_line(&mut text, "mvn", &[mvn.as_str()]);
     for arg in &trace.args {
         push_line(&mut text, "arg", &[arg]);
-    }
-    // Maven reads the `-D` options, of `.mvn/maven.config` too, into
-    // properties, the last value of a name winning, and its JVM those of
-    // `.mvn/jvm.config` into system properties, which Maven sets the
-    // former over. The build's local repository is raeva's.
-    let line = config.maven_command_line();
-    let defines: BTreeMap<&str, &str> = (line.defines.iter())
-        .map(|define| rv_config::maven_config::define_property(define))
-        .collect();
-    for (&name, value) in &defines {
-        if !LOCAL_REPOSITORY_PROPERTIES.contains(&name) {
-            push_line(&mut text, "option -D", &[name, value]);
-        }
-    }
-    for (name, value) in config.jvm_config_properties() {
-        let name = name.as_str();
-        if !LOCAL_REPOSITORY_PROPERTIES.contains(&name) && !defines.contains_key(name) {
-            push_line(&mut text, "jvm -D", &[name, value]);
-        }
-    }
-    // Plugins read the JVM option variables' too, such as `-Dartifact` in
-    // `MAVEN_OPTS` for `dependency:get`.
-    for (name, (value, _)) in keyed_jvm_options(config) {
-        push_line(&mut text, "environment -D", &[&name, &value]);
-    }
-    // Maven 3.9 selects profiles by set membership, so the key holds the
-    // ids each `-P` action names, however they are spelled and ordered.
-    let mut profiles = BTreeSet::new();
-    let written = (line.profiles.iter()).map(|ids| ("-P", ids.clone()));
-    for (_, value) in
-        (forwarded(config).into_iter().chain(written)).filter(|(option, _)| *option == "-P")
-    {
-        for (inactive, id) in rv_config::maven_config::profile_actions(&value) {
-            profiles.insert((inactive, id.to_string()));
-        }
-    }
-    for (inactive, id) in profiles {
-        let action = rv_config::maven_config::profile_action(inactive, &id);
-        push_line(&mut text, "option -P", &[&action]);
     }
     for set in tables
         .sets
         .iter()
-        .filter(|set| set.role != PluginRole::Trace)
+        .filter(|set| set.role != PluginRole::Record)
     {
         push_line(&mut text, "set", &[&set.key]);
     }
@@ -94,51 +58,25 @@ fn push_line(text: &mut String, tag: &str, fields: &[&str]) {
     text.push('\n');
 }
 
-/// [`Config::jvm_option_properties`], with the project's POM files as
-/// reactor discovery finds them on this machine. Discovery does not read
-/// the options among the trace's arguments.
-pub(crate) fn jvm_option_properties(config: &Config) -> BTreeMap<String, (String, &'static str)> {
-    config.jvm_option_properties(|| {
-        let options = (config.plugin_trace().into_iter())
-            .flat_map(|trace| &trace.args)
-            .any(|arg| arg.starts_with('-'));
-        let config = config.recording_only_into(&rv_maven_model::HostReads::default());
-        // The sync's own discovery reports what this one would log.
-        let found = tracing::dispatcher::with_default(&tracing::Dispatch::none(), || {
-            rv_resolver::Workspace::discover_project(&config, None)
-                .and_then(|workspace| workspace.project_poms(options))
-        });
-        found.map_err(|error| error.to_string())
-    })
-}
-
-/// The system properties of the JVM option variables that key the trace,
-/// each with its value and channel: those the local repository raeva sets
-/// and a `-D` on the command line or in `.mvn/maven.config` do not override.
-pub(crate) fn keyed_jvm_options(config: &Config) -> BTreeMap<String, (String, &'static str)> {
-    let line = config.maven_command_line();
-    let defines: BTreeSet<&str> = (line.defines.iter())
-        .map(|define| rv_config::maven_config::define_property(define).0)
-        .collect();
-    let mut options = jvm_option_properties(config);
-    options.retain(|name, _| {
-        !LOCAL_REPOSITORY_PROPERTIES.contains(&name.as_str()) && !defines.contains(name.as_str())
-    });
-    options
-}
-
 /// The `-D` and `-P` options the resolution read that the traced `mvn`
 /// does not read itself: raeva's, then `active_profiles` and
 /// `inactive_profiles`. It reads `.mvn/maven.config` and settings.xml.
 /// [`option_args`] writes each so Maven reads it as raeva did.
-fn forwarded(config: &Config) -> Vec<(&'static str, String)> {
+pub(crate) fn forwarded(config: &Config) -> Vec<(&'static str, String)> {
     let line = config.command_line();
     let defines = (line.defines.iter()).map(|define| ("-D", define.clone()));
-    let profiles = (line.profiles.iter()).chain(config.added_active_profiles());
-    let inactive = (config.inactive_profiles.iter()).map(|id| ("-P", format!("!{id}")));
-    (defines.chain(profiles.map(|ids| ("-P", ids.clone()))))
-        .chain(inactive)
+    let profiles = (line.profiles.iter()).map(|ids| ("-P", ids.clone()));
+    (defines.chain(profiles))
+        .chain(project_profiles(config))
         .collect()
+}
+
+/// The `-P` options of raeva.toml's `active_profiles` and
+/// `inactive_profiles`, which `mvn` does not read itself.
+pub(crate) fn project_profiles(config: &Config) -> Vec<(&'static str, String)> {
+    let active = (config.added_active_profiles().iter()).map(|ids| ("-P", ids.clone()));
+    let inactive = (config.inactive_profiles.iter()).map(|id| ("-P", format!("!{id}")));
+    active.chain(inactive).collect()
 }
 
 /// `option` and `value` as Maven reads them as `option value`: attached,
@@ -146,7 +84,7 @@ fn forwarded(config: &Config) -> Vec<(&'static str, String)> {
 /// `-c`, would be read as one, unless it starts with `=`, where Maven
 /// would split an attached `-P=a` at the `=`, or is empty, where a bare
 /// `-P` would take the next argument.
-fn option_args(option: &str, value: &str) -> Vec<String> {
+pub(crate) fn option_args(option: &str, value: &str) -> Vec<String> {
     match value.is_empty() || value.starts_with('=') {
         true => vec![option.to_string(), value.to_string()],
         false => vec![format!("{option}{value}")],
@@ -177,7 +115,7 @@ fn with_local_repository(args: &[String], m2: &Path) -> Vec<String> {
     all
 }
 
-/// The option the traced build's JVM gets through `JDK_JAVA_OPTIONS`,
+/// The option the recorded build's JVM gets through `JDK_JAVA_OPTIONS`,
 /// which the java launcher of JDK 9 and later reads, every JVM the build
 /// forks included, and JDK 8 does not: it turns off HotSpot's Base64
 /// intrinsics, through whose x86-64 decoder CVE-2026-114938 (Java4Shell)
@@ -204,7 +142,7 @@ enum Hardening {
 }
 
 impl Hardening {
-    /// The word the traced build's shell reads ([`rv_maven_model::mavenrc::TracedLaunch::Sourced`]).
+    /// The word the recorded build's shell reads ([`rv_maven_model::mavenrc::TracedLaunch::Sourced`]).
     fn word(self) -> &'static [u8] {
         match self {
             Self::Off => b"run\n",
@@ -214,7 +152,7 @@ impl Hardening {
     }
 }
 
-/// Whether the traced build gets [`HARDENING`], as `mvn` holds the
+/// Whether the recorded build gets [`HARDENING`], as `mvn` holds the
 /// variables `shell` once the mavenrc files `files` ran, with
 /// `.mvn/jvm.config` `jvm_config`, on the JDK `release`. It does only on a
 /// HotSpot JDK whose release file names 11 or later, and where no option
@@ -276,7 +214,7 @@ fn hardening(
         return Err(CliError::Config(
             rv_config::ConfigError::UnreadHostProperty(format!(
                 "{channel}{by} {why}, after the {HARDENING} raeva gives the build [plugins] \
-                 trace runs in JDK_JAVA_OPTIONS, so the build would run with HotSpot's Base64 \
+                 record runs in JDK_JAVA_OPTIONS, so the build would run with HotSpot's Base64 \
                  intrinsics (CVE-2026-114938); take it out of {channel}"
             )),
         ));
@@ -396,7 +334,7 @@ fn refuse_lost_by_exec(
     };
     Err(CliError::Config(
         rv_config::ConfigError::UnreadHostProperty(format!(
-            "{}, which mvn sources, {why}; the launcher of the build [plugins] trace runs \
+            "{}, which mvn sources, {why}; the launcher of the build [plugins] record runs \
              starts a mvn of its own, which skips them after raeva sourced them, so it would \
              not have that: export it in them instead, or run both raeva and mvn with \
              MAVEN_SKIP_RC=1",
@@ -405,28 +343,28 @@ fn refuse_lost_by_exec(
     ))
 }
 
-/// Why the traced build cannot run: its launcher would source the mavenrc
+/// Why the recorded build cannot run: its launcher would source the mavenrc
 /// files again.
 fn unsourced(error: rv_maven_model::mavenrc::UnsourcedLauncher) -> CliError {
     CliError::Config(rv_config::ConfigError::UnreadHostProperty(format!(
-        "{}, which mvn sources, may run again when {} starts the build [plugins] trace runs, \
+        "{}, which mvn sources, may run again when {} starts the build [plugins] record runs, \
          after raeva read them, and give it values raeva does not see: it reads them its own \
-         way, which may not skip them; run both raeva and mvn with MAVEN_SKIP_RC=1 to trace \
+         way, which may not skip them; run both raeva and mvn with MAVEN_SKIP_RC=1 to record \
          the build",
         listed(&error.files),
         error.launcher.display()
     )))
 }
 
-/// The longest line of the traced build's output raeva matches: of a
+/// The longest line of the recorded build's output raeva matches: of a
 /// longer one, only this much.
 const LINE: usize = 8 * 1024;
 
-/// How much of the traced build's output a JVM that refuses [`HARDENING`]
+/// How much of the recorded build's output a JVM that refuses [`HARDENING`]
 /// writes before it says so, at most: it says so before anything else runs.
 const HEAD: usize = 64 * 1024;
 
-/// What raeva holds that the traced build's output may select and never
+/// What raeva holds that the recorded build's output may select and never
 /// supply: the plugins of the platform's tables, by `g:a:v`, the files that
 /// hold their goals, and the artifactIds of the reactor's modules.
 struct Known<'a> {
@@ -445,16 +383,13 @@ impl Known<'_> {
                 && coordinate.classifier().is_none()
                 && coordinate.gav.to_string() == plugin
         })?;
-        let Some(Digest::Sha256(sha256)) = jar.pin() else {
-            return None;
-        };
-        let blob: BlobId = sha256.to_string().parse().ok()?;
-        (rv_resolver::plugin_goals(&self.store.get_path(&blob)).into_iter())
+        let blob = jar.sha256()?;
+        (rv_resolver::plugin_goals(&self.store.get_path(blob)).into_iter())
             .find(|known| known.as_bytes() == goal)
     }
 }
 
-/// A failure the traced build's output shows, each found by a fixed
+/// A failure the recorded build's output shows, each found by a fixed
 /// pattern and told in raeva's words.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Failure {
@@ -533,7 +468,7 @@ struct Failed {
     module: Option<usize>,
 }
 
-/// What raeva takes from one run of the traced build's output as it reads
+/// What raeva takes from one run of the recorded build's output as it reads
 /// it a line at a time, and drops each line: whether lines match a few
 /// fixed patterns, and which of raeva's own names Maven's failure line
 /// selects.
@@ -577,18 +512,38 @@ impl Seen {
     }
 }
 
-/// [`Failed`] of `line`, when it is Maven's
+/// The goal and module Maven's failure line names, as it spells them.
+pub(crate) struct FailedGoal<'a> {
+    /// The `g:a:v:goal` word, when it has four parts.
+    pub(crate) goal: Option<&'a [u8]>,
+    /// The artifactId after `on project`.
+    pub(crate) module: Option<&'a [u8]>,
+}
+
+/// The goal and module of `line`, when it is Maven's
 /// `[ERROR] Failed to execute goal <g>:<a>:<v>:<goal> (<execution>) on
 /// project <artifactId>: ...` or `[ERROR] Failed to execute goal on project
-/// <artifactId>: ...`. Only names raeva holds are taken, and the execution
-/// never.
-fn failed(line: &[u8], known: &Known<'_>) -> Option<Failed> {
+/// <artifactId>: ...`: the `g:a:v:goal` word, when it has four parts, and
+/// the artifactId, as the line spells them. The execution never.
+pub(crate) fn failed_goal(line: &[u8]) -> Option<FailedGoal<'_>> {
     let rest = line.strip_prefix(b"[ERROR] Failed to execute goal ")?;
-    let mut failed = Failed::default();
     let word = rest.split(|&b| b == b' ').next().unwrap_or_default();
-    let parts: Vec<&[u8]> = word.split(|&b| b == b':').collect();
-    if let [group, artifact, version, goal] = parts[..] {
-        let plugin = [group, artifact, version].join(&b':');
+    let goal = (word.split(|&b| b == b':').count() == 4).then_some(word);
+    const PROJECT: &[u8] = b" on project ";
+    let module = (line.windows(PROJECT.len()))
+        .position(|part| part == PROJECT)
+        .and_then(|at| line[at + PROJECT.len()..].split(|&b| b == b':').next());
+    Some(FailedGoal { goal, module })
+}
+
+/// [`Failed`] of `line`, as [`failed_goal`] reads it: only names raeva
+/// holds are taken.
+fn failed(line: &[u8], known: &Known<'_>) -> Option<Failed> {
+    let FailedGoal { goal, module } = failed_goal(line)?;
+    let mut failed = Failed::default();
+    if let Some(word) = goal {
+        let parts: Vec<&[u8]> = word.split(|&b| b == b':').collect();
+        let (plugin, goal) = (parts[..3].join(&b':'), parts[3]);
         failed.plugin = (known.plugins.iter()).position(|known| known.as_bytes() == plugin);
         let plain = !goal.is_empty()
             && goal.len() <= 64
@@ -597,13 +552,8 @@ fn failed(line: &[u8], known: &Known<'_>) -> Option<Failed> {
             failed.goal = known.goal(known.plugins[plugin], goal);
         }
     }
-    const PROJECT: &[u8] = b" on project ";
-    let at = (line.windows(PROJECT.len())).position(|part| part == PROJECT);
-    if let Some(at) = at {
-        let name = line[at + PROJECT.len()..].split(|&b| b == b':').next();
-        failed.module = (known.modules.iter())
-            .position(|module| name.is_some_and(|name| module.as_bytes() == name));
-    }
+    failed.module = (known.modules.iter())
+        .position(|known| module.is_some_and(|name| known.as_bytes() == name));
     Some(failed)
 }
 
@@ -658,7 +608,7 @@ async fn scan(
     }
 }
 
-/// Refuse what the traced build cannot be given as the resolution read
+/// Refuse what the recorded build cannot be given as the resolution read
 /// it: a profile id of raeva.toml or config.toml that `-P` would split,
 /// trim, negate or expand, or a reactor selection, with which it would run
 /// only some of the modules raeva locks.
@@ -668,7 +618,7 @@ pub(super) fn check_forwarded(config: &Config) -> Result<()> {
             origin: origin.clone(),
             message: format!(
                 "it holds {option}, which picks the modules a build runs, so the build \
-                 [plugins] trace runs would not build the whole reactor raeva locks and would \
+                 [plugins] record runs would not build the whole reactor raeva locks and would \
                  miss what the other modules' plugins fetch; take it out where raeva traces \
                  the build"
             ),
@@ -684,7 +634,7 @@ pub(super) fn check_forwarded(config: &Config) -> Result<()> {
     }) {
         return Err(CliError::Usage(format!(
             "profile id {id:?} in active_profiles or inactive_profiles cannot be given to the \
-             build [plugins] trace runs, which reads it as `-P` does; rename the profile or \
+             build [plugins] record runs, which reads it as `-P` does; rename the profile or \
              drop the id"
         )));
     }
@@ -693,7 +643,7 @@ pub(super) fn check_forwarded(config: &Config) -> Result<()> {
 
 /// Whether `tables` hold at most one trace, of the build `config` names.
 pub(crate) fn traces_hold(config: &Config, tables: &PluginTables) -> bool {
-    let mut traced = (tables.sets.iter()).filter(|set| set.role == PluginRole::Trace);
+    let mut traced = (tables.sets.iter()).filter(|set| set.role == PluginRole::Record);
     match (traced.next(), traced.next()) {
         (None, _) => true,
         (Some(set), None) => trace_key(config, tables).is_some_and(|key| set.key == key),
@@ -723,7 +673,7 @@ pub(crate) fn traced_on<'a>(
         .filter_map(|entry| entry.plugins.as_ref())
         .flat_map(|tables| {
             (tables.sets.iter())
-                .filter(|set| set.role == PluginRole::Trace)
+                .filter(|set| set.role == PluginRole::Record)
                 .map(move |set| (tables, set))
         });
     match (traced.next(), traced.next()) {
@@ -737,33 +687,91 @@ pub(crate) fn traced_on<'a>(
 /// its first of this OS and architecture. Only a plain online sync calls
 /// this: the build runs the project's code. A file raeva.lock pins, such as
 /// one of the trace this replaces, keeps its bytes unless `update`. On
-/// failure or cancellation, raeva.lock gets back the bytes it held before
-/// an `--update` sync, unless another write changed it meanwhile. Returns
-/// the lock it wrote, if it wrote one.
+/// failure, raeva.lock gets back the bytes it held before the sync
+/// (`put_back`), unless another write changed it meanwhile. Returns the
+/// lock it wrote, if it wrote one.
 pub(super) async fn trace(
     session: &Session,
     config: &Config,
     start: Start,
     update: bool,
+    platforms: &[rv_lock::Platform],
     allow_missing_checksums: bool,
+    put_back: &mut PutBack,
 ) -> Result<Option<rv_lock::Lockfile>> {
     let Start {
+        again,
+        build,
         models,
         written,
-        previous,
+        store,
     } = start;
-    let mut put_back = PutBack {
-        config,
-        output: session.output(),
-        project_root: session.project_root(),
-        written,
-        previous,
-    };
     let mode = super::Mode::trace(allow_missing_checksums);
-    let traced = trace_build(session, config, &models, mode, update, &put_back.written).await;
+    // The sync with the options of this one: raeva.toml and raeva.lock are
+    // put back without what its `--build` wrote.
+    let mut words = vec!["sync".to_string()];
+    let given = config.command_line();
+    let shell_word = crate::commands::util::shell_word;
+    words.extend(
+        given
+            .profiles
+            .iter()
+            .map(|ids| shell_word(&format!("-P{ids}"))),
+    );
+    // A `-D` is named, not repeated: any value may hold a secret, as a
+    // URL with a token in its query does.
+    let mut defines: Vec<String> = Vec::new();
+    for define in &given.defines {
+        let name = shell_word(&format!(
+            "-D{}",
+            define.split('=').next().unwrap_or_default()
+        ));
+        if !defines.contains(&name) {
+            defines.push(name);
+        }
+    }
+    for settings in &given.settings {
+        words.push("-s".to_string());
+        words.push(crate::commands::util::path_word(
+            Path::new(settings),
+            cfg!(windows),
+        ));
+    }
+    if update {
+        words.push("--update".to_string());
+    }
+    if !platforms.is_empty() {
+        let pairs: Vec<String> = platforms.iter().map(rv_lock::Platform::os_arch).collect();
+        words.push(format!("--platforms {}", pairs.join(",")));
+    }
+    if allow_missing_checksums {
+        words.push("--allow-missing-checksums".to_string());
+    }
+    if !build.is_empty() {
+        words.push("--build".to_string());
+        words.extend(
+            build
+                .iter()
+                .map(|target| crate::commands::util::shell_word(target)),
+        );
+    }
+    if again {
+        words.push("--record".to_string());
+    }
+    let command = crate::output::command_line(&words.join(" "));
+    let retry = match defines.is_empty() {
+        true => format!("'{command}' again"),
+        false => format!(
+            "'{command}'\nwith your -D options again: {}",
+            defines.join(", ")
+        ),
+    };
+    let traced = trace_build(
+        session, config, &store, &models, mode, update, again, &written, &retry, put_back,
+    )
+    .await;
     let restored = match &traced {
         Ok(Ended::Recorded(_)) => false,
-        _ if put_back.previous.is_none() => false,
         _ => {
             let guard = super::lockfile_guard(config, session.project_root(), session.output());
             match guard.await {
@@ -772,10 +780,10 @@ pub(super) async fn trace(
             }
         }
     };
-    put_back.previous = None;
-    let (held, again) = match restored {
-        true => ("is as it was before this sync", "raeva sync --update"),
-        false => ("holds no trace of it", "raeva sync"),
+    let held = match (restored, again) {
+        (true, _) => "is as it was before this sync",
+        (false, true) => "holds no new recording",
+        (false, false) => "holds no recording of it",
     };
     if traced.is_err() && restored {
         session
@@ -785,62 +793,10 @@ pub(super) async fn trace(
     match traced? {
         Ended::Recorded(written) => Ok(written),
         Ended::Failed { failure, rerun } => Err(CliError::Message(format!(
-            "the traced build failed{failure}, so raeva.lock {held}. raeva does not show or keep \
-             the build's output: to see it, {rerun}. Make the build pass in this checkout, where \
-             raeva.toml and raeva.lock may be new files to it, then run '{again}' again"
+            "the recorded build failed{failure}, so raeva.lock {held}. raeva does not show or keep \
+             the build's output: to see it, {rerun}. Make the build pass in a clean checkout, where \
+             raeva.toml and raeva.lock may be new files to it, then run {retry}"
         ))),
-    }
-}
-
-/// raeva.lock as an `--update` sync found it, to put back over the bytes
-/// the sync wrote when the trace does not record: also when the sync is
-/// cancelled during the build, as a drop.
-struct PutBack<'a> {
-    config: &'a Config,
-    output: &'a crate::output::Output,
-    project_root: &'a Path,
-    written: Option<Vec<u8>>,
-    previous: Option<Vec<u8>>,
-}
-
-impl PutBack<'_> {
-    /// Put back the previous bytes once, under the lockfile guard the
-    /// caller holds, unless another write changed raeva.lock. Bytes the
-    /// sync left as they were stay unwritten, as a link raeva does not
-    /// write through.
-    fn put_back(&mut self) -> Result<bool> {
-        let path = &self.config.lock_path;
-        match self.previous.take() {
-            Some(previous) if super::lock_bytes(path) == self.written => {
-                if self.written.as_ref() != Some(&previous) {
-                    crate::commands::util::write_atomic(path, &previous)?;
-                }
-                Ok(true)
-            }
-            _ => Ok(false),
-        }
-    }
-}
-
-impl Drop for PutBack<'_> {
-    fn drop(&mut self) {
-        if self.previous.is_none() {
-            return;
-        }
-        // As a failed trace waits, before the process exits.
-        let output = self.output;
-        let guard = rv_lock::LockfileGuard::acquire(
-            &self.config.paths.cache_dir,
-            self.project_root,
-            std::time::Duration::from_secs(60),
-            || output.step("Waiting for another raeva sync of this project to finish..."),
-        );
-        match guard.is_ok_and(|_guard| self.put_back().unwrap_or(false)) {
-            true => output.note("raeva.lock is as it was before this sync"),
-            false => output.note(
-                "raeva.lock may not be as this sync found it; run 'raeva sync --update' again",
-            ),
-        }
     }
 }
 
@@ -848,35 +804,51 @@ impl Drop for PutBack<'_> {
 /// build runs without it, so another sync may write raeva.lock meanwhile:
 /// the trace is then not recorded, and the lock not put back.
 pub(super) struct Start {
+    /// Whether to record the build again, also where raeva.lock holds a
+    /// recording of it: `--record` asks for it, as what decides a
+    /// formatter's downloads, such as its configuration, is outside the
+    /// key.
+    pub(super) again: bool,
+    /// The phases and goals of a `--build` sync, empty for another, which
+    /// a failed build names to run again.
+    pub(super) build: Vec<String>,
     /// The models the sync resolved.
     pub(super) models: Vec<ReactorModel>,
     /// raeva.lock as the sync left it.
     pub(super) written: Option<Vec<u8>>,
-    /// Under `--update`, raeva.lock as the sync found it.
-    pub(super) previous: Option<Vec<u8>>,
+    /// The sync's store, held until the trace records its lock, so no
+    /// `raeva store gc` runs between the sync's record and the trace's.
+    pub(super) store: Store,
 }
 
-/// How the traced build ended: recorded, with the lock it wrote, if any,
+/// How the recorded build ended: recorded, with the lock it wrote, if any,
 /// or failed, as where and how, with how to run it again.
 enum Ended {
     Recorded(Option<rv_lock::Lockfile>),
     Failed { failure: String, rerun: String },
 }
 
+/// `store` is the sync's: the trace opens none of its own, so no `raeva
+/// store gc` runs between the sync's record of the lock and the trace's.
+#[allow(clippy::too_many_arguments)]
 async fn trace_build(
     session: &Session,
     config: &Config,
+    store: &Store,
     models: &[ReactorModel],
     mode: super::Mode,
     update: bool,
+    again: bool,
     written: &Option<Vec<u8>>,
+    retry: &str,
+    put_back: &PutBack,
 ) -> Result<Ended> {
     let Some(traced) = config.plugin_trace() else {
         return Ok(Ended::Recorded(None));
     };
     let path = &config.lock_path;
     let mut lock = crate::commands::util::read_lockfile_at(path)?;
-    if traced_here(config, &lock.platforms)? {
+    if !again && traced_here(config, &lock.platforms)? {
         return Ok(Ended::Recorded(None));
     }
     let host = rv_lock::Platform::current()?.os_arch();
@@ -895,17 +867,21 @@ async fn trace_build(
         })
         .or(here.first().copied())
     else {
+        if again {
+            return Err(CliError::Usage(format!(
+                "--record records the build on this machine's OS and architecture, {host}, \
+                 which raeva.lock has no platform of; add it with --platforms"
+            )));
+        }
         return Ok(Ended::Recorded(None));
     };
     let mut files = lock.platforms[at]
         .plugin_files()
         .expect("the platform holds plugin tables");
-    let key = trace_key(config, &files.tables).expect("raeva.toml names a trace");
-    files.retain_sets(|set| set.role != PluginRole::Trace);
+    let key = trace_key(config, &files.tables).expect("raeva.toml names a recording");
+    files.retain_sets(|set| set.role != PluginRole::Record);
 
-    let work = tempfile::Builder::new()
-        .prefix("plugin-trace-")
-        .tempdir_in(&config.paths.cache_dir)
+    let work = rv_fs::RunDir::create(&config.paths.cache_dir, "plugin-trace-")
         .map_err(CliError::io_at(&config.paths.cache_dir))?;
     let m2 = work.path().join("m2");
     let export = crate::commands::export_m2::ExportM2Args {
@@ -916,6 +892,7 @@ async fn trace_build(
         with_sources: false,
         with_javadocs: false,
         plan_json: false,
+        private: false,
     };
     // The build runs on the static tables of the platform it traces: a
     // file the trace this replaces pinned, or only another platform pins,
@@ -929,46 +906,68 @@ async fn trace_build(
     export_config.lock_path = work.path().join("raeva.lock");
     // The lock holds the tables without the trace this sync makes.
     if let Some(plugins) = export_config.plugins.as_mut() {
-        plugins.trace = None;
+        plugins.record = None;
     }
     let exported_lock = export_config.lock_path.clone();
     exported.write_atomic(&exported_lock)?;
     let output = session.output();
     if output.shows_progress() {
-        output.step("Tracing the plugins of the build...");
+        output.step("Recording the plugins of the build...");
     }
     // Its notes, such as that raeva.lock is up to date, are not this sync's.
     let quiet = session.with_output(output.quieted());
     crate::commands::export_m2::run_with(&export, &quiet, export_config, true).await?;
     let before = files_under(&m2)?;
 
-    let mvn = traced.launcher(&config.project_root)?;
+    let copied = super::clean_copy::copy(&config.project_root, &work.path().join("src")).await?;
+    if copied.is_none() {
+        output.note(
+            "The project is in no git work tree, so the recorded build runs in the project \
+             directory, where what an earlier build left may keep it from downloading what a \
+             build in a fresh clone downloads",
+        );
+    }
+    let root = copied.unwrap_or_else(|| config.project_root.clone());
+    let shown = rv_config::project_launcher(&config.project_root, config.plugin_launcher())?;
+    // The copy's own wrapper, which runs in the copy; messages name the
+    // project's.
+    let canonical = std::fs::canonicalize(&config.project_root).map(|p| rv_fs::plain_path(&p));
+    let inside = (shown.strip_prefix(&config.project_root).ok())
+        .or_else(|| shown.strip_prefix(canonical.as_ref().ok()?).ok())
+        .map(Path::to_path_buf);
+    let mvn = match inside {
+        Some(inside) if root != config.project_root => root.join(inside),
+        _ => shown.clone(),
+    };
     let options = forwarded(config);
     let launch = rv_maven_model::mavenrc::traced_launch(&mvn, HARDENING).map_err(unsourced)?;
-    let store = Store::open(&config.paths.store_dir)?;
     let known = Known {
         plugins: (files.tables.sets.iter())
             .filter(|set| matches!(set.role, PluginRole::Plugin | PluginRole::BuildExtension))
             .filter_map(|set| set.coordinates.first().map(String::as_str))
             .collect(),
         artifacts: &files.artifacts,
-        store: &store,
+        store,
         modules: (models.iter())
             .flat_map(|model| model.workspace.modules())
             .map(|module| module.gav().artifact_id.as_str())
             .collect(),
     };
+    warn_of_maven_rules(output);
     let mut harden = true;
     let mut noted = false;
     let (status, started, hardened, seen) = loop {
         let run = TraceRun {
             config,
+            work: &work,
+            root: &root,
             output,
             mvn: &mvn,
+            shown: &shown,
             known: &known,
             options: &options,
             args: with_local_repository(&traced.args, &m2),
-            arg_count: traced.args.len(),
+            targets: &traced.args,
             harden,
             noted,
         };
@@ -978,7 +977,7 @@ async fn trace_build(
         if !status.success() && hardened && seen.rejected_hardening() {
             harden = false;
             output.note(&format!(
-                "The JVM of the traced build does not know {HARDENING}; tracing it again \
+                "The JVM of the recorded build does not know {HARDENING}; recording it again \
                  without that option"
             ));
             // Lets a Ctrl-C that came with the exit stop the sync first.
@@ -987,6 +986,7 @@ async fn trace_build(
         }
         break (status, started, hardened, seen);
     };
+    crate::commands::mvn::sweep_runs(&config.paths.cache_dir, Some(&work), work.excludes());
     if !status.success() {
         let mut failure = String::new();
         if let Some(failed) = &seen.failed {
@@ -1011,7 +1011,7 @@ async fn trace_build(
             launch,
             rv_maven_model::mavenrc::TracedLaunch::Sourced { .. }
         );
-        let rerun = rerun(config, &mvn, &options, sourced, hardened);
+        let rerun = rerun(config, &shown, &traced.args, &options, sourced, hardened);
         return Ok(Ended::Failed { failure, rerun });
     }
 
@@ -1024,24 +1024,20 @@ async fn trace_build(
     }
     let found = lock.clone();
     let entry = &lock.platforms[at];
-    let candidates = candidate_repositories(config, &client, &store, models, &lock, entry, &files);
+    let candidates = candidate_repositories(config, &client, store, models, &lock, entry, &files);
     let Some((repos, declared)) = candidates.await? else {
         session.output().note(&format!(
-            "raeva.lock has no trace of platform '{}': its plugins resolve from a repository \
+            "raeva.lock has no recording of platform '{}': its plugins resolve from a repository \
              the project's own POMs do not declare, which only a sync of that platform can \
-             check; run 'raeva sync' with it among the platforms",
-            entry.platform
+             check; run '{}' with it among the platforms",
+            entry.platform,
+            crate::output::command_line("sync")
         ));
         return Ok(Ended::Recorded(None));
     };
     let (mut read, unmarked) = traced_files(&m2, &before, &added)?;
     let known = |id: &str| declared.iter().any(|repo| names(config, repo, id));
-    read.extend(nested_repository_files(
-        &config.project_root,
-        &m2,
-        started,
-        &known,
-    )?);
+    read.extend(nested_repository_files(&root, &m2, started, &known)?);
     let mut traced = Vec::new();
     let required = read.into_iter().map(|read| (read, true));
     for ((coordinate, file, id), required) in
@@ -1049,7 +1045,7 @@ async fn trace_build(
     {
         let sha256 = Sha256::from_file(&file).map_err(CliError::io_at(&file))?;
         let repos = named_first(config, &repos, id.as_deref());
-        match fetch_matching(&client, &store, &repos, &coordinate, &sha256).await {
+        match fetch_matching(&client, store, &repos, &coordinate, &sha256).await {
             Ok(repo) => traced.push((coordinate, sha256, repo)),
             Err(error) if repinned(&error) => return Err(error),
             // A file no repository serves is the build's own.
@@ -1085,8 +1081,7 @@ async fn trace_build(
             return Err(CliError::Lock(refusal));
         }
     }
-    // The arguments may hold a secret, so the set records only their key.
-    let mut row = PluginSet::new(&key, PluginRole::Trace);
+    let mut row = PluginSet::new(&key, PluginRole::Record);
     // The POMs the lock pins without the traces this one replaces, which
     // the lock it writes no longer holds.
     let mut kept = lock.clone();
@@ -1106,14 +1101,17 @@ async fn trace_build(
     }
     lock.mark_missing_checksums(&client.admissions(), Some(&found));
     let _guard = super::lockfile_guard(config, session.project_root(), session.output()).await?;
+    let _guarded = put_back.guarded();
     if super::lock_bytes(path) != *written {
-        return Err(CliError::Message(
-            "raeva.lock changed while the traced build ran, so the trace is not recorded; run \
-             'raeva sync' again"
-                .to_string(),
-        ));
+        return Err(CliError::Message(format!(
+            "raeva.lock changed while the recorded build ran, so the recording is not kept; run \
+             {retry}"
+        )));
     }
-    lock.write_atomic(path)?;
+    put_back.write(lock.to_toml()?.into_bytes(), || {
+        lock.write_atomic(path).map_err(CliError::from)
+    })?;
+    crate::commands::util::record_use(config, store, &lock, []).await?;
     Ok(Ended::Recorded(Some(lock)))
 }
 
@@ -1140,17 +1138,23 @@ struct Sourcing<'a> {
     group: Option<u32>,
 }
 
-/// One run of the traced build.
+/// One run of the recorded build.
 struct TraceRun<'a> {
     config: &'a Config,
+    /// The run's directory, which the build holds too.
+    work: &'a rv_fs::RunDir,
+    /// Where the build runs: a clean copy of the project, if raeva made one.
+    root: &'a Path,
     output: &'a crate::output::Output,
     mvn: &'a Path,
+    /// The launcher as the project holds it, which messages name.
+    shown: &'a Path,
     known: &'a Known<'a>,
     options: &'a [(&'static str, String)],
     /// The build's own arguments, with raeva's local repository.
     args: Vec<String>,
-    /// How many arguments raeva.toml gives.
-    arg_count: usize,
+    /// The phases and goals `[plugins] record` names.
+    targets: &'a [String],
     /// Whether the build may get [`HARDENING`].
     harden: bool,
     /// Whether raeva said it traces the build.
@@ -1175,7 +1179,7 @@ impl TraceRun<'_> {
                 return Err(CliError::Config(
                     rv_config::ConfigError::UnreadHostProperty(format!(
                         "{what} gives a path relative to the directory raeva runs in, \
-                         but the build [plugins] trace runs starts in the project directory, \
+                         but the build [plugins] record runs starts in the project directory, \
                          where that path names another file; run raeva in the project directory"
                     )),
                 ));
@@ -1188,7 +1192,7 @@ impl TraceRun<'_> {
         // build with it.
         let mut command = match launch {
             TracedLaunch::Direct | TracedLaunch::Resourced { .. } => {
-                tokio::process::Command::new(self.mvn)
+                crate::commands::mvn::distribution::launcher_command(self.mvn)
             }
             TracedLaunch::Sourced {
                 script,
@@ -1245,32 +1249,38 @@ impl TraceRun<'_> {
         }
         let sourced = matches!(launch, TracedLaunch::Sourced { .. });
         let could_not_run =
-            |error| CliError::Message(format!("could not run {}: {error}", self.mvn.display()));
-        let mut child = command
-            .current_dir(&config.project_root)
+            |error| CliError::Message(format!("could not run {}: {error}", self.shown.display()));
+        let inherited = (self.work.inherit())
+            .inspect_err(|error| tracing::debug!(%error, "Maven does not hold the run's directory"))
+            .ok();
+        let spawned = command
+            .current_dir(self.root)
             .stdin(match sourced {
                 true => std::process::Stdio::piped(),
                 false => std::process::Stdio::null(),
             })
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|error| match error.kind() {
-                // A command name `plugins.mvn` gives that is on no PATH.
-                std::io::ErrorKind::NotFound => CliError::Config(rv_config::ConfigError::Invalid {
-                    origin: rv_config::ConfigOrigin::ProjectConfig(
-                        config.project_root.join("raeva.toml"),
-                    ),
-                    // As raeva.toml spells it; on Windows `self.mvn` has `.cmd` added.
-                    message: format!(
-                        "plugins.mvn: {} is not found; name a launcher on PATH or in the \
+            .spawn();
+        drop(inherited);
+        let mut child = spawned.map_err(|error| match error.kind() {
+            // A command name `plugins.mvn` gives that is on no PATH.
+            std::io::ErrorKind::NotFound => CliError::Config(rv_config::ConfigError::Invalid {
+                origin: rv_config::ConfigOrigin::ProjectConfig(
+                    config.project_root.join("raeva.toml"),
+                ),
+                // As raeva.toml spells it; on Windows `self.mvn` has `.cmd` added.
+                message: format!(
+                    "plugins.mvn: {} is not found; name a launcher on PATH or in the \
                              project, such as './mvnw'",
-                        (config.plugin_trace().and_then(|trace| trace.mvn.as_deref()))
-                            .unwrap_or("mvn")
-                    ),
-                }),
-                _ => could_not_run(error),
-            })?;
+                    rv_config::project_launcher_name(
+                        &config.project_root,
+                        config.plugin_launcher()
+                    )
+                ),
+            }),
+            _ => could_not_run(error),
+        })?;
         let mut group = BuildGroup(child.id().filter(|_| sourced));
         let seen = std::sync::Mutex::new(Seen::default());
         let (ended, ending) = tokio::sync::watch::channel(false);
@@ -1339,7 +1349,7 @@ impl TraceRun<'_> {
             CliError::Config(rv_config::ConfigError::UnreadHostProperty(
                 MavenrcError {
                     files: files.to_vec(),
-                    why: format!("{why} when the build [plugins] trace runs sourced it"),
+                    why: format!("{why} when the build [plugins] record runs sourced it"),
                 }
                 .to_string(),
             ))
@@ -1404,9 +1414,9 @@ impl TraceRun<'_> {
             return Err(CliError::Config(
                 rv_config::ConfigError::UnreadHostProperty(format!(
                     "{}, which mvn sources, gives {varies} another value each time it runs, so the \
-                 build [plugins] trace runs would not run with the value raeva resolved with and \
-                 keyed the trace by; set it in the environment instead, or run both raeva and \
-                 mvn with MAVEN_SKIP_RC=1 to trace the build",
+                 build [plugins] record runs would not run with the value raeva resolved with and \
+                 keyed the recording by; set it in the environment instead, or run both raeva \
+                 and mvn with MAVEN_SKIP_RC=1 to record the build",
                     listed(files)
                 )),
             ));
@@ -1418,7 +1428,7 @@ impl TraceRun<'_> {
             return Err(CliError::Config(
                 rv_config::ConfigError::UnreadHostProperty(
                     "MAVEN_SKIP_RC is set but empty, which raeva cannot keep so in the build \
-                 [plugins] trace runs; unset it, or set it to 1"
+                 [plugins] record runs; unset it, or set it to 1"
                         .to_string(),
                 ),
             ));
@@ -1447,9 +1457,9 @@ impl TraceRun<'_> {
         Err(CliError::Config(
             rv_config::ConfigError::UnreadHostProperty(format!(
                 "{} starts a mvn of its own, which skips {}, which raeva sourced, only with \
-                 {name} exported, which the build [plugins] trace runs would then have as \
+                 {name} exported, which the build [plugins] record runs would then have as \
                  env.{name} for [security] allow_env_substitution; run both raeva and mvn with \
-                 {name}=1 to trace the build",
+                 {name}=1 to record the build",
                 launcher.display(),
                 listed(files)
             )),
@@ -1471,7 +1481,7 @@ impl TraceRun<'_> {
         let refuse = |why: String, how: &str| {
             CliError::Config(rv_config::ConfigError::UnreadHostProperty(format!(
                 "{}, which mvn sources, {why}; {how}run both raeva and mvn with MAVEN_SKIP_RC=1 \
-                 to trace the build",
+                 to record the build",
                 listed(files)
             )))
         };
@@ -1481,9 +1491,9 @@ impl TraceRun<'_> {
         if let Some(varies) = varies.or_else(changed_file) {
             return Err(refuse(
                 format!(
-                    "gives {varies} another value each time it runs, so the build [plugins] trace \
+                    "gives {varies} another value each time it runs, so the build [plugins] record \
                      runs, where mvn.cmd sources them again, would not run with the value raeva \
-                     resolved with and keyed the trace by"
+                     resolved with and keyed the recording by"
                 ),
                 "",
             ));
@@ -1500,7 +1510,7 @@ impl TraceRun<'_> {
         {
             return Err(refuse(
                 format!(
-                    "reads {name}, where raeva gives the build [plugins] trace runs {HARDENING} \
+                    "reads {name}, where raeva gives the build [plugins] record runs {HARDENING} \
                      before mvn.cmd sources them again"
                 ),
                 &format!("set {name} in the environment instead, or "),
@@ -1535,16 +1545,16 @@ impl TraceRun<'_> {
         if self.noted {
             return;
         }
-        // The arguments may hold a secret, so only their count.
+        // The option values may hold a secret, so only their count.
         let plural = crate::commands::util::plural;
         self.output.note(&format!(
-            "Tracing the plugins of the build: running {} with {} from raeva.toml{}{}",
-            self.mvn.display(),
-            plural(self.arg_count, "argument", "arguments"),
+            "Recording the plugins of the build: running {} {}{}{}",
+            self.shown.display(),
+            self.targets.join(" "),
             match self.options.len() {
                 0 => String::new(),
                 count => format!(
-                    " and {}",
+                    " with {}",
                     plural(count, "-P or -D option", "-P or -D options")
                 ),
             },
@@ -1556,12 +1566,44 @@ impl TraceRun<'_> {
     }
 }
 
-/// How to run the traced build `mvn` to see its output, and what raeva
+/// Warn, before the recorded build starts, where this sync withheld a
+/// credential or gave a repository a fetched POM's trust: that build is
+/// Maven's, which decides for itself.
+fn warn_of_maven_rules(output: &crate::output::Output) {
+    use crate::output::{Warning, WarningCode};
+    let kept = output.warnings_of(&[
+        WarningCode::IdCredentialWithheld,
+        WarningCode::ProjectRepoUrlFromFetchedPom,
+    ]);
+    if kept.is_empty() {
+        return;
+    }
+    let repositories: BTreeSet<&str> = (kept.iter())
+        .filter_map(|warning| {
+            let context = &warning.context;
+            (context.get("repo_id").or_else(|| context.get("repository")))?.as_str()
+        })
+        .filter(|id| !id.is_empty())
+        .collect();
+    let mut warning = Warning::new(
+        WarningCode::RecordedBuildFollowsMaven,
+        "the recorded build is a Maven build: it runs the plugins of this project and its \
+         parent POMs online with your settings, and Maven may send a credential raeva withheld",
+    );
+    if !repositories.is_empty() {
+        let repositories = Vec::from_iter(repositories).join(",");
+        warning = warning.with_context(serde_json::json!({ "repositories": repositories }));
+    }
+    output.warn_now(warning);
+}
+
+/// How to run the recorded build `mvn` to see its output, and what raeva
 /// gave it, by name: the `-P` ids and `-D` names of `options`, without a
 /// value or an argument, which may hold a secret.
 fn rerun(
     config: &Config,
     mvn: &Path,
+    targets: &[String],
     options: &[(&'static str, String)],
     sourced: bool,
     hardened: bool,
@@ -1588,9 +1630,9 @@ fn rerun(
         added.push(format!("{HARDENING} in JDK_JAVA_OPTIONS"));
     }
     format!(
-        "run {} with the arguments of [plugins] trace in the project directory; raeva ran it \
-         with {}",
+        "run {} {} in a clean checkout of the project; raeva ran it with {}",
         mvn.display(),
+        targets.join(" "),
         added.join(", ")
     )
 }
@@ -1633,7 +1675,7 @@ fn pom_pins(lock: &rv_lock::Lockfile) -> PomPins {
     pins
 }
 
-/// Add what the traced build read on platform `at` to `files` and to its
+/// Add what the recorded build read on platform `at` to `files` and to its
 /// set `row`: each file not pinned yet, and the id of the repository that
 /// served each file it records. Every row of one version pins one POM, as
 /// one Maven local repository holds one, and `pins` holds the lock's agreed
@@ -1696,7 +1738,7 @@ fn record(
                 Some((sha256, repo_url)) if sha256 != pin => {
                     let name = |platform: usize| names.get(platform).map_or("", String::as_str);
                     return Err(CliError::Lock(rv_lock::LockError::Invalid(format!(
-                        "the build traced on platform {} read POM {}:{}:{} from {repo_url} \
+                        "the build recorded on platform {} read POM {}:{}:{} from {repo_url} \
                          as {sha256}, which raeva.lock pins as {pin} for platform {}; one \
                          Maven local repository holds one POM per version, so both platforms \
                          must read it from repositories that serve the same bytes",
@@ -1989,7 +2031,7 @@ fn unpinnable(relative: &Path) -> CliError {
         .map(|part| part.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()
         .join("/");
-    CliError::Resolve(rv_resolver::ResolveError::PluginSnapshot { coord })
+    CliError::Resolve(rv_resolver::ResolveError::RecordedSnapshot { coord })
 }
 
 /// The coordinate of the release file at `relative`, a local repository
@@ -2180,6 +2222,7 @@ async fn fetch_matching(
         let origin = Origin {
             repo_url: repo.url.clone(),
             endpoint_url: fetched.served_by,
+            endpoint_id: client.served_route(repo).endpoint_id,
             checksum_verified: fetched.checksum_verified,
             served: true,
         };
@@ -2193,13 +2236,13 @@ async fn fetch_matching(
         return Err(error);
     }
     Err(CliError::Message(format!(
-        "no repository serves the bytes the traced build read for {coordinate}"
+        "no repository serves the bytes the recorded build read for {coordinate}"
     )))
 }
 
 fn drop_trace(entry: &mut LockPlatform, row_ids: &rv_lock::RepoIds) -> Result<()> {
     if let Some(mut files) = entry.plugin_files() {
-        files.retain_sets(|set| set.role != PluginRole::Trace);
+        files.retain_sets(|set| set.role != PluginRole::Record);
         entry.set_plugins(files, row_ids)?;
     }
     Ok(())
@@ -2229,6 +2272,55 @@ fn changed_file() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The recorded build's warning follows a credential raeva withheld or
+    /// a repository's lowered trust, and names
+    /// the ids those warnings give.
+    #[test]
+    fn the_recorded_build_is_warned_of_after_each_withholding_warning() {
+        use crate::output::{Output, Warning, WarningCode};
+        use serde_json::json;
+        let id = |id: &str| json!({ "repo_id": id, "origin": "https://a.example" });
+        for (earlier, repositories) in [
+            (vec![], None),
+            (vec![(WarningCode::RepositoryFallback, id("x"))], None),
+            (
+                vec![(WarningCode::IdCredentialWithheld, id("corp"))],
+                Some("corp"),
+            ),
+            (
+                vec![
+                    (
+                        WarningCode::ProjectRepoUrlFromFetchedPom,
+                        json!({ "repository": "own" }),
+                    ),
+                    (
+                        WarningCode::ProjectRepoUrlFromFetchedPom,
+                        json!({ "repository": "" }),
+                    ),
+                    (WarningCode::IdCredentialWithheld, id("corp")),
+                ],
+                Some("corp,own"),
+            ),
+        ] {
+            let output = Output::json_for_tests();
+            let warned = !earlier.is_empty() && earlier[0].0 != WarningCode::RepositoryFallback;
+            for (code, context) in &earlier {
+                output.warn(Warning::new(*code, "earlier").with_context(context.clone()));
+            }
+            warn_of_maven_rules(&output);
+            let found: Vec<_> = (output.take_warnings().into_iter())
+                .filter(|warning| warning.code == WarningCode::RecordedBuildFollowsMaven)
+                .map(|warning| warning.context)
+                .collect();
+            let expected = match (warned, repositories) {
+                (false, _) => vec![],
+                (true, None) => vec![serde_json::Value::Null],
+                (true, Some(ids)) => vec![json!({ "repositories": ids })],
+            };
+            assert_eq!(found, expected, "{earlier:?}");
+        }
+    }
 
     /// The option goes after the user's `_JAVA_OPTIONS` only for a HotSpot
     /// JDK whose release file names 11 or later, where OpenJ9 is not told
@@ -2448,55 +2540,37 @@ mod tests {
     }
 
     /// A failed trace puts back the lock the sync found only over the bytes
-    /// the sync wrote under its guard: a lock another sync wrote after the
-    /// guard was released stays.
+    /// the sync wrote: a lock another sync wrote after the guard was
+    /// released stays.
     #[tokio::test]
     async fn a_failed_trace_puts_back_only_the_lock_it_wrote() {
         let project = tempfile::TempDir::new().unwrap();
         let paths = rv_config::ResolvedPaths::for_testing().unwrap();
         let mut config = Config::for_testing(project.path().to_path_buf(), paths);
         let mut plugins = rv_config::PluginsConfig::default();
-        plugins.trace = Some(rv_config::PluginTrace::default());
+        plugins.record = Some(rv_config::PluginTrace::default());
         config.plugins = Some(plugins);
         let session = Session::new(project.path()).unwrap();
+        let path = &config.lock_path;
         // Bytes no lock parse reads, so the trace fails before its build.
         for (on_disk, kept) in [("written", "found"), ("another sync's", "another sync's")] {
-            std::fs::write(&config.lock_path, on_disk).unwrap();
+            std::fs::write(path, "found").unwrap();
+            let mut put_back = PutBack::new(&config, project.path(), session.output());
+            drop(put_back.find());
+            let write = || std::fs::write(path, "written").map_err(CliError::io_at(path));
+            put_back.write(b"written".to_vec(), write).unwrap();
+            std::fs::write(path, on_disk).unwrap();
             let start = Start {
+                again: false,
+                build: Vec::new(),
                 models: Vec::new(),
                 written: Some(b"written".to_vec()),
-                previous: Some(b"found".to_vec()),
+                store: Store::open(&config.paths.store_dir).unwrap(),
             };
-            assert!(trace(&session, &config, start, true, false).await.is_err());
-            assert_eq!(std::fs::read_to_string(&config.lock_path).unwrap(), kept);
+            let traced = trace(&session, &config, start, true, &[], false, &mut put_back);
+            assert!(traced.await.is_err());
+            assert_eq!(std::fs::read_to_string(path).unwrap(), kept);
         }
-    }
-
-    /// A sync cancelled during its trace puts back the lock it found once
-    /// another sync releases the guard, also after more than a second.
-    #[test]
-    fn a_cancelled_trace_puts_back_the_lock_after_the_guard_is_free() {
-        let project = tempfile::TempDir::new().unwrap();
-        let paths = rv_config::ResolvedPaths::for_testing().unwrap();
-        let config = Config::for_testing(project.path().to_path_buf(), paths);
-        let session = Session::new(project.path()).unwrap();
-        std::fs::write(&config.lock_path, "written").unwrap();
-        let (cache, root) = (config.paths.cache_dir.clone(), project.path().to_path_buf());
-        let duration = std::time::Duration::from_secs(1);
-        let guard = rv_lock::LockfileGuard::acquire(&cache, &root, duration, || {}).unwrap();
-        let other = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(1500));
-            drop(guard);
-        });
-        drop(PutBack {
-            config: &config,
-            output: session.output(),
-            project_root: project.path(),
-            written: Some(b"written".to_vec()),
-            previous: Some(b"found".to_vec()),
-        });
-        other.join().unwrap();
-        assert_eq!(std::fs::read_to_string(&config.lock_path).unwrap(), "found");
     }
 
     /// What [`scan`] takes from `parts`, read one after another, so a line
@@ -2676,7 +2750,7 @@ mod tests {
         assert!(traces_hold(&config, &tables));
         tables
             .sets
-            .push(PluginSet::new("sha256:old", PluginRole::Trace));
+            .push(PluginSet::new("sha256:old", PluginRole::Record));
         assert!(
             !traces_hold(&config, &tables),
             "a trace raeva.toml names none of"
@@ -2689,9 +2763,9 @@ mod tests {
             key,
             "sha256:95ad07daffa80599221bb7a22e0c72d6e82fb40de2a752d1672496e2223441a3"
         );
-        tables.sets[0] = PluginSet::new(&key, PluginRole::Trace);
+        tables.sets[0] = PluginSet::new(&key, PluginRole::Record);
         assert!(traces_hold(&config, &tables));
-        tables.sets.push(PluginSet::new(&key, PluginRole::Trace));
+        tables.sets.push(PluginSet::new(&key, PluginRole::Record));
         assert!(!traces_hold(&config, &tables), "two traces");
     }
 
@@ -2707,9 +2781,9 @@ mod tests {
             );
             let mut trace = rv_config::PluginTrace::default();
             trace.args = args.iter().map(ToString::to_string).collect();
-            trace.mvn = mvn.map(str::to_string);
             let mut plugins = rv_config::PluginsConfig::default();
-            plugins.trace = Some(trace);
+            plugins.mvn = mvn.map(str::to_string);
+            plugins.record = Some(trace);
             config.plugins = Some(plugins);
             let tables = PluginFiles::new(Sha256::from_bytes(b"inputs")).tables;
             trace_key(&config, &tables).unwrap()
@@ -2781,7 +2855,7 @@ mod tests {
                 vec![pin(0, Some("support"), true)],
             ),
         ]);
-        let mut row = PluginSet::new("sha256:ab", PluginRole::Trace);
+        let mut row = PluginSet::new("sha256:ab", PluginRole::Record);
         record(&mut files, &mut row, traced.into(), &pins, 0, &[]).unwrap();
         let poms: Vec<_> = (files.artifacts.iter())
             .map(|artifact| (artifact.coordinate.to_string(), artifact.pom_sha256.clone()))
@@ -2834,7 +2908,7 @@ mod tests {
             vec![pin(0, None), pin(1, Some("lib"))],
         )]);
         let mut files = PluginFiles::new(Sha256::from_bytes(b"inputs"));
-        let mut row = PluginSet::new("sha256:ab", PluginRole::Trace);
+        let mut row = PluginSet::new("sha256:ab", PluginRole::Record);
         let traced = vec![
             (
                 coordinate("g/lib/1/lib-1-tests.jar"),
@@ -2851,7 +2925,7 @@ mod tests {
 
         let pins = PomPins::from([(coordinate("g/lib/1/lib-1.pom"), vec![pin(1, Some("lib"))])]);
         let mut files = PluginFiles::new(Sha256::from_bytes(b"inputs"));
-        let mut row = PluginSet::new("sha256:ab", PluginRole::Trace);
+        let mut row = PluginSet::new("sha256:ab", PluginRole::Record);
         let traced = vec![
             (coordinate("g/lib/1/lib-1.jar"), sha("jar"), repo.clone()),
             (coordinate("g/lib/1/lib-1.pom"), sha("other bytes"), repo),
@@ -2908,7 +2982,7 @@ mod tests {
                 }],
             ),
         ]);
-        let mut row = PluginSet::new("sha256:ab", PluginRole::Trace);
+        let mut row = PluginSet::new("sha256:ab", PluginRole::Record);
         record(&mut files, &mut row, traced, &pins, 0, &[]).unwrap();
         assert!(files.tables.repo_ids["https://t.example/"].contains("traced"));
         assert!(!files.tables.repo_ids.contains_key("https://s.example/"));
@@ -2999,7 +3073,7 @@ mod tests {
             assert!(
                 matches!(
                     &error,
-                    CliError::Resolve(rv_resolver::ResolveError::PluginSnapshot { coord })
+                    CliError::Resolve(rv_resolver::ResolveError::RecordedSnapshot { coord })
                         if coord == path
                 ),
                 "{error}"
@@ -3017,10 +3091,9 @@ mod tests {
             "a-1-SNAPSHOT.jar>snapshots=\n",
         )
         .unwrap();
-        refused(
-            traced_files(m2.path(), &none, &added).unwrap_err(),
-            "g/a/1-SNAPSHOT/a-1-SNAPSHOT.jar",
-        );
+        let error = traced_files(m2.path(), &none, &added).unwrap_err();
+        assert!(error.to_string().contains("[plugins] record"), "{error}");
+        refused(error, "g/a/1-SNAPSHOT/a-1-SNAPSHOT.jar");
         // A newer build of a SNAPSHOT the lock holds, which Maven checks
         // for online, is left to the export.
         let locked = BTreeSet::from([PathBuf::from("g/a/1-SNAPSHOT/a-1-20260101.000000-1.jar")]);

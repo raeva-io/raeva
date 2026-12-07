@@ -82,7 +82,8 @@ first source that has one:
    mode a server also has each id its `<aliases>` list, in its place in the
    file. Maven likewise keeps the first mirror and the first active proxy
    of an id, a proxy without an `<id>` having `default`.
-4. An `[[auth]]` entry without an id, from `raeva.toml`, then `config.toml`.
+4. The first `[[auth]]` entry without an id whose `urls` take the URL,
+   from `raeva.toml`, then `config.toml`.
 
 A Basic entry needs a username and a password, a bearer entry a token. A
 partly filled entry is an error, except a `<server>` with a username
@@ -95,12 +96,52 @@ A request through a mirror uses the mirror's id and endpoint. A mirror
 without an id takes the repository's id when both have the same scheme,
 host and port.
 
-An entry with an id goes to any repository with that id that your
-configuration or the project's own POMs declare, as in Maven, wherever it
-points. Review the repositories of a project you cloned before you sync it
-with credentials. A pull request can change the project's POMs, so give a
+When raeva itself fetches, in `raeva sync` (`--frozen` and `--build`
+included), `raeva mvn`, `raeva lock verify --download`, `raeva export-m2`
+and `raeva doctor`, and in the check that `raeva sbom`, `raeva vuln` and
+`raeva export-checksums` make when the project's POMs changed since the
+lock, an entry with an id goes to any repository with that id that your
+configuration or the project's own POMs declare, as in Maven 3.9, wherever
+it points, unless its `[[auth]]` entry lists `urls` (below), your
+`config.toml` declares the id, or the repository has a fetched POM's trust
+([Repositories and mirrors](configuration.md#repositories-and-mirrors)).
+In a [recorded build](offline-builds.md#locked-plugins) Maven's own
+requests during the build go where Maven sends credentials; raeva's
+requests before and after it, which fetch again each file the build
+added, follow the rules here.
+
+An entry in your `config.toml` with an id and no `urls` stays, in both
+Maven modes, with the origins (scheme, host and port) of the
+`[[repositories]]` and `[[mirrors]]` your `config.toml` declares with that
+id. Another path on the same origin is the same origin, and a declaration
+of `central` at either of Maven Central's URLs covers both. A repository
+or mirror with the id at another origin, whoever declares it, gets nothing
+from the entry, and nothing else takes its place: neither a `settings.xml`
+`<server>` with the id nor an entry without an id whose `urls` take the
+URL. raeva warns `ID_CREDENTIAL_WITHHELD`. A declaration in a
+`settings.xml`, yours or one a project selects, does not bind the entry.
+An id your `config.toml` does not declare follows the id to any
+repository or mirror declared with it, including by a project you sync: a
+repository in its `raeva.toml` or its POMs, or a repository or mirror in a
+settings file its `.mvn/` selects with `-s` or a `-Duser.home` (a
+`raeva.toml` cannot declare mirrors). So list `urls` on the entry, which
+also keeps it to the paths you name on a shared host, or declare the
+repository or mirror in `config.toml`.
+
+A plain `http://` request that goes through a proxy of such a settings
+file carries no `config.toml` entry, with or without an id or `urls`, and
+nothing takes its place; raeva warns `ID_CREDENTIAL_WITHHELD`, naming the
+proxy. Over `https://` that proxy sees only the `CONNECT`, and a proxy of
+your own and a credential of the project's `raeva.toml` are unchanged.
+
+Review the repositories of a project you cloned before you sync it with
+credentials. A pull request can change the project's POMs, so give a
 job that syncs one no credentials, or a mirror with `<mirrorOf>*</mirrorOf>`
-so that every repository goes through it. A repository that a fetched POM (a remote parent, a
+so that every repository goes through it. A settings file the project
+selects (above) still moves a repository off that mirror: it replaces your
+`settings.xml`, mirrors included, and a mirror it declares for one id alone
+wins over a wildcard one, as in Maven, a `config.toml` mirror included.
+A repository that a fetched POM (a remote parent, a
 dependency or an imported BOM) declares with the id gets the entry only
 when its origin (scheme, host and port) is one that a configured
 repository, mirror or `transitive_repository_allowlist` entry, or a
@@ -134,22 +175,50 @@ in above that POM the same way. raeva does the same, and warns
 `ID_CREDENTIAL_WITHHELD` where it withholds them. Mirror the repository or
 set the property to send them. A bearer token from
 `<httpHeaders>` and an `[[auth]]` entry are not bound, as Maven sends such
-headers by id. The Maven 3.9 mode sends by id, as Maven 3.9 does.
+headers by id. The Maven 3.9 mode sends by id, as Maven 3.9 does. An
+entry of your `config.toml` with an id and no `urls` stays with your
+`config.toml`'s declarations of its id (above) in both modes.
 
-An entry without an id goes only to an origin your own files name: a
-repository or mirror in `config.toml` or an active `settings.xml` profile,
-except in a settings file `.mvn/maven.config` names with `-s`, or a built-in repository when none is configured (Maven Central at the
-URL a `-D` or `MAVEN_REPO_CENTRAL` gives in the Maven 3.10 mode, not one
-from `.mvn/`). Elsewhere, including
-repositories only the project's POMs or `raeva.toml` declare and mirrors on
-another host, it is withheld with `DEFAULT_CREDENTIAL_WITHHELD` or
-`CROSS_HOST_MIRROR`. Give such a repository an id and an entry with that id.
+An `[[auth]]` entry without an id is for repositories you would rather not
+pair with ids one by one, such as the repositories of one registry. It
+lists in `urls` the URLs it may be sent to. It goes to a repository or
+mirror whose URL falls under one of them, and with each request to it,
+redirect hops included, only while the request's URL does too and stays on
+that origin; after a hop that leaves them it goes with no later one. A URL
+falls under a listed one with the same scheme, host and port (a default
+port is the same as its explicit form) and a path that is the listed path
+or continues it at a `/`, so `https://repo.example/maven` takes
+`https://repo.example/maven/x/` but not `https://repo.example/maven-x/` or
+`https://repo.example.net/maven/`. Nothing else decides where it goes,
+`settings.xml` included: a mirror gets it only when its own URL is listed.
+An entry with neither an id nor `urls`, or with an empty `urls`, fails the
+load (exit 3), as does a `urls` value that is not an http or https URL
+with a host, or that holds `${`, an `@`, whitespace or a control
+character, a query, a fragment, or a percent-encoded slash, backslash or
+dot (`%2f`, `%5c`, `%2e`, also encoded again, as `%252f` or `%25%32f`, or,
+at any level of decoding, a `%` that starts no encoding or bytes that are
+not UTF-8). For the same reason a request URL whose path, as sent, has one
+gets no entry that lists `urls`: a server that decodes it would read
+another path than the one matched. An entry with an id may list `urls`
+too, and is then sent only to a repository with that id under one of them,
+by the same rules; elsewhere it is withheld with `ID_CREDENTIAL_WITHHELD`,
+and no other entry goes in its place. Listing a URL does not vouch for a
+repository there: one that only a fetched POM declares, which raeva
+searches with `allow_transitive_repositories`, gets the entry only on an
+origin that your configuration, `transitive_repository_allowlist` or the
+project's own POMs name (above). An entry without an id is not held back
+this way: it goes wherever its `urls` take the URL, whoever declared the
+repository. An entry in the project's
+`raeva.toml` is the project's own: it gives the project's credential to
+the URLs it lists, and adds nothing to an entry in `config.toml`.
 
 ## Checking credentials
 
 `raeva doctor` asks each configured repository, each repository the
 project's POMs declare, and with `[plugins] lock = true` each plugin
-repository of the POMs and of settings.xml, for metadata with the credentials `raeva sync` would send. It reports
+repository of the POMs and of settings.xml, for a release POM raeva.lock
+pins from it, else for the `org.apache:maven` metadata, with the
+credentials `raeva sync` would send. It reports
 connectivity, TLS and authentication failures, whether credentials were
 sent, and whether the store is writable. A POM repository sync ignores, such
 as plain HTTP to another host, is listed without a request, as is a
@@ -157,7 +226,9 @@ repository whose URL raeva cannot read, which sync skips as Maven does, with
 a `warn`; a default that every module replaces under its id is not asked,
 and a `file:` repository without its directory fails. A 401 or 403, here
 and in a failed `raeva sync`, says when the Maven 3.10 credential scope
-withheld a `settings.xml` username and password.
+withheld a `settings.xml` username and password, and a row says when
+your `config.toml` kept an entry with an id and no `urls` from the
+repository's origin.
 
 A check is `ok`, `fail`, `warn`, `info`, or `inconclusive`. A `warn` does
 not change the exit status. Inconclusive is not a pass. A repository that answers 404 for the file `raeva doctor` asks for is

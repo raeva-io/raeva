@@ -144,7 +144,7 @@ mod workspace_resolution {
             routes.insert(format!("{base}.pom"), pom(group, artifact, version, ""));
             routes.insert(
                 format!("{base}.jar"),
-                format!("{artifact} jar").into_bytes(),
+                rv_test_support::jar(format!("{artifact} jar").as_bytes()),
             );
         }
         for artifact in ["lib", "dynamic-lib"] {
@@ -172,7 +172,7 @@ mod workspace_resolution {
         repo_url: Option<&str>,
         offline: bool,
         initial_repositories: bool,
-    ) -> (PlatformResolver, tempfile::TempDir) {
+    ) -> (tempfile::TempDir, PlatformResolver) {
         ensure_crypto_provider();
         let paths = ResolvedPaths::for_testing().expect("paths");
         let repositories = repo_url
@@ -200,7 +200,7 @@ mod workspace_resolution {
         let store = Arc::new(Store::open(store_dir.path()).expect("store"));
         let platform = Platform::new("linux", "x86_64").expect("platform");
         let context = ResolveContext::new(config, repos, store, platform, client);
-        (PlatformResolver::new(context), store_dir)
+        (store_dir, PlatformResolver::new(context))
     }
 
     const MEMORY_REPO: &str = "https://repo.example/maven2/";
@@ -208,7 +208,7 @@ mod workspace_resolution {
     fn memory_resolver(
         project_root: &Path,
         files: &HashMap<String, Vec<u8>>,
-    ) -> (PlatformResolver, tempfile::TempDir) {
+    ) -> (tempfile::TempDir, PlatformResolver) {
         let paths = ResolvedPaths::for_testing().expect("paths");
         let config = Config::for_testing_with_repos(
             project_root.to_path_buf(),
@@ -222,7 +222,17 @@ mod workspace_resolution {
         let platform = Platform::new("linux", "x86_64").expect("platform");
         let context = ResolveContext::new(config, repos, store, platform, None)
             .with_pom_source(Arc::new(source));
-        (PlatformResolver::new(context), store_dir)
+        (store_dir, PlatformResolver::new(context))
+    }
+
+    /// A runtime for a resolution, to drop before the directories it uses:
+    /// a failed resolution leaves tasks behind, which hold the store and the
+    /// client, and with them files in those directories.
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
     }
 
     async fn resolve_graph(
@@ -292,7 +302,7 @@ mod workspace_resolution {
             let url = reqwest::Url::from_directory_path(workspace.root().join("repo"))
                 .unwrap()
                 .to_string();
-            let (resolver, _store) = resolver(workspace.root(), Some(&url), false, true).await;
+            let (_store, resolver) = resolver(workspace.root(), Some(&url), false, true).await;
             let result = resolver.resolve_workspace(&workspace).await.unwrap();
             let hashes = Default::default();
             let mut lock = assemble(
@@ -332,7 +342,7 @@ mod workspace_resolution {
             assert_eq!(
                 pins.get(&format!("p/nat/1.0-SNAPSHOT/nat-{build1}.pom"))
                     .map(|(pin, _)| pin),
-                Some(&rv_maven_types::Digest::Sha256(BlobId::from_bytes(&pom)))
+                Some(&BlobId::from_bytes(&pom))
             );
             assert!(!pins.contains_key(&format!("p/nat/1.0-SNAPSHOT/nat-{build2}.pom")));
             let empty = Store::open(&dir.path().join("restored")).unwrap();
@@ -405,6 +415,12 @@ mod workspace_resolution {
     /// A POM for the classifier likes tests: `artifact` in group `t`, under
     /// the reactor parent `parent`, aggregating `modules`, with `likes` as
     /// its `os.detection.classifierWithLikes` and `body` after that.
+    /// A build section that loads os-maven-plugin, which sets
+    /// `os.detected.*`.
+    const OS_MAVEN_PLUGIN: &str = "<build><extensions><extension><groupId>kr.motd.maven\
+        </groupId><artifactId>os-maven-plugin</artifactId><version>1.7.1</version>\
+        </extension></extensions></build>";
+
     fn likes_pom(
         artifact: &str,
         parent: Option<&str>,
@@ -458,7 +474,7 @@ mod workspace_resolution {
         files: &HashMap<String, Vec<u8>>,
         platform: &str,
         jdk: Option<&str>,
-    ) -> (PlatformResolver, tempfile::TempDir) {
+    ) -> (tempfile::TempDir, PlatformResolver) {
         let host = rv_maven_model::HostSnapshot::for_testing(&[])
             .with_os_release("ID=ubuntu\nID_LIKE=debian\nVERSION_ID=24.04\n");
         let paths = ResolvedPaths::for_testing().expect("paths");
@@ -479,7 +495,7 @@ mod workspace_resolution {
         }
         let context = ResolveContext::new(config, repos, store, platform, None)
             .with_pom_source(Arc::new(source));
-        (PlatformResolver::new(context), store_dir)
+        (store_dir, PlatformResolver::new(context))
     }
 
     /// os-maven-plugin reads `os.detection.classifierWithLikes` from the
@@ -601,14 +617,14 @@ mod workspace_resolution {
                 .collect();
             let (_dir, workspace) = reactor(&files);
             let workspace = Arc::new(workspace);
-            let (resolver, _store) =
+            let (_store, resolver) =
                 ubuntu_resolver(&workspace, &HashMap::new(), "linux-x86_64", None);
             assert_eq!(
                 likes_of(&resolver, &workspace).await.as_deref(),
                 expected,
                 "{name}"
             );
-            let (resolver, _store) =
+            let (_store, resolver) =
                 ubuntu_resolver(&workspace, &HashMap::new(), "macos-aarch64", None);
             assert!(
                 (resolver.classifier_likes(&workspace, &Arc::default()).await).is_none(),
@@ -714,7 +730,7 @@ mod workspace_resolution {
             )
             .expect("workspace"),
         );
-        let (resolver, _store) = ubuntu_resolver(&workspace, &HashMap::new(), "linux-x86_64", None);
+        let (_store, resolver) = ubuntu_resolver(&workspace, &HashMap::new(), "linux-x86_64", None);
         assert_eq!(
             likes_of(&resolver, &workspace).await.as_deref(),
             Some("debian")
@@ -742,7 +758,7 @@ mod workspace_resolution {
         let (_dir, workspace) = reactor(&files);
         let workspace = Arc::new(workspace);
         for (jdk, expected) in [("17", "none"), ("21", "debian")] {
-            let (resolver, _store) =
+            let (_store, resolver) =
                 ubuntu_resolver(&workspace, &HashMap::new(), "linux-x86_64", Some(jdk));
             assert_eq!(
                 likes_of(&resolver, &workspace).await.as_deref(),
@@ -767,7 +783,13 @@ mod workspace_resolution {
         let files = [
             (
                 "pom.xml",
-                likes_pom("root", None, &["m1", "m2"], Some("fedora, debian"), ""),
+                likes_pom(
+                    "root",
+                    None,
+                    &["m1", "m2"],
+                    Some("fedora, debian"),
+                    OS_MAVEN_PLUGIN,
+                ),
             ),
             (
                 "m1/pom.xml",
@@ -802,10 +824,11 @@ mod workspace_resolution {
             ),
         );
         let workspace = Arc::new(workspace);
-        let (resolver, _store) = ubuntu_resolver(&workspace, &routes, "linux-x86_64", None);
+        let (_store, resolver) = ubuntu_resolver(&workspace, &routes, "linux-x86_64", None);
         let likes =
             (resolver.classifier_likes(&workspace, &Arc::default()).await).map(|likes| likes.likes);
-        let module = PlatformResolver::new(resolver.ctx.clone().with_classifier_likes(likes));
+        let ctx = resolver.ctx.knowing_os(true).with_classifier_likes(likes);
+        let module = PlatformResolver::new(ctx);
         for (path, own) in [("m1/pom.xml", "n1"), ("m2/pom.xml", "n2")] {
             let graph = resolve_graph(&module, &workspace, path)
                 .await
@@ -836,7 +859,13 @@ mod workspace_resolution {
         let files = [
             (
                 "pom.xml",
-                likes_pom("root", None, &["m1"], Some("fedora, debian"), ""),
+                likes_pom(
+                    "root",
+                    None,
+                    &["m1"],
+                    Some("fedora, debian"),
+                    OS_MAVEN_PLUGIN,
+                ),
             ),
             (
                 "m1/pom.xml",
@@ -850,15 +879,12 @@ mod workspace_resolution {
         let (_dir, workspace) = reactor(&files);
         let routes = HashMap::from([("/g/n1/1/n1-1.pom".to_string(), pom("g", "n1", "1", ""))]);
         let workspace = Arc::new(workspace);
-        let (resolver, _store) = ubuntu_resolver(&workspace, &routes, "linux-x86_64", None);
+        let (_store, resolver) = ubuntu_resolver(&workspace, &routes, "linux-x86_64", None);
         let likes = (resolver.classifier_likes(&workspace, &Arc::default()).await)
             .expect("likes")
             .likes;
         assert!(!likes.read());
-        let ctx = resolver
-            .ctx
-            .clone()
-            .with_classifier_likes(Some(likes.clone()));
+        let ctx = (resolver.ctx.knowing_os(true)).with_classifier_likes(Some(likes.clone()));
         let check = PlatformResolver::new(ctx.apart());
         let path = workspace.root().join("m1/pom.xml");
         let imports = Arc::default();
@@ -900,7 +926,7 @@ mod workspace_resolution {
                  <artifactId>child</artifactId></project>",
             ),
         ]);
-        let (resolver, _store) = resolver(workspace.root(), None, true, false).await;
+        let (_store, resolver) = resolver(workspace.root(), None, true, false).await;
 
         let error = resolve_module(&resolver, &workspace, "child/pom.xml")
             .await
@@ -914,7 +940,7 @@ mod workspace_resolution {
     async fn reactor_modules_compete_with_repository_candidates() {
         let workspace = Workspace::discover(fixture("basic")).expect("workspace");
         let (url, _server) = spawn_repository();
-        let (online, _store) = resolver(workspace.root(), Some(&url), false, true).await;
+        let (_store, online) = resolver(workspace.root(), Some(&url), false, true).await;
 
         let app = resolve_module(&online, &workspace, "app/pom.xml")
             .await
@@ -952,7 +978,7 @@ mod workspace_resolution {
         assert_eq!(lib.coord.packaging.as_deref(), None);
         assert_eq!(lib.coord.classifier.as_deref(), Some("tests"));
 
-        let (offline, _store) = resolver(workspace.root(), None, true, true).await;
+        let (_store, offline) = resolver(workspace.root(), None, true, true).await;
         let error = resolve_module(&offline, &workspace, "mismatch-app/pom.xml")
             .await
             .expect_err("workspace lib:1 must not satisfy exact lib:2");
@@ -960,7 +986,7 @@ mod workspace_resolution {
 
         // Without a client or metadata: `LATEST`, an exact snapshot and a
         // `${revision}` version find the module.
-        let (local, _store) = resolver(workspace.root(), None, false, false).await;
+        let (_store, local) = resolver(workspace.root(), None, false, false).await;
         for (module, artifact, version) in [
             ("dynamic-app", "dynamic-lib", "1"),
             ("snapshot-app", "snapshot", "1-SNAPSHOT"),
@@ -976,7 +1002,7 @@ mod workspace_resolution {
         }
 
         // With repository candidates, a range or `LATEST` takes the highest.
-        let (memory, _store) = memory_resolver(workspace.root(), &repository_routes());
+        let (_store, memory) = memory_resolver(workspace.root(), &repository_routes());
         for (module, artifact, sibling, version) in [
             ("range-app", "lib", true, "1"),
             ("range-higher-app", "lib", false, "2"),
@@ -995,7 +1021,7 @@ mod workspace_resolution {
     #[tokio::test]
     async fn workspace_dependency_cycle_is_a_hard_readable_error() {
         let workspace = Workspace::discover(fixture("cycle")).expect("workspace");
-        let (resolver, _store) = resolver(workspace.root(), None, false, false).await;
+        let (_store, resolver) = resolver(workspace.root(), None, false, false).await;
 
         let error = resolve_module(&resolver, &workspace, "a/pom.xml")
             .await
@@ -1092,8 +1118,8 @@ mod workspace_resolution {
         let depth_first = [COLLECTORS[0], COLLECTORS[3]];
         for (mode, collector) in depth_first {
             let (_dir, workspace) = with_collector(&[("pom.xml", app.clone())], collector);
-            let (mut resolver, _store) = memory_resolver(workspace.root(), &routes);
-            resolver.ctx.config.lock.maven.mode = mode;
+            let (_store, mut resolver) = memory_resolver(workspace.root(), &routes);
+            resolver.ctx.config.lock.maven.release = rv_maven_model::MavenRelease::builtin(mode);
             let graph = resolve_graph(&resolver, &workspace, "pom.xml")
                 .await
                 .unwrap_or_else(|error| panic!("{mode} {collector:?}: {error}"));
@@ -1146,8 +1172,8 @@ mod workspace_resolution {
         let depth_first = [COLLECTORS[0], COLLECTORS[3]];
         for (mode, collector) in depth_first {
             let (_dir, workspace) = with_collector(&files, collector);
-            let (mut resolver, _store) = memory_resolver(workspace.root(), &routes);
-            resolver.ctx.config.lock.maven.mode = mode;
+            let (_store, mut resolver) = memory_resolver(workspace.root(), &routes);
+            resolver.ctx.config.lock.maven.release = rv_maven_model::MavenRelease::builtin(mode);
             let graph = resolve_graph(&resolver, &workspace, "app/pom.xml")
                 .await
                 .unwrap_or_else(|error| panic!("{mode} {collector:?}: {error}"));
@@ -1168,8 +1194,8 @@ mod workspace_resolution {
     /// are spelled apart is refused, also when a higher version from a
     /// repository is listed, which mediation may pass over. Spellings that
     /// differ in value, or one module, resolve.
-    #[tokio::test]
-    async fn a_range_among_equal_reactor_spellings_is_refused() {
+    #[test]
+    fn a_range_among_equal_reactor_spellings_is_refused() {
         let module = |artifact: &str, version: &str, body: &str| {
             String::from_utf8(pom(
                 "g",
@@ -1203,9 +1229,11 @@ mod workspace_resolution {
             for (mode, collector) in COLLECTORS {
                 let case = format!("{second:?} {range} {mode} {collector:?}");
                 let (_dir, workspace) = with_collector(&files, collector);
-                let (mut resolver, _store) = memory_resolver(workspace.root(), &routes);
-                resolver.ctx.config.lock.maven.mode = mode;
-                let result = resolve_graph(&resolver, &workspace, "app/pom.xml").await;
+                let (_store, mut resolver) = memory_resolver(workspace.root(), &routes);
+                resolver.ctx.config.lock.maven.release =
+                    rv_maven_model::MavenRelease::builtin(mode);
+                let runtime = runtime();
+                let result = runtime.block_on(resolve_graph(&resolver, &workspace, "app/pom.xml"));
                 match expected {
                     Some(version) => {
                         let graph = result.unwrap_or_else(|error| panic!("{case}: {error}"));
@@ -1266,8 +1294,9 @@ mod workspace_resolution {
             for (mode, collector) in COLLECTORS {
                 let case = format!("{second} {mode} {collector:?}");
                 let (_dir, workspace) = with_collector(&files, collector);
-                let (mut resolver, _store) = memory_resolver(workspace.root(), &routes);
-                resolver.ctx.config.lock.maven.mode = mode;
+                let (_store, mut resolver) = memory_resolver(workspace.root(), &routes);
+                resolver.ctx.config.lock.maven.release =
+                    rv_maven_model::MavenRelease::builtin(mode);
                 let result = resolve_graph(&resolver, &workspace, "app/pom.xml").await;
                 match refused {
                     true => {
@@ -1295,8 +1324,8 @@ mod workspace_resolution {
     /// 3.9 also one for a POM with a classifier. A packaging named through a
     /// property, or one the consumer has no handler for, makes the main
     /// artifact a plain request asks for.
-    #[tokio::test]
-    async fn a_range_for_a_reactor_modules_other_artifact_is_refused() {
+    #[test]
+    fn a_range_for_a_reactor_modules_other_artifact_is_refused() {
         let mut routes = HashMap::new();
         listed(&mut routes, "lib", &["1"], "");
         routes.insert("/g/lib/1/lib-1-tests.jar".to_string(), b"tests".to_vec());
@@ -1344,9 +1373,11 @@ mod workspace_resolution {
             for (mode, collector) in COLLECTORS {
                 let case = format!("{packaging} {request:?} {mode} {collector:?}");
                 let (_dir, workspace) = with_collector(&files, collector);
-                let (mut resolver, _store) = memory_resolver(workspace.root(), &routes);
-                resolver.ctx.config.lock.maven.mode = mode;
-                let result = resolve_graph(&resolver, &workspace, "app/pom.xml").await;
+                let (_store, mut resolver) = memory_resolver(workspace.root(), &routes);
+                resolver.ctx.config.lock.maven.release =
+                    rv_maven_model::MavenRelease::builtin(mode);
+                let runtime = runtime();
+                let result = runtime.block_on(resolve_graph(&resolver, &workspace, "app/pom.xml"));
                 let refused = refused[usize::from(mode == rv_maven_types::MavenMode::Maven310)];
                 if refused {
                     let error = result.map(drop).expect_err(&case).to_string();
@@ -1387,8 +1418,9 @@ mod workspace_resolution {
             let project = String::from_utf8(pom("g", module, "1", &body)).unwrap();
             for (mode, collector) in COLLECTORS {
                 let (_dir, workspace) = with_collector(&[("pom.xml", project.clone())], collector);
-                let (mut resolver, _store) = memory_resolver(workspace.root(), &routes);
-                resolver.ctx.config.lock.maven.mode = mode;
+                let (_store, mut resolver) = memory_resolver(workspace.root(), &routes);
+                resolver.ctx.config.lock.maven.release =
+                    rv_maven_model::MavenRelease::builtin(mode);
                 let case = format!("{module} -> {dependency}:{version} {mode} {collector:?}");
                 let graph = resolve_graph(&resolver, &workspace, "pom.xml")
                     .await
@@ -1454,8 +1486,9 @@ mod workspace_resolution {
             let project = String::from_utf8(pom("g", "self-lib", version, &body)).unwrap();
             for (mode, collector) in COLLECTORS {
                 let (_dir, workspace) = with_collector(&[("pom.xml", project.clone())], collector);
-                let (mut resolver, _store) = memory_resolver(workspace.root(), &routes);
-                resolver.ctx.config.lock.maven.mode = mode;
+                let (_store, mut resolver) = memory_resolver(workspace.root(), &routes);
+                resolver.ctx.config.lock.maven.release =
+                    rv_maven_model::MavenRelease::builtin(mode);
                 let case = format!("self-lib:{version} {body} {mode} {collector:?}");
                 let graph = resolve_graph(&resolver, &workspace, "pom.xml")
                     .await
@@ -1526,8 +1559,9 @@ mod workspace_resolution {
                 let error = match Workspace::discover(dir.path()) {
                     Err(error) => error.to_string(),
                     Ok(workspace) => {
-                        let (mut resolver, _store) = memory_resolver(workspace.root(), &routes);
-                        resolver.ctx.config.lock.maven.mode = mode;
+                        let (_store, mut resolver) = memory_resolver(workspace.root(), &routes);
+                        resolver.ctx.config.lock.maven.release =
+                            rv_maven_model::MavenRelease::builtin(mode);
                         let result = resolve_graph(&resolver, &workspace, "pom.xml").await;
                         result.map(drop).expect_err(&case).to_string()
                     }
@@ -1592,8 +1626,9 @@ mod workspace_resolution {
                 let error = match Workspace::discover(dir.path()) {
                     Err(error) => error.to_string(),
                     Ok(workspace) => {
-                        let (mut resolver, _store) = memory_resolver(workspace.root(), &routes);
-                        resolver.ctx.config.lock.maven.mode = mode;
+                        let (_store, mut resolver) = memory_resolver(workspace.root(), &routes);
+                        resolver.ctx.config.lock.maven.release =
+                            rv_maven_model::MavenRelease::builtin(mode);
                         let result = resolve_graph(&resolver, &workspace, "pom.xml").await;
                         result.map(drop).expect_err(&case).to_string()
                     }
@@ -1633,8 +1668,9 @@ mod workspace_resolution {
             ];
             for (mode, collector) in COLLECTORS {
                 let (_dir, workspace) = with_collector(&files, collector);
-                let (mut resolver, _store) = memory_resolver(workspace.root(), &routes);
-                resolver.ctx.config.lock.maven.mode = mode;
+                let (_store, mut resolver) = memory_resolver(workspace.root(), &routes);
+                resolver.ctx.config.lock.maven.release =
+                    rv_maven_model::MavenRelease::builtin(mode);
                 let case = format!("{version} {mode} {collector:?}");
                 match resolver.resolve_workspace(&workspace).await {
                     Err(ResolveError::WorkspaceDependencyCycle { cycle }) => {
@@ -1683,7 +1719,7 @@ mod workspace_resolution {
                  <artifactId>util</artifactId><version>1</version></project>",
             ),
         ]);
-        let (resolver, _store) = resolver(workspace.root(), None, false, false).await;
+        let (_store, resolver) = resolver(workspace.root(), None, false, false).await;
 
         let result = resolve_module(&resolver, &workspace, "app/pom.xml")
             .await
@@ -1734,7 +1770,7 @@ mod workspace_resolution {
                  </dependencies></project>",
             ),
         ]);
-        let (resolver, _store) = resolver(workspace.root(), Some(&url), false, true).await;
+        let (_store, resolver) = resolver(workspace.root(), Some(&url), false, true).await;
 
         let result = resolve_module(&resolver, &workspace, "mid/leaf/pom.xml")
             .await
@@ -1967,7 +2003,7 @@ mod workspace_resolution {
                 "/org/external/leaf/1/leaf-1.pom".to_string(),
                 pom("org.external", "leaf", "1", ""),
             );
-            let (resolver, _store) = memory_resolver(workspace.root(), &routes);
+            let (_store, resolver) = memory_resolver(workspace.root(), &routes);
             let text = String::from_utf8_lossy(&broken_pom);
             let result = resolve_graph(&resolver, &workspace, "pom.xml").await;
             match outcome {
@@ -2089,8 +2125,8 @@ mod workspace_resolution {
     /// A classifier found with its POM through a dependency's repository and
     /// the main artifact found without one through the root repositories
     /// cannot share one POM pin, whichever path is visited first.
-    #[tokio::test]
-    async fn classifier_winners_that_disagree_on_a_pom_fail() {
+    #[test]
+    fn classifier_winners_that_disagree_on_a_pom_fail() {
         ensure_crypto_provider();
         let dep = |artifact: &str, classifier: &str| {
             format!(
@@ -2157,12 +2193,13 @@ mod workspace_resolution {
                 vec![repo_config(&repo1)],
             );
             config.security.transitive_repository_allowlist = vec![r2.clone()];
-            let client = RepoClient::new(&config)
-                .await
+            let _home = config.paths.clone();
+            let store_dir = tempfile::tempdir().unwrap();
+            let runtime = runtime();
+            let client = (runtime.block_on(RepoClient::new(&config)))
                 .unwrap()
                 .with_allow_missing_checksums(true);
             let repos = config.repositories().iter().map(Repository::from).collect();
-            let store_dir = tempfile::tempdir().unwrap();
             let store = Arc::new(Store::open(store_dir.path()).unwrap());
             let context = ResolveContext::new(
                 config,
@@ -2172,8 +2209,7 @@ mod workspace_resolution {
                 Some(client),
             );
             let resolver = PlatformResolver::new(context);
-            let error = resolve_module(&resolver, &workspace, "pom.xml")
-                .await
+            let error = (runtime.block_on(resolve_module(&resolver, &workspace, "pom.xml")))
                 .expect_err("the two winners disagree on the POM");
             drop(dir);
             assert!(
@@ -2243,7 +2279,7 @@ mod workspace_resolution {
                 routes.insert(format!("{base}.pom"), pom("fx", artifact, version, body));
                 routes.insert(
                     format!("{base}.jar"),
-                    format!("{repo}:{artifact}:{version}").into_bytes(),
+                    rv_test_support::jar(format!("{repo}:{artifact}:{version}").as_bytes()),
                 );
             };
             add(
@@ -2474,7 +2510,7 @@ mod workspace_resolution {
                 pom("g", "leaf", "2", ""),
             ),
         ]);
-        let (resolver, _store) = memory_resolver(workspace.root(), &routes);
+        let (_store, resolver) = memory_resolver(workspace.root(), &routes);
         let error = resolve_graph(&resolver, &workspace, "pom.xml")
             .await
             .expect_err("an empty managed type must fail");
@@ -2537,7 +2573,7 @@ mod workspace_resolution {
                 pom("g", "leaf", "2", ""),
             ),
         ]);
-        let (resolver, _store) = memory_resolver(workspace.root(), &routes);
+        let (_store, resolver) = memory_resolver(workspace.root(), &routes);
         let graph = resolve_graph(&resolver, &workspace, "pom.xml")
             .await
             .unwrap();
@@ -2641,7 +2677,7 @@ mod workspace_resolution {
                 });
             }
         });
-        let (resolver, _store) = resolver(workspace.root(), Some(&url), false, true).await;
+        let (_store, resolver) = resolver(workspace.root(), Some(&url), false, true).await;
         resolve_graph(&resolver, &workspace, "pom.xml")
             .await
             .expect("resolves");
@@ -2677,7 +2713,7 @@ mod workspace_resolution {
              <groupId>s</groupId><artifactId>a</artifactId><version>1.0-SNAPSHOT</version>\
              </dependency></dependencies></project>",
         )]);
-        let (resolver, _store) = resolver(workspace.root(), Some(&url), false, true).await;
+        let (_store, resolver) = resolver(workspace.root(), Some(&url), false, true).await;
         resolve_graph(&resolver, &workspace, "pom.xml")
             .await
             .unwrap();
@@ -2773,7 +2809,7 @@ mod workspace_resolution {
                 });
             }
         });
-        let (resolver, _store) = resolver(workspace.root(), Some(&url), false, true).await;
+        let (_store, resolver) = resolver(workspace.root(), Some(&url), false, true).await;
         resolve_graph(&resolver, &workspace, "pom.xml")
             .await
             .expect("resolves");
@@ -2838,7 +2874,7 @@ mod workspace_resolution {
                 pom("p", "lib", version, ""),
             );
         }
-        let (resolver, _store) = memory_resolver(workspace.root(), &routes);
+        let (_store, resolver) = memory_resolver(workspace.root(), &routes);
         let graph = resolve_graph(&resolver, &workspace, "local/module/pom.xml")
             .await
             .expect("resolves");
@@ -2984,7 +3020,7 @@ mod workspace_resolution {
                 .map(|(path, text)| (*path, text.as_str()))
                 .collect();
             let (_dir, workspace) = reactor(&files);
-            let (resolver, _store) = memory_resolver(workspace.root(), &routes);
+            let (_store, resolver) = memory_resolver(workspace.root(), &routes);
             let graph = resolve_graph(&resolver, &workspace, app)
                 .await
                 .unwrap_or_else(|error| panic!("{app}: {error}"));
@@ -3041,7 +3077,7 @@ mod workspace_resolution {
                 pom("p", "leaf", version, ""),
             );
         }
-        let (resolver, _store) = memory_resolver(workspace.root(), &routes);
+        let (_store, resolver) = memory_resolver(workspace.root(), &routes);
         let graph = resolve_graph(&resolver, &workspace, "app/pom.xml")
             .await
             .expect("resolves");
@@ -3090,7 +3126,7 @@ mod workspace_resolution {
                 pom("p", "leaf", version, ""),
             );
         }
-        let (resolver, _store) = memory_resolver(workspace.root(), &routes);
+        let (_store, resolver) = memory_resolver(workspace.root(), &routes);
         let graph = resolve_graph(&resolver, &workspace, "app/pom.xml")
             .await
             .expect("resolves");
@@ -3150,9 +3186,12 @@ mod workspace_resolution {
             "/p/leaf/1/leaf-1.pom".to_string(),
             pom("p", "leaf", "1", ""),
         );
-        routes.insert("/p/leaf/1/leaf-1.jar".to_string(), b"leaf".to_vec());
+        routes.insert(
+            "/p/leaf/1/leaf-1.jar".to_string(),
+            rv_test_support::jar(b"leaf"),
+        );
         let (url, _server) = spawn_repository_with_routes(routes);
-        let (resolver, _store) = resolver(workspace.root(), Some(&url), false, true).await;
+        let (_store, resolver) = resolver(workspace.root(), Some(&url), false, true).await;
         let resolved = resolver
             .resolve_workspace(&workspace)
             .await
@@ -3200,8 +3239,9 @@ mod workspace_resolution {
                 .collect();
             let (_dir, workspace) = reactor(&files);
             for (mode, expected) in [(Maven39, v39), (Maven310, v310)] {
-                let (mut resolver, _store) = memory_resolver(workspace.root(), &HashMap::new());
-                resolver.ctx.config.lock.maven.mode = mode;
+                let (_store, mut resolver) = memory_resolver(workspace.root(), &HashMap::new());
+                resolver.ctx.config.lock.maven.release =
+                    rv_maven_model::MavenRelease::builtin(mode);
                 let depth_first = resolver.collects_depth_first(&workspace).ok();
                 assert_eq!(depth_first, expected, "{config:?} {mode}");
             }
@@ -3311,8 +3351,8 @@ mod workspace_resolution {
                 .map(|(path, body)| (&**path, &**body))
                 .collect();
             let (_dir, workspace) = reactor(&files);
-            let (mut resolver, _store) = memory_resolver(workspace.root(), &HashMap::new());
-            resolver.ctx.config.lock.maven.mode = mode;
+            let (_store, mut resolver) = memory_resolver(workspace.root(), &HashMap::new());
+            resolver.ctx.config.lock.maven.release = rv_maven_model::MavenRelease::builtin(mode);
             let result = resolver.resolve_workspace(&workspace).await;
             match cycle {
                 Some(expected) => match result {
@@ -3369,7 +3409,7 @@ mod workspace_resolution {
                 );
             }
             let (url, _server) = spawn_repository_with_routes(routes);
-            let (resolver, _store) = resolver(workspace.root(), Some(&url), false, true).await;
+            let (_store, resolver) = resolver(workspace.root(), Some(&url), false, true).await;
             let result = resolver.resolve_workspace(&workspace).await;
             if distinct {
                 let resolved = result.expect("distinct modules resolve");
@@ -3436,7 +3476,7 @@ mod workspace_resolution {
         ] {
             let (_dir, workspace) =
                 reactor(&[("pom.xml", root), ("a/pom.xml", &a), ("b/pom.xml", &b)]);
-            let (resolver, _store) = resolver(workspace.root(), Some(&url), false, true).await;
+            let (_store, resolver) = resolver(workspace.root(), Some(&url), false, true).await;
             let result = resolver.resolve_workspace(&workspace).await;
             match outcome {
                 Ok(expected) => {
@@ -3507,7 +3547,7 @@ mod workspace_resolution {
                 ("app/pom.xml", &app(range)),
                 (".mvn/maven.config", config),
             ]);
-            let (resolver, _store) = memory_resolver(workspace.root(), &routes);
+            let (_store, resolver) = memory_resolver(workspace.root(), &routes);
             let result = resolve_graph(&resolver, &workspace, "app/pom.xml").await;
             let case = format!("{version} {properties} {range}");
             if found {
@@ -3799,7 +3839,7 @@ mod workspace_resolution {
                 ("app/pom.xml", &app),
                 (".mvn/maven.config", "-Dpar.release=2.9\n"),
             ]);
-            let (resolver, _store) = memory_resolver(workspace.root(), &routes);
+            let (_store, resolver) = memory_resolver(workspace.root(), &routes);
             let result = resolve_graph(&resolver, &workspace, "app/pom.xml").await;
             match expected {
                 Ok(leaf) => {
@@ -3829,7 +3869,7 @@ mod workspace_resolution {
         std::fs::write(&repo_owner, contents).expect("rewrite repo URL");
         let workspace = Workspace::discover(workspace_dir.path()).expect("workspace");
 
-        let (single, _store) = resolver(workspace.root(), Some(&url), false, false).await;
+        let (_store, single) = resolver(workspace.root(), Some(&url), false, false).await;
         let result = resolve_module(&single, &workspace, "repo-app/pom.xml")
             .await
             .expect("trusted sibling repo resolves vendor dependency");
@@ -3846,7 +3886,7 @@ mod workspace_resolution {
                 .any(|request| request.path == "/org/vendor/only-here/1/only-here-1.pom")
         );
 
-        let (all, _store) = resolver(workspace.root(), Some(&url), false, true).await;
+        let (_store, all) = resolver(workspace.root(), Some(&url), false, true).await;
         let resolved = all.resolve_workspace(&workspace).await.expect("resolve");
         let paths = |paths: Vec<&str>| paths.join(" ");
         assert_eq!(
@@ -4033,7 +4073,10 @@ mod workspace_resolution {
     async fn a_failed_module_leaves_the_earlier_downloads_indexed() {
         let mut routes = HashMap::new();
         routes.insert("/lib/ok/1/ok-1.pom".to_string(), pom("lib", "ok", "1", ""));
-        routes.insert("/lib/ok/1/ok-1.jar".to_string(), b"ok jar".to_vec());
+        routes.insert(
+            "/lib/ok/1/ok-1.jar".to_string(),
+            rv_test_support::jar(b"ok jar"),
+        );
         routes.insert(
             "/lib/gone/1/gone-1.pom".to_string(),
             pom("lib", "gone", "1", ""),
@@ -4063,7 +4106,7 @@ mod workspace_resolution {
             ("a/pom.xml", &a),
             ("b/pom.xml", &b),
         ]);
-        let (resolver, store_dir) = resolver(workspace.root(), Some(&url), false, true).await;
+        let (store_dir, resolver) = resolver(workspace.root(), Some(&url), false, true).await;
 
         let error = resolver
             .resolve_workspace(&workspace)
@@ -4086,7 +4129,10 @@ mod workspace_resolution {
     async fn a_failed_graph_downloads_no_jar_of_an_earlier_module() {
         let mut routes = HashMap::new();
         routes.insert("/lib/ok/1/ok-1.pom".to_string(), pom("lib", "ok", "1", ""));
-        routes.insert("/lib/ok/1/ok-1.jar".to_string(), b"ok jar".to_vec());
+        routes.insert(
+            "/lib/ok/1/ok-1.jar".to_string(),
+            rv_test_support::jar(b"ok jar"),
+        );
         let (url, server) = spawn_repository_with_routes(routes);
         let module = |name: &str, classifier: &str| {
             String::from_utf8(pom(
@@ -4123,7 +4169,7 @@ mod workspace_resolution {
             .map(|(path, contents)| (path.as_str(), contents.as_str()))
             .collect();
         let (_dir, workspace) = reactor(&files);
-        let (resolver, _store) = resolver(workspace.root(), Some(&url), false, true).await;
+        let (_store, resolver) = resolver(workspace.root(), Some(&url), false, true).await;
 
         let error = resolver
             .resolve_workspace(&workspace)
@@ -4180,7 +4226,7 @@ mod workspace_resolution {
             ),
             ("a/pom.xml", &module),
         ]);
-        let (resolver, store_dir) = resolver(workspace.root(), Some(&url), false, true).await;
+        let (store_dir, resolver) = resolver(workspace.root(), Some(&url), false, true).await;
 
         let error = resolver
             .resolve_workspace(&workspace)
@@ -4214,7 +4260,7 @@ mod workspace_resolution {
         ))
         .unwrap();
         let (_dir, workspace) = reactor(&[("pom.xml", &app)]);
-        let (resolver, _store) = resolver(workspace.root(), Some(&url), false, true).await;
+        let (_store, resolver) = resolver(workspace.root(), Some(&url), false, true).await;
         resolver
             .resolve_workspace(&workspace)
             .await
@@ -4238,11 +4284,14 @@ mod workspace_resolution {
     /// A module whose own dependency has a version raeva cannot read fails
     /// the pass before any module downloads a jar, also when a slow POM it
     /// declares first keeps its graph from reaching that dependency.
-    #[tokio::test]
-    async fn an_unreadable_version_downloads_no_jar_of_an_earlier_module() {
+    #[test]
+    fn an_unreadable_version_downloads_no_jar_of_an_earlier_module() {
         let mut routes = HashMap::new();
         routes.insert("/lib/ok/1/ok-1.pom".to_string(), pom("lib", "ok", "1", ""));
-        routes.insert("/lib/ok/1/ok-1.jar".to_string(), b"ok jar".to_vec());
+        routes.insert(
+            "/lib/ok/1/ok-1.jar".to_string(),
+            rv_test_support::jar(b"ok jar"),
+        );
         let (url, server) = spawn_repository_with_routes(routes);
         // A server of its own, as its handler holds up every request to it.
         let slow = StubServer::start(|request| {
@@ -4288,12 +4337,14 @@ mod workspace_resolution {
             .map(|(path, contents)| (path.as_str(), contents.as_str()))
             .collect();
         let (_dir, workspace) = reactor(&files);
-        let (resolver, _store) = resolver(workspace.root(), Some(&url), false, true).await;
+        let runtime = runtime();
+        let (_store, resolver) =
+            runtime.block_on(resolver(workspace.root(), Some(&url), false, true));
 
-        let error = resolver
-            .resolve_workspace(&workspace)
-            .await
+        let error = (runtime.block_on(resolver.resolve_workspace(&workspace)))
             .expect_err("z's version 1.+ is not a Maven version");
+        // Before the store and the resolver, which were made after it.
+        drop(runtime);
         assert_eq!(
             error.to_string(),
             "invalid version requirement for lib:ok: 1.+"
@@ -4360,13 +4411,13 @@ mod workspace_resolution {
             }
         };
 
-        let (a, a_server) = serve(b"jar from a", true);
-        let (b, _b) = serve(b"jar from b", true);
-        for (url, jar) in [
-            (&a, b"jar from a"),
-            (&b, b"jar from b"),
-            (&a, b"jar from a"),
-        ] {
+        let (from_a, from_b) = (
+            rv_test_support::jar(b"from a"),
+            rv_test_support::jar(b"from b"),
+        );
+        let (a, a_server) = serve(&from_a, true);
+        let (b, _b) = serve(&from_b, true);
+        for (url, jar) in [(&a, &from_a), (&b, &from_b), (&a, &from_a)] {
             let blob = resolve(url.clone(), false).await.expect("resolve");
             assert_eq!(blob, Some(BlobId::from_bytes(jar)), "{url}");
         }
@@ -4376,7 +4427,7 @@ mod workspace_resolution {
             .count();
         assert_eq!(jar_requests, 1);
 
-        let (unchecked, _unchecked) = serve(b"jar without a checksum", false);
+        let (unchecked, _unchecked) = serve(&rv_test_support::jar(b"without a checksum"), false);
         resolve(unchecked.clone(), true)
             .await
             .expect("allowed without a checksum");
@@ -4459,7 +4510,7 @@ mod workspace_resolution {
             .map(|(path, text)| (path.as_str(), text.as_str()))
             .collect();
         let (_dir, workspace) = reactor(&files);
-        let (resolver, _store) = resolver(workspace.root(), Some(&url), false, true).await;
+        let (_store, resolver) = resolver(workspace.root(), Some(&url), false, true).await;
         let resolved = resolver
             .resolve_workspace_with_stall_timeout(
                 &workspace,
@@ -4500,7 +4551,10 @@ mod workspace_resolution {
                      <version>1</version></parent>",
                 ),
             );
-            routes.insert(format!("{base}.jar"), format!("dep-{dep}").into_bytes());
+            routes.insert(
+                format!("{base}.jar"),
+                rv_test_support::jar(format!("dep-{dep}").as_bytes()),
+            );
             dependencies.push_str(&format!(
                 "<dependency><groupId>org.shared</groupId><artifactId>dep-{dep}</artifactId>\
                  <version>1</version></dependency>"
@@ -4533,7 +4587,7 @@ mod workspace_resolution {
             .map(|(p, c)| (p.as_str(), c.as_str()))
             .collect();
         let (_dir, workspace) = reactor(&files);
-        let (resolver, _store) = resolver(workspace.root(), Some(&url), false, true).await;
+        let (_store, resolver) = resolver(workspace.root(), Some(&url), false, true).await;
 
         let resolved = resolver
             .resolve_workspace_with_stall_timeout(
@@ -4806,6 +4860,7 @@ fn an_evicted_range_is_one_whose_highest_version_no_node_holds() {
         optional: false,
         repo_url: None,
         build_repo: None,
+        snapshot: None,
         repos: crate::context::RepoContext::default(),
         checksum: None,
         workspace_module: None,

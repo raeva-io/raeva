@@ -170,7 +170,12 @@ fn maven_310_activates_repository_model_profiles_apart() {
     // read the POM's own, finds it unset.
     let pom = pom_of(&profiles);
     let active = |mode, source| {
-        let ctx = context(mode, source, &[("user", "yes")]);
+        let mut ctx = context(mode, source, &[("user", "yes")]);
+        // From 3.10.1 a dependency's own properties decide none.
+        if mode == MavenMode::Maven310 {
+            let release = crate::MavenRelease::of_version("3.10.0").unwrap();
+            ctx.environment = ctx.environment.with_maven_release(release);
+        }
         let pom = pom.clone();
         let project = build(pom, MemorySource::new(), &ctx).unwrap();
         (project.dependencies.iter())
@@ -197,6 +202,239 @@ fn maven_310_activates_repository_model_profiles_apart() {
         active(MavenMode::Maven310, PropertySource::User),
         ["file", "user", "packaging"]
     );
+}
+
+/// Before Maven 3.9.7 only a `<file>` condition is interpolated, and before
+/// 3.9.5 it does not read `${project.basedir}`; measured with Maven 3.9.1
+/// to 3.9.8 on `test-fixtures/maven-parity/activation-interpolation`, run
+/// with `-Dx=val`.
+#[test]
+fn a_project_interpolates_its_conditions_as_its_release_does() {
+    let base = tempfile::tempdir().unwrap();
+    std::fs::write(base.path().join("marker.txt"), b"").unwrap();
+    let profile = |id: &str, activation: &str| {
+        format!(
+            "<profile><id>{id}</id><activation>{activation}</activation><dependencies>{}\
+             </dependencies></profile>",
+            dep("g", id, "<version>1</version>")
+        )
+    };
+    let profiles = [
+        profile(
+            "own-value",
+            "<property><name>x</name><value>${own}</value></property>",
+        ),
+        profile(
+            "basedir-file",
+            "<file><exists>${basedir}/marker.txt</exists></file>",
+        ),
+        profile(
+            "project-basedir-file",
+            "<file><exists>${project.basedir}/marker.txt</exists></file>",
+        ),
+    ]
+    .concat();
+    let pom = project_pom(
+        "child",
+        &format!("<properties><own>val</own></properties><profiles>{profiles}</profiles>"),
+    );
+    let active = |version: &str| {
+        let release = crate::MavenRelease::of_version(version).unwrap();
+        let mut ctx = context(release.mode(), PropertySource::User, &[("x", "val")]);
+        ctx.environment = ctx.environment.with_maven_release(release);
+        ctx.base_dir = Some(base.path().to_path_buf());
+        let project = build(pom.clone(), MemorySource::new(), &ctx).unwrap();
+        (project.dependencies.iter())
+            .map(|dep| dep.artifact_id.clone())
+            .collect::<Vec<_>>()
+    };
+    for (version, expected) in [
+        ("3.9.4", vec!["basedir-file"]),
+        ("3.9.5", vec!["basedir-file", "project-basedir-file"]),
+        ("3.9.6", vec!["basedir-file", "project-basedir-file"]),
+        (
+            "3.9.7",
+            vec!["own-value", "basedir-file", "project-basedir-file"],
+        ),
+    ] {
+        assert_eq!(active(version), expected, "{version}");
+    }
+}
+
+/// Maven 3.9.7 compares `<os>` values as written, and looks a family it does
+/// not know up in `os.name` lowercased; measured with Maven 3.9.6 to 3.9.8
+/// on `test-fixtures/maven-parity/os-activation`.
+#[test]
+fn an_os_condition_is_compared_as_its_release_does() {
+    let profiles = [
+        ("name-Linux", "<name>Linux</name>"),
+        ("family-UNIX", "<family>UNIX</family>"),
+        ("family-Linux", "<family>Linux</family>"),
+        ("arch-AMD64", "<arch>AMD64</arch>"),
+    ]
+    .map(|(id, os)| {
+        format!(
+            "<profile><id>{id}</id><activation><os>{os}</os></activation><dependencies>{}\
+             </dependencies></profile>",
+            dep("g", id, "<version>1</version>")
+        )
+    })
+    .concat();
+    let pom = project_pom("os", &format!("<profiles>{profiles}</profiles>"));
+    let active = |version: &str| {
+        let release = crate::MavenRelease::of_version(version).unwrap();
+        let mut ctx = context(release.mode(), PropertySource::User, &[]);
+        ctx.environment = ctx.environment.with_maven_release(release);
+        ctx.set_platform("linux", "x86_64");
+        let project = build(pom.clone(), MemorySource::new(), &ctx).unwrap();
+        (project.dependencies.iter())
+            .map(|dep| dep.artifact_id.clone())
+            .collect::<Vec<_>>()
+    };
+    let all = ["name-Linux", "family-UNIX", "family-Linux", "arch-AMD64"];
+    assert_eq!(active("3.9.6"), all);
+    assert_eq!(active("3.9.7"), ["family-Linux"]);
+    assert_eq!(active("3.9.8"), all);
+}
+
+/// raeva refuses an `<os>` `<version>` for Maven 3.9.0 to 3.9.6, which
+/// plexus-utils decides, and repeated profile ids for 3.9.7, which gives
+/// each the last one's activation, naming the construct and the releases
+/// it follows.
+#[test]
+fn a_construct_its_release_reads_otherwise_is_refused() {
+    let profile = |id: &str, activation: &str| {
+        format!("<profile><id>{id}</id><activation>{activation}</activation></profile>")
+    };
+    let os_version = profile("v", "<os><version>1</version></os>");
+    let repeated = [
+        profile("twice", "<property><name>a</name></property>"),
+        profile("twice", "<property><name>b</name></property>"),
+    ]
+    .concat();
+    let outcome = |profiles: &str, version: &str| {
+        let release = crate::MavenRelease::of_version(version).unwrap();
+        let mut ctx = context(release.mode(), PropertySource::User, &[]);
+        ctx.environment = ctx.environment.with_maven_release(release);
+        ctx.set_platform("linux", "x86_64");
+        let pom = project_pom("refused", &format!("<profiles>{profiles}</profiles>"));
+        build(pom, MemorySource::new(), &ctx)
+            .map(|_| ())
+            .map_err(|error| match error {
+                MemorySourceError::Model(PomError::Unlockable(message)) => message,
+                other => panic!("{other}"),
+            })
+    };
+    let refused = outcome(&os_version, "3.9.6").unwrap_err();
+    assert!(
+        refused.starts_with(
+            "Maven 3.9.6 reads the <os> <version> of profile v unlike Maven 3.9.7 and later"
+        ),
+        "{refused}"
+    );
+    assert_eq!(outcome(&os_version, "3.9.7"), Ok(()));
+    let refused = outcome(&repeated, "3.9.7").unwrap_err();
+    assert!(
+        refused.starts_with(
+            "Maven 3.9.7 reads the repeated profile id twice unlike Maven 3.9.6 and 3.9.8"
+        ),
+        "{refused}"
+    );
+    for version in ["3.9.6", "3.9.8", "3.10.2"] {
+        assert_eq!(outcome(&repeated, version), Ok(()), "{version}");
+    }
+    // Without an activation among them they share none.
+    let plain = "<profile><id>plain</id></profile>".repeat(2) + &profile("other", "<jdk>1</jdk>");
+    assert_eq!(outcome(&plain, "3.9.7"), Ok(()));
+}
+
+/// Before Maven 3.9.7 an `<os>` condition reads the JVM's own `os.name`
+/// and `os.arch`, which a `-D` of `mvn` does not change; measured with
+/// Maven 3.9.4 to 3.9.8 and `-Dos.name=wibble -Dos.arch=wobble`.
+#[test]
+fn an_os_condition_reads_a_define_from_maven_3_9_7() {
+    let profiles = [("name", "wibble"), ("arch", "wobble"), ("family", "unix")]
+        .map(|(field, value)| {
+            format!(
+                "<profile><id>{field}</id><activation><os><{field}>{value}</{field}></os>\
+                 </activation><dependencies>{}</dependencies></profile>",
+                dep("g", field, "<version>1</version>")
+            )
+        })
+        .concat();
+    let pom = project_pom("os", &format!("<profiles>{profiles}</profiles>"));
+    let active = |version: &str| {
+        let release = crate::MavenRelease::of_version(version).unwrap();
+        let defines = [("os.name", "wibble"), ("os.arch", "wobble")];
+        let mut ctx = context(release.mode(), PropertySource::User, &defines);
+        ctx.environment = ctx.environment.with_maven_release(release);
+        ctx.set_platform("linux", "x86_64");
+        let project = build(pom.clone(), MemorySource::new(), &ctx).unwrap();
+        (project.dependencies.iter())
+            .map(|dep| dep.artifact_id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(active("3.9.6"), ["family"]);
+    assert_eq!(active("3.9.7"), ["name", "arch", "family"]);
+    assert_eq!(active("3.9.8"), ["name", "arch", "family"]);
+}
+
+/// Of a dependency's profiles, Maven 3.10.0 activates those its own
+/// properties match, and 3.10.1 none of them; from 3.10.1
+/// `maven.model.dependencyInterpolation.full` activates them as Maven 3.9
+/// does. Measured with Maven 3.9.16, 3.10.0, 3.10.1 and 3.10.2 on a
+/// dependency with these profiles and `-Duser=yes`.
+#[test]
+fn a_dependency_activates_its_profiles_as_its_release_does() {
+    let existing = env!("CARGO_MANIFEST_DIR");
+    let property =
+        |name: &str| format!("<property><name>{name}</name><value>yes</value></property>");
+    let profiles = [
+        ("file", format!("<file><exists>{existing}</exists></file>")),
+        ("own", property("own")),
+        (
+            "notown",
+            "<property><name>!own</name></property>".to_string(),
+        ),
+        ("user", property("user")),
+        (
+            "packaging",
+            "<property><name>packaging</name><value>jar</value></property>".into(),
+        ),
+    ]
+    .map(|(id, activation)| {
+        format!(
+            "<profile><id>{id}</id><activation>{activation}</activation><dependencies>{}\
+             </dependencies></profile>",
+            dep("g", id, "<version>1</version>")
+        )
+    })
+    .concat();
+    let pom = project_pom(
+        "lib",
+        &format!("<properties><own>yes</own></properties><profiles>{profiles}</profiles>"),
+    );
+    let active = |version: &str, full: bool| {
+        let release = crate::MavenRelease::of_version(version).unwrap();
+        let mut properties = vec![("user", "yes")];
+        if full {
+            properties.push(("maven.model.dependencyInterpolation.full", "true"));
+        }
+        let mut ctx = context(release.mode(), PropertySource::System, &properties);
+        ctx.environment = ctx.environment.with_maven_release(release);
+        let project = build(pom.clone(), MemorySource::new(), &ctx).unwrap();
+        (project.dependencies.iter())
+            .map(|dep| dep.artifact_id.clone())
+            .collect::<Vec<_>>()
+    };
+    let as_39 = ["file", "notown", "user", "packaging"];
+    assert_eq!(active("3.9.16", false), as_39);
+    assert_eq!(active("3.10.0", false), ["own", "user"]);
+    assert_eq!(active("3.10.0", true), ["own", "user"]);
+    for version in ["3.10.1", "3.10.2"] {
+        assert_eq!(active(version, false), ["notown", "user"]);
+        assert_eq!(active(version, true), as_39);
+    }
 }
 
 /// What Maven 3.9 only warns about in a project's POM and Maven 3.10

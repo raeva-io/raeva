@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::OnceLock;
 
@@ -20,6 +21,9 @@ pub(crate) const HOST_ENV: &[&str] = &[
     "RAEVA_WORKSPACE_STALL_TIMEOUT_SECS",
     "RAEVA_EXPORT_M2_MAX_SUPPORT_POMS",
     "RAEVA_OSV_BASE_URL",
+    "RAEVA_CLOUD_URL",
+    "RAEVA_CLOUD_ORG",
+    "RAEVA_CLOUD_TOKEN",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
     "JAVA_HOME",
@@ -58,6 +62,15 @@ pub(crate) const HOST_ENV: &[&str] = &[
 /// paint ANSI into help text the tests parse.
 const CLAP_COLOR_ENV: &[&str] = &["CLICOLOR", "CLICOLOR_FORCE", "FORCE_COLOR"];
 
+/// A POM's build section that loads os-maven-plugin, the build extension
+/// that sets `os.detected.*`.
+pub(crate) const OS_MAVEN_PLUGIN: &str = "<build><extensions><extension><groupId>kr.motd.maven\
+    </groupId><artifactId>os-maven-plugin</artifactId><version>1.7.1</version></extension>\
+    </extensions></build>";
+
+/// The part of a docs link the binary prints that names this version's tag.
+pub(crate) const DOCS_OF_THIS_VERSION: &str = concat!("/blob/v", env!("CARGO_PKG_VERSION"), "/");
+
 pub(crate) fn temp_project() -> (TempDir, TempDir) {
     let project = TempDir::new().expect("temp project dir");
     let home = TempDir::new().expect("temp raeva home");
@@ -71,8 +84,19 @@ pub(crate) fn temp_project() -> (TempDir, TempDir) {
 /// os-release a test sets. No `java` is found without `JAVA_HOME`, as the
 /// lookup hook names a directory without one, and the CPU reads as one
 /// without AVX-512 VBMI. Requests for Maven Central go to
-/// [`central_stand_in`].
+/// [`central_stand_in`]. The commands raeva prints leave out this `-C`,
+/// which stands for running in the project directory.
 pub(crate) fn raeva_command(project_root: &Path, home: &Path) -> Command {
+    let mut cmd = raeva_typed(home);
+    cmd.env(rv_config::PROJECT_DIR_UNSHOWN_TEST_ENV, "1")
+        .arg("-C")
+        .arg(project_root);
+    cmd
+}
+
+/// `raeva` with [`raeva_command`]'s environment and without its `-C`, as a
+/// user types it, so the commands it prints carry any `-C` given here.
+pub(crate) fn raeva_typed(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_raeva"));
     cmd.env("RAEVA_HOME", home)
         .env("HOME", home)
@@ -83,14 +107,52 @@ pub(crate) fn raeva_command(project_root: &Path, home: &Path) -> Command {
             rv_repo::CENTRAL_TEST_ENV,
             central_stand_in().addr().to_string(),
         )
-        .env_remove(rv_maven_model::OS_RELEASE_TEST_ENV)
-        .arg("-C")
-        .arg(project_root);
+        .env_remove(rv_maven_model::OS_RELEASE_TEST_ENV);
     for name in HOST_ENV.iter().chain(CLAP_COLOR_ENV) {
         cmd.env_remove(name);
     }
+    cmd.env("PATH", test_path(&[]));
     isolate_maven_user_home(&mut cmd, home, "");
     cmd
+}
+
+/// The `PATH` of a run: `first`, then a `mvn` (`mvn.cmd` on Windows) that
+/// fails, then this process's `PATH`. A test whose build has no launcher
+/// of its own fails the same way on every machine instead of running the
+/// machine's Maven.
+pub(crate) fn test_path(first: &[&Path]) -> std::ffi::OsString {
+    // One directory for every test process of this build, in the build's
+    // own temp directory: a static is never dropped, so a TempDir per
+    // process would stay behind in TMPDIR.
+    static NO_MAVEN: OnceLock<PathBuf> = OnceLock::new();
+    let no_maven = NO_MAVEN.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("no-maven");
+        let mvn = rv_test_support::launcher::launcher_path(&dir.join("mvn"));
+        // Written aside and renamed over one that differs, as a last
+        // build's, as processes start side by side; Windows refuses to
+        // replace one another process runs, which is then this one.
+        let aside = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("no-maven dir");
+        let written = rv_test_support::launcher::FakeMaven::reply(
+            "",
+            "a test ran mvn from PATH; give the build a launcher of its own\n",
+            127,
+        )
+        .write(&aside.path().join("mvn"));
+        let script = fs::read(&written).expect("no-maven script");
+        fs::create_dir_all(&dir).expect("no-maven dir");
+        if fs::read(&mvn).ok().as_ref() != Some(&script)
+            && let Err(err) = fs::rename(&written, &mvn)
+            && !(cfg!(windows) && fs::read(&mvn).ok().as_ref() == Some(&script))
+        {
+            panic!("{}: {err}", mvn.display());
+        }
+        dir
+    });
+    let host = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = (first.iter().map(|dir| dir.to_path_buf()))
+        .chain([no_maven.clone()])
+        .chain(std::env::split_paths(&host));
+    std::env::join_paths(dirs).expect("PATH")
 }
 
 /// Point Maven's user home, which the JVM takes from the passwd entry and
@@ -105,6 +167,30 @@ pub(crate) fn isolate_maven_user_home(cmd: &mut Command, home: &Path, opts: &str
     };
     cmd.env("MAVEN_OPTS", opts)
         .env(rv_config::REAL_HOME_GUARD_TEST_ENV, "1");
+}
+
+/// `word` as raeva writes it in a command it suggests: bare when it holds
+/// only path characters, quoted for a POSIX shell, or for PowerShell on
+/// Windows, otherwise.
+pub(crate) fn shell_word(word: &str) -> String {
+    let safe = if cfg!(windows) {
+        "\\/._-:=+@,"
+    } else {
+        "/._-:=+@,%"
+    };
+    if (word.chars()).all(|c| c.is_ascii_alphanumeric() || safe.contains(c)) {
+        return word.to_string();
+    }
+    let quoted: String = (word.chars())
+        .map(|c| match c {
+            '\'' if !cfg!(windows) => "'\\''".to_string(),
+            '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' if cfg!(windows) => {
+                format!("{c}{c}")
+            }
+            c => c.to_string(),
+        })
+        .collect();
+    format!("'{quoted}'")
 }
 
 /// This test process's Maven Central: a stub that answers
@@ -184,6 +270,16 @@ pub(crate) fn pom(artifact: &str, body: &str) -> String {
 pub(crate) fn envelope(output: &Output) -> serde_json::Value {
     serde_json::from_slice(&output.stdout)
         .unwrap_or_else(|err| panic!("{err}: {}", String::from_utf8_lossy(&output.stdout)))
+}
+
+/// The value of the `Proxy-Authorization` header in the request head
+/// `head`, whatever the case of its name.
+pub(crate) fn proxy_authorization(head: &str) -> Option<&str> {
+    head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("proxy-authorization")
+            .then_some(value.trim())
+    })
 }
 
 /// The origin raeva.lock in `project` records for a repository at `url`:
@@ -479,7 +575,7 @@ pub(crate) fn cli_commands(args: &[&str]) -> Vec<String> {
 
 /// Long names of global options from `raeva --help`, with a short form when
 /// clap shows one. `--help` and `--version` are omitted. Completeness tests
-/// compare these to the README Commands section.
+/// compare these to docs/commands.md.
 pub(crate) fn cli_global_flags() -> Vec<(String, Option<char>)> {
     let help = {
         let (project, home) = temp_project();
@@ -535,7 +631,7 @@ pub(crate) fn cli_global_flags() -> Vec<(String, Option<char>)> {
 pub(crate) fn cli_command_dirs() -> Vec<String> {
     let mut names = Vec::new();
     for command in cli_commands(&["--help"]) {
-        if command == "lock" || command == "seed" {
+        if command == "lock" || command == "seed" || command == "store" {
             for sub in cli_commands(&[&command, "--help"]) {
                 names.push(format!("{command}-{sub}"));
             }

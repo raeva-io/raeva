@@ -9,7 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 description = "Raeva CLI - lockfile companion for Maven projects"
 readme = "README.md"
-documentation = "https://github.com/raeva-io/raeva/tree/main/docs"
+documentation = "https://github.com/raeva-io/raeva/tree/v0.7.0/docs"
 keywords.workspace = true
 categories.workspace = true
 exclude = ["tests/", "benches/"]
@@ -56,6 +56,7 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync"] }
 toml.workspace = true
+toml_edit.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
@@ -65,6 +66,9 @@ rustix = { workspace = true, features = ["process"] }
 
 [dev-dependencies]
 rv-config = { workspace = true, features = ["testing"] }
+bytes.workspace = true
+h2.workspace = true
+http.workspace = true
 rusqlite.workspace = true
 rv-repo = { workspace = true, features = ["testing"] }
 rv-test-support.workspace = true

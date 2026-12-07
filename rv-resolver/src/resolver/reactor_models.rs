@@ -202,6 +202,8 @@ pub(super) struct DependencyPom {
     pub(super) repo_url: Arc<str>,
     /// The URL that served it for `repo_url`: the repository or its mirror.
     pub(super) endpoint_url: Arc<str>,
+    /// The id whose credentials the request carried.
+    pub(super) endpoint_id: Arc<str>,
 }
 
 impl ReactorModels {

@@ -1,6 +1,6 @@
 # Plugin locking
 
-Status: raeva 0.6 writes the plugin tables of [Lock schema 10](#lock-schema-10)
+Status: raeva 0.7 writes the plugin tables of [Lock schema 11](#lock-schema-11)
 when `[plugins] lock = true` in `raeva.toml` asks for them.
 
 The goal: `raeva sync` pins every file a Maven 3.9 build of the project reads
@@ -70,6 +70,12 @@ In the order Maven reads it. "Repositories" is where each piece comes from.
      `requiredMavenVersion` of `plugin.xml`:
      netty downloads `maven-install-plugin` 4.0.0-beta-3, -2 and -1, POMs and
      jars, before taking 3.2.0.
+   - Every module's build also gives a version this way to each plugin
+     that plugin management names without one and no build plugin names,
+     whether or not the build runs it
+     (`LifecyclePluginResolver.resolveMissingPluginVersions`), reading the
+     metadata and the POM, its parents and the jar of the version it
+     takes, none of its dependencies. A `version-check` set pins those.
    - A goal given by prefix (`javadoc:javadoc`, or the root project's
      `<defaultGoal>`; a module's is not read) first resolves the version of
      every version-less declared and managed plugin, then reads the group
@@ -94,6 +100,15 @@ In the order Maven reads it. "Repositories" is where each piece comes from.
    3.16.0, surefire 3.6.0, jar 3.5.1, install and deploy 3.2.0, site 3.22.0,
    ejb 3.3.0, war 3.5.1, ear 3.4.0, rar 3.1.0 and plugin-plugin 3.16.0. A declared plugin of the same
    key wins, and takes the default version only when it has none.
+   These are data of each release (3.9.16 binds resources 3.4.0 and
+   compiler 3.15.0), so raeva reads them, with the super POM's
+   `<pluginManagement>` and `build.properties`, from the selected release's
+   `maven-core` and `maven-model-builder` jars, and carries those files of
+   3.9.12 and 3.10.0 (`rv-maven-model/maven-releases`). Which goal a line
+   binds to which phase, and in which order, stays code: the 3.9 order is
+   `default-bindings.xml` read through a Java `HashMap`, which the reader
+   checks against the model, and 3.10 binds in its lifecycle providers'
+   code.
 6. **Plugin closures** (`DefaultPluginDependenciesResolver`), for each plugin
    whose mojo is in the build plan, and for every plugin with an execution
    without `<phase>`, whose descriptor Maven loads to find the phase:
@@ -198,7 +213,7 @@ Execution-time artifacts come from two sources:
   plugin no longer reads.
 
 The trace runs the build, so only a plain online `sync` of a project whose
-`raeva.toml` sets `[plugins] trace` runs it, never `--frozen`, `--offline`,
+`raeva.toml` sets `[plugins] record` runs it (`sync --build ... --record` sets it and runs it again), never `--frozen`, `--offline`,
 `lock verify` or `export-m2`.
 
 ### Unpicked-dependency POMs
@@ -238,7 +253,7 @@ use.
   (commons-io: seven `plexus-utils` versions). Merging them would change the
   project's graph and lock bytes.
 
-## Lock schema 10
+## Lock schema 11
 
 The plugin tables are a `[platforms.plugins]` table of each platform. Their
 files are ordinary rows of the platform's `artifacts` and `support_poms`, so
@@ -247,6 +262,9 @@ secrets) covers them, and the export writes them with the dependencies. A
 row only plugin sets name is no orphan; `LockPlatform::remove_plugins`
 drops the tables and those rows, which is the view the dependency
 resolution, its `--frozen` comparison and lock diff's dependency lines read.
+The top-level `[maven_release]` table, written only with plugin tables,
+names the release they follow and the SHA-256 of its two jars; the inputs
+digest of each platform's tables covers it.
 
 ```toml
 [platforms.plugins]
@@ -258,10 +276,11 @@ metadata_versions = "org.example:ext\trelease\t1.2"   # versions taken from repo
 range_versions = "org.example:util\t2.1\thttps://repo.maven.apache.org/maven2/"   # a range's pick and each origin that listed it
 shared_origins = "org.example:util:1.0\tjar\thttps://plugins.example/"   # where a set read a row the modules use
 shared_without_pom = "org.example:util:1.0\tjar\thttps://plugins.example/"   # of those, where it found no POM
+shared_pom_origins = "org.example:parent:3\thttps://plugins.example/"   # where a set read a parent or BOM the modules read
 
 [[platforms.plugins.sets]]     # one per distinct set, sorted by key
 key = "sha256:..."             # of role, coordinates, plugin <dependencies>, repo_urls
-role = "plugin"                # plugin | build-extension | core-extension | processor-path | test-provider | trace
+role = "plugin"                # plugin | build-extension | core-extension | processor-path | test-provider | trace | version-check
 coordinates = ["org.apache.maven.plugins:maven-compiler-plugin:3.13.0"]
 repo_urls = ["https://repo.maven.apache.org/maven2"]   # in Maven's order
 artifacts = "org.codehaus.plexus:plexus-utils:4.0.3\tjar"   # class path rows, in order
@@ -269,6 +288,10 @@ support_poms = "org.codehaus.plexus:plexus-utils:3.0.24"     # parents, BOMs, lo
 modules = "pom.xml\ncore/pom.xml"
 ```
 
+- A processor path's or test provider's coordinate is
+  `group:artifact:type[:classifier]:version`, its type spelled with
+  whitespace, `%` and `:` percent-encoded, as a build extension can define
+  a type such as `a:b`.
 - A coordinate can be a winner in one set and a loser in another: a set
   lists the jars it uses in `artifacts` and the POMs it only reads in
   `support_poms`, so no row carries a per-set flag.
@@ -365,7 +388,7 @@ modules = "pom.xml\ncore/pom.xml"
   plugin, or a `-D` value `.mvn/extensions.xml` reads. An unused `-D` does
   not.
 - A `sync` keeps a platform's one trace set while its key is current and
-  drops any other. With `[plugins] trace` set, a plain online sync traces
+  drops any other. With `[plugins] record` set, a plain online sync records
   again when no platform of the host's OS and architecture holds a current
   one, on the platform of the host's JDK, which serves the other JDKs of
   that OS and architecture. `sync --frozen` refuses a lock without a

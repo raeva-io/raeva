@@ -10,15 +10,18 @@ use futures::stream::{self, StreamExt};
 use rv_config::Config;
 use rv_lock::{LockArtifact, LockOrigins, Lockfile, OriginSelection, Platform, SupportPom};
 use rv_maven_model::held::{Held, Holds};
-use rv_maven_types::{ArtifactCoord, BlobId, Digest, Gav, resolves_through_snapshot_metadata};
+use rv_maven_types::{
+    ArtifactCoord, BlobId, Digest, Gav, Sha256, resolves_through_snapshot_metadata,
+};
 
-use rv_store::{Expect, PinCheck, PutError, QueuedCheck, Store, StoredFor};
+use rv_store::{Expect, PinCheck, PutError, QueuedCheck, ServedRoute, Store, StoredFor};
 use tokio::sync::OnceCell;
 
 use crate::artifact::ArtifactRequest;
 use crate::client::{FetchArtifact, RepoClient};
 use crate::error::{IntegritySource, RepoError, Result};
 use crate::repository::{Repository, normalize_repo_url};
+use crate::routing::same_route;
 
 /// Per-sync-call dedup map: collapses concurrent restores of the same Maven
 /// coordinate (group, artifact, version, packaging, classifier) onto one
@@ -127,6 +130,7 @@ async fn restore_pass(
             pom_pins: &pom_pins,
             file_origins: &file_origins,
             routes: OnceLock::new(),
+            filtered: OnceLock::new(),
         })
         .collect();
     let mut packages = Vec::new();
@@ -183,29 +187,21 @@ async fn restore_pass(
     // POMs, and support POMs. A file is adopted by its blob, so one that
     // serves two waits for the first, as in a plain order.
     let mut uses: HashMap<&BlobId, usize> = HashMap::new();
-    let package_blobs = (packages.iter()).flat_map(|&(pkg, _)| {
-        [
-            pkg.pin().and_then(Digest::as_sha256),
-            pom_pins.get(&pkg.pom_gav()),
-        ]
-    });
+    let package_blobs =
+        (packages.iter()).flat_map(|&(pkg, _)| [pkg.sha256(), pom_pins.get(&pkg.pom_gav())]);
     for blob in (package_blobs.flatten()).chain(support.values().map(|owners| &owners[0].1.sha256))
     {
         *uses.entry(blob).or_default() += 1;
     }
-    // A package pinned only by SHA-1 may restore any blob.
-    let unknown_blob =
-        (packages.iter()).any(|(pkg, _)| pkg.pin().and_then(Digest::as_sha256).is_none());
     let packages_done = in_order(&packages, concurrency, |&(pkg, input)| {
         let dedup = &dedup;
         // A POM that serves another restore too waits for its artifact: when
         // the artifact fails, that other restore restores and logs it in its
         // own place. A `pom` package's artifact is its POM, and a SNAPSHOT
         // artifact may pick its build by whether its POM is cached.
-        let alongside = !unknown_blob
-            && pom_pins
-                .get(&pkg.pom_gav())
-                .is_some_and(|blob| uses[blob] == 1)
+        let alongside = pom_pins
+            .get(&pkg.pom_gav())
+            .is_some_and(|blob| uses[blob] == 1)
             && pkg.coord() != ArtifactCoord::of(pkg.pom_gav(), "pom", None)
             && !resolves_through_snapshot_metadata(pkg.coord().version());
         async move {
@@ -258,8 +254,7 @@ async fn restore_pass(
         .unwrap_or_default();
         let (later, now): (Vec<_>, Vec<_>) =
             (support.into_iter().enumerate()).partition(|(index, (coord, owners))| {
-                unknown_blob
-                    || stored.get(*index) == Some(&true)
+                stored.get(*index) == Some(&true)
                     || uses[&owners[0].1.sha256] > 1
                     || (coord.rsplit(':').next()).is_some_and(resolves_through_snapshot_metadata)
             });
@@ -284,7 +279,7 @@ async fn restore_pass(
         let mut recovered = false;
         for fetch_pom in [false, true] {
             for (index, (result, &(pkg, input))) in results.iter_mut().zip(&packages).enumerate() {
-                let Some(pin) = pkg.pin().filter(|_| result.result.is_err()) else {
+                let Some(pin) = pkg.sha256().filter(|_| result.result.is_err()) else {
                     continue;
                 };
                 let owners: Vec<_> = pkg.file_origins().map(|origin| (input, origin)).collect();
@@ -296,7 +291,7 @@ async fn restore_pass(
                         let key = ArtifactCoord::of(pkg.pom_gav(), "pom", None);
                         let owners: Vec<_> =
                             pkg.pom_origins().map(|origin| (input, origin)).collect();
-                        stored_intact(store, &owners, &key, &Digest::Sha256(blob.clone())).await?
+                        stored_intact(store, &owners, &key, blob).await?
                     }
                     None => true,
                 };
@@ -317,13 +312,13 @@ async fn restore_pass(
     // version do: the lock keeps them apart, so each restores on its own.
     for (index, (result, _)) in &mut support {
         let (coord, owners) = &entries[*index];
-        let pin = Digest::Sha256(owners[0].1.sha256.clone());
+        let pin = &owners[0].1.sha256;
         let origins: Vec<_> = (owners.iter())
             .map(|(input, line)| (*input, line.repo_url.as_str()))
             .collect();
         if result.result.is_err()
             && let Some(key) = support_pom_key(coord, owners[0].1)
-            && stored_intact(store, &origins, &key, &pin).await?
+            && stored_intact(store, &origins, &key, pin).await?
         {
             *result = restore_support_entry(store, checks, coord, owners).await;
         }
@@ -464,7 +459,7 @@ pub async fn restore_pinned<'a>(
     context: &RestoreContext<'_>,
     repo_urls: impl IntoIterator<Item = &'a str>,
     key: &ArtifactCoord,
-    pin: &Digest,
+    pin: &Sha256,
 ) -> Result<()> {
     let (pom_pins, file_origins) = (PomPins::new(), FileOrigins::new());
     let input = SyncInputs::of(store, context, &pom_pins, &file_origins);
@@ -491,8 +486,7 @@ pub async fn cache_pinned_pom(
         .unseeded_poms(&[(repo, request.clone(), pinned)])
         .await?[0]
     {
-        let endpoint = client.effective_repository(repo).url;
-        cache_route_pom(store, client, (repo, &endpoint), key, &request, pinned).await?;
+        cache_route_pom(store, client, repo, key, &request, pinned).await?;
     }
     Ok(())
 }
@@ -514,7 +508,7 @@ pub async fn index_restored(
     let (pom_pins, file_origins) = (PomPins::new(), lock.pinned_files());
     let input = SyncInputs::of(store, context, &pom_pins, &file_origins);
     let key = artifact.coord();
-    let Some(pin) = artifact.pin() else {
+    let Some(pin) = artifact.sha256() else {
         return Ok(());
     };
     let owners: Vec<_> = (artifact.file_origins())
@@ -531,7 +525,7 @@ pub async fn index_restored(
         let owners: Vec<_> = (artifact.pom_origins())
             .map(|origin| (&input, origin))
             .collect();
-        if !stored_intact(store, &owners, &pom_key, &Digest::Sha256(pom.clone())).await? {
+        if !stored_intact(store, &owners, &pom_key, pom).await? {
             files.retain(|file| file.key != pom_key);
         }
     }
@@ -549,13 +543,12 @@ async fn restore_support_pom(
 ) -> Result<()> {
     let coord = key.to_string();
     let blob = &owners[0].1.sha256;
-    let pin = Digest::Sha256(blob.clone());
     let owners: Vec<_> = owners
         .iter()
         .map(|(input, line)| (*input, line.repo_url.as_str()))
         .collect();
-    if needs_download(store, checks, &owners, key, &pin, &coord).await? {
-        fetch_pinned(&owners, key, &pin).await?;
+    if needs_download(store, checks, &owners, key, blob, &coord).await? {
+        fetch_pinned(&owners, key, blob).await?;
     }
     // Platforms can record one parent under different repositories; each
     // one's offline resolution reads it from its own.
@@ -569,8 +562,26 @@ async fn restore_support_pom(
                 .unseeded_poms(&[(&repo, request.clone(), blob)])
                 .await?[0]
             {
-                let endpoint = client.effective_repository(&repo).url;
-                cache_route_pom(store, client, (&repo, &endpoint), key, &request, blob).await?;
+                cache_route_pom(store, client, &repo, key, &request, blob).await?;
+            }
+            // Another id at the URL whose route served the stored copy
+            // reads it offline too; one that did not is not asked.
+            let url = normalize_repo_url(&repo.url);
+            let others = unique_repositories(input.config, input.trusted_repositories, |other| {
+                normalize_repo_url(&other.url) == url && other.id != repo.id
+            });
+            let served_by = store.served_by(key, blob).await?;
+            for other in others {
+                let route = normalized_route(&client.served_route(&other));
+                if (served_by.iter()).any(|row| normalized_route(row) == route)
+                    && client
+                        .unseeded_poms(&[(&other, request.clone(), blob)])
+                        .await?[0]
+                {
+                    client
+                        .seed_pinned_pom(&other, &request, blob, store)
+                        .await?;
+                }
             }
         }
     }
@@ -578,44 +589,37 @@ async fn restore_support_pom(
 }
 
 /// Cache the POM at `key` that raeva.lock pins to `blob` for an offline
-/// resolution through `route`, a repository and the endpoint serving it.
-/// The stored copy is cached when that route served it: the resolution
-/// reads a cached copy as the route's answer and records it as served
-/// there, so another repository's copy is not. That repository is asked
-/// for its own instead, unless a mirror of it served the stored one.
+/// resolution through `repo`'s route. The stored copy is cached when that
+/// route served it: the resolution reads a cached copy as the route's
+/// answer and records it as served there, so another route's copy is not.
+/// That route is asked for its own instead, unless another endpoint of it
+/// under the same id, a mirror since changed, served the stored one.
 async fn cache_route_pom(
     store: &Store,
     client: &RepoClient,
-    (repo, endpoint): (&Repository, &str),
+    repo: &Repository,
     key: &ArtifactCoord,
     request: &ArtifactRequest,
     blob: &BlobId,
 ) -> Result<()> {
     let served_by = store.served_by(key, blob).await?;
-    let normalized = |url: &str| normalize_repo_url(url);
-    let route = (
-        normalized(rv_config::stored_repository(&repo.url)),
-        normalized(endpoint),
-    );
-    let served = |(repo, endpoint): &(String, String)| (normalized(repo), normalized(endpoint));
+    let route = normalized_route(&client.served_route(repo));
+    let served = |row: &ServedRoute| normalized_route(row);
     if served_by.iter().any(|row| served(row) == route) {
         return (client.seed_pinned_pom(repo, request, blob, store)).await;
     }
-    if served_by.iter().any(|row| served(row).0 == route.0) {
+    if (served_by.iter()).any(|row| {
+        let row = served(row);
+        row.repo_url == route.repo_url && row.endpoint_id == route.endpoint_id
+    }) {
         return Ok(());
     }
     // The pin is checked before the client caches the bytes, so another
     // repository's copy of a plain -SNAPSHOT POM is not kept either.
-    let pin = Digest::Sha256(blob.clone());
-    if let Ok((bytes, _)) = client.fetch_pinned_pom_with_path(repo, request, &pin).await
+    if let Ok((bytes, _)) = client.fetch_pinned_pom_with_path(repo, request, blob).await
         && BlobId::from_bytes(&bytes) == *blob
     {
-        let served = (
-            key.clone(),
-            blob.clone(),
-            repo.url.clone(),
-            endpoint.to_string(),
-        );
+        let served = (key.clone(), blob.clone(), client.served_route(repo));
         store.record_served(vec![served]).await?;
     }
     Ok(())
@@ -624,16 +628,15 @@ async fn cache_route_pom(
 /// Where to ask for one pinned file: the repository the lock records, then
 /// every other repository the context may reach, once per id and URL, as Maven
 /// searches them. The pin decides which bytes are acceptable, and
-/// configuration decides where raeva may ask. Only a SHA-256 pin is trusted
-/// to pick the bytes from another repository, and only past repositories
-/// that lack the file: [`fetch_pinned`] stops at one that serves other bytes. A recorded origin no
+/// configuration decides where raeva may ask. The pin is trusted to pick
+/// the bytes from another repository only past repositories that lack the
+/// file: [`fetch_pinned`] stops at one that serves other bytes. A recorded origin no
 /// declaration names gives no candidates: the lockfile is not a trust root,
 /// and a resolution establishes which repositories its model authorizes.
 fn pinned_candidates(
     input: &SyncInputs<'_>,
     repo_url: &str,
     version: &str,
-    pin: &Digest,
 ) -> Result<Vec<Repository>> {
     let recorded = match input.selector.select(repo_url, Some(version)) {
         OriginSelection::Declared(repo) => repo,
@@ -644,17 +647,23 @@ fn pinned_candidates(
         }
         OriginSelection::Undeclared => return Ok(Vec::new()),
     };
-    let mut candidates = vec![recorded];
-    if pin.as_sha256().is_some() {
-        // A repository that disables the version's kind is no fallback: its
-        // refusal would stand in for what the recorded one answered.
-        let recorded_url = normalize_repo_url(&candidates[0].url);
-        candidates.extend(unique_repositories(
-            input.config,
-            input.trusted_repositories,
-            |repo| normalize_repo_url(&repo.url) != recorded_url && repo.allows_version(version),
-        ));
-    }
+    // The other ids declared at the recorded URL come next, as each reaches
+    // it through its own route and credential: raeva.lock records the URL.
+    let recorded_url = normalize_repo_url(&recorded.url);
+    let at_url = |repo: &Repository| normalize_repo_url(&repo.url) == recorded_url;
+    let mut candidates = vec![recorded.clone()];
+    candidates.extend(unique_repositories(
+        input.config,
+        input.trusted_repositories,
+        |repo| at_url(repo) && repo.id != recorded.id && repo.allows_version(version),
+    ));
+    // A repository that disables the version's kind is no fallback: its
+    // refusal would stand in for what the recorded one answered.
+    candidates.extend(unique_repositories(
+        input.config,
+        input.trusted_repositories,
+        |repo| !at_url(repo) && repo.allows_version(version),
+    ));
     Ok(candidates)
 }
 
@@ -666,7 +675,7 @@ fn pinned_candidates(
 fn fetch_pinned<'a>(
     owners: &'a [(&SyncInputs<'_>, &str)],
     key: &'a ArtifactCoord,
-    pin: &'a Digest,
+    pin: &'a Sha256,
 ) -> BoxFuture<'a, Result<()>> {
     Box::pin(fetch_pinned_inner(owners, key, pin))
 }
@@ -674,13 +683,13 @@ fn fetch_pinned<'a>(
 async fn fetch_pinned_inner(
     owners: &[(&SyncInputs<'_>, &str)],
     key: &ArtifactCoord,
-    pin: &Digest,
+    pin: &Sha256,
 ) -> Result<()> {
     let request = ArtifactRequest::from(key);
     let mut search = PinnedSearch::default();
     let mut declared = false;
     for (input, repo_url) in owners {
-        let candidates = pinned_candidates(input, repo_url, key.version(), pin)?;
+        let candidates = pinned_candidates(input, repo_url, key.version())?;
         declared |= !candidates.is_empty();
         for (index, repo) in candidates.iter().enumerate() {
             match fetch_from(input, repo, &request, key, pin).await {
@@ -692,7 +701,9 @@ async fn fetch_pinned_inner(
                 // Other bytes end the search too, as do bytes that fail or
                 // lack their checksum file: a later repository that matches
                 // the pin would let an edited pin choose its source.
-                Err(err @ (RepoError::ChecksumMismatch { .. } | RepoError::MissingChecksum(_))) => {
+                Err(
+                    err @ (RepoError::ChecksumMismatch { .. } | RepoError::MissingChecksum { .. }),
+                ) => {
                     return Err(err);
                 }
                 Err(err) if err.is_transient() || matches!(err.status_code(), Some(500..=599)) => {
@@ -715,7 +726,7 @@ async fn fetch_from(
     repo: &Repository,
     request: &ArtifactRequest,
     key: &ArtifactCoord,
-    pin: &Digest,
+    pin: &Sha256,
 ) -> Result<String> {
     let fetch_pinned_artifact = || async {
         let options = FetchArtifact {
@@ -744,6 +755,7 @@ async fn fetch_from(
             expected,
             actual,
             check: IntegritySource::LockPin,
+            served,
             ..
         }) => {
             return Err(RepoError::ChecksumMismatch {
@@ -752,6 +764,7 @@ async fn fetch_from(
                 expected,
                 actual,
                 check: IntegritySource::LockPin,
+                served,
             });
         }
         // Bytes other than the pinned ones lose the pin's exemption from
@@ -770,14 +783,14 @@ async fn fetch_from(
     // The client checked the pin before caching; checking again here keeps
     // a store mismatch from being reachable whatever path served the bytes.
     let actual = BlobId::from_bytes(&bytes);
-    let digest = Digest::of_bytes(pin.algorithm(), &bytes);
-    if digest != *pin {
+    if actual != *pin {
         return Err(RepoError::ChecksumMismatch {
             subject: served_from().into(),
             artifact: Some(Box::new(key.clone())),
-            expected: pin.clone(),
-            actual: digest,
+            expected: Digest::Sha256(pin.clone()),
+            actual: Digest::Sha256(actual),
             check: IntegritySource::LockPin,
+            served: Some((input.client).served(repo, crate::Unlike::of_bytes(&path, &bytes))),
         });
     }
     let expect = Expect {
@@ -793,8 +806,7 @@ async fn fetch_from(
         .await;
     match stored {
         Ok(_) => {
-            let endpoint = input.client.effective_repository(repo).url;
-            let served = (key.clone(), actual, repo.url.clone(), endpoint);
+            let served = (key.clone(), actual, input.client.served_route(repo));
             input.store.record_served(vec![served]).await?;
             Ok(path)
         }
@@ -940,20 +952,14 @@ pub async fn count_missing(
         .map(|context| SyncInputs::of(store, context, &pom_pins, &files))
         .collect();
     let inputs = &inputs;
+    let owners = &Owners::of(lock, contexts);
     // Whether each file is stored, and when it is not, whether its bytes are.
     let mut checks = stream::iter(files.iter())
         .map(|((key, pin), origins)| async move {
-            let blob = match pin.as_sha256() {
-                Some(blob) => blob.clone(),
-                None => match store.lookup_artifact(key).await? {
-                    Some(blob) => blob,
-                    None => return Ok((false, false)),
-                },
-            };
-            let exists = store.exists_async(&blob).await;
+            let exists = store.exists_async(pin).await;
             if exists {
-                let served_by = store.served_by(key, &blob).await?;
-                let admitted = inputs.iter().any(|input| {
+                let served_by = store.served_by(key, pin).await?;
+                let admitted = owners.inputs(inputs, key, pin).any(|input| {
                     let owners: Vec<_> = origins.iter().map(|origin| (input, *origin)).collect();
                     admits(&owners, key, pin, &served_by)
                 });
@@ -971,10 +977,104 @@ pub async fn count_missing(
     Ok((missing, unserved, total))
 }
 
-/// A (repository, endpoint) pair that served a file.
-type ServedRoute = (String, String);
+/// Pinned files the store holds as one route of a repository fetched them,
+/// which a restore through these settings does not take, as they reach the
+/// repository through another: a mirror whose id or URL changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rerouted {
+    /// The route that fetched the stored copies, its URLs normalized: of
+    /// one of the files, when several repositories share its endpoint.
+    pub stored: ServedRoute,
+    /// The route these settings take to that file's repository.
+    pub current: ServedRoute,
+    /// The files, sorted.
+    pub files: Vec<ArtifactCoord>,
+}
 
-/// Of the (repository, endpoint) routes `served` names for each file of
+/// The files `lock` pins whose bytes the store holds, though not as a
+/// restore through one of `contexts` takes them, because the route that
+/// fetched them reaches the repository the lock records by another endpoint
+/// or id than these settings do, grouped by the endpoints and ids of the
+/// two routes. Each file is a stat and an index read, as in
+/// [`count_missing`]; `admits` decides.
+///
+/// # Errors
+///
+/// [`RepoError::Store`] when the store index cannot be read.
+pub async fn rerouted(
+    store: &Store,
+    lock: &Lockfile,
+    contexts: &[RestoreContext<'_>],
+) -> Result<Vec<Rerouted>> {
+    let files = lock.pinned_files();
+    let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 64));
+    let pom_pins = PomPins::new();
+    let inputs: Vec<_> = (contexts.iter())
+        .map(|context| SyncInputs::of(store, context, &pom_pins, &files))
+        .collect();
+    let inputs = &inputs;
+    let owners = &Owners::of(lock, contexts);
+    let mut checks = stream::iter(files.iter())
+        .map(|((key, pin), origins)| async move {
+            if !store.exists_async(pin).await {
+                return Ok(None);
+            }
+            let served_by = store.served_by(key, pin).await?;
+            let mut pair = None;
+            for input in owners.inputs(inputs, key, pin) {
+                let owned: Vec<_> = origins.iter().map(|origin| (input, *origin)).collect();
+                if admits(&owned, key, pin, &served_by) {
+                    return Ok(None);
+                }
+                // Of several routes that fetched it, the one closest to the
+                // current: the same endpoint, then the same id.
+                pair = pair.or_else(|| {
+                    origins.iter().find_map(|origin| {
+                        let repo = input
+                            .selector
+                            .select(origin, Some(key.version()))
+                            .declared()?;
+                        let current = normalized_route(&input.client.served_route(&repo));
+                        (served_by.iter().map(normalized_route))
+                            .filter(|stored| stored.repo_url == current.repo_url)
+                            .min_by_key(|stored| {
+                                (
+                                    stored.endpoint_url != current.endpoint_url,
+                                    stored.endpoint_id != current.endpoint_id,
+                                )
+                            })
+                            .map(|stored| (stored, current))
+                    })
+                });
+            }
+            Ok::<_, RepoError>(pair.map(|pair| (pair, key)))
+        })
+        .buffer_unordered(parallelism);
+    // By the endpoints and ids, as one mirror serves many repositories.
+    let mut groups: BTreeMap<_, Rerouted> = BTreeMap::new();
+    while let Some(checked) = checks.next().await {
+        if let Some(((stored, current), key)) = checked? {
+            let endpoints = [&stored, &current]
+                .map(|route| (route.endpoint_url.clone(), route.endpoint_id.clone()));
+            (groups.entry(endpoints))
+                .or_insert_with(|| Rerouted {
+                    stored,
+                    current,
+                    files: Vec::new(),
+                })
+                .files
+                .push(key.clone());
+        }
+    }
+    Ok((groups.into_values())
+        .map(|mut group| {
+            group.files.sort_unstable_by_key(ToString::to_string);
+            group
+        })
+        .collect())
+}
+
+/// Of the routes `served` names for each file of
 /// `files`, a key and pin of `lock`, those that a restore through one of
 /// `contexts` takes as having served it: the rule [`count_missing`] and a
 /// frozen check apply to the store's own records.
@@ -982,16 +1082,17 @@ pub fn admitted_routes(
     store: &Store,
     lock: &Lockfile,
     contexts: &[RestoreContext<'_>],
-    files: &[(&ArtifactCoord, &Digest, &[ServedRoute])],
+    files: &[(&ArtifactCoord, &Sha256, &[ServedRoute])],
 ) -> Vec<Vec<ServedRoute>> {
     let pinned = lock.pinned_files();
     let pom_pins = PomPins::new();
     let inputs: Vec<_> = (contexts.iter())
         .map(|context| SyncInputs::of(store, context, &pom_pins, &pinned))
         .collect();
-    let admitted = |key: &ArtifactCoord, pin: &Digest, route: &ServedRoute| {
+    let owners = Owners::of(lock, contexts);
+    let admitted = |key: &ArtifactCoord, pin: &Sha256, route: &ServedRoute| {
         let origins = pinned.get(&(key.clone(), pin.clone()));
-        inputs.iter().any(|input| {
+        owners.inputs(&inputs, key, pin).any(|input| {
             let owners: Vec<_> = (origins.into_iter().flatten())
                 .map(|origin| (input, *origin))
                 .collect();
@@ -1006,6 +1107,41 @@ pub fn admitted_routes(
                 .collect()
         })
         .collect()
+}
+
+/// Which of the contexts' platforms pin each file of a lock. A context
+/// judges a stored copy only of a file its platforms pin: another
+/// platform's settings may not name the repository the file came from, and
+/// would take any direct copy. A file none of them pins, as in a check of
+/// other platforms, is judged by them all.
+struct Owners(Vec<HashSet<(ArtifactCoord, Sha256)>>);
+
+impl Owners {
+    fn of(lock: &Lockfile, contexts: &[RestoreContext<'_>]) -> Self {
+        Self(
+            (contexts.iter())
+                .map(|context| {
+                    (lock.platforms.iter())
+                        .filter(|entry| context.platforms.contains(&entry.platform))
+                        .flat_map(|entry| entry.pinned_files())
+                        .map(|file| (file.key.clone(), file.pin.clone()))
+                        .collect()
+                })
+                .collect(),
+        )
+    }
+
+    fn inputs<'i, 's>(
+        &self,
+        inputs: &'i [SyncInputs<'s>],
+        key: &ArtifactCoord,
+        pin: &Sha256,
+    ) -> impl Iterator<Item = &'i SyncInputs<'s>> {
+        let file = (key.clone(), pin.clone());
+        let owning: Vec<bool> = self.0.iter().map(|pins| pins.contains(&file)).collect();
+        let any = owning.iter().any(|owns| *owns);
+        (inputs.iter().zip(owning)).filter_map(move |(input, owns)| (owns || !any).then_some(input))
+    }
 }
 
 async fn all_stored<'a>(
@@ -1059,16 +1195,9 @@ async fn stored_intact(
     store: &Store,
     owners: &[(&SyncInputs<'_>, &str)],
     key: &ArtifactCoord,
-    pin: &Digest,
+    pin: &Sha256,
 ) -> Result<bool> {
-    let blob = match pin.as_sha256() {
-        Some(blob) => blob.clone(),
-        None => match store.lookup_artifact(key).await? {
-            Some(blob) => blob,
-            None => return Ok(false),
-        },
-    };
-    let checked = store.check_served_pin_async(&blob, pin, key).await;
+    let checked = store.check_served_pin_async(pin, pin, key).await;
     Ok(checked.is_ok_and(|(check, served_by)| {
         check == PinCheck::Match && admits(owners, key, pin, &served_by)
     }))
@@ -1082,10 +1211,14 @@ struct SyncInputs<'a> {
     trusted_repositories: &'a [Repository],
     pom_pins: &'a PomPins,
     file_origins: &'a FileOrigins<'a>,
-    /// By lock key, the endpoint of each configured or trusted declaration
-    /// there, under each id: ids that share a URL can reach it through
-    /// different mirrors.
-    routes: OnceLock<HashMap<String, HashSet<String>>>,
+    /// By lock key, the endpoint and id of each configured or trusted
+    /// declaration's route there: ids that share a URL can reach it through
+    /// different mirrors and credentials.
+    routes: OnceLock<HashMap<String, Vec<ServedRoute>>>,
+    /// Each configured or trusted repository, with its URL as the store
+    /// records it and its route, both normalized, for the repository
+    /// filters, which [`admits`] asks of every file.
+    filtered: OnceLock<Vec<(Repository, String, ServedRoute)>>,
 }
 
 impl<'a> SyncInputs<'a> {
@@ -1108,21 +1241,34 @@ impl<'a> SyncInputs<'a> {
             pom_pins,
             file_origins,
             routes: OnceLock::new(),
+            filtered: OnceLock::new(),
         }
     }
 
-    fn routes(&self) -> &HashMap<String, HashSet<String>> {
+    fn filtered(&self) -> &[(Repository, String, ServedRoute)] {
+        self.filtered.get_or_init(|| {
+            (unique_repositories(self.config, self.trusted_repositories, |_| true).into_iter())
+                .map(|repo| {
+                    let stored = normalize_repo_url(rv_config::stored_repository(&repo.url));
+                    let route = normalized_route(&self.client.served_route(&repo));
+                    (repo, stored, route)
+                })
+                .collect()
+        })
+    }
+
+    fn routes(&self) -> &HashMap<String, Vec<ServedRoute>> {
         self.routes.get_or_init(|| {
-            let mut routes: HashMap<_, HashSet<_>> = HashMap::new();
+            let mut routes: HashMap<_, Vec<_>> = HashMap::new();
             for repo in unique_repositories(self.config, self.trusted_repositories, |_| true) {
                 // The empty key is the mirror route of a repository whose URL
                 // the lock cannot record.
                 if let Some(key) = self.selector.origins.key(&repo.url) {
-                    let endpoint = self.client.effective_repository(&repo).url;
-                    routes
-                        .entry(key)
-                        .or_default()
-                        .insert(normalize_repo_url(&endpoint));
+                    let route = normalized_route(&self.client.served_route(&repo));
+                    let known = routes.entry(key).or_default();
+                    if !known.contains(&route) {
+                        known.push(route);
+                    }
                 }
             }
             routes
@@ -1130,24 +1276,25 @@ impl<'a> SyncInputs<'a> {
     }
 }
 
-/// Whether a stored file that the repositories `served_by` names served may
-/// stand in for `key`, which raeva.lock pins to `pin` and records as served
-/// by `owners`' origins. Projects share the store, and an edited pin could
+/// Whether a stored file that the routes `served_by` names served may stand
+/// in for `key`, which raeva.lock pins to `pin` and records as served by
+/// `owners`' origins. Projects share the store, and an edited pin could
 /// name bytes another project's repository served for the coordinate, so
-/// only bytes a repository the row records served directly, or a repository
-/// [`fetch_pinned`] would ask served through the endpoint it uses, stand in.
-/// A POM too: graph digests recomputed over an edited pin would not catch
-/// another project's. Bytes from a repository the remote repository filters
-/// refuse `key` from never stand in, as that repository is never asked.
+/// only bytes a route served that [`fetch_pinned`] would ask now, at the
+/// URL, endpoint and id it uses, stand in: bytes one id's credential
+/// fetched are not another id's. At a URL the lock records for the file
+/// that this context does not declare, bytes the repository served
+/// directly do too. A POM too: graph digests recomputed over
+/// an edited pin would not catch another project's. Bytes from a
+/// repository the remote repository filters refuse `key` from never stand
+/// in, as that repository is never asked.
 fn admits(
     owners: &[(&SyncInputs<'_>, &str)],
     key: &ArtifactCoord,
-    pin: &Digest,
-    served_by: &[(String, String)],
+    pin: &Sha256,
+    served_by: &[ServedRoute],
 ) -> bool {
-    let served: Vec<_> = (served_by.iter())
-        .map(|(repo, endpoint)| (normalize_repo_url(repo), normalize_repo_url(endpoint)))
-        .collect();
+    let served: Vec<_> = served_by.iter().map(normalized_route).collect();
     if served.is_empty() {
         return false;
     }
@@ -1160,50 +1307,74 @@ fn admits(
     owners.iter().any(|(input, origin)| {
         // A repository the filters refuse `key` from, as it is routed now,
         // whatever endpoint served its copy; a URL two ids share counts
-        // only when both are refused.
-        let refused: HashSet<String> = if input.client.filters_active() {
-            let repos = unique_repositories(input.config, input.trusted_repositories, |_| true);
-            let stored =
-                |repo: &Repository| normalize_repo_url(rv_config::stored_repository(&repo.url));
-            let admitted: HashSet<String> = (repos.iter())
-                .filter(|repo| input.client.filters_admit(repo, key))
-                .map(stored)
-                .collect();
-            (repos.iter())
-                .map(stored)
-                .filter(|url| !admitted.contains(url))
-                .collect()
-        } else {
-            HashSet::new()
-        };
+        // only when both are refused. Nor a copy fetched through the route
+        // of a refused one, unless an admitted one takes that route too.
+        let origins = &input.selector.origins;
+        let (refused, refused_routes): (Vec<&String>, Vec<&ServedRoute>) =
+            if input.client.filters_active() {
+                let (admitted, refused): (Vec<_>, Vec<_>) = (input.filtered().iter())
+                    .partition(|(repo, _, _)| input.client.filters_admit(repo, key));
+                let admitted_url = |url: &String| {
+                    (admitted.iter()).any(|(_, stored, _)| origins.same_repository(stored, url))
+                };
+                let admitted_route = |route: &ServedRoute| {
+                    (admitted.iter()).any(|(_, _, admitted)| same_route(origins, route, admitted))
+                };
+                (
+                    (refused.iter())
+                        .map(|(_, stored, _)| stored)
+                        .filter(|url| !admitted_url(url))
+                        .collect(),
+                    (refused.iter())
+                        .map(|(_, _, route)| route)
+                        .filter(|route| !admitted_route(route))
+                        .collect(),
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
         let served: Vec<_> = (served.iter())
-            .filter(|(repo, _)| !refused.contains(repo))
+            .filter(|route| {
+                !(refused.iter()).any(|url| origins.same_repository(url, &route.repo_url))
+                    && !(refused_routes.iter()).any(|refused| same_route(origins, route, refused))
+            })
             .collect();
-        let direct = |(repo, endpoint): &(String, String)| {
-            repo == endpoint
-                && (input.selector.origins.key(repo)).is_some_and(|key| recorded.contains(&key))
-        };
         let routes = input.routes();
         // By key, as a seed names a repository whose URL the lock cannot
-        // record by the empty origin it stands for.
-        let declared = |(repo, endpoint): &(String, String)| {
-            (input.selector.origins.key(repo)).is_some_and(|key| {
+        // record by the empty origin it stands for. Where this context
+        // declares the URL, only a route it takes there; where it does not,
+        // as for another platform's repository, the bytes that repository
+        // served directly.
+        let admitted = |route: &ServedRoute| {
+            (origins.key(&route.repo_url)).is_some_and(|key| {
                 recorded.contains(&key)
-                    && routes
-                        .get(&key)
-                        .is_some_and(|known| known.contains(endpoint))
+                    && match routes.get(&key) {
+                        Some(known) => {
+                            (known.iter()).any(|current| same_route(origins, route, current))
+                        }
+                        None => route.repo_url == route.endpoint_url,
+                    }
             })
         };
-        served.iter().any(|route| direct(route) || declared(route))
-            || (pinned_candidates(input, origin, key.version(), pin).unwrap_or_default())
+        served.iter().any(|route| admitted(route))
+            || (pinned_candidates(input, origin, key.version()).unwrap_or_default())
                 .iter()
                 .any(|repo| {
-                    let endpoint = input.client.effective_repository(repo).url;
-                    let stored = rv_config::stored_repository(&repo.url);
-                    let route = (normalize_repo_url(stored), normalize_repo_url(&endpoint));
-                    input.client.filters_admit(repo, key) && served.contains(&&route)
+                    let route = normalized_route(&input.client.served_route(repo));
+                    input.client.filters_admit(repo, key)
+                        && (served.iter()).any(|stored| same_route(origins, stored, &route))
                 })
     })
+}
+
+/// `route` with its URLs normalized as [`normalize_repo_url`] does, the
+/// repository URL as [`rv_config::stored_repository`] names it.
+fn normalized_route(route: &ServedRoute) -> ServedRoute {
+    ServedRoute {
+        repo_url: normalize_repo_url(rv_config::stored_repository(&route.repo_url)),
+        endpoint_url: normalize_repo_url(&route.endpoint_url),
+        endpoint_id: route.endpoint_id.clone(),
+    }
 }
 
 /// Restore `key` once per call, deduping concurrent callers: the first
@@ -1263,7 +1434,7 @@ async fn restore_package(
     let store = inputs.store;
     let key = package.coord();
     let pin = package
-        .pin()
+        .sha256()
         .ok_or_else(|| RepoError::UnpinnedLockRow(key.to_string()))?;
     let owners: Vec<_> = package
         .file_origins()
@@ -1310,15 +1481,14 @@ async fn ensure_companion_pom(
         // bytes, re-fetch and verify what comes back rather than accepting
         // whatever the index currently names. The POM may come from another
         // repository than the artifact, as Maven reads it.
-        let pom_pin = Digest::Sha256(expected.clone());
         let pom_coord = pom_key.to_string();
         let owners: Vec<_> = package
             .pom_origins()
             .map(|origin| (inputs, origin))
             .collect();
-        if needs_download(store, checks, &owners, &pom_key, &pom_pin, &pom_coord).await? {
+        if needs_download(store, checks, &owners, &pom_key, expected, &pom_coord).await? {
             restore_once(dedup, &pom_key, || {
-                fetch_pinned(&owners, &pom_key, &pom_pin)
+                fetch_pinned(&owners, &pom_key, expected)
             })
             .await?;
         }
@@ -1327,7 +1497,7 @@ async fn ensure_companion_pom(
     Ok(())
 }
 
-type Route = (Repository, String);
+type Route = (Repository, ServedRoute);
 type RouteKey<'a> = (*const (), &'a str, bool);
 
 /// A version selects a repository only by its releases or snapshots policy.
@@ -1377,7 +1547,7 @@ fn index_files<'a>(
             });
         }
     };
-    if let Some(blob) = package.pin().and_then(Digest::as_sha256) {
+    if let Some(blob) = package.sha256() {
         let key = package.coord();
         for origin in package.file_origins() {
             add(&key, blob, origin);
@@ -1391,17 +1561,12 @@ fn index_files<'a>(
     }
 }
 
-/// The declared repository `repo_url` names in `input`, and the URL that
-/// serves it.
-fn declared_route(
-    input: &SyncInputs<'_>,
-    repo_url: &str,
-    version: &str,
-) -> Option<(Repository, String)> {
+/// The declared repository `repo_url` names in `input`, and its route.
+fn declared_route(input: &SyncInputs<'_>, repo_url: &str, version: &str) -> Option<Route> {
     match input.selector.select(repo_url, Some(version)) {
         OriginSelection::Declared(repo) => {
-            let endpoint = input.client.effective_repository(&repo).url;
-            Some((repo, endpoint))
+            let route = input.client.served_route(&repo);
+            Some((repo, route))
         }
         _ => None,
     }
@@ -1414,12 +1579,13 @@ async fn index_for_platforms(store: &Store, rows: &[IndexFile<'_>]) -> Result<Ve
     let origins = rows
         .iter()
         .map(|file| {
-            let (repo, endpoint) = file.route;
+            let (repo, route) = file.route;
             // The bytes may have come from another repository: the row
             // records its origin, and the pin decided which bytes.
             let origin = rv_store::Origin {
                 repo_url: repo.url.clone(),
-                endpoint_url: endpoint.clone(),
+                endpoint_url: route.endpoint_url.clone(),
+                endpoint_id: route.endpoint_id.clone(),
                 checksum_verified: false,
                 served: false,
             };
@@ -1467,8 +1633,7 @@ async fn index_for_platforms(store: &Store, rows: &[IndexFile<'_>]) -> Result<Ve
     for ((pom, unseeded), file) in poms.iter().zip(unseeded).zip(rows) {
         let outcome = match pom {
             Some((client, (repo, request, pom))) if unseeded => {
-                let route = (*repo, file.route.1.as_str());
-                cache_route_pom(store, client, route, &file.key, request, pom).await
+                cache_route_pom(store, client, repo, &file.key, request, pom).await
             }
             _ => Ok(()),
         };
@@ -1477,50 +1642,29 @@ async fn index_for_platforms(store: &Store, rows: &[IndexFile<'_>]) -> Result<Ve
     Ok(outcomes)
 }
 
-/// Decide whether the artifact at `key` still needs to be downloaded.
+/// Decide whether the artifact at `key` still needs to be downloaded, and
+/// point `key` at the pinned blob when the content store already holds it.
 ///
 /// In addition to checking presence, this re-verifies any already-present
 /// blob against the lockfile pin so on-disk bit rot or tampering does NOT
 /// silently approve a stale lockfile. On a verification failure we treat
 /// the existing blob as discardable and return `true`, signalling the
 /// caller to re-fetch from the repository.
-async fn needs_download(
-    store: &Store,
-    checks: &Checks,
-    owners: &[(&SyncInputs<'_>, &str)],
-    key: &ArtifactCoord,
-    pin: &Digest,
-    coord: &str,
-) -> Result<bool> {
-    if let Some(expected) = pin.as_sha256() {
-        return adopt_pinned_blob(store, checks, owners, key, expected, pin, coord).await;
-    }
-    if let Some(existing) = store.lookup_artifact(key).await? {
-        let (found, stored) = verify_pin(store, checks, &existing, pin, coord, Some(key)).await?;
-        return Ok(found != Some(true) || !admits(owners, key, pin, &stored.served_by));
-    }
-    Ok(true)
-}
-
-/// Point `key` at the pinned blob when the content store already holds it,
-/// returning whether a download is still needed.
 ///
 /// KNOWN LIMITATION: `exists_async`, the pin check and `add_artifact` are
 /// three steps with no store lock held across them, so another process
 /// removing a corrupt copy of the blob can leave a dangling index row. This
 /// logs when the blob is gone after `add_artifact`, and the next sync's pin
-/// check in `needs_download` repairs the row.
-#[allow(clippy::too_many_arguments)]
-async fn adopt_pinned_blob(
+/// check repairs the row.
+async fn needs_download(
     store: &Store,
     checks: &Checks,
     owners: &[(&SyncInputs<'_>, &str)],
     key: &ArtifactCoord,
-    expected: &BlobId,
-    pin: &Digest,
+    pin: &Sha256,
     coord: &str,
 ) -> Result<bool> {
-    let (found, stored) = verify_pin(store, checks, expected, pin, coord, Some(key)).await?;
+    let (found, stored) = verify_pin(store, checks, pin, coord, key).await?;
     // The index names whichever bytes the last project fetched, so a match
     // there proves nothing: an edited pin could name a file another
     // project's repository served for this coordinate, or an older
@@ -1528,18 +1672,18 @@ async fn adopt_pinned_blob(
     if found != Some(true) || !admits(owners, key, pin, &stored.served_by) {
         return Ok(true);
     }
-    // The SHA-256 pin check also establishes durability for this file,
+    // The pin check also establishes durability for this file,
     // including a replacement inode under an old row, by the end of the run.
     // Avoid a redundant upsert.
     if stored.indexed {
         return Ok(false);
     }
-    store.add_artifact(key, expected).await?;
-    if !store.exists_async(expected).await {
+    store.add_artifact(key, pin).await?;
+    if !store.exists_async(pin).await {
         tracing::warn!(
             sec_code = "ADOPT_RACE",
             coord = %coord,
-            blob = %expected,
+            blob = %pin,
             "blob disappeared between exists check and add_artifact (removed by another raeva process); index row will be repaired on next sync"
         );
         return Ok(true);
@@ -1547,7 +1691,7 @@ async fn adopt_pinned_blob(
     Ok(false)
 }
 
-/// Check `blob` against `pin` on the blocking pool, returning whether it
+/// Check the stored blob `pin` on the blocking pool, returning whether it
 /// matches, or `None` when the store has no file for it, and for a match
 /// what the index records for it under `key`; on a mismatch the caller must
 /// re-fetch. A match it hashed joins `checks`. The file stays: a blob that still hashes to its
@@ -1557,12 +1701,11 @@ async fn adopt_pinned_blob(
 async fn verify_pin(
     store: &Store,
     checks: &Checks,
-    blob: &BlobId,
-    pin: &Digest,
+    pin: &Sha256,
     coord: &str,
-    key: Option<&ArtifactCoord>,
+    key: &ArtifactCoord,
 ) -> Result<(Option<bool>, StoredFor)> {
-    match store.check_pin_queued_async(blob, pin, key).await {
+    match store.check_pin_queued_async(pin, pin, Some(key)).await {
         Ok((PinCheck::Match, queued, stored)) => {
             (checks.lock().unwrap_or_else(PoisonError::into_inner)).extend(queued);
             return Ok((Some(true), stored?));
@@ -1672,21 +1815,25 @@ impl LockRepositorySelector {
             .filter(|repo| !crate::policy::http_repository_blocked(config, repo, true))
             .map(|repo| (repo.url.clone(), repo.clone()));
         let repositories: Vec<_> = configured.chain(trusted).collect();
-        let mut unrecorded: Vec<&Repository> = Vec::new();
+        // Declarations of one URL behind one mirror are one route, whatever
+        // their ids: the mirror's endpoint and id.
+        let mut unrecorded: Vec<(&Repository, &rv_config::MirrorConfig)> = Vec::new();
         for (url, repo) in &repositories {
-            if !url.is_empty()
-                && !origins.records_declaration(url)
-                && crate::mirror::resolve_mirror(config.mirrors(), repo)
-                    .1
-                    .is_some()
-                && !(unrecorded.iter()).any(|known| known.id == repo.id && known.url == repo.url)
-            {
-                unrecorded.push(repo);
+            if url.is_empty() || origins.records_declaration(url) {
+                continue;
+            }
+            let Some(mirror) = crate::mirror::resolve_mirror(config.mirrors(), repo).1 else {
+                continue;
+            };
+            if !(unrecorded.iter()).any(|(known, by)| {
+                known.url == repo.url && by.id == mirror.id && by.url == mirror.url
+            }) {
+                unrecorded.push((repo, mirror));
             }
         }
         let unrecorded = match unrecorded.as_slice() {
             [] => OriginSelection::Undeclared,
-            [repo] => OriginSelection::Declared((*repo).clone()),
+            [(repo, _)] => OriginSelection::Declared((*repo).clone()),
             _ => OriginSelection::Ambiguous,
         };
         Self {
@@ -1748,8 +1895,45 @@ impl LockRepositorySelector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rv_maven_types::Sha1;
     use tempfile::tempdir;
+
+    /// Two ids at one URL the lock cannot record, behind one mirror, are one
+    /// route: the mirror's endpoint and id. The empty origin names it.
+    #[test]
+    fn two_ids_behind_one_mirror_are_one_unrecorded_declaration() {
+        let temp = tempdir().expect("temp dir");
+        let paths = rv_config::ResolvedPaths::for_testing().expect("paths");
+        let bad = rv_config::RepoConfig::new(Some("bad"), "http://[::1");
+        let mut mirror = rv_config::MirrorConfig::new(Some("m1"), "https://mirror.example/");
+        mirror.mirror_of = vec!["*".into()];
+        let config = Config::for_testing_with_repos(temp.path().to_path_buf(), paths, vec![bad])
+            .with_mirrors(vec![mirror.clone()]);
+        let origins = LockOrigins::for_root(temp.path());
+        let literal = [Repository::new(
+            Some("${p}".into()),
+            "http://[::1",
+            true,
+            false,
+        )];
+        let selector = LockRepositorySelector::new(&config, &origins, &literal);
+        let selected = selector.select("", None);
+        assert!(
+            matches!(&selected, OriginSelection::Declared(repo) if repo.id.as_deref() == Some("bad")),
+            "{selected:?}"
+        );
+        // Behind two mirrors they are two routes, and the origin is ambiguous.
+        let mut other = rv_config::MirrorConfig::new(Some("m2"), "https://other.example/");
+        other.mirror_of = vec!["${p}".into()];
+        let paths = rv_config::ResolvedPaths::for_testing().expect("paths");
+        let bad = rv_config::RepoConfig::new(Some("bad"), "http://[::1");
+        let config = Config::for_testing_with_repos(temp.path().to_path_buf(), paths, vec![bad])
+            .with_mirrors(vec![other, mirror]);
+        let selector = LockRepositorySelector::new(&config, &origins, &literal);
+        assert!(matches!(
+            selector.select("", None),
+            OriginSelection::Ambiguous
+        ));
+    }
 
     #[test]
     fn a_recorded_origin_answer_comes_before_a_fallback_one() {
@@ -1758,6 +1942,7 @@ mod tests {
             url: url.into(),
             redirected_to: None,
             sent: None,
+            kept: false,
         };
         let key = ArtifactCoord::of(
             rv_maven_types::Gav::new("org.test", "a", "1.0"),
@@ -1881,8 +2066,7 @@ mod tests {
     }
 
     /// A stored blob is re-hashed against the pin: intact bytes need no
-    /// download, tampered bytes are removed and re-fetched, and a wrong SHA-1
-    /// pin re-fetches without deleting the valid, shared blob.
+    /// download, and tampered bytes are removed and re-fetched.
     #[tokio::test]
     async fn needs_download_follows_the_pin() {
         let dir = tempdir().unwrap();
@@ -1893,9 +2077,11 @@ mod tests {
         let id = store.put_bytes(&payload).await.unwrap();
         store.add_artifact(&key, &id).await.unwrap();
         let served = |blob: &BlobId, repo: &str| {
+            let host = repo.trim_start_matches("https://");
             let origin = rv_store::Origin {
                 repo_url: repo.into(),
                 endpoint_url: repo.into(),
+                endpoint_id: host.split('.').next().unwrap_or_default().into(),
                 checksum_verified: true,
                 served: true,
             };
@@ -1906,9 +2092,7 @@ mod tests {
             .await
             .unwrap();
         let path = store.get_path(&id);
-        let sha256 = Digest::Sha256(id.clone());
-        let sha1 = Digest::Sha1(Sha1::from_bytes(&payload));
-        let wrong_sha1 = Digest::Sha1("0".repeat(40).parse().unwrap());
+        let sha256 = id.clone();
 
         let checks = super::Checks::default();
         // The row records repo.example; old.example is configured too.
@@ -1932,20 +2116,6 @@ mod tests {
                 .await
                 .unwrap()
         );
-        let check = |pin| store.check_pin_unless_unchanged_async(&id, pin);
-        assert_eq!(check(&sha1).await.unwrap(), PinCheck::Match);
-        assert_eq!(
-            check(&wrong_sha1).await.unwrap(),
-            PinCheck::Mismatch {
-                actual: sha1.hex().to_string()
-            }
-        );
-        assert!(
-            needs_download(&store, &checks, routes, &key, &wrong_sha1, &coord)
-                .await
-                .unwrap()
-        );
-        assert!(path.is_file(), "a valid shared blob survives a stale pin");
 
         let other = store.put_bytes(b"another repository's jar").await.unwrap();
         store.add_artifact(&key, &other).await.unwrap();
@@ -1960,7 +2130,7 @@ mod tests {
         // A file no repository served for this coordinate, such as an older
         // release's jar, is not taken for it, whatever the pin says.
         let older = store.put_bytes(b"an older release's jar").await.unwrap();
-        let pin = Digest::Sha256(older.clone());
+        let pin = older.clone();
         assert!(
             needs_download(&store, &checks, routes, &key, &pin, &coord)
                 .await
@@ -1985,15 +2155,9 @@ mod tests {
             .await
             .unwrap();
         store.add_artifact(&key, &foreign).await.unwrap();
-        let pin = Digest::Sha256(foreign.clone());
+        let pin = foreign.clone();
         assert!(
             needs_download(&store, &checks, routes, &key, &pin, &coord)
-                .await
-                .unwrap()
-        );
-        let sha1 = Digest::Sha1(Sha1::from_bytes(b"another project's jar"));
-        assert!(
-            needs_download(&store, &checks, routes, &key, &sha1, &coord)
                 .await
                 .unwrap()
         );
@@ -2019,11 +2183,31 @@ mod tests {
         );
     }
 
-    /// Record that `repo` served `blob` for `key`, as a download does.
-    async fn served_from(store: &Store, key: &ArtifactCoord, blob: &BlobId, repo: &str) {
+    /// Record that `repo` served `blob` for `key`, as a download through
+    /// the route of the repository `config` declares there does, or one
+    /// without an id at a URL it does not declare.
+    async fn served_from(
+        store: &Store,
+        config: &Config,
+        client: &RepoClient,
+        key: &ArtifactCoord,
+        blob: &BlobId,
+        repo: &str,
+    ) {
+        let route = (config.repositories().iter().map(Repository::from))
+            .find(|declared| declared.url == repo)
+            .map_or_else(
+                || ServedRoute {
+                    repo_url: repo.into(),
+                    endpoint_url: repo.into(),
+                    endpoint_id: String::new(),
+                },
+                |declared| client.served_route(&declared),
+            );
         let origin = rv_store::Origin {
-            repo_url: repo.into(),
-            endpoint_url: repo.into(),
+            repo_url: route.repo_url,
+            endpoint_url: route.endpoint_url,
+            endpoint_id: route.endpoint_id,
             checksum_verified: true,
             served: true,
         };
@@ -2188,6 +2372,7 @@ mod tests {
             pom_pins,
             file_origins: &FileOrigins::new(),
             routes: OnceLock::new(),
+            filtered: OnceLock::new(),
         };
         ensure_package_artifacts(
             &inputs,
@@ -2225,9 +2410,17 @@ mod tests {
             let jar = store.put_bytes(JAR).await.unwrap();
             let mut package = pinned_package(&jar);
             package.repo_url = url.clone();
-            served_from(&store, &package.coord(), &jar, &url).await;
+            served_from(&store, &config, &client, &package.coord(), &jar, &url).await;
             let foreign = store.put_bytes(FOREIGN).await.unwrap();
-            served_from(&store, &demo("1.0", "pom"), &foreign, served_by).await;
+            served_from(
+                &store,
+                &config,
+                &client,
+                &demo("1.0", "pom"),
+                &foreign,
+                served_by,
+            )
+            .await;
             package.pom_sha256 = Some(foreign.clone());
             let gav = Gav::new("com.example", "demo", "1.0");
             let pom_pins = PomPins::from([(gav, foreign)]);
@@ -2287,7 +2480,7 @@ mod tests {
             let jar = store.put_bytes(JAR).await.unwrap();
             let mut package = pinned_package(&jar);
             package.repo_url = url.clone();
-            served_from(&store, &package.coord(), &jar, fallback).await;
+            served_from(&store, &config, &client, &package.coord(), &jar, fallback).await;
             let asked = server.requests().len();
             sync(&config, &store, &client, &PomPins::new(), &package)
                 .await
@@ -2324,11 +2517,76 @@ mod tests {
         let jar = store.put_bytes(JAR).await.unwrap();
         let mut package = pinned_package(&jar);
         package.repo_url = url.clone();
-        served_from(&store, &package.coord(), &jar, &url).await;
+        served_from(&store, &config, &client, &package.coord(), &jar, &url).await;
         let asked = server.requests().len();
         let result = sync(&config, &store, &client, &PomPins::new(), &package).await;
         assert!(result.is_err(), "the refused repository's copy stood in");
         assert_eq!(server.requests().len(), asked, "{:?}", server.requests());
+    }
+
+    /// Two ids share the recorded URL, and the filters refuse the file from
+    /// `a` alone: the copy `a` fetched does not stand in, though `b` may
+    /// serve the file, so `b` is asked for its own.
+    #[tokio::test]
+    async fn a_filtered_ids_copy_does_not_stand_in_for_another_id_at_its_url() {
+        use rv_test_support::http::{Response, StubServer};
+        const JAR: &[u8] = b"demo jar";
+        let server = StubServer::start(|req| match req.path.as_str() {
+            "/m2/com/example/demo/1.0/demo-1.0.jar" => Response::new(200, JAR),
+            _ => Response::new(404, ""),
+        });
+        let url = format!("http://{}/m2/", server.addr());
+        let temp = tempdir().expect("temp dir");
+        let store = Store::open(&temp.path().join("store")).expect("store");
+        let paths = rv_config::ResolvedPaths::for_testing().expect("paths");
+        let repos = ["a", "b"].map(|id| {
+            let mut repo = rv_config::RepoConfig::new(Some(id), url.as_str());
+            repo.releases = Some(true);
+            repo
+        });
+        let on = [("aether.remoteRepositoryFilter.groupId", "true")];
+        let files: &[(&str, &str, &[u8])] = &[("groupId", "groupId-a.txt", b"org.other\n")];
+        let filters = rv_config::RepositoryFilters::from_files(
+            rv_maven_types::MavenMode::Maven39,
+            &on,
+            files,
+        )
+        .unwrap();
+        let mut config =
+            Config::for_testing_with_repos(temp.path().to_path_buf(), paths, repos.to_vec())
+                .with_repository_filters(filters);
+        config.network.retries = 0;
+        let client = RepoClient::new(&config).await.expect("client");
+        let jar = store.put_bytes(JAR).await.unwrap();
+        let mut package = pinned_package(&jar);
+        package.repo_url = url.clone();
+        let route = ServedRoute {
+            repo_url: url.clone(),
+            endpoint_url: url.clone(),
+            endpoint_id: "a".into(),
+        };
+        let origin = rv_store::Origin {
+            repo_url: url.clone(),
+            endpoint_url: url.clone(),
+            endpoint_id: "a".into(),
+            checksum_verified: true,
+            served: true,
+        };
+        store
+            .record_origins(vec![(package.coord(), jar.clone(), origin)])
+            .await
+            .unwrap();
+        store
+            .record_served(vec![(package.coord(), jar.clone(), route)])
+            .await
+            .unwrap();
+        sync(&config, &store, &client, &PomPins::new(), &package)
+            .await
+            .expect("restored");
+        assert!(
+            (server.requests().iter()).any(|request| request.path.ends_with("demo-1.0.jar")),
+            "a's copy stood in"
+        );
     }
 
     /// A copy the mirror of a repository whose URL raeva.lock cannot record
@@ -2374,6 +2632,7 @@ mod tests {
             let origin = rv_store::Origin {
                 repo_url: "http://[::1/".into(),
                 endpoint_url: mirror_url.clone(),
+                endpoint_id: "m1".into(),
                 checksum_verified: true,
                 served: true,
             };
@@ -2440,9 +2699,25 @@ mod tests {
                 pinned_package(&jar)
             };
 
-            served_from(&store, &package.coord(), &jar, &package.repo_url).await;
+            served_from(
+                &store,
+                &config,
+                &client,
+                &package.coord(),
+                &jar,
+                &package.repo_url,
+            )
+            .await;
             let pom_key = ArtifactCoord::of(package.pom_gav(), "pom", None);
-            served_from(&store, &pom_key, &resolved_id, &package.repo_url).await;
+            served_from(
+                &store,
+                &config,
+                &client,
+                &pom_key,
+                &resolved_id,
+                &package.repo_url,
+            )
+            .await;
             let result = sync(&config, &store, &client, &pom_pins, &package).await;
             let row = store.lookup_artifact(&demo(version, "pom")).await.unwrap();
             let case = format!("{version} {pin_in_store} {pinned}");
@@ -2611,7 +2886,7 @@ mod tests {
     async fn a_pom_cached_with_other_bytes_is_seeded_with_the_pinned_ones() {
         let other = rv_maven_types::Sha256::from_bytes(b"<project/>");
         let spoil = format!(
-            "UPDATE pom_cache_v5 SET content = CAST('<project/>' AS BLOB), sha256 = '{other}'"
+            "UPDATE pom_cache SET content = CAST('<project/>' AS BLOB), sha256 = '{other}'"
         );
         restore_seeds_over(&spoil).await;
     }
@@ -2620,7 +2895,59 @@ mod tests {
     /// so an online resolution reads it from the cache.
     #[tokio::test]
     async fn an_expired_cached_pom_is_seeded_again() {
-        restore_seeds_over("UPDATE pom_cache_v5 SET expires_at = 0").await;
+        restore_seeds_over("UPDATE pom_cache SET expires_at = 0").await;
+    }
+
+    /// Two ids share the URL the lock records for a BOM, and the stored copy
+    /// came through the second's route. A restore on a cold metadata cache
+    /// seeds the POM for that route too, not only for the first id it
+    /// selects, so an offline read through the second finds it.
+    #[tokio::test]
+    async fn a_stored_pom_is_seeded_for_the_id_whose_route_served_it() {
+        use rv_lock::Platform;
+        use rv_test_support::http::{Response, StubServer};
+        const BOM: &[u8] = b"<project><artifactId>bom</artifactId></project>";
+        let server = StubServer::start(|_| Response::new(404, ""));
+        let url = format!("http://{}/m2/", server.addr());
+        let temp = tempdir().expect("temp dir");
+        let store = Store::open(&temp.path().join("store")).expect("store");
+        let paths = rv_config::ResolvedPaths::for_testing().expect("paths");
+        let repos = ["a", "b"].map(|id| {
+            let mut repo = rv_config::RepoConfig::new(Some(id), url.as_str());
+            repo.releases = Some(true);
+            repo
+        });
+        let mut config =
+            Config::for_testing_with_repos(temp.path().to_path_buf(), paths, repos.to_vec());
+        config.network.retries = 0;
+        let lock = support_only_lock(&url, &BlobId::from_bytes(BOM));
+        let client = (RepoClient::new(&config).await.expect("client")).with_lock_pins(&lock);
+        let second = Repository::from(&config.repositories()[1]);
+        let bom = store.put_bytes(BOM).await.unwrap();
+        let key = ArtifactCoord::new("org.test", "bom", "1", "pom", None);
+        let served = (key, bom, client.served_route(&second));
+        store.record_served(vec![served]).await.unwrap();
+        let platforms = [Platform::current().expect("platform")];
+        let contexts = [RestoreContext {
+            config: &config,
+            client: &client,
+            platforms: &platforms,
+            trusted_repositories: &[],
+        }];
+        for restored in ensure_artifacts(&store, &lock, &contexts)
+            .await
+            .expect("restore")
+        {
+            restored.result.expect("restored from the store");
+        }
+        let offline = (RepoClient::new(&config).await.expect("client"))
+            .with_lock_pins(&lock)
+            .with_offline(true);
+        let request = ArtifactRequest::new("org.test", "bom", "1");
+        assert_eq!(
+            &offline.fetch_pom(&second, &request).await.unwrap()[..],
+            BOM
+        );
     }
 
     /// Restore twice, running `spoil` on the metadata cache in between, and
@@ -2679,7 +3006,7 @@ mod tests {
         assert_eq!(&offline.fetch_pom(&repo, &request).await.unwrap()[..], POM);
         // A negative `expires_at` marks a `daily` row, decided when read.
         let expired: i64 = (cache.query_row(
-            "SELECT count(*) FROM pom_cache_v5 WHERE expires_at BETWEEN 0 AND unixepoch()",
+            "SELECT count(*) FROM pom_cache WHERE expires_at BETWEEN 0 AND unixepoch()",
             [],
             |row| row.get(0),
         ))
@@ -2972,7 +3299,6 @@ mod tests {
 
         const JAR: &[u8] = b"shared jar";
         const POM: &[u8] = b"<project><artifactId>slow</artifactId></project>";
-        const SHA1_ONLY: &[u8] = b"sha1 jar";
         let servers = [
             StubServer::start(|req| match req.path.as_str() {
                 "/m2/com/example/slow/1.0/slow-1.0.jar" => {
@@ -2980,7 +3306,7 @@ mod tests {
                     Response::new(404, "")
                 }
                 "/m2/com/example/slow/1.0/slow-1.0.pom" => Response::new(200, POM),
-                "/m2/com/example/sha/1.0/sha-1.0.jar" => Response::new(200, SHA1_ONLY),
+                "/m2/com/example/twin/1.0/twin-1.0.jar" => Response::new(200, POM),
                 _ => Response::new(404, ""),
             }),
             StubServer::start(|req| match req.path.as_str() {
@@ -3001,15 +3327,17 @@ mod tests {
         let mut slow = row("slow", &urls[0]);
         slow.checksums = vec![Digest::Sha256(BlobId::from_bytes(JAR))];
         slow.pom_sha256 = Some(BlobId::from_bytes(POM));
-        let mut sha1_only = row("sha", &urls[0]);
-        sha1_only.checksums = vec![Digest::Sha1(rv_maven_types::Sha1::from_bytes(SHA1_ONLY))];
+        // A file with the POM's bytes keeps the POM from downloading
+        // alongside the jar.
+        let mut twin = row("twin", &urls[0]);
+        twin.checksums = vec![Digest::Sha256(BlobId::from_bytes(POM))];
         let mut fast = row("slow", &urls[1]);
         fast.checksums = vec![Digest::Sha256(BlobId::from_bytes(JAR))];
         let mut lock = support_only_lock(&urls[0], &BlobId::from_bytes(b"unused"));
         lock.platforms[0].support_poms.clear();
         let template = lock.platforms[0].clone();
         lock.platforms = [
-            ("linux-x86_64", vec![slow, sha1_only]),
+            ("linux-x86_64", vec![slow, twin]),
             ("macos-aarch64", vec![fast]),
         ]
         .into_iter()
@@ -3023,16 +3351,17 @@ mod tests {
         let mut fixtures = Vec::new();
         for url in &urls {
             let (config, client) = fixture_config(temp.path(), Some(url)).await;
-            fixtures.push((config, client.with_lock_pins(&lock)));
+            // The client before the config, whose test home it has a file open in.
+            fixtures.push((client.with_lock_pins(&lock), config));
         }
-        fixtures[0].0.network.concurrency = 3;
+        fixtures[0].1.network.concurrency = 3;
         let platforms = (lock.platforms.iter())
             .map(|entry| [entry.platform.clone()])
             .collect::<Vec<_>>();
         let contexts = fixtures
             .iter()
             .zip(&platforms)
-            .map(|((config, client), platforms)| RestoreContext {
+            .map(|((client, config), platforms)| RestoreContext {
                 config,
                 client,
                 platforms,
@@ -3055,8 +3384,8 @@ mod tests {
     /// it does not serve: no repository served them for that row's
     /// coordinate. The first platform's row `x` has the bytes of the
     /// second's POM, which only the second platform's repository serves;
-    /// the third platform's serves the second's jar. A row pinned by SHA-1
-    /// alone keeps every POM from downloading alongside.
+    /// the third platform's serves the second's jar. A row with the bytes of
+    /// `x`'s POM keeps that POM from downloading alongside.
     #[tokio::test]
     async fn a_pom_fetched_late_does_not_serve_another_coordinate() {
         use rv_test_support::http::{Response, StubServer};
@@ -3064,11 +3393,10 @@ mod tests {
         const JAR: &[u8] = b"demo jar";
         const POM: &[u8] = b"<project><artifactId>demo</artifactId></project>";
         const X_POM: &[u8] = b"<project><artifactId>x</artifactId></project>";
-        const SHA1_ONLY: &[u8] = b"sha1 jar";
         let servers = [
             StubServer::start(|req| match req.path.as_str() {
                 "/m2/com/example/x/1.0/x-1.0.pom" => Response::new(200, X_POM),
-                "/m2/com/example/sha/1.0/sha-1.0.jar" => Response::new(200, SHA1_ONLY),
+                "/m2/com/example/twin/1.0/twin-1.0.jar" => Response::new(200, X_POM),
                 _ => Response::new(404, ""),
             }),
             StubServer::start(|req| match req.path.as_str() {
@@ -3093,8 +3421,8 @@ mod tests {
         let mut x = row("x");
         x.checksums = vec![Digest::Sha256(BlobId::from_bytes(POM))];
         x.pom_sha256 = Some(BlobId::from_bytes(X_POM));
-        let mut sha1_only = row("sha");
-        sha1_only.checksums = vec![Digest::Sha1(rv_maven_types::Sha1::from_bytes(SHA1_ONLY))];
+        let mut twin = row("twin");
+        twin.checksums = vec![Digest::Sha256(BlobId::from_bytes(X_POM))];
         let release = |url: &str| {
             let mut row = pinned_package(&BlobId::from_bytes(JAR));
             row.repo_url = url.to_string();
@@ -3107,7 +3435,7 @@ mod tests {
         lock.platforms = ["linux-x86_64", "macos-aarch64", "windows-x86_64"]
             .into_iter()
             .zip([
-                vec![x, sha1_only],
+                vec![x, twin],
                 vec![release(&urls[1])],
                 vec![release(&urls[2])],
             ])
@@ -3121,16 +3449,17 @@ mod tests {
         let mut fixtures = Vec::new();
         for url in &urls {
             let (config, client) = fixture_config(temp.path(), Some(url)).await;
-            fixtures.push((config, client.with_lock_pins(&lock)));
+            // The client before the config, whose test home it has a file open in.
+            fixtures.push((client.with_lock_pins(&lock), config));
         }
-        fixtures[0].0.network.concurrency = 1;
+        fixtures[0].1.network.concurrency = 1;
         let platforms = (lock.platforms.iter())
             .map(|entry| [entry.platform.clone()])
             .collect::<Vec<_>>();
         let contexts = fixtures
             .iter()
             .zip(&platforms)
-            .map(|((config, client), platforms)| RestoreContext {
+            .map(|((client, config), platforms)| RestoreContext {
                 config,
                 client,
                 platforms,
@@ -3411,9 +3740,9 @@ mod tests {
                 // repository, but no index row or POM cache.
                 let jar = store.put_bytes(JAR).await.unwrap();
                 let pom = store.put_bytes(POM).await.unwrap();
-                served_from(&store, &row.coord(), &jar, &urls[3]).await;
+                served_from(&store, &config, &client, &row.coord(), &jar, &urls[3]).await;
                 let pom_key = ArtifactCoord::of(row.pom_gav(), "pom", None);
-                served_from(&store, &pom_key, &pom, &urls[3]).await;
+                served_from(&store, &config, &client, &pom_key, &pom, &urls[3]).await;
                 if index_only {
                     index_restored(&store, &lock, &context, &row).await.unwrap();
                 } else {
@@ -3425,17 +3754,11 @@ mod tests {
                 }
                 for index in 0..4 {
                     let repo = Repository::from(&config.repositories()[index]);
-                    let endpoint = client.effective_repository(&repo);
+                    let route = client.served_route(&repo);
                     if index < 2 {
                         assert_eq!(
                             store
-                                .lookup_artifact_from(
-                                    &row.coord(),
-                                    &repo.url,
-                                    &endpoint.url,
-                                    true,
-                                    true
-                                )
+                                .lookup_artifact_from(&row.coord(), &route, true, true)
                                 .await
                                 .unwrap(),
                             Some(BlobId::from_bytes(JAR)),
@@ -3655,7 +3978,7 @@ mod tests {
                 platforms: &[],
                 trusted_repositories: &[],
             };
-            let pin = Digest::Sha256(BlobId::from_bytes(b"demo jar"));
+            let pin = BlobId::from_bytes(b"demo jar");
             let err = restore_pinned(
                 &store,
                 &context,
@@ -3763,9 +4086,8 @@ mod tests {
             (&mac_config, &mac_client, &second, serves[1]),
         ] {
             let repo = Repository::from(&config.repositories()[0]);
-            let endpoint = client.effective_repository(&repo);
             let indexed = store
-                .lookup_artifact_from(&demo("1.0", "jar"), &repo.url, &endpoint.url, true, true)
+                .lookup_artifact_from(&demo("1.0", "jar"), &client.served_route(&repo), true, true)
                 .await
                 .unwrap();
             assert_eq!(indexed, Some(BlobId::from_bytes(JAR)), "{}", repo.url);
@@ -3826,13 +4148,14 @@ mod tests {
 
     const GONE: &str = "https://gone.example/maven2/";
 
+    /// Fields drop in order: what holds files open in `_temp` before it.
     struct SupportFixture {
-        _temp: tempfile::TempDir,
         store: Store,
-        config: Config,
         client: RepoClient,
+        config: Config,
         pinned: BlobId,
         platforms: Vec<Platform>,
+        _temp: tempfile::TempDir,
     }
 
     impl SupportFixture {
@@ -4249,32 +4572,9 @@ mod tests {
         (server, repo)
     }
 
-    /// Nor do bytes a package pinned by SHA-1 restores under another
-    /// coordinate.
-    #[tokio::test]
-    async fn support_pom_whose_bytes_a_sha1_package_restores_fails() {
-        const BOM: &[u8] = b"<project><artifactId>bom</artifactId></project>";
-        let (_server, slow) = slow_repo("/m2/org/test/twin/1/twin-1.pom", BOM);
-        let fixture = support_fixture_with(|_, current| vec![current, slow]).await;
-        assert_eq!(fixture.pinned, BlobId::from_bytes(BOM));
-        let mut lock = support_only_lock(GONE, &fixture.pinned);
-        let twin = ArtifactCoord::new("org.test", "twin", "1", "pom", None);
-        let mut package = LockArtifact::new(twin, fixture.origin("slow"));
-        package.checksums = vec![Digest::Sha1(rv_maven_types::Sha1::from_bytes(BOM))];
-        lock.platforms[0].artifacts.push(package);
-        let results = ensure_artifacts(&fixture.store, &lock, &[fixture.context()])
-            .await
-            .unwrap();
-        assert_eq!(results.len(), 2);
-        for result in &results {
-            let twin = result.package.starts_with("org.test:twin:");
-            assert_eq!(result.result.is_ok(), twin, "{result:?}");
-        }
-    }
-
     /// A corrupt stored POM of an artifact that fails warns once: restored
-    /// beside the artifact, or, when a support POM or a package pinned only
-    /// by SHA-1 may share it, by that other restore.
+    /// beside the artifact, or, when a support POM or another package's file
+    /// shares its bytes, by that other restore.
     #[test]
     fn the_pom_of_a_failed_artifact_warns_once() {
         for sharer in ["none", "support", "package"] {
@@ -4310,15 +4610,13 @@ mod tests {
                         )
                         .unwrap();
                         let twin = ArtifactCoord::new("org.test", "twin", "1", "jar", None);
-                        let bytes = std::fs::read(current.join("twin/1/twin-1.jar")).unwrap();
                         fixture
                             .store
                             .add_artifact(&twin, &fixture.pinned)
                             .await
                             .unwrap();
                         let mut package = LockArtifact::new(twin, fixture.origin("current"));
-                        package.checksums =
-                            vec![Digest::Sha1(rv_maven_types::Sha1::from_bytes(&bytes))];
+                        package.checksums = vec![Digest::Sha256(fixture.pinned.clone())];
                         lock.platforms[0].artifacts.push(package);
                     }
                     let results = ensure_artifacts(&fixture.store, &lock, &[fixture.context()])
@@ -4521,6 +4819,7 @@ mod tests {
             let origin = rv_store::Origin {
                 repo_url: repo.clone(),
                 endpoint_url: repo,
+                endpoint_id: "current".into(),
                 checksum_verified: true,
                 served: true,
             };
@@ -4536,6 +4835,73 @@ mod tests {
                 (missing, missing, 1)
             );
         }
+    }
+
+    /// Another id's direct copy of a row only this platform pins, at a URL
+    /// it declares under its own id, does not complete the row, though
+    /// another platform's context, which neither pins the row nor declares
+    /// the URL, would take a direct copy of a file it pins.
+    #[tokio::test]
+    async fn only_the_platforms_that_pin_a_file_judge_its_stored_copy() {
+        let fixture = support_fixture().await;
+        let store = &fixture.store;
+        let jar = store
+            .put_bytes(b"a jar only this platform pins")
+            .await
+            .unwrap();
+        let mut lock = support_only_lock(GONE, &BlobId::from_bytes(b"unused"));
+        lock.platforms[0].support_poms.clear();
+        let mut row = pinned_package(&jar);
+        row.repo_url = fixture.origin("current");
+        lock.platforms[0].artifacts.push(row.clone());
+        let other_platform = Platform::new("other", "arch").unwrap();
+        let mut other = lock.platforms[0].clone();
+        other.platform = other_platform.clone();
+        other.artifacts.clear();
+        lock.platforms.push(other);
+        let current = (fixture.config.repositories().iter())
+            .find(|repo| repo.id.as_deref() == Some("current"))
+            .map(|repo| repo.url.clone())
+            .unwrap();
+        let origin = rv_store::Origin {
+            repo_url: current.clone(),
+            endpoint_url: current.clone(),
+            endpoint_id: "private".into(),
+            checksum_verified: true,
+            served: true,
+        };
+        store
+            .record_origins(vec![(row.coord(), jar.clone(), origin)])
+            .await
+            .unwrap();
+        let paths = rv_config::ResolvedPaths::for_testing().expect("paths");
+        let bare =
+            Config::for_testing_with_repos(fixture.config.project_root.clone(), paths, Vec::new());
+        let bare_client = RepoClient::new(&bare).await.expect("client");
+        let others = [other_platform];
+        let contexts = [
+            fixture.context(),
+            RestoreContext {
+                config: &bare,
+                client: &bare_client,
+                platforms: &others,
+                trusted_repositories: &[],
+            },
+        ];
+        assert_eq!(
+            count_missing(store, &lock, &contexts).await.unwrap(),
+            (1, 1, 1)
+        );
+        let route = ServedRoute {
+            repo_url: current.clone(),
+            endpoint_url: current,
+            endpoint_id: "private".into(),
+        };
+        let files = [(&row.coord(), &jar, std::slice::from_ref(&route))];
+        assert_eq!(
+            admitted_routes(store, &lock, &contexts, &files),
+            vec![Vec::new()]
+        );
     }
 
     #[tokio::test]

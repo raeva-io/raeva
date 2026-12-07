@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use rv_config::Config;
 use rv_lock::Lockfile;
-use rv_maven_types::Digest;
+use rv_maven_types::Sha256;
 
 use crate::error::{RepoError, Result};
 use crate::fetch::{FetchConfig, FetchProgress};
@@ -70,14 +70,26 @@ pub struct RepoClient {
     maven_mode: rv_maven_types::MavenMode,
     /// The pin of each file raeva.lock pins, by path, and the origins it
     /// records as serving the file.
-    lock_pins: Arc<HashMap<String, (Digest, std::collections::BTreeSet<String>)>>,
+    lock_pins: Arc<HashMap<String, (Sha256, std::collections::BTreeSet<String>)>>,
+    /// Whether a read takes a version listing or a kept miss past its
+    /// update policy and prefetches only what the lock pins
+    /// ([`Self::holding_lock_choices`]).
+    holds_choices: bool,
+    /// Whether a resolution through this client reads POMs ahead of its
+    /// walk ([`Self::reads_ahead`]).
+    reads_ahead: bool,
     /// The companion POMs raeva.lock records as missing, by path, which an
     /// offline run takes as missing rather than as not downloaded.
     lock_missing_poms: Arc<std::collections::HashSet<String>>,
     /// The files raeva.lock marks as accepted without a checksum file, by
-    /// path, whose checksum file a download still asks for although the
-    /// pin checks the bytes, so one published since clears the marker.
+    /// path, which `--update` fetches again rather than take a stored or
+    /// cached copy.
     lock_unverified: Arc<std::collections::HashSet<String>>,
+    /// The same files by the compared origin a marked row records and path,
+    /// whose checksum file a download from that origin still asks for
+    /// although the pin checks the bytes, so one published since clears the
+    /// marker.
+    lock_marked: Arc<std::collections::HashSet<(String, String)>>,
     /// The snapshot builds raeva.lock pins, by `-SNAPSHOT` GAV: each file's
     /// build with its companion POM's.
     lock_snapshots:
@@ -85,6 +97,9 @@ pub struct RepoClient {
     /// The build of each SNAPSHOT build extension raeva.lock pins, by
     /// platform, module path and `-SNAPSHOT` GAV.
     lock_extensions: Arc<HashMap<(rv_lock::Platform, String, rv_maven_types::Gav), String>>,
+    /// The path of each release build extension jar raeva.lock pins, which
+    /// records no origin for it.
+    lock_extension_jars: Arc<std::collections::HashSet<String>>,
     /// How raeva.lock spells this project's repository origins.
     origins: Arc<rv_lock::LockOrigins>,
     /// POM downloads in progress, so concurrent callers share one download.
@@ -213,6 +228,8 @@ impl RepoClient {
             low_speed_time: Duration::from_secs(config.network.low_speed_time),
             cooldowns: Arc::default(),
             refusers: Arc::default(),
+            unconnected: Arc::default(),
+            heard: crate::fetch::Heard::for_client(),
             progress: None,
         };
         let transport = ClientSet::build(config)?;
@@ -243,12 +260,16 @@ impl RepoClient {
             freshness: Freshness::Policy,
             require_checksums: true,
             keep_cached_poms: false,
-            maven_mode: config.lock.maven.mode,
+            maven_mode: config.lock.maven.mode(),
             lock_pins: Arc::default(),
+            holds_choices: false,
+            reads_ahead: true,
             lock_missing_poms: Arc::default(),
             lock_unverified: Arc::default(),
+            lock_marked: Arc::default(),
             lock_snapshots: Arc::default(),
             lock_extensions: Arc::default(),
+            lock_extension_jars: Arc::default(),
             origins: Arc::new(rv_lock::LockOrigins::for_root(&config.project_root)),
             pom_inflight: PomInflight::default(),
             pom_memo: Arc::default(),
@@ -266,6 +287,63 @@ impl RepoClient {
             admissions: artifacts::Admissions::default(),
             prefetch_holds: Arc::default(),
             filters: Arc::clone(config.repository_filters()),
+        }
+    }
+
+    /// This client for a check that holds the lock's choices from what
+    /// raeva holds: a version listing and a kept miss stand past their
+    /// update policy, as offline, and nothing the lock does not pin is
+    /// prefetched. A check that disagrees with the lock this way checks
+    /// again with a client that does not ([`Self::with_fresh_memory`]).
+    #[must_use]
+    pub fn holding_lock_choices(mut self) -> Self {
+        self.holds_choices = true;
+        self
+    }
+
+    /// Whether this client holds the lock's choices
+    /// ([`Self::holding_lock_choices`]) in a run that does not update it.
+    pub(crate) fn holds_lock_choices(&self) -> bool {
+        self.holds_choices && !self.updates()
+    }
+
+    /// This client for a check of raeva.lock, whose resolutions read no POM
+    /// ahead of their walk, nor do this client's clones.
+    #[must_use]
+    pub fn not_reading_ahead(mut self) -> Self {
+        self.reads_ahead = false;
+        self
+    }
+
+    /// Whether a resolution through this client may read POMs ahead of its
+    /// walk: online, outside a check of raeva.lock, and not under the
+    /// lock's choices.
+    pub fn reads_ahead(&self) -> bool {
+        self.reads_ahead && !self.offline && !self.holds_lock_choices()
+    }
+
+    /// This client without the lock's choices held, and with nothing its
+    /// clones read kept in memory: what it reads comes from the metadata
+    /// cache and the repositories. What the run learned of the hosts stays,
+    /// as their cooldowns and where sidecars are missing: a host whose every
+    /// connection attempt timed out is not waited for again in the same run.
+    #[must_use]
+    pub fn with_fresh_memory(&self) -> Self {
+        Self {
+            holds_choices: false,
+            pom_inflight: PomInflight::default(),
+            pom_memo: Arc::default(),
+            snapshot_rows: Arc::default(),
+            metadata_memo: MetadataMemo::default(),
+            absent_paths: AbsentPaths::default(),
+            metadata_flights: MetadataFlights::default(),
+            held_poms: Arc::default(),
+            fetched_snapshots: Arc::default(),
+            artifact_prefetches: ArtifactPrefetches::default(),
+            artifact_fetches: ArtifactFetches::default(),
+            admissions: artifacts::Admissions::default(),
+            prefetch_holds: Arc::default(),
+            ..self.clone()
         }
     }
 
@@ -533,8 +611,13 @@ impl RepoClient {
             }
         }
         self.lock_extensions = Arc::new(extensions);
+        let extension_jars = (lock.platforms.iter())
+            .flat_map(rv_lock::LockPlatform::extension_jars)
+            .map(|(path, _)| path);
+        self.lock_extension_jars = Arc::new(extension_jars.collect());
         self.lock_missing_poms = Arc::new(lock.missing_pom_paths());
         self.lock_unverified = Arc::new(lock.missing_checksum_files().into_keys().collect());
+        self.lock_marked = Arc::new(lock.missing_checksum_origins());
         self.lock_pins = Arc::new(lock.pinned_paths());
         self
     }
@@ -614,17 +697,67 @@ impl RepoClient {
     }
 
     /// Record that a sync wrote or checked the raeva.lock of `project`
-    /// whose SHA-256 is `sha256` for `platforms`. A record that cannot be
-    /// written only makes the next sync check the lock again.
-    pub fn record_checked_lock(&self, project: &str, sha256: &str, platforms: &str) {
-        if let Err(err) = self.cache.record_checked_lock(project, sha256, platforms) {
-            tracing::debug!("{err}");
-        }
+    /// whose SHA-256 is `sha256` for `platforms`; whether it was written. A
+    /// record that cannot be written only makes the next sync check the
+    /// lock again.
+    pub fn record_checked_lock(&self, project: &str, sha256: &str, platforms: &str) -> bool {
+        (self.cache.record_checked_lock(project, sha256, platforms))
+            .inspect_err(|err| tracing::debug!("{err}"))
+            .is_ok()
+    }
+
+    /// The metadata cache's write count now, for a resolution that begins
+    /// to read it. `None` when the cache cannot tell.
+    pub fn cache_writes(&self) -> Option<rv_store::metadata_cache::WriteCount> {
+        (self.cache.write_count())
+            .inspect_err(|err| tracing::debug!("{err}"))
+            .ok()
+    }
+
+    /// The metadata cache's generation now, and the second, when no other
+    /// process wrote a row since `since` and none fell due
+    /// ([`rv_store::metadata_cache::MetadataCache::unchanged_by_others`]).
+    /// `None` when one did, or the cache cannot tell.
+    pub fn cache_unchanged_by_others(
+        &self,
+        since: &rv_store::metadata_cache::WriteCount,
+    ) -> Option<(rv_store::metadata_cache::CacheGeneration, i64)> {
+        (self.cache.unchanged_by_others(since))
+            .inspect_err(|err| tracing::debug!("{err}"))
+            .ok()
+            .flatten()
+    }
+
+    /// Whether a metadata cache row was written since the cache was at
+    /// `generation`, in the second `since`, or fell due since. True when
+    /// the cache cannot tell.
+    pub fn cache_changed_since(
+        &self,
+        since: i64,
+        generation: &rv_store::metadata_cache::CacheGeneration,
+    ) -> bool {
+        (self.cache.changed_since(since, generation))
+            .inspect_err(|err| tracing::debug!("{err}"))
+            .unwrap_or(true)
+    }
+
+    /// A digest under the key kept beside the metadata cache, which tells
+    /// secrets apart in what the cache keeps without holding them. `None`
+    /// when there is no key.
+    pub fn keyed_digest(&self) -> Option<rv_store::metadata_cache::KeyedDigest> {
+        self.cache.keyed_digest()
     }
 
     /// Whether [`Self::with_lock_pins`] pinned the file of `key`.
     pub fn pins(&self, key: &rv_maven_types::ArtifactCoord) -> bool {
         self.lock_pin(&file_path(key)).is_some()
+    }
+
+    /// Whether [`Self::pins`] holds for `key` and this run keeps the pin:
+    /// not under [`Self::updates`], which takes the build the metadata
+    /// names, as `mvn -U` does.
+    pub fn keeps_pin(&self, key: &rv_maven_types::ArtifactCoord) -> bool {
+        self.pins(key) && !self.updates()
     }
 
     /// Whether raeva.lock pins the file of `key` to `blob` by its SHA-256,
@@ -635,26 +768,33 @@ impl RepoClient {
         blob: &rv_maven_types::BlobId,
     ) -> bool {
         let path = file_path(key);
-        !self.rechecks(&path)
-            && (self.lock_pin(&path).and_then(Digest::as_sha256)).is_some_and(|pin| pin == blob)
+        !self.rechecks(&path) && self.lock_pin(&path) == Some(blob)
     }
 
-    /// The digest raeva.lock pins for the file at `path`.
-    fn lock_pin(&self, path: &str) -> Option<&Digest> {
+    /// The SHA-256 raeva.lock pins for the file at `path`.
+    fn lock_pin(&self, path: &str) -> Option<&Sha256> {
         self.lock_pins.get(path).map(|(pin, _)| pin)
     }
 
-    /// Whether the SHA-256 pin of `path` stands in for its checksum file: a
-    /// file raeva.lock marks as accepted without one still asks for it.
-    fn pin_skips_checksum(&self, path: &str) -> bool {
-        self.lock_pin(path).and_then(Digest::as_sha256).is_some()
-            && !self.lock_unverified.contains(path)
+    /// Whether the pin of `path` stands in for its checksum file on
+    /// `route`: a file raeva.lock marks as accepted without one there still
+    /// asks for it.
+    fn pin_skips_checksum(&self, route: &crate::routing::Route<'_>, path: &str) -> bool {
+        self.lock_pin(path).is_some() && !self.marks_at(route, path)
+    }
+
+    /// Whether a row of raeva.lock that records the origin of `route` marks
+    /// the file at `path` as accepted without a checksum file. Another
+    /// origin's row pinning the same bytes unmarked is not asked for one.
+    pub(super) fn marks_at(&self, route: &crate::routing::Route<'_>, path: &str) -> bool {
+        let recorded = self.origins.key(&route.origin).unwrap_or_default();
+        (self.lock_marked).contains(&(rv_lock::compared_origin(&recorded), path.to_string()))
     }
 
     /// [`Self::lock_pin`] for a release file or timestamped snapshot build.
     /// Only non-unique snapshot filenames can be redeployed and are left
     /// out, as [`rv_lock::Lockfile::repinned_releases`] leaves them out.
-    fn release_file_pin(&self, path: &str) -> Option<&Digest> {
+    fn release_file_pin(&self, path: &str) -> Option<&Sha256> {
         let snapshot = rv_maven_types::layout::is_mutable_snapshot_path(path);
         self.lock_pin(path).filter(|_| !snapshot)
     }
@@ -662,13 +802,12 @@ impl RepoClient {
     /// [`Self::release_file_pin`], which other bytes must not replace unless
     /// [`Freshness::Update`] asked to lock new bytes, online or from a local
     /// repository.
-    fn release_lock_pin(&self, path: &str) -> Option<&Digest> {
+    fn release_lock_pin(&self, path: &str) -> Option<&Sha256> {
         self.release_file_pin(path)
             .filter(|_| self.refresh_before().is_none())
     }
 
-    /// Where requests for `repo` go: the mirror that serves it, if any, and
-    /// whether the default credential is withheld from that endpoint.
+    /// Where requests for `repo` go: the mirror that serves it, if any.
     pub fn route(&self, repo: &Repository) -> RouteInfo {
         self.router.route(repo).info()
     }
@@ -678,7 +817,28 @@ impl RepoClient {
     pub fn sends_credential(&self, repo: &Repository) -> bool {
         let route = self.router.route(repo);
         route.mirror.as_ref().is_some_and(|mirror| mirror.blocked)
-            || (self.router.auth_store()).has_credential(&route.endpoint, route.cross_origin)
+            || (self.router.auth_store()).has_credential(&route.endpoint)
+    }
+
+    /// Whether a request to `repo` goes without the credential of its id
+    /// because a fetched POM declared it on an origin nothing the project
+    /// trusts names.
+    pub fn withholds_id_credential(&self, repo: &Repository) -> bool {
+        let route = self.router.route(repo);
+        route.endpoint.id.is_some()
+            && (self.router.auth_store()).keeps_id_credential_from(&route.endpoint)
+    }
+
+    /// Whether a request to `repo` goes without the credential of the
+    /// user's `config.toml` entry for its id, which lists no `urls`,
+    /// because that `config.toml` declares the id at other origins only.
+    /// No for a repository that is not `http` or `https`, which takes no
+    /// credential anyway.
+    pub fn withholds_user_entry(&self, repo: &Repository) -> bool {
+        let route = self.router.route(repo);
+        let http = url::Url::parse(route.endpoint.url.trim())
+            .is_ok_and(|url| matches!(url.scheme(), "http" | "https"));
+        http && (self.router.auth_store()).keeps_user_entry_from(&route.endpoint)
     }
 
     /// [`RepoClient::route`]'s endpoint: the repository that serves a request
@@ -686,6 +846,50 @@ impl RepoClient {
     /// `_remote.repositories`.
     pub fn effective_repository(&self, repo: &Repository) -> Repository {
         self.router.route(repo).endpoint
+    }
+
+    /// The bytes raeva.lock pins for `key` as `repo`'s, when a request for
+    /// `repo` reads a `file:` repository whose directory is gone, as an
+    /// unmounted share's is, and the run keeps the lock's choices: offline,
+    /// or [`Freshness::Locked`], as a frozen check and a restore are, but
+    /// not under [`Freshness::Update`]. Those bytes, intact in the store,
+    /// stand for the read. raeva.lock records no origin for a build
+    /// extension's jar, so its pin stands for any repository's.
+    pub fn gone_local_pin(
+        &self,
+        repo: &Repository,
+        key: &rv_maven_types::ArtifactCoord,
+    ) -> Option<&Sha256> {
+        let keeps_choices = self.offline || self.pinned_snapshots();
+        if !keeps_choices || self.refresh_before().is_some() {
+            return None;
+        }
+        let route = self.router.route(repo);
+        let root = rv_lock::file_url_path(&route.endpoint.base_url().ok()?)?;
+        if !route.endpoint.is_local() || root.is_dir() {
+            return None;
+        }
+        let path = file_path(key);
+        let (pin, origins) = self.lock_pins.get(&path)?;
+        let extension = self.lock_extension_jars.contains(&path);
+        (extension || (origins.iter()).any(|origin| self.origins.matches(origin, &route.origin)))
+            .then_some(pin)
+    }
+
+    /// The route a request for `repo` takes, as the store records the files
+    /// it serves: `repo`'s URL, the endpoint and the id whose credentials
+    /// the request carries.
+    pub fn served_route(&self, repo: &Repository) -> rv_store::ServedRoute {
+        self.router.route(repo).served_route()
+    }
+
+    /// The repository and mirror a pin mismatch for `repo` names.
+    pub(crate) fn served(
+        &self,
+        repo: &Repository,
+        unlike: Option<crate::Unlike>,
+    ) -> Box<crate::Served> {
+        self.router.route(repo).served(unlike)
     }
 }
 

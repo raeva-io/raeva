@@ -1,14 +1,14 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raeva.io/schemas/raeva-lock.json",
-  "title": "raeva.lock schema 10",
-  "description": "The canonical Raeva lock format. raeva reads and writes schema 10 only; it refuses a lockfile with any other schema version or with a key this schema does not list, in any table, and a plain raeva sync (without --frozen) regenerates it.",
+  "title": "raeva.lock schema 11",
+  "description": "The canonical Raeva lock format. raeva reads and writes schema 11 only; it refuses a lockfile with any other schema version or with a key this schema does not list, in any table, and a plain raeva sync (without --frozen) regenerates it.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version"],
   "properties": {
     "schema_version": {
-      "const": 10,
+      "const": 11,
       "description": "On-disk schema version."
     },
     "config_hash": {
@@ -18,6 +18,21 @@
     "maven": {
       "const": "3.10",
       "description": "The Maven line the lock was resolved as, from [lock] maven in raeva.toml or the Maven wrapper. Absent means Maven 3.9, which is never written. config_hash and every graph digest cover it."
+    },
+    "maven_release": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "maven_core_sha256", "maven_model_builder_sha256"],
+      "description": "The Maven release the plugin tables were resolved for and the SHA-256 of the two jars raeva read its default plugin versions and super POM from, which a Maven distribution ships unchanged on every OS. Written only with plugin tables. sync --frozen refuses tables of another release than the project selects, and raeva mvn refuses to run another Maven.",
+      "properties": {
+        "version": {
+          "type": "string",
+          "pattern": "^3\\.(?:9|10)\\.[0-9]+(?:-[A-Za-z0-9.-]+)?$",
+          "description": "The release, of the line maven names."
+        },
+        "maven_core_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "maven_model_builder_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
     },
     "resolution": {
       "type": "object",
@@ -29,10 +44,10 @@
           "type": "array",
           "uniqueItems": true,
           "minItems": 1,
-          "description": "Consulted -D options and explicit -P selections, by name only. Values are never recorded. Unread -D options are omitted.",
+          "description": "Consulted -D options, by name only. Values are never recorded. Unread -D options are omitted.",
           "items": {
             "type": "string",
-            "pattern": "^-[DP][!-<>-~]{1,256}$"
+            "pattern": "^-D[!-<>-~]{1,256}$"
           }
         },
         "ambient_inputs": {
@@ -176,6 +191,11 @@
           "description": "Of shared_origins, those that served a set the file without the POM the row pins, as Maven 3.10 reads it there: export-m2 labels the file with them and the POM only with the row's origins. In the format of shared_origins. Omitted when there is none.",
           "pattern": "^(?:[^\\t\\n]+\\t[^\\t\\n]+\\t[^\\t\\n]+(?:\\n[^\\t\\n]+\\t[^\\t\\n]+\\t[^\\t\\n]+)*)?$"
         },
+        "shared_pom_origins": {
+          "type": "string",
+          "description": "For a parent or BOM a module also reads, the origins the sets read it from that its support_poms row does not record: one per line, the group:artifact:version, a tab and the origin, sorted. export-m2 labels the POM with their ids too, since mvn -o takes a plugin's POM only under a repository the plugin searches. Omitted when there is none.",
+          "pattern": "^(?:[^\\t\\n]+\\t[^\\t\\n]+(?:\\n[^\\t\\n]+\\t[^\\t\\n]+)*)?$"
+        },
         "sets": {
           "type": "array",
           "items": {
@@ -188,6 +208,19 @@
     "pluginSet": {
       "type": "object",
       "additionalProperties": false,
+      "if": {
+        "properties": { "role": { "enum": ["processor-path", "test-provider"] } }
+      },
+      "then": {
+        "properties": {
+          "coordinates": { "items": { "pattern": "^(?!\\.)(?![^:]*\\.\\.)(?![^:]*\\.:)[A-Za-z0-9_.-]{1,255}:(?![^:]*\\.\\.)(?![^:]*\\.:)[A-Za-z0-9_.-]{1,255}:(?:[^:%\\s\\u0000-\\u001f\\u007f-\\u009f\\u00ad\\u034f\\u061c\\u115f\\u1160\\u17b4\\u17b5\\u180b-\\u180f\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u206f\\u3164\\ufe00-\\ufe0f\\ufeff\\uffa0\\ufff0-\\ufffb\ud82f\udca0-\ud82f\udca3\ud834\udd73-\ud834\udd7a\udb40\udc00-\udb43\udfff]|%[0-9A-F]{2}){1,765}(?::(?![^:]*\\.\\.)(?![^:]*\\.:)[!$&'()+,.0-9=A-Z\\[\\]^_`a-z{}~-]{1,255})?:[^:\\u0000-\\u001f\\u007f-\\u009f\\u00ad\\u034f\\u061c\\u115f\\u1160\\u17b4\\u17b5\\u180b-\\u180f\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u206f\\u3164\\ufe00-\\ufe0f\\ufeff\\uffa0\\ufff0-\\ufffb\ud82f\udca0-\ud82f\udca3\ud834\udd73-\ud834\udd7a\udb40\udc00-\udb43\udfff]{1,255}$" } }
+        }
+      },
+      "else": {
+        "properties": {
+          "coordinates": { "items": { "pattern": "^(?!\\.)(?![^:]*\\.\\.)(?![^:]*\\.:)[A-Za-z0-9_.-]{1,255}:(?![^:]*\\.\\.)(?![^:]*\\.:)[A-Za-z0-9_.-]{1,255}:[^:\\u0000-\\u001f\\u007f-\\u009f\\u00ad\\u034f\\u061c\\u115f\\u1160\\u17b4\\u17b5\\u180b-\\u180f\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u206f\\u3164\\ufe00-\\ufe0f\\ufeff\\uffa0\\ufff0-\\ufffb\ud82f\udca0-\ud82f\udca3\ud834\udd73-\ud834\udd7a\udb40\udc00-\udb43\udfff]{1,255}$" } }
+        }
+      },
       "required": [
         "key",
         "role"
@@ -196,7 +229,7 @@
         "key": {
           "type": "string",
           "pattern": "^sha256:[0-9a-f]{64}$",
-          "description": "SHA-256 of what decides the set's files. A trace set's key covers the traced build's arguments and the other sets' keys, and the set records no coordinates, since the arguments may hold a secret."
+          "description": "SHA-256 of what decides the set's files. A record set's key covers the recorded build's phases and goals, its -D and -P values and the other sets' keys, and the set records no coordinates."
         },
         "role": {
           "enum": [
@@ -205,16 +238,17 @@
             "core-extension",
             "processor-path",
             "test-provider",
-            "trace"
+            "record",
+            "version-check"
           ]
         },
         "coordinates": {
           "type": "array",
           "items": {
-            "$ref": "#/$defs/text",
-            "minLength": 1
+            "type": "string",
+            "pattern": "^(?!\\.)(?![^:]*\\.\\.)(?![^:]*\\.:)[A-Za-z0-9_.-]{1,255}:(?![^:]*\\.\\.)(?![^:]*\\.:)[A-Za-z0-9_.-]{1,255}(?::(?:[^:%\\s\\u0000-\\u001f\\u007f-\\u009f\\u00ad\\u034f\\u061c\\u115f\\u1160\\u17b4\\u17b5\\u180b-\\u180f\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u206f\\u3164\\ufe00-\\ufe0f\\ufeff\\uffa0\\ufff0-\\ufffb\ud82f\udca0-\ud82f\udca3\ud834\udd73-\ud834\udd7a\udb40\udc00-\udb43\udfff]|%[0-9A-F]{2}){1,765}(?::(?![^:]*\\.\\.)(?![^:]*\\.:)[!$&'()+,.0-9=A-Z\\[\\]^_`a-z{}~-]{1,255})?)?:[^:\\u0000-\\u001f\\u007f-\\u009f\\u00ad\\u034f\\u061c\\u115f\\u1160\\u17b4\\u17b5\\u180b-\\u180f\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u206f\\u3164\\ufe00-\\ufe0f\\ufeff\\uffa0\\ufff0-\\ufffb\ud82f\udca0-\ud82f\udca3\ud834\udd73-\ud834\udd7a\udb40\udc00-\udb43\udfff]{1,255}$"
           },
-          "description": "The plugin's or extension's group:artifact:version, or each processor path entry's."
+          "description": "The plugin's or extension's group:artifact:version, or each processor path or test provider entry's group:artifact:type[:classifier]:version. The version follows the rule of a reactor module's."
         },
         "repo_urls": {
           "type": "array",
@@ -401,9 +435,9 @@
         },
         "checksums": {
           "type": "array",
-          "minItems": 1,
           "items": { "$ref": "#/$defs/checksum" },
-          "description": "Payload digests for this artifact file, at least one of sha256 or sha1. The pin prefers sha256 when both are present."
+          "contains": { "properties": { "algorithm": { "const": "sha256" } } },
+          "description": "Payload digests for this artifact file, at most one per algorithm. The sha256 entry is required and pins the file; a sha1 entry may sit beside it."
         },
         "pom_sha256": {
           "type": "string",
@@ -454,6 +488,13 @@
           "$ref": "#/$defs/repoUrl",
           "description": "The repository that served the POM, spelled as an artifact row's repo_url. A restore asks it first, then the other repositories the configuration and POMs declare; the pin decides which bytes are accepted."
         },
+        "other_repo_urls": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/repoUrl" },
+          "description": "The other repositories that served the same bytes to a module or plugin, spelled as repo_url is and sorted. raeva export-m2 writes a _remote.repositories line for the id of each, since Maven takes a parent or BOM from the local repository only through a repository that line names."
+        },
         "sha256": {
           "type": "string",
           "pattern": "^[0-9a-f]{64}$",
@@ -476,7 +517,10 @@
       "properties": {
         "timestamp": {
           "type": "string",
-          "pattern": "^[0-9]{8}\\.[0-9]{6}$"
+          "description": "The <snapshot> timestamp of the version's metadata, as Maven appends it: YYYYMMDD.HHMMSS for a deployed snapshot, other text such as a commit hash for JitPack.",
+          "minLength": 1,
+          "maxLength": 255,
+          "pattern": "^[!-~]+$"
         },
         "build_number": {
           "type": "integer",

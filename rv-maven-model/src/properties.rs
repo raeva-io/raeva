@@ -71,6 +71,12 @@ impl Clone for Expanded {
 struct PropertyInputs {
     external: BTreeSet<String>,
     below_system: BTreeSet<String>,
+    /// The names a POM fetched from a repository defines, in the project's
+    /// own model.
+    fetched: BTreeSet<String>,
+    /// The external names settings.xml sets and no `-D` value does: Maven
+    /// injects them into the model's properties, over the POM's own.
+    settings: BTreeSet<String>,
     source: PropertySource,
     default_packaging: Option<String>,
 }
@@ -90,8 +96,14 @@ impl Eq for PropertyMap {}
 struct Walk {
     path: Vec<String>,
     resolved: HashMap<String, String>,
+    /// Each system property expanded so far, and whether its value starts
+    /// at a directory of the project.
+    system_resolved: HashMap<String, (String, bool)>,
     /// The value of each model field expanded so far, by name.
     build: HashMap<String, String>,
+    /// The value of each coordinate read before its own turn, by the
+    /// expression it was read as, which Maven keeps its answer under.
+    coordinates: HashMap<String, String>,
     /// The bytes `resolved` and `build` hold, against
     /// [`PropertyMap::MAX_RESOLVED_LENGTH`].
     resolved_len: usize,
@@ -106,9 +118,62 @@ struct Walk {
     /// Whether the value expanded last starts at a directory of the
     /// project, as [`PropertyMap::interpolate_from_project`] reports it.
     project_start: bool,
+    /// Whether a value looked up came from a POM fetched from a repository.
+    /// A cached value was looked up earlier in the same walk.
+    fetched: bool,
     /// The keys in `resolved`, and `field:` and a field in `build`, whose
     /// value starts at a directory of the project.
     project_starts: HashSet<String>,
+}
+
+impl Walk {
+    /// The cycle of `key` with no source left once its value was passed
+    /// over: `key -> key`, or back to where the path holds it.
+    /// Inside a coordinate read before its turn
+    /// ([`PropertyMap::expand_coordinate`]), Maven reads the coordinate
+    /// being expanded as its text, which reads what is under way again: a
+    /// cycle, unless the text holds the expression and is passed over. Its
+    /// recursion check takes `${version}` and `${pom.version}` for
+    /// `${project.version}`.
+    fn forward_cycle(
+        &mut self,
+        field: &str,
+        written: &str,
+        project: Option<&ProjectInfo>,
+    ) -> Option<PomError> {
+        if !matches!(field, "groupId" | "artifactId" | "version")
+            || !project.is_some_and(|project| project.forward_reads)
+        {
+            return None;
+        }
+        let name = format!("project.{field}");
+        let forward = |name: &String| {
+            matches!(
+                name.as_str(),
+                "project.groupId" | "project.artifactId" | "project.version"
+            )
+        };
+        let expanding = || {
+            let project = project?;
+            let text = coordinate_text(&name, project)?;
+            let under_way = resolve_unprefixed_model_field(field, Some(project)).is_none();
+            (under_way && !holds_own_expression(written, &text)).then_some(())
+        };
+        let reads_back = self.path.iter().any(forward) && expanding().is_some();
+        if !reads_back && !self.path.contains(&name) {
+            return None;
+        }
+        self.path.push(name);
+        Some(PomError::PropertyCycle(self.path.clone()))
+    }
+
+    fn passed_over_cycle(&mut self, key: &str) -> PomError {
+        if !self.path.iter().any(|name| name == key) {
+            self.path.push(key.to_string());
+        }
+        self.path.push(key.to_string());
+        PomError::PropertyCycle(self.path.clone())
+    }
 }
 
 #[derive(
@@ -227,6 +292,14 @@ pub(crate) struct ProjectInfo {
     pub system_properties: HashMap<String, String>,
     pub environment: ModelEnvironment,
     pub model_lookup: Option<Box<ModelLookup>>,
+    /// The model fields whose value a POM fetched from a repository wrote
+    /// or read, by their [`Build::FIELDS`] name or as `groupId`,
+    /// `artifactId`, `version`, `packaging` and `parent.groupId`,
+    /// `parent.artifactId` and `parent.version`.
+    pub fetched_fields: BTreeSet<&'static str>,
+    /// Whether a coordinate read before its turn is interpolated there, as
+    /// in a POM on disk; one from a repository keeps its text.
+    pub forward_reads: bool,
 }
 
 impl PropertyMap {
@@ -244,6 +317,7 @@ impl PropertyMap {
         if let Some(inputs) = &mut self.inputs {
             inputs.external.remove(&key);
             inputs.below_system.remove(&key);
+            inputs.fetched.remove(&key);
         }
         self.props.insert(key, value.into());
     }
@@ -251,10 +325,9 @@ impl PropertyMap {
     /// Insert a value supplied outside the POM, retaining its interpolation provenance.
     pub fn insert_external(&mut self, key: impl Into<String>, value: impl Into<String>) {
         let key = key.into();
-        self.inputs
-            .get_or_insert_default()
-            .external
-            .insert(key.clone());
+        let inputs = self.inputs.get_or_insert_default();
+        inputs.fetched.remove(&key);
+        inputs.external.insert(key.clone());
         self.props.insert(key, value.into());
     }
 
@@ -262,17 +335,32 @@ impl PropertyMap {
     /// replace.
     pub(crate) fn insert_below_system(&mut self, key: impl Into<String>, value: impl Into<String>) {
         let key = key.into();
-        self.inputs
-            .get_or_insert_default()
-            .below_system
-            .insert(key.clone());
+        let inputs = self.inputs.get_or_insert_default();
+        inputs.fetched.remove(&key);
+        inputs.below_system.insert(key.clone());
         self.props.insert(key, value.into());
+    }
+
+    /// Note that a POM fetched from a repository defines `key`.
+    pub(crate) fn mark_fetched(&mut self, key: &str) {
+        if self.props.contains_key(key) {
+            (self.inputs.get_or_insert_default().fetched).insert(key.to_string());
+        }
+    }
+
+    fn is_fetched(&self, key: &str) -> bool {
+        (self.inputs.as_ref()).is_some_and(|inputs| inputs.fetched.contains(key))
     }
 
     pub(crate) fn set_input_context(&mut self, ctx: &ActivationContext) {
         let inputs = self.inputs.get_or_insert_default();
         inputs.source = ctx.property_source;
         inputs.default_packaging = ctx.default_packaging.clone();
+        inputs.settings = (ctx.settings_properties.iter())
+            .map(|(name, _)| name)
+            .filter(|name| !ctx.properties.contains_key(*name))
+            .cloned()
+            .collect();
     }
 
     /// The value of `key`, not interpolated.
@@ -292,6 +380,9 @@ impl PropertyMap {
     }
 
     pub(crate) fn remove(&mut self, key: &str) {
+        if let Some(inputs) = &mut self.inputs {
+            inputs.fetched.remove(key);
+        }
         self.props.shift_remove(key);
     }
 
@@ -317,14 +408,14 @@ impl PropertyMap {
                 .external
                 .retain(|name| !other.props.contains_key(name));
             (inputs.below_system).retain(|name| !other.props.contains_key(name));
+            (inputs.fetched).retain(|name| !other.props.contains_key(name));
         }
         if let Some(inputs) = &other.inputs
-            && !inputs.external.is_empty()
+            && !(inputs.external.is_empty() && inputs.fetched.is_empty())
         {
-            self.inputs
-                .get_or_insert_default()
-                .external
-                .extend(inputs.external.iter().cloned());
+            let own = self.inputs.get_or_insert_default();
+            own.external.extend(inputs.external.iter().cloned());
+            own.fetched.extend(inputs.fetched.iter().cloned());
         }
         for (key, value) in &other.props {
             self.props.insert(key.clone(), value.clone());
@@ -357,6 +448,31 @@ impl PropertyMap {
     ) -> Result<String, PomError> {
         let lookup = Lookup::new(None, Some(system_properties), Some(environment), true);
         self.interpolate_str_with(input, lookup)
+    }
+
+    /// [`Self::interpolate_str_with_system_properties`], and whether a
+    /// value it read came from a POM fetched from a repository.
+    pub(crate) fn interpolate_fetched_with_system_properties(
+        &self,
+        input: &str,
+        system_properties: &HashMap<String, String>,
+        environment: &ModelEnvironment,
+    ) -> Result<(String, bool), PomError> {
+        let lookup = Lookup::new(None, Some(system_properties), Some(environment), true);
+        let (value, _, fetched) = self.interpolate_traced(input, lookup)?;
+        Ok((value, fetched))
+    }
+
+    /// [`Self::interpolate_str`], and whether a value it read came from a
+    /// POM fetched from a repository.
+    pub(crate) fn interpolate_str_fetched(
+        &self,
+        input: &str,
+        project: &ProjectInfo,
+    ) -> Result<(String, bool), PomError> {
+        let lookup = Lookup::new(Some(project), None, None, true);
+        let (value, _, fetched) = self.interpolate_traced(input, lookup)?;
+        Ok((value, fetched))
     }
 
     /// Interpolate `${...}` references with this map's entries, then the
@@ -421,13 +537,7 @@ impl PropertyMap {
         lookup: Lookup<'_>,
         public_only: bool,
     ) -> (Result<String, PomError>, BTreeSet<String>) {
-        let mut walk = Walk {
-            names: Some(BTreeSet::new()),
-            public_names: Some(BTreeSet::new()),
-            ..Walk::default()
-        };
-        let result = self.expand(input, lookup, &mut walk);
-        self.record_private_reads(input, lookup, &walk);
+        let (result, walk) = self.walk_names(input, lookup);
         (
             result,
             if public_only {
@@ -438,18 +548,32 @@ impl PropertyMap {
         )
     }
 
-    /// [`Self::interpolate_str`], and each name it looked up, through
-    /// other properties too.
+    fn walk_names(&self, input: &str, lookup: Lookup<'_>) -> (Result<String, PomError>, Walk) {
+        let mut walk = Walk {
+            names: Some(BTreeSet::new()),
+            public_names: Some(BTreeSet::new()),
+            ..Walk::default()
+        };
+        let result = self.expand(input, lookup, &mut walk);
+        self.record_private_reads(input, lookup, &walk);
+        (result, walk)
+    }
+
+    /// [`Self::interpolate_str`], each name it looked up, through other
+    /// properties too, and whether a value it read came from a POM fetched
+    /// from a repository.
     pub(crate) fn interpolate_str_reading(
         &self,
         input: &str,
         project: &ProjectInfo,
-    ) -> Result<(String, BTreeSet<String>), PomError> {
+    ) -> Result<(String, BTreeSet<String>, bool), PomError> {
         if input.len() <= Self::MAX_INTERPOLATION_LENGTH && !input.contains("${") {
-            return Ok((input.to_owned(), BTreeSet::new()));
+            return Ok((input.to_owned(), BTreeSet::new(), false));
         }
         let lookup = || Lookup::new(Some(project), None, None, true);
-        let (value, mut names) = self.interpolate_names(input, lookup(), false);
+        let (value, walk) = self.walk_names(input, lookup());
+        let fetched = walk.fetched;
+        let mut names = walk.names.unwrap_or_default();
         // A coordinate is expanded before, and a lookup of it answers that
         // value: what its text read counts too.
         let mut traced = BTreeSet::new();
@@ -460,7 +584,7 @@ impl PropertyMap {
             traced.insert(text.0);
             names.extend(self.interpolate_names(&text.1, lookup(), false).1);
         }
-        Ok((value?, names))
+        Ok((value?, names, fetched))
     }
 
     pub(crate) fn interpolate_opt(
@@ -473,7 +597,7 @@ impl PropertyMap {
 
     fn interpolate_str_with(&self, input: &str, lookup: Lookup<'_>) -> Result<String, PomError> {
         self.interpolate_traced(input, lookup)
-            .map(|(value, _)| value)
+            .map(|(value, ..)| value)
     }
 
     /// [`Self::interpolate_str`], and whether the value starts at a
@@ -488,21 +612,25 @@ impl PropertyMap {
         input: &str,
         project: &ProjectInfo,
     ) -> Result<(String, bool), PomError> {
-        self.interpolate_traced(input, Lookup::new(Some(project), None, None, true))
+        let lookup = Lookup::new(Some(project), None, None, true);
+        let (value, project_start, _) = self.interpolate_traced(input, lookup)?;
+        Ok((value, project_start))
     }
 
+    /// The value, whether it starts at a directory of the project, and
+    /// whether a value it read came from a POM fetched from a repository.
     fn interpolate_traced(
         &self,
         input: &str,
         lookup: Lookup<'_>,
-    ) -> Result<(String, bool), PomError> {
+    ) -> Result<(String, bool, bool), PomError> {
         if input.len() <= Self::MAX_INTERPOLATION_LENGTH && !input.contains("${") {
-            return Ok((input.to_owned(), false));
+            return Ok((input.to_owned(), false, false));
         }
         let mut walk = Walk::default();
         let result = self.expand(input, lookup, &mut walk);
         self.record_private_reads(input, lookup, &walk);
-        Ok((result?, walk.project_start))
+        Ok((result?, walk.project_start, walk.fetched))
     }
 
     fn record_private_reads(&self, input: &str, lookup: Lookup<'_>, walk: &Walk) {
@@ -542,6 +670,40 @@ impl PropertyMap {
                 from_host: walk.private_host,
             });
         }
+    }
+
+    /// The first cycle among this map's values, as Maven interpolates every
+    /// property of a project's model, settings.xml profiles' included, and
+    /// fails on a cycle even where nothing reads the property. A `-D` value
+    /// among `user` is not a model property. Other errors are left to the
+    /// values that are read. One walk serves every value, and the check
+    /// ends once the values it expanded reach the budget of one model.
+    pub(crate) fn check_cycles(
+        &self,
+        project: &ProjectInfo,
+        user: &HashMap<String, String>,
+    ) -> Result<(), PomError> {
+        let project = ProjectInfo {
+            environment: project.environment.detached_apart(),
+            ..project.clone()
+        };
+        let lookup = Lookup::new(Some(&project), None, None, true);
+        let mut walk = Walk::default();
+        let mut spent = 0;
+        for (key, value) in &self.props {
+            if user.contains_key(key) || !value.contains("${") {
+                continue;
+            }
+            match self.interpolate_str_inner(value, lookup, &mut walk, 0) {
+                Ok(output) => spent += output.len(),
+                Err(error @ PomError::PropertyCycle(_)) => return Err(error),
+                Err(_) => walk.path.clear(),
+            }
+            if spent + walk.resolved_len > Self::MAX_EXPANDED_LENGTH {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// One interpolation, charged to this map: many fields that each
@@ -619,7 +781,7 @@ impl PropertyMap {
                 environment: detached.as_ref().or(lookup.environment),
                 ..lookup
             };
-            let value = self.resolve_value_inner(key, private_lookup, walk, depth + 1);
+            let value = self.resolve_value_inner(key, written, private_lookup, walk, depth + 1);
             if let Some(detached) = detached {
                 walk.private_host |= detached.take_reads().iter().any(HostInput::is_host_read);
             }
@@ -648,9 +810,12 @@ impl PropertyMap {
         Ok(output)
     }
 
+    /// `written` is the expression as written, `key` without a leading
+    /// `.`; Maven passes over a value that holds `${written}`.
     fn resolve_value_inner(
         &self,
         key: &str,
+        written: &str,
         lookup: Lookup<'_>,
         walk: &mut Walk,
         depth: usize,
@@ -659,16 +824,24 @@ impl PropertyMap {
         if key.is_empty() {
             return Ok(None);
         }
-        let original_key = key;
+        // Whether a source held `${key}` itself, which Maven passes
+        // over for the next; with no other value the expression is a cycle.
+        let mut passed = false;
         let unprefixed = (key.strip_prefix("project."))
             .or_else(|| key.strip_prefix("pom."))
             .unwrap_or(key);
+        if let Some(cycle) = walk.forward_cycle(unprefixed, written, lookup.project) {
+            return Err(cycle);
+        }
         if unprefixed != key
-            && let Some(value) = self.resolve_build(unprefixed, lookup, walk, depth)?
+            && let Some(value) =
+                self.resolve_build(unprefixed, written, &mut passed, lookup, walk, depth)?
         {
             return Ok(Some(value));
         }
-        if let Some(value) = resolve_builtin(key, lookup.project) {
+        // A coordinate read again is answered before its text is copied.
+        let cached = walk.coordinates.get(written).cloned();
+        if let Some(value) = cached.or_else(|| resolve_builtin(key, lookup.project)) {
             // For [`Self::interpolate_str_reading`], which reads its text.
             if let Some(names) = walk.names.as_mut()
                 && (lookup.project).is_some_and(|project| coordinate_text(key, project).is_some())
@@ -677,23 +850,24 @@ impl PropertyMap {
             }
             let field = key.strip_prefix("pom.").unwrap_or(key);
             let field = field.strip_prefix("project.").unwrap_or(field);
-            walk.project_start = matches!(field, "basedir" | "rootDirectory");
-            return Ok(Some(value));
+            let read = (field, written);
+            if let Some(value) =
+                self.expand_coordinate(read, value, &mut passed, lookup, walk, depth)?
+            {
+                walk.project_start = matches!(field, "basedir" | "rootDirectory");
+                walk.fetched |= fetched_field(field, lookup.project);
+                return Ok(Some(value));
+            }
         }
-        if let Some(value) = self.resolve_prerequisite(key, lookup, walk, depth)? {
+        if let Some(value) =
+            self.resolve_prerequisite(key, written, &mut passed, lookup, walk, depth)?
+        {
             return Ok(Some(value));
         }
         if lookup.model && unprefixed != key && crate::pom::is_unread_model_field(unprefixed) {
             walk.project_start = false;
             return Ok(None);
         }
-        // Maven's bean path `project.properties.X` (and `pom.`) reads the
-        // `<X>` property, once, through the same cycle detector as a direct
-        // lookup.
-        let key = key
-            .strip_prefix("project.properties.")
-            .or_else(|| key.strip_prefix("pom.properties."))
-            .unwrap_or(key);
         // A dependency model gets `-D` values as system properties, which
         // its own properties hide.
         let below_system = self.is_below_system(key);
@@ -713,7 +887,10 @@ impl PropertyMap {
                 true => environment.record_user_override(key),
                 false => environment.record_user_property(key),
             }
-            if key.starts_with("os.detected.") && self.props.get(key).is_none() {
+            if key.starts_with("os.detected.")
+                && self.props.get(key).is_none()
+                && environment.detects_os()
+            {
                 environment.record_user_property("os.name");
                 environment.record_user_property("os.arch");
             }
@@ -743,14 +920,46 @@ impl PropertyMap {
             }
             _ => value,
         };
-        let Some(raw_value) = self.props.get(key) else {
+        let own = |value: &String| holds_own_expression(written, value);
+        if self.props.get(key).is_some_and(own) {
+            // A `-D` value that holds itself: Maven passes over the user
+            // property for the model's own, except for the CI-friendly
+            // names it copies there, and the system property holds it too.
+            // raeva keeps no model value under it, so refuses. A
+            // settings.xml value is the model's own, as Maven injects it,
+            // and is passed over as one.
+            let settings =
+                (self.inputs.as_ref()).is_some_and(|inputs| inputs.settings.contains(key));
+            if self.is_external(key) && !settings {
+                return Err(walk.passed_over_cycle(key));
+            }
+            passed = true;
+        }
+        let Some(raw_value) = self.props.get(key).filter(|value| !own(value)) else {
             walk.project_start = false;
+            if key.starts_with("os.detected.")
+                && let Some(environment) = lookup.environment()
+            {
+                environment.note_os_detected_read();
+            }
             if let Some(value) = Self::os_detected_on_linux(key, lookup) {
                 return Ok(Some(value));
             }
-            if let Some(value) = resolve_system_property(key, lookup) {
-                // Maven interpolates a system property's value too, as a
-                // `.mvn/jvm.config` value that reads `${MAVEN_PROJECTBASEDIR}`.
+            // Maven interpolates a system property's value too, as a
+            // `.mvn/jvm.config` value that reads `${MAVEN_PROJECTBASEDIR}`,
+            // and caches the answer, so a chain of values that each read
+            // the one below twice expands once per name.
+            if let Some((resolved, project_start)) = walk.system_resolved.get(key) {
+                let resolved = resolved.clone();
+                walk.project_start = *project_start;
+                return Ok(Some(post_process(resolved, walk)));
+            }
+            if let Some(value) = resolve_system_property(key, lookup).filter(|value| {
+                !own(value) || {
+                    passed = true;
+                    false
+                }
+            }) {
                 if !value.contains("${") {
                     return Ok(Some(post_process(value, walk)));
                 }
@@ -761,21 +970,61 @@ impl PropertyMap {
                 }
                 let resolved = self.interpolate_str_inner(&value, lookup, walk, depth)?;
                 walk.path.pop();
+                walk.resolved_len += key.len() + resolved.len();
+                if walk.resolved_len > Self::MAX_RESOLVED_LENGTH {
+                    return Err(PomError::InvalidModel(
+                        "property interpolation too large".to_string(),
+                    ));
+                }
+                (walk.system_resolved)
+                    .insert(key.to_string(), (resolved.clone(), walk.project_start));
                 return Ok(Some(post_process(resolved, walk)));
             }
-            if let Some(value) = self.resolve_build(original_key, lookup, walk, depth)? {
+            if let Some(value) =
+                self.resolve_build(key, written, &mut passed, lookup, walk, depth)?
+            {
                 return Ok(Some(value));
             }
             if key == "prerequisites.maven"
-                && let Some(value) =
-                    self.resolve_prerequisite("project.prerequisites.maven", lookup, walk, depth)?
+                && let Some(value) = self.resolve_prerequisite(
+                    "project.prerequisites.maven",
+                    written,
+                    &mut passed,
+                    lookup,
+                    walk,
+                    depth,
+                )?
             {
                 return Ok(Some(value));
             }
             walk.project_start = false;
-            return Ok(resolve_unprefixed_model_field(key, lookup.project)
-                .or_else(|| maven_repo_central(key, lookup)));
+            let cached = walk.coordinates.get(written).cloned();
+            let model = match cached.or_else(|| resolve_unprefixed_model_field(key, lookup.project))
+            {
+                Some(value) => {
+                    let read = (key, written);
+                    self.expand_coordinate(read, value, &mut passed, lookup, walk, depth)?
+                }
+                None => None,
+            };
+            walk.fetched |= model.is_some() && fetched_field(key, lookup.project);
+            // A bare coordinate is the one `${project.<key>}` names, so what
+            // its text read counts as read too.
+            let field = format!("project.{key}");
+            if model.is_some()
+                && let Some(names) = walk.names.as_mut()
+                && (lookup.project)
+                    .is_some_and(|project| coordinate_text(&field, project).is_some())
+            {
+                names.insert(field);
+            }
+            let value = model.or_else(|| maven_repo_central(key, lookup));
+            if passed && value.is_none() {
+                return Err(walk.passed_over_cycle(key));
+            }
+            return Ok(value);
         };
+        walk.fetched |= self.is_fetched(key);
         if let Some(value) = walk.resolved.get(key) {
             let value = value.clone();
             walk.project_start = walk.project_starts.contains(key);
@@ -805,6 +1054,52 @@ impl PropertyMap {
         Ok(Some(post_process(resolved, walk)))
     }
 
+    /// The value of the coordinate `field` read as `${written}`, which
+    /// holds its POM text while the coordinates before it are expanded:
+    /// Maven interpolates the text it reads there, so
+    /// `org.${project.version}` with `<version>${revision}</version>` reads
+    /// the revision, and passes over a text that holds `${written}` itself
+    /// for the next source, as for any value. `None` when passed over.
+    fn expand_coordinate(
+        &self,
+        (field, written): (&str, &str),
+        value: String,
+        passed: &mut bool,
+        lookup: Lookup<'_>,
+        walk: &mut Walk,
+        depth: usize,
+    ) -> Result<Option<String>, PomError> {
+        if !value.contains("${")
+            || !matches!(field, "groupId" | "artifactId" | "version")
+            || !(lookup.project).is_some_and(|project| project.forward_reads)
+        {
+            return Ok(Some(value));
+        }
+        if holds_own_expression(written, &value) {
+            *passed = true;
+            return Ok(None);
+        }
+        if let Some(value) = walk.coordinates.get(written) {
+            return Ok(Some(value.clone()));
+        }
+        let name = format!("project.{field}");
+        let cycle = walk.path.contains(&name);
+        walk.path.push(name);
+        if cycle {
+            return Err(PomError::PropertyCycle(walk.path.clone()));
+        }
+        let resolved = self.interpolate_str_inner(&value, lookup, walk, depth)?;
+        walk.path.pop();
+        walk.resolved_len += field.len() + resolved.len();
+        if walk.resolved_len > Self::MAX_RESOLVED_LENGTH {
+            return Err(PomError::InvalidModel(
+                "property interpolation too large".to_string(),
+            ));
+        }
+        (walk.coordinates).insert(written.to_string(), resolved.clone());
+        Ok(Some(resolved))
+    }
+
     /// The model field `field` of the project ([`Build::FIELDS`]), or the
     /// super POM's default for it, interpolated. A directory of a project
     /// with a base directory is aligned to it, as Maven's interpolation
@@ -816,6 +1111,8 @@ impl PropertyMap {
     fn resolve_prerequisite(
         &self,
         key: &str,
+        expression: &str,
+        passed: &mut bool,
         lookup: Lookup<'_>,
         walk: &mut Walk,
         depth: usize,
@@ -830,6 +1127,11 @@ impl PropertyMap {
         else {
             return Ok(None);
         };
+        if holds_own_expression(expression, raw) {
+            *passed = true;
+            return Ok(None);
+        }
+        walk.fetched |= fetched_field("prerequisites.maven", lookup.project);
         let cycle = walk.path.iter().any(|entry| entry == name);
         walk.path.push(name.to_string());
         if cycle {
@@ -840,9 +1142,13 @@ impl PropertyMap {
         Ok(Some(resolved))
     }
 
+    /// `None` too when the field's text holds `${expression}` itself, as
+    /// written, which Maven passes over, noted in `passed`.
     fn resolve_build(
         &self,
         field: &str,
+        expression: &str,
+        passed: &mut bool,
         lookup: Lookup<'_>,
         walk: &mut Walk,
         depth: usize,
@@ -856,6 +1162,11 @@ impl PropertyMap {
         let Some(raw) = project.build.value(known).as_deref().or(known.super_pom) else {
             return Ok(None);
         };
+        if holds_own_expression(expression, raw) {
+            *passed = true;
+            return Ok(None);
+        }
+        walk.fetched |= project.fetched_fields.contains(known.name);
         let aligned = project.basedir.is_some() && known.translated;
         let start_key = format!("field:{field}");
         if let Some(value) = walk.build.get(field) {
@@ -903,6 +1214,7 @@ impl PropertyMap {
             .or(lookup.project.map(|project| &project.system_properties))?;
         let environment = lookup.environment()?;
         if !key.starts_with("os.detected.")
+            || !environment.detects_os()
             || platform.get("os.detected.name").map(String::as_str) != Some("linux")
             || (key != "os.detected.classifier" && platform.contains_key(key))
         {
@@ -964,12 +1276,19 @@ fn resolve_builtin(key: &str, project: Option<&ProjectInfo>) -> Option<String> {
     let basedir = project.basedir.as_deref();
     match key {
         "project.basedir" | "basedir" => basedir.map(path_to_string),
-        "project.rootDirectory" | "rootDirectory" => {
+        "project.rootDirectory" => project.root_directory.as_deref().map(path_to_string),
+        "rootDirectory" if bare_root_directory(&project.environment) => {
             project.root_directory.as_deref().map(path_to_string)
         }
         "project.baseUri" => basedir.map(directory_uri),
         _ => resolve_unprefixed_model_field(key.strip_prefix("project.")?, Some(project)),
     }
+}
+
+/// Whether `${rootDirectory}` is `${project.rootDirectory}`, as in Maven
+/// 3.10.0.
+pub(crate) fn bare_root_directory(environment: &ModelEnvironment) -> bool {
+    !(environment.maven_release()).has(crate::MavenChange::RootDirectoryPrefixedOnly)
 }
 
 /// Maven consults its system properties, and `env.*` through them, only
@@ -1045,7 +1364,15 @@ fn resolve_system_property(key: &str, lookup: Lookup<'_>) -> Option<String> {
         return environment.env_var(name).map(str::to_string);
     }
     if !environment.allows_env(name) {
-        environment.warn_hidden_env(name);
+        let pom = lookup.project.map(|project| {
+            format!(
+                "{}:{}:{}",
+                rv_maven_types::bounded(&project.group_id),
+                rv_maven_types::bounded(&project.artifact_id),
+                rv_maven_types::bounded(&project.version)
+            )
+        });
+        environment.warn_hidden_env(name, pom.as_deref());
         return None;
     }
     // The host's `JAVA_HOME` is not that of a `[lock] jdks` JDK other than
@@ -1083,6 +1410,21 @@ fn coordinate_text(name: &str, project: &ProjectInfo) -> Option<String> {
         _ => return None,
     };
     text.contains("${").then(|| text.clone())
+}
+
+/// Whether a POM fetched from a repository wrote or read the model field
+/// `field` of `project`.
+fn fetched_field(field: &str, project: Option<&ProjectInfo>) -> bool {
+    project.is_some_and(|project| project.fetched_fields.contains(field))
+}
+
+/// Whether `value` holds `${name}` itself. Maven's interpolator passes over
+/// such a value and reads the next source, and only when no source gives
+/// another is the expression a cycle, so a `packaging` property wins over
+/// the `${packaging}` that Maven 3.9 adds as a user property from a
+/// `<packaging>${packaging}</packaging>`.
+pub(crate) fn holds_own_expression(name: &str, value: &str) -> bool {
+    value.contains(&format!("${{{name}}}"))
 }
 
 /// Maven's last value source reads the model itself without a prefix, after
@@ -1376,8 +1718,8 @@ mod tests {
         assert_eq!(expression_names("${.v}${..w}${.}"), ["v", ".w"]);
     }
 
-    /// Maven's bean path reads the properties map once; a repeated prefix
-    /// names a property of that name, not a chain of lookups.
+    /// A repeated `pom.properties.` prefix names one property of that
+    /// full name, looked up once.
     #[test]
     fn repeated_property_prefixes_are_one_lookup() {
         let mut props = PropertyMap::new();
@@ -1386,12 +1728,6 @@ mod tests {
         let deep = format!("${{{}x}}", "pom.properties.".repeat(50_000));
         assert_eq!(props.interpolate_str_no_project(&deep).unwrap(), deep);
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
-        assert_eq!(
-            props
-                .interpolate_str_no_project("${project.properties.x}")
-                .unwrap(),
-            "1"
-        );
     }
 
     fn project_in(environment: ModelEnvironment) -> ProjectInfo {
@@ -1407,12 +1743,31 @@ mod tests {
             system_properties: Default::default(),
             environment,
             model_lookup: None,
+            fetched_fields: BTreeSet::new(),
+            forward_reads: true,
         }
     }
 
     fn on_platform(rust_os: &str, rust_arch: &str, user: &[(&str, &str)]) -> ProjectInfo {
         let mut ctx = crate::ActivationContext::default();
         ctx.set_platform(rust_os, rust_arch);
+        on_context(ctx, user)
+    }
+
+    /// [`on_platform`] for a build that loads os-maven-plugin.
+    fn on_platform_detecting(
+        rust_os: &str,
+        rust_arch: &str,
+        user: &[(&str, &str)],
+        detection: &crate::OsDetection,
+    ) -> ProjectInfo {
+        let mut ctx = crate::ActivationContext::default();
+        ctx.set_platform(rust_os, rust_arch);
+        ctx.environment = (ctx.environment).with_os_detection(detection);
+        on_context(ctx, user)
+    }
+
+    fn on_context(mut ctx: crate::ActivationContext, user: &[(&str, &str)]) -> ProjectInfo {
         for (name, value) in user {
             ctx.properties.insert(name.to_string(), value.to_string());
         }
@@ -1474,10 +1829,12 @@ mod tests {
                 "${groupId} ${project.groupId} ${pom.groupId}",
                 "com.override io.netty io.netty",
             ),
+            // No model field answers `project.properties.X`, so only a
+            // property of that full name does, never `<X>`.
             (
-                &[("foo", "1.2")],
+                &[("foo", "1.2"), ("pom.properties.foo", "p")],
                 "${project.properties.foo}-${pom.properties.foo}",
-                "1.2-1.2",
+                "${project.properties.foo}-p",
             ),
             (
                 &[],
@@ -1493,6 +1850,12 @@ mod tests {
                 &[("parent.version", "own")],
                 "${parent.version} ${project.parent.version}",
                 "own 2.0.0",
+            ),
+            // Maven passes over a value that holds the expression itself.
+            (
+                &[("version", "${version}"), ("artifactId", "x-${artifactId}")],
+                "${version} ${artifactId}",
+                "4.1.0.Final netty-codec-dns",
             ),
             (
                 &[],
@@ -1524,6 +1887,166 @@ mod tests {
         props.insert("b", "${a}");
         let error = props.interpolate_str_no_project("${a}").unwrap_err();
         assert!(matches!(&error, PomError::PropertyCycle(path) if path == &["a", "b", "a"]));
+        for value in ["${foo}", "a${foo}"] {
+            let error = (map(&[("foo", value)]).interpolate_str("${foo}", &project)).unwrap_err();
+            assert!(matches!(&error, PomError::PropertyCycle(path) if path == &["foo", "foo"]));
+        }
+    }
+
+    /// A source whose value holds the expression itself is passed over for
+    /// the next in Maven's order, each as Maven 3.9.16 and 3.10.2 gave it:
+    /// a prefixed build field for a property of its full name, a property
+    /// for a system property and then the model field, a system property
+    /// for the model field, and in Maven 3.10 a property for
+    /// `maven.repo.central`. What is held is the expression as written,
+    /// with a leading `.`. With no other value it is a cycle.
+    #[test]
+    fn a_value_holding_its_own_expression_passes_to_the_next_source() {
+        let project = |system: &[(&str, &str)], final_name: Option<&str>, mode| ProjectInfo {
+            system_properties: (system.iter())
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+            build: Build {
+                final_name: final_name.map(str::to_string),
+                ..Build::default()
+            },
+            ..project_in(ModelEnvironment::default().with_maven_mode(mode))
+        };
+        let own_final_name = Some("${project.build.finalName}");
+        let central = "https://repo.maven.apache.org/maven2";
+        for (properties, system, final_name, mode, input, expected) in [
+            (
+                &[("project.build.finalName", "app")][..],
+                &[][..],
+                own_final_name,
+                MavenMode::Maven39,
+                "${project.build.finalName}",
+                Some("app"),
+            ),
+            (
+                &[("foo", "${foo}")],
+                &[("foo", "sys")],
+                None,
+                MavenMode::Maven39,
+                "${foo}",
+                Some("sys"),
+            ),
+            (
+                &[("version", "${version}")],
+                &[],
+                None,
+                MavenMode::Maven39,
+                "${version}",
+                Some("v"),
+            ),
+            (
+                &[],
+                &[("version", "${version}")],
+                None,
+                MavenMode::Maven39,
+                "${version}",
+                Some("v"),
+            ),
+            (
+                &[("version", "${.version}")],
+                &[],
+                None,
+                MavenMode::Maven39,
+                "${.version}",
+                Some("v"),
+            ),
+            (
+                &[("version", "${version}")],
+                &[],
+                None,
+                MavenMode::Maven39,
+                "${.version}",
+                Some("v"),
+            ),
+            (
+                &[
+                    ("foo", "${project.properties.foo}"),
+                    ("project.properties.foo", "bar"),
+                ],
+                &[],
+                None,
+                MavenMode::Maven39,
+                "${project.properties.foo}",
+                Some("bar"),
+            ),
+            (
+                &[("maven.repo.central", "${maven.repo.central}")],
+                &[],
+                None,
+                MavenMode::Maven310,
+                "${maven.repo.central}",
+                Some(central),
+            ),
+            (
+                &[],
+                &[],
+                own_final_name,
+                MavenMode::Maven39,
+                "${project.build.finalName}",
+                None,
+            ),
+            (
+                &[("foo", "${foo}")],
+                &[("foo", "${foo}")],
+                None,
+                MavenMode::Maven39,
+                "${foo}",
+                None,
+            ),
+            (
+                &[("version", "${project.properties.version}")],
+                &[],
+                None,
+                MavenMode::Maven39,
+                "${project.properties.version}",
+                Some("${project.properties.version}"),
+            ),
+            (
+                &[("maven.repo.central", "${maven.repo.central}")],
+                &[],
+                None,
+                MavenMode::Maven39,
+                "${maven.repo.central}",
+                None,
+            ),
+        ] {
+            let value = map(properties).interpolate_str(input, &project(system, final_name, mode));
+            match expected {
+                Some(expected) => assert_eq!(value.unwrap(), expected, "{input} {properties:?}"),
+                None => assert!(
+                    matches!(value, Err(PomError::PropertyCycle(_))),
+                    "{input} {properties:?}: {value:?}"
+                ),
+            }
+        }
+        let pom = crate::Pom::parse(
+            "<project><prerequisites><maven>${project.prerequisites.maven}</maven>\
+             </prerequisites></project>",
+        )
+        .unwrap();
+        let prerequisite = ProjectInfo {
+            model_lookup: Some(Box::new(ModelLookup::new(&pom, None))),
+            ..project_in(ModelEnvironment::default())
+        };
+        for (input, path) in [
+            ("${foo}", &["foo", "foo"][..]),
+            ("${bar}", &["bar", "foo", "foo"]),
+        ] {
+            let value = map(&[("foo", "${foo}"), ("bar", "${foo}")])
+                .interpolate_str(input, &project(&[], None, MavenMode::Maven39));
+            assert!(
+                matches!(&value, Err(PomError::PropertyCycle(cycle)) if cycle == path),
+                "{input}: {value:?}"
+            );
+        }
+        let value = map(&[("project.prerequisites.maven", "3.9.0")])
+            .interpolate_str("${project.prerequisites.maven}", &prerequisite);
+        assert_eq!(value.unwrap(), "3.9.0");
     }
 
     /// The super POM's build directories sit under the base directory, and
@@ -1628,7 +2151,7 @@ mod tests {
             ("${lib}/x.jar", true),
             ("${deep}/x.jar", true),
             ("${lib}${deep}", true),
-            ("${project.properties.lib}/x.jar", true),
+            ("${project.properties.lib}/x.jar", false),
             ("${project.build.directory}/x.jar", true),
             ("${pom.build.outputDirectory}", true),
             ("${project.build.finalName}", true),
@@ -1729,6 +2252,7 @@ mod tests {
     /// printed them; a POM without a base directory keeps the super POM's
     /// `${project.basedir}`. A property of the same name wins over
     /// `${build.x}` only, and `defaultGoal` has no default.
+    // The expected directories are Unix absolute paths, as Maven printed them.
     #[cfg(unix)]
     #[test]
     fn interpolates_build_values_like_maven() {
@@ -1768,10 +2292,12 @@ mod tests {
                 "${project.build.defaultGoal}",
             ),
             ("${build.resources}", "${build.resources}"),
-            // Maven aligns a build directory a property gives too, but not
-            // through `project.properties`.
+            // Maven aligns a build directory a property gives too.
             ("${build.testSourceDirectory}", "/w/m/rel/p"),
-            ("${project.properties.build.testSourceDirectory}", "rel//p/"),
+            (
+                "${project.properties.build.testSourceDirectory}",
+                "${project.properties.build.testSourceDirectory}",
+            ),
             ("${reporting.outputDirectory}", "/w/m/site"),
             // The model's value wins over a property of the prefixed name,
             // here the super POM's below the build directory.
@@ -1977,7 +2503,7 @@ mod tests {
         let project = on_platform("linux", "x86_64", &[]);
         assert_eq!(
             props.interpolate_str("${maven.version}", &project).unwrap(),
-            "3.9.12"
+            "3.9.16"
         );
         let project = project_in(ModelEnvironment::default());
         assert_eq!(
@@ -2019,11 +2545,16 @@ mod tests {
                 "linux ${os.detected.arch} ${os.detected.classifier}",
             ),
         ] {
-            let project = on_platform(rust_os, rust_arch, user);
+            let plain = on_platform(rust_os, rust_arch, user);
+            let value = PropertyMap::new().interpolate_str(expression, &plain);
+            assert_eq!(value.unwrap(), expression, "without os-maven-plugin");
+            let detection = crate::OsDetection::new(true);
+            let project = on_platform_detecting(rust_os, rust_arch, user, &detection);
             let value = PropertyMap::new()
                 .interpolate_str(expression, &project)
                 .unwrap();
             assert_eq!(value, expected, "{rust_os}-{rust_arch} {user:?}");
+            assert!(detection.read());
         }
         for (os_name, expected) in [
             ("Linux", Some("linux")),
@@ -2148,7 +2679,8 @@ mod tests {
             let likes = crate::ClassifierLikes::new(Some(likes));
             let mut ctx = crate::ActivationContext::new(
                 host.environment(rust_os, "x86_64")
-                    .with_classifier_likes(Some(&likes)),
+                    .with_classifier_likes(Some(&likes))
+                    .with_os_detection(&crate::OsDetection::new(true)),
             );
             let overridden = !system.is_empty();
             ctx.system_properties = system;

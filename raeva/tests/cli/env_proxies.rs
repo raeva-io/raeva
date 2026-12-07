@@ -202,17 +202,38 @@ fn a_refusing_proxy_and_no_proxy() {
     let (project, home) = project();
     let proxy = library_proxy();
     let port = proxy.addr().port();
-    let output = sync(
-        &project,
-        &home,
-        &[("http_proxy", format!("http://127.0.0.1:{port}"))],
-    );
-    assert_eq!(envelope(&output)["code"], "PROXY_AUTH", "{output:?}");
-    let hints = hints(&output);
-    assert!(
-        hints.contains(&format!("127.0.0.1:{port} from http_proxy")),
-        "{hints}"
-    );
+    // As for a tunnel, the failure names the proxy, not the repository.
+    for (userinfo, says) in [
+        ("", "it wants credentials"),
+        ("proxy-user:wrong@", "it refused the credentials raeva sent"),
+    ] {
+        let output = sync(
+            &project,
+            &home,
+            &[("http_proxy", format!("http://{userinfo}127.0.0.1:{port}"))],
+        );
+        let envelope = envelope(&output);
+        assert_eq!(
+            (envelope["exit_code"].as_i64(), envelope["code"].as_str()),
+            (Some(3), Some("PROXY_AUTH")),
+            "{envelope}"
+        );
+        let error = envelope["error"].as_str().expect("error");
+        assert!(
+            error.contains(&format!(
+                "the proxy 127.0.0.1:{port} answered 407 Proxy Authentication Required for \
+                 http://central.test/maven/"
+            )) && error.contains(says)
+                && !error.contains("auth error"),
+            "{error}"
+        );
+        assert!(!format!("{envelope}").contains("wrong"), "{envelope}");
+        let hints = hints(&output);
+        assert!(
+            hints.contains(&format!("127.0.0.1:{port} from http_proxy")),
+            "{hints}"
+        );
+    }
 
     let before = proxy.requests().len();
     let direct = sync(
@@ -291,7 +312,9 @@ fn an_unsupported_proxy_variable_is_refused() {
         // A proxy is not a repository.
         let error = envelope["error"].as_str().unwrap();
         assert!(
-            error.starts_with(&format!("invalid configuration: {name}: ")),
+            error.starts_with(&format!("invalid configuration: {name}: "))
+                && error
+                    .contains("use http://host:port, or user:password@host:port with credentials"),
             "{error}"
         );
     }
@@ -351,4 +374,250 @@ fn a_configured_proxy_is_named_in_the_hints() {
         )) && !given.contains("set HTTPS_PROXY"),
         "{given}"
     );
+}
+
+/// A proxy at a loopback port that answers each `CONNECT` with `answer`,
+/// or closes the connection without one when `answer` is empty, and keeps
+/// the request heads.
+fn tunnel_proxy(answer: &'static [u8]) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = Arc::clone(&heads);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let head = rv_test_support::http::read_request_head_blocking(&mut stream);
+            let head = String::from_utf8_lossy(&head.unwrap_or_default()).into_owned();
+            kept.lock().unwrap().push(head);
+            if !answer.is_empty() {
+                let _ = std::io::Write::write_all(&mut stream, answer);
+            }
+        }
+    });
+    (port, heads)
+}
+
+/// The proxy's answer to the `CONNECT` for an `https:` repository decides
+/// the failure: a 407, in HTTP/1.1 or 1.0, is the proxy asking for
+/// credentials or refusing the ones sent (exit 3); any other refusal, and a
+/// connection the proxy closes, is a network failure (exit 4). Each names
+/// the proxy, by host and port, and the status it answered, and none
+/// prints the proxy credentials.
+#[test]
+fn a_refused_tunnel_names_the_proxy_and_its_answer() {
+    let (project, home) = project();
+    std::fs::write(
+        project.path().join("raeva.toml"),
+        "[[repositories]]\nid = \"corp\"\nurl = \"https://repo.test/maven/\"\n",
+    )
+    .expect("write raeva.toml");
+    let cases: [(&[u8], bool, i64, &str, &str); 7] = [
+        (
+            b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n",
+            false,
+            3,
+            "PROXY_AUTH",
+            "407",
+        ),
+        (
+            b"HTTP/1.0 407 Proxy Authentication Required\r\n\r\n",
+            false,
+            3,
+            "PROXY_AUTH",
+            "407",
+        ),
+        (
+            b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n",
+            true,
+            3,
+            "PROXY_AUTH",
+            "407",
+        ),
+        (
+            b"HTTP/1.1 403 Forbidden\r\n\r\n",
+            false,
+            4,
+            "NETWORK",
+            "403 Forbidden",
+        ),
+        (
+            b"HTTP/1.1 502 Bad Gateway\r\n\r\n",
+            true,
+            4,
+            "NETWORK",
+            "502 Bad Gateway",
+        ),
+        (
+            b"HTTP/1.0 503 Service Unavailable\r\n\r\n",
+            false,
+            4,
+            "NETWORK",
+            "503 Service Unavailable",
+        ),
+        (b"", false, 4, "NETWORK", "closed the connection"),
+    ];
+    for (answer, credentials, exit, code, status) in cases {
+        let (port, heads) = tunnel_proxy(answer);
+        let proxy = match credentials {
+            true => format!("http://proxy-user:proxy-secret@127.0.0.1:{port}"),
+            false => format!("127.0.0.1:{port}"),
+        };
+        let output = sync(
+            &project,
+            &home,
+            &[("HTTPS_PROXY", proxy), ("RAEVA_RETRIES", "1".to_string())],
+        );
+        let case = format!("{} {credentials}", String::from_utf8_lossy(answer).trim());
+        let envelope = envelope(&output);
+        assert_eq!(
+            (envelope["exit_code"].as_i64(), envelope["code"].as_str()),
+            (Some(exit), Some(code)),
+            "{case}: {envelope}"
+        );
+        let error = envelope["error"].as_str().expect("error");
+        assert!(
+            error.contains(&format!("the proxy 127.0.0.1:{port} ")) && error.contains(status),
+            "{case}: {error}"
+        );
+        if exit == 3 {
+            let asked = match credentials {
+                true => "refused the credentials",
+                false => "wants credentials",
+            };
+            assert!(error.contains(asked), "{case}: {error}");
+        }
+        let text = format!("{envelope}{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            !text.contains("proxy-secret") && !text.contains("unparsable"),
+            "{case}: {text}"
+        );
+        let heads = heads.lock().unwrap().clone();
+        let connects: Vec<_> = heads.iter().filter(|head| !head.is_empty()).collect();
+        assert!(
+            !connects.is_empty()
+                && (connects.iter()).all(|head| {
+                    head.starts_with("CONNECT repo.test:443 ")
+                        && head
+                            .to_ascii_lowercase()
+                            .contains("proxy-authorization: basic ")
+                            == credentials
+                }),
+            "{case}: {heads:?}"
+        );
+    }
+}
+
+/// The forms a proxy variable is written in each reach the proxy, which the
+/// failure and the hint name by host and port, the hint with the forms to
+/// write; a `NO_PROXY` entry that covers the repository sends it direct.
+#[test]
+fn each_form_of_a_proxy_variable_reaches_the_proxy() {
+    let (project, home) = project();
+    std::fs::write(
+        project.path().join("raeva.toml"),
+        "[[repositories]]\nid = \"corp\"\nurl = \"https://repo.test/maven/\"\n",
+    )
+    .expect("write raeva.toml");
+    let answer = b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n";
+    let (port, heads) = tunnel_proxy(answer);
+    let v6 = std::net::TcpListener::bind("[::1]:0").ok().map(|listener| {
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let _ = rv_test_support::http::read_request_head_blocking(&mut stream);
+                let _ = std::io::Write::write_all(&mut stream, answer);
+            }
+        });
+        port
+    });
+    let mut forms = vec![
+        (
+            "HTTPS_PROXY",
+            format!("http://127.0.0.1:{port}"),
+            format!("127.0.0.1:{port}"),
+        ),
+        (
+            "HTTPS_PROXY",
+            format!("127.0.0.1:{port}"),
+            format!("127.0.0.1:{port}"),
+        ),
+        (
+            "HTTPS_PROXY",
+            format!("http://127.0.0.1:{port}/"),
+            format!("127.0.0.1:{port}"),
+        ),
+        (
+            "HTTPS_PROXY",
+            format!("http://proxy-user:proxy-secret@127.0.0.1:{port}"),
+            format!("127.0.0.1:{port}"),
+        ),
+        (
+            "https_proxy",
+            format!("proxy%2Duser:proxy-secret@127.0.0.1:{port}"),
+            format!("127.0.0.1:{port}"),
+        ),
+    ];
+    forms.extend(v6.map(|port| {
+        (
+            "HTTPS_PROXY",
+            format!("http://[::1]:{port}"),
+            format!("[::1]:{port}"),
+        )
+    }));
+    for (name, value, shown) in forms {
+        let output = sync(&project, &home, &[(name, value.clone())]);
+        let envelope = envelope(&output);
+        let case = format!("{name}={value}");
+        assert_eq!(envelope["exit_code"], 3, "{case}: {envelope}");
+        let error = envelope["error"].as_str().expect("error");
+        assert!(
+            error.contains(&format!("the proxy {shown} answered 407")),
+            "{case}: {error}"
+        );
+        let hints = envelope["hints"].to_string();
+        let variable = if name == "https_proxy" {
+            name.to_string()
+        } else {
+            named(name)
+        };
+        assert!(
+            hints.contains(&format!(
+                "The proxy is {shown} from {variable}; give it as http://host:port, or \
+                 user:password@host:port with credentials, special characters percent-encoded"
+            )),
+            "{case}: {hints}"
+        );
+        let text = format!("{envelope}{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            !text.contains("proxy-secret") && !text.contains("unparsable"),
+            "{case}: {text}"
+        );
+    }
+
+    for (no_proxy, direct) in [
+        ("repo.test", true),
+        (".test", true),
+        ("*.test", true),
+        ("repo.test:443", true),
+        ("example.org, *", true),
+        ("example.org, repo.test:8443", false),
+    ] {
+        let before = heads.lock().unwrap().len();
+        let output = sync(
+            &project,
+            &home,
+            &[
+                ("HTTPS_PROXY", format!("127.0.0.1:{port}")),
+                ("NO_PROXY", no_proxy.to_string()),
+            ],
+        );
+        let error = envelope(&output)["error"].to_string();
+        let proxied = heads.lock().unwrap().len() > before;
+        assert_eq!(proxied, !direct, "NO_PROXY={no_proxy}: {error}");
+        assert_eq!(
+            error.contains("the proxy "),
+            !direct,
+            "NO_PROXY={no_proxy}: {error}"
+        );
+    }
 }

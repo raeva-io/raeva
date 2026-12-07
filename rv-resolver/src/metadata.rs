@@ -3,8 +3,8 @@ use std::sync::Arc;
 use rv_config::Config;
 use rv_lock::Platform;
 use rv_maven_model::{
-    ActivationContext, EffectiveMetadata, ImportCoord, ModelPolicy, ModelSource, Parent,
-    ParentLookup, Pom, parent_has_expression,
+    ActivationContext, Coordinate, EffectiveMetadata, ImportCoord, ModelPolicy, ModelSource,
+    Parent, ParentLookup, Pom, parent_has_expression,
 };
 
 use crate::parent_resolver::{LocalParents, anchor_parent_path, build_activation_context};
@@ -79,8 +79,14 @@ impl Workspace {
     /// parent's reactor identity.
     pub(crate) fn stand_in_pom(&self, module: &WorkspaceModule) -> Pom {
         let mut pom = module.pom().clone();
-        pom.group_id = Some(module.gav().group_id.clone());
-        pom.artifact_id = Some(module.gav().artifact_id.clone());
+        let fetched = module.descriptor.fetched_coordinate(Coordinate::GroupId);
+        pom.fill_coordinate(Coordinate::GroupId, module.gav().group_id.clone(), fetched);
+        let fetched = module.descriptor.fetched_coordinate(Coordinate::ArtifactId);
+        pom.fill_coordinate(
+            Coordinate::ArtifactId,
+            module.gav().artifact_id.clone(),
+            fetched,
+        );
         anchor_parent_path(&mut pom, module.pom_file());
         if module.local_parents().is_empty()
             && let Some(parent) = &mut pom.parent

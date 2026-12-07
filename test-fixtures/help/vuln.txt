@@ -76,8 +76,9 @@ Exit codes:
   1  Scan completed with findings at or above the threshold
   2  Scan did not complete, for a cause with no more specific code
   3  Invalid configuration, a missing or invalid raeva.lock, --baseline, or --vex file,
-     or an untrusted OSV certificate
-  4  The OSV API could not be reached, or answered 429, 502, 503 or 504
+     an untrusted certificate, or a JDK version the lock check needs that nothing names
+  4  OSV or a Maven repository could not be reached, or OSV answered 429, 502, 503 or 504
+  5  The project's POMs, changed since raeva.lock, do not resolve
   7  raeva.lock is out of date for the project or its configuration
 
 A scan that could not fetch every record OSV named is incomplete: it
@@ -96,7 +97,8 @@ With --baseline, only new findings count toward --fail-on. A finding is
 existing when its exact dependency purl occurs anywhere in the baseline, in
 any of its targets and modules. Only the current inventory is queried, so a
 new advisory on an unchanged dependency is existing. Every current finding is shown as New or Existing. A record
-fetch failure fails the scan. The baseline does not need to match the
+fetch failure fails the scan. A failing scan prints, for each new finding,
+the vuln triage command that records it as reviewed in the --vex file. The baseline does not need to match the
 current project POMs or targets.
 
 By default, scan every recorded platform and JDK, deduplicated by exact

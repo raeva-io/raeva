@@ -140,7 +140,7 @@ impl VersionCaps {
         let Some(tables) = &platform.plugins else {
             return caps;
         };
-        let sets = (tables.sets.iter()).filter(|set| set.role != PluginRole::Trace);
+        let sets = (tables.sets.iter()).filter(|set| set.role != PluginRole::Record);
         for set in sets.clone() {
             for coordinate in &set.artifacts {
                 let gav = &coordinate.gav;
@@ -179,8 +179,12 @@ impl VersionCaps {
             .filter(|read| read.kind == MetadataVersionKind::Release)
             .map(|read| format!("{}:{}:{}", read.group, read.artifact, read.version))
             .collect();
-        let sets =
-            sets.filter(|set| matches!(set.role, PluginRole::Plugin | PluginRole::BuildExtension));
+        let sets = sets.filter(|set| {
+            matches!(
+                set.role,
+                PluginRole::Plugin | PluginRole::BuildExtension | PluginRole::VersionCheck
+            )
+        });
         for set in sets {
             let extension = set.role == PluginRole::BuildExtension;
             let taken = (set.coordinates.iter()).filter(|coordinate| taken.contains(*coordinate));

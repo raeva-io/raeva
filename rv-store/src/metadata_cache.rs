@@ -111,7 +111,7 @@ const CACHE: crate::sqlite::Spec = crate::sqlite::Spec {
     pragmas: "PRAGMA synchronous=NORMAL;
               PRAGMA busy_timeout=5000;",
     max_size: CACHE_POOL_SIZE,
-    generation: 2,
+    generation: 4,
     init: init_schema,
     lock: |path| Ok(Box::new(bootstrap_lock(path)?)),
 };
@@ -176,15 +176,11 @@ pub enum CacheTable {
 }
 
 impl CacheTable {
-    /// Each generation of a table holds rows whose `expires_at` means what
-    /// this raeva reads it as. 0.6 decides `daily` when it reads, so it reads
-    /// none of the rows 0.5.3 kept, which fixed a `daily` expiry in the zone
-    /// that fetched.
     fn name(self) -> &'static str {
         match self {
-            CacheTable::Pom => "pom_cache_v5",
-            CacheTable::VersionList => "version_list_cache_v4",
-            CacheTable::Miss => "miss_cache_v4",
+            CacheTable::Pom => "pom_cache",
+            CacheTable::VersionList => "version_list_cache",
+            CacheTable::Miss => "miss_cache",
         }
     }
 }
@@ -206,8 +202,7 @@ impl Expiry {
 
 /// The `expires_at` an [`Expiry::Daily`] row is written with. Any
 /// `expires_at` below 0 marks a `daily` row, so one moved with its
-/// `fetched_at` still is one; and below every `now`, so a raeva that does
-/// not know it, as 0.5.3, takes the row for expired.
+/// `fetched_at` still is one.
 pub const DAILY: i64 = -1;
 
 /// When the cached rows a resolution took fall due.
@@ -278,10 +273,75 @@ impl CacheEntry {
     }
 }
 
-/// When this process last wrote each row, and the SHA-256 of what it wrote,
-/// by table, scope and path. Another process can replace a row's bytes
-/// after this one wrote them, and the replacement is not this run's fetch.
-type Writes = Mutex<HashMap<(CacheTable, String, String), (Instant, rv_maven_types::Sha256)>>;
+/// A row's table, scope and path.
+type RowKey = (CacheTable, String, String);
+
+/// What this process wrote to one cache file: when it last wrote each row,
+/// and the SHA-256 of what it wrote, by table, scope and path, as another
+/// process can replace a row's bytes after this one wrote them, and the
+/// replacement is not this run's fetch; and how far its writes moved the
+/// file's write counter ([`WriteCount`]).
+#[derive(Default)]
+struct Writes {
+    rows: Mutex<HashMap<RowKey, (Instant, rv_maven_types::Sha256)>>,
+    /// Held from before a write until its count and row are added, and
+    /// while the counter is read, so a count never holds a write of this
+    /// process the database does not, or the other way round.
+    counted: Mutex<Counted>,
+}
+
+/// The rows this process wrote to one cache file, the writes that failed,
+/// whose answers a resolution took without the cache keeping them, and the
+/// rows due as soon as written it fetched again as they were and left
+/// unwritten.
+#[derive(Debug, Default, Clone, Copy)]
+struct Counted {
+    written: u64,
+    failed: u64,
+    refetched_due: u64,
+}
+
+/// The write counter of one cache file: an id the file took when it was
+/// made, so a cache made again never reads as an old one, and the number
+/// of rows inserted, updated or deleted in it since, which triggers count
+/// whichever process or raeva wrote them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheGeneration {
+    file: String,
+    writes: i64,
+}
+
+impl std::fmt::Display for CacheGeneration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}", self.file, self.writes)
+    }
+}
+
+impl std::str::FromStr for CacheGeneration {
+    type Err = ();
+
+    fn from_str(text: &str) -> std::result::Result<Self, ()> {
+        let (file, writes) = text.split_once('.').ok_or(())?;
+        if file.is_empty() || !file.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(());
+        }
+        Ok(Self {
+            file: file.to_string(),
+            writes: writes.parse().map_err(|_| ())?,
+        })
+    }
+}
+
+/// The cache's [`CacheGeneration`] at one point, with how many of its
+/// writes this process made by then, and when, as
+/// [`MetadataCache::write_count`] read it.
+#[derive(Debug, Clone)]
+pub struct WriteCount {
+    generation: CacheGeneration,
+    own: Counted,
+    at: Instant,
+    second: i64,
+}
 
 /// The [`Writes`] of each cache file, shared by every handle on it, so one
 /// opened after another dropped still has them. `fetched_at` counts whole
@@ -424,9 +484,46 @@ impl MetadataCache {
         path: &str,
         sha256: &str,
     ) -> Option<Instant> {
-        let writes = (self.writes.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        let writes = (self.writes.rows.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
         let (at, wrote) = writes.get(&(table, scope.to_string(), path.to_string()))?;
         (wrote.as_str() == sha256).then_some(*at)
+    }
+
+    /// Run `op`, a write of rows that returns how many it wrote, counting
+    /// them as this process's, then `noted` while the count holds them.
+    fn counted_write(
+        &self,
+        op: impl FnMut(&Connection) -> std::result::Result<usize, CacheError>,
+        noted: impl FnOnce(),
+    ) -> Result<usize> {
+        let mut counted =
+            (self.writes.counted.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        let written = (self.pool.write(op)).inspect_err(|_| counted.failed += 1)?;
+        counted.written += written as u64;
+        noted();
+        Ok(written)
+    }
+
+    /// The write counter now, with how many of its writes this process
+    /// made.
+    pub fn write_count(&self) -> Result<WriteCount> {
+        let counted =
+            (self.writes.counted.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (file, writes) = self.pool.run(|conn| {
+            conn.query_row("SELECT file, writes FROM cache_writes", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .map_err(|source| CacheError::Db {
+                ctx: "failed to read the metadata cache's write count".to_string(),
+                source: Box::new(source),
+            })
+        })?;
+        Ok(WriteCount {
+            generation: CacheGeneration { file, writes },
+            own: *counted,
+            at: Instant::now(),
+            second: now_epoch_seconds(),
+        })
     }
 
     /// A digest under the key kept beside this cache. `None` when there is
@@ -439,6 +536,27 @@ impl MetadataCache {
     /// longer match the digest written with them is dropped and reads as
     /// none.
     pub fn get(&self, table: CacheTable, scope: &str, path: &str) -> Result<Option<CacheEntry>> {
+        self.read(table, scope, path, true)
+    }
+
+    /// [`Self::get`] for a read that must leave the cache as it was: a
+    /// damaged row reads as none, and is neither reported nor dropped.
+    pub fn get_untouched(
+        &self,
+        table: CacheTable,
+        scope: &str,
+        path: &str,
+    ) -> Result<Option<CacheEntry>> {
+        self.read(table, scope, path, false)
+    }
+
+    fn read(
+        &self,
+        table: CacheTable,
+        scope: &str,
+        path: &str,
+        drop_damaged: bool,
+    ) -> Result<Option<CacheEntry>> {
         let scope = rv_config::stored_urls(scope);
         let sql = format!(
             "SELECT content, expires_at, checksum_checked, fetched_at, sha256 FROM {}
@@ -478,6 +596,9 @@ impl MetadataCache {
                 sha256,
             }));
         }
+        if !drop_damaged {
+            return Ok(None);
+        }
         tracing::warn!(
             sec_code = "CACHE_ENTRY_DAMAGED",
             "the metadata cache's copy of {path} does not match the checksum it was written \
@@ -488,13 +609,16 @@ impl MetadataCache {
             table.name()
         );
         let _writer = crate::store::lock(&self.writer);
-        self.pool.write(|conn| {
-            conn.execute(&sql, params![scope, path, content])
-                .map_err(|source| CacheError::Db {
-                    ctx: format!("failed to drop metadata cache entry {path}"),
-                    source: Box::new(source),
-                })
-        })?;
+        self.counted_write(
+            |conn| {
+                conn.execute(&sql, params![scope, path, content])
+                    .map_err(|source| CacheError::Db {
+                        ctx: format!("failed to drop metadata cache entry {path}"),
+                        source: Box::new(source),
+                    })
+            },
+            || {},
+        )?;
         Ok(None)
     }
 
@@ -598,6 +722,26 @@ impl MetadataCache {
         })
     }
 
+    /// Whether `table` holds `path` in a scope other than `scope`: for a
+    /// POM, a route with another endpoint or id fetched it.
+    pub fn held_elsewhere(&self, table: CacheTable, scope: &str, path: &str) -> Result<bool> {
+        let scope = rv_config::stored_urls(scope);
+        let sql = format!(
+            "SELECT EXISTS (SELECT 1 FROM {} WHERE path = ?1 AND repo_url <> ?2)",
+            table.name()
+        );
+        self.pool.run(|conn| {
+            conn.prepare_cached(&sql)
+                .and_then(|mut statement| {
+                    statement.query_row(params![path, scope], |row| row.get(0))
+                })
+                .map_err(|source| CacheError::Db {
+                    ctx: format!("failed to read metadata cache entry {path}"),
+                    source: Box::new(source),
+                })
+        })
+    }
+
     /// Write the row for `path` in `scope`, fetched now, expiring as
     /// `expiry` says. `checksum_checked` records whether `content` was
     /// checked against the repository's checksum file.
@@ -612,6 +756,54 @@ impl MetadataCache {
     ) -> Result<()> {
         let now = now_epoch_seconds();
         self.insert_fetched_at(table, scope, path, content, expiry, now, checksum_checked)
+    }
+
+    /// Drop the row for `path` in `scope`, which a later answer replaced.
+    pub fn remove(&self, table: CacheTable, scope: &str, path: &str) -> Result<()> {
+        let scope = rv_config::stored_urls(scope);
+        let sql = format!(
+            "DELETE FROM {} WHERE repo_url = ?1 AND path = ?2",
+            table.name()
+        );
+        let _writer = crate::store::lock(&self.writer);
+        self.counted_write(
+            |conn| {
+                (conn.execute(&sql, params![scope, path])).map_err(|source| CacheError::Db {
+                    ctx: format!("failed to drop metadata cache entry {path}"),
+                    source: Box::new(source),
+                })
+            },
+            || {},
+        )
+        .map(|_| ())
+    }
+
+    /// Whether `table` holds the row of `path` under `scope` with the
+    /// content whose SHA-256 is `sha256`, checksum-checked as `checked`, due
+    /// as soon as it was written.
+    fn holds_due_row(
+        &self,
+        table: CacheTable,
+        scope: &str,
+        path: &str,
+        sha256: &rv_maven_types::Sha256,
+        checked: bool,
+    ) -> Result<bool> {
+        let sql = format!(
+            "SELECT 1 FROM {} WHERE repo_url = ?1 AND path = ?2 AND sha256 = ?3
+             AND checksum_checked = ?4 AND expires_at >= 0 AND expires_at <= fetched_at",
+            table.name()
+        );
+        self.pool.run(|conn| {
+            (conn.prepare_cached(&sql))
+                .and_then(|mut statement| {
+                    statement.exists(params![scope, path, sha256.as_str(), checked])
+                })
+                .map_err(|source| CacheError::Db {
+                    ctx: format!("failed to read metadata cache entry {path}"),
+                    source: Box::new(source),
+                })
+        })
     }
 
     /// [`Self::insert`] for a row fetched at `fetched_at`, as a seed keeps
@@ -634,6 +826,35 @@ impl MetadataCache {
             Expiry::After(secs) => fetched_at.saturating_add(secs).max(0),
             Expiry::Daily => DAILY,
         };
+        // A row due as soon as it is written, as under the `always` policy,
+        // fetched again as it was, answers every read as before: rewriting
+        // it would only count a write. This process notes it as written, and
+        // its own count, so a check that read it from the repository is not
+        // recorded.
+        let held = match expiry {
+            Expiry::After(secs) if secs <= 0 => {
+                (self.holds_due_row(table, &scope, path, &sha256, checksum_checked)).inspect_err(
+                    |_| {
+                        (self.writes.counted.lock())
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .failed += 1;
+                    },
+                )?
+            }
+            _ => false,
+        };
+        if held {
+            let mut counted =
+                (self.writes.counted.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
+            counted.refetched_due += 1;
+            (self.writes.rows.lock())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    (table, scope.to_string(), path.to_string()),
+                    (Instant::now(), sha256),
+                );
+            return Ok(());
+        }
         let sql = format!(
             "INSERT INTO {}
              (repo_url, path, content, sha256, fetched_at, expires_at, checksum_checked)
@@ -648,30 +869,35 @@ impl MetadataCache {
         );
         // The context names the path only: the scope can contain repository
         // credentials.
-        self.pool.write(|conn| {
-            conn.execute(
-                &sql,
-                params![
-                    scope,
-                    path,
-                    content,
-                    sha256.as_str(),
-                    fetched_at,
-                    expires_at,
-                    checksum_checked
-                ],
-            )
-            .map_err(|source| CacheError::Db {
-                ctx: format!("failed to write metadata cache entry {path}"),
-                source: Box::new(source),
-            })
-        })?;
-        (self.writes.lock())
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                (table, scope.into_owned(), path.to_string()),
-                (Instant::now(), sha256),
-            );
+        let noted = || {
+            (self.writes.rows.lock())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    (table, scope.to_string(), path.to_string()),
+                    (Instant::now(), sha256.clone()),
+                );
+        };
+        self.counted_write(
+            |conn| {
+                conn.execute(
+                    &sql,
+                    params![
+                        scope,
+                        path,
+                        content,
+                        sha256.as_str(),
+                        fetched_at,
+                        expires_at,
+                        checksum_checked
+                    ],
+                )
+                .map_err(|source| CacheError::Db {
+                    ctx: format!("failed to write metadata cache entry {path}"),
+                    source: Box::new(source),
+                })
+            },
+            noted,
+        )?;
         Ok(())
     }
 
@@ -682,7 +908,7 @@ impl MetadataCache {
         self.pool.run(|conn| {
             conn.prepare_cached(
                 "SELECT checked_at, checked_at + rows_stale_in, checked_at - daily_rows_age
-                 FROM snapshot_checks_v3 WHERE project = ?1 AND platform = ?2",
+                 FROM snapshot_checks WHERE project = ?1 AND platform = ?2",
             )
             .and_then(|mut statement| {
                 statement.query_row(params![project, platform], |row| {
@@ -721,7 +947,7 @@ impl MetadataCache {
         self.pool.write(|conn| {
             let mut statement = conn
                 .prepare_cached(
-                    "INSERT INTO snapshot_checks_v3
+                    "INSERT INTO snapshot_checks
                      (project, platform, checked_at, rows_stale_in, daily_rows_age)
                      VALUES (?1, ?2, ?3, ?4 - ?3, ?3 - ?5)
                      ON CONFLICT(project, platform) DO UPDATE SET
@@ -742,7 +968,7 @@ impl MetadataCache {
             }
             let mut statement = conn
                 .prepare_cached(
-                    "UPDATE snapshot_checks_v3 SET
+                    "UPDATE snapshot_checks SET
                      rows_stale_in = CASE WHEN ?3 IS NOT NULL
                          AND (rows_stale_in IS NULL OR checked_at + rows_stale_in > ?3)
                          THEN ?3 - checked_at ELSE rows_stale_in END,
@@ -796,6 +1022,88 @@ impl MetadataCache {
         })
     }
 
+    /// The cache's generation now, and the second, for a resolution that
+    /// read it from `since` on and may read the same again: no other
+    /// process wrote a row since, none fell due, none this process wrote
+    /// since is due already, none of its writes failed, and the clock did
+    /// not go back. `None` otherwise.
+    pub fn unchanged_by_others(
+        &self,
+        since: &WriteCount,
+    ) -> Result<Option<(CacheGeneration, i64)>> {
+        let now = self.write_count()?;
+        let (written, own) = (
+            now.generation.writes - since.generation.writes,
+            now.own.written - since.own.written,
+        );
+        if now.generation.file != since.generation.file
+            || u64::try_from(written).ok() != Some(own)
+            || now.own.failed != since.own.failed
+            || now.own.refetched_due != since.own.refetched_due
+            || since.second > now.second
+            || self.fell_due(since.second, now.second, Some(since.at))?
+        {
+            return Ok(None);
+        }
+        Ok(Some((now.generation, now.second)))
+    }
+
+    /// Whether a resolution that read the cache when it was at
+    /// `generation`, in the second `since`, may read otherwise now: any
+    /// process wrote a row since, or one fell due, or the clock went back
+    /// past `since`, which hides what fell due.
+    pub fn changed_since(&self, since: i64, generation: &CacheGeneration) -> Result<bool> {
+        let now = self.write_count()?;
+        Ok(now.generation != *generation
+            || since > now.second
+            || self.fell_due(since, now.second, None)?)
+    }
+
+    /// Whether a row fell due after the second `since` and by `now`, or,
+    /// with `written`, is one this process wrote from then on that is due
+    /// at `now`.
+    fn fell_due(&self, since: i64, now: i64, written: Option<Instant>) -> Result<bool> {
+        let db = |source| CacheError::Db {
+            ctx: "failed to read when metadata cache rows fall due".to_string(),
+            source: Box::new(source),
+        };
+        self.pool.run(|conn| {
+            for table in [CacheTable::Pom, CacheTable::VersionList, CacheTable::Miss] {
+                let sql = format!(
+                    "SELECT repo_url, path, sha256, fetched_at, expires_at FROM {}
+                     WHERE expires_at < 0 OR (expires_at > ?1 AND expires_at <= ?2)
+                     OR (?3 AND fetched_at >= ?1)",
+                    table.name()
+                );
+                let mut statement = conn.prepare_cached(&sql).map_err(db)?;
+                let mut rows =
+                    (statement.query(params![since, now, written.is_some()])).map_err(db)?;
+                while let Some(row) = rows.next().map_err(db)? {
+                    let (fetched_at, expires_at): (i64, i64) =
+                        (row.get(3).map_err(db)?, row.get(4).map_err(db)?);
+                    if !Self::is_stale(fetched_at, expires_at, now) {
+                        continue;
+                    }
+                    let written_since = |start: Instant| -> Result<bool> {
+                        let (scope, path, sha256): (String, String, String) = (
+                            row.get(0).map_err(db)?,
+                            row.get(1).map_err(db)?,
+                            row.get(2).map_err(db)?,
+                        );
+                        let at = self.written_here(table, &scope, &path, &sha256);
+                        Ok(at.is_some_and(|at| at >= start))
+                    };
+                    if !Self::is_stale(fetched_at, expires_at, since)
+                        || written.map_or(Ok(false), written_since)?
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        })
+    }
+
     /// Whether a row written at `fetched_at` that expires at `expires_at`
     /// is stale at `now`: a `daily` row ([`DAILY`]) once Maven's `daily` policy is due
     /// in this run's zone. A row dated after `now`, as a clock that ran ahead
@@ -840,13 +1148,8 @@ fn init_schema(conn: &Connection) -> crate::error::Result<()> {
         tx.execute_batch(&sql)
             .db_context(|| "failed to initialize metadata cache database")?;
     }
-    // An older raeva neither reads nor writes these tables, so they need
-    // no new generation. A check record counts until the rows it took fall
-    // due, so it goes with the tables that hold them.
     tx.execute_batch(
-        "DROP TABLE IF EXISTS snapshot_checks;
-         DROP TABLE IF EXISTS snapshot_checks_v2;
-         CREATE TABLE IF NOT EXISTS snapshot_checks_v3 (
+        "CREATE TABLE IF NOT EXISTS snapshot_checks (
             project        TEXT NOT NULL,
             platform       TEXT NOT NULL,
             checked_at     INTEGER NOT NULL,
@@ -858,9 +1161,44 @@ fn init_schema(conn: &Connection) -> crate::error::Result<()> {
             project   TEXT PRIMARY KEY,
             sha256    TEXT NOT NULL,
             platforms TEXT NOT NULL
-         )",
+         );
+         CREATE TABLE IF NOT EXISTS cache_writes (
+            file   TEXT NOT NULL,
+            writes INTEGER NOT NULL
+         );
+         INSERT INTO cache_writes SELECT lower(hex(randomblob(16))), 0
+         WHERE NOT EXISTS (SELECT 1 FROM cache_writes)",
     )
     .db_context(|| "failed to initialize metadata cache database")?;
+    // Every write of a row counts, whoever makes it. A table dropped and
+    // made again took its triggers with it, and its rows went uncounted:
+    // the file counts as another one from here.
+    let counted: i64 = tx
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'trigger' AND name LIKE '%_counted'",
+            [],
+            |row| row.get(0),
+        )
+        .db_context(|| "failed to initialize metadata cache database")?;
+    if counted < 9 {
+        tx.execute(
+            "UPDATE cache_writes SET file = lower(hex(randomblob(16)))",
+            [],
+        )
+        .db_context(|| "failed to initialize metadata cache database")?;
+    }
+    for table in [CacheTable::Pom, CacheTable::VersionList, CacheTable::Miss] {
+        for event in ["INSERT", "UPDATE", "DELETE"] {
+            let sql = format!(
+                "CREATE TRIGGER IF NOT EXISTS {table}_{event}_counted AFTER {event} ON {table}
+                 BEGIN UPDATE cache_writes SET writes = writes + 1; END",
+                table = table.name(),
+                event = event.to_ascii_lowercase(),
+            );
+            tx.execute_batch(&sql)
+                .db_context(|| "failed to initialize metadata cache database")?;
+        }
+    }
     let generation: i64 = tx
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .db_context(|| "failed to read the database generation")?;
@@ -890,7 +1228,7 @@ mod tests {
     use rusqlite::params;
 
     use super::{
-        CacheTable, Expiry, KeyedDigest, MetadataCache, RowsDue, SnapshotCheck,
+        CacheGeneration, CacheTable, Expiry, KeyedDigest, MetadataCache, RowsDue, SnapshotCheck,
         acquire_bootstrap_lock,
     };
 
@@ -967,6 +1305,7 @@ mod tests {
     /// one that wrote it: fetched at 22:30 UTC on 2025-11-23 by a run in
     /// UTC, it is fresh at 23:30 UTC there, and due then in Oslo, where the
     /// next day began at 23:00 UTC.
+    // `TZ` sets chrono's local zone only on Unix.
     #[cfg(unix)]
     #[test]
     fn a_daily_row_is_due_by_the_zone_that_reads_it() {
@@ -1014,62 +1353,6 @@ mod tests {
                 "{zone}: {said}"
             );
         }
-    }
-
-    /// A row 0.5.3 wrote, in its own table, is never read: its `daily`
-    /// expiry was fixed in the zone of the run that fetched it.
-    #[test]
-    fn a_row_of_0_5_3_is_not_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("metadata.db");
-        let old = rusqlite::Connection::open(&path).unwrap();
-        old.execute_batch(
-            "CREATE TABLE version_list_cache_v3 (repo_url TEXT NOT NULL, path TEXT NOT NULL,
-             sha256 TEXT NOT NULL, fetched_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
-             checksum_checked INTEGER NOT NULL, content BLOB NOT NULL,
-             PRIMARY KEY (repo_url, path))",
-        )
-        .unwrap();
-        let content = b"<metadata/>";
-        let sha256 = rv_maven_types::Sha256::from_bytes(content);
-        old.execute(
-            "INSERT INTO version_list_cache_v3 VALUES ('s', 'g/a/maven-metadata.xml', ?1,
-             unixepoch(), unixepoch() + 3600, 1, ?2)",
-            params![sha256.as_str(), &content[..]],
-        )
-        .unwrap();
-        drop(old);
-        let cache = MetadataCache::new(&path).unwrap();
-        let read = cache.get(CacheTable::VersionList, "s", "g/a/maven-metadata.xml");
-        assert!(read.unwrap().is_none());
-    }
-
-    /// A SNAPSHOT check record an earlier 0.6 candidate kept counted rows of
-    /// the tables before these, so it is dropped, and the check is due.
-    #[test]
-    fn an_older_snapshot_check_record_is_dropped() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("metadata.db");
-        let old = rusqlite::Connection::open(&path).unwrap();
-        old.execute_batch(
-            "CREATE TABLE snapshot_checks_v2 (project TEXT NOT NULL, platform TEXT NOT NULL,
-             checked_at INTEGER NOT NULL, rows_stale_in INTEGER, daily_rows_age INTEGER,
-             PRIMARY KEY (project, platform));
-             INSERT INTO snapshot_checks_v2 VALUES ('p', 'linux-x86_64', unixepoch(), 3600, NULL);",
-        )
-        .unwrap();
-        drop(old);
-        let cache = MetadataCache::new(&path).unwrap();
-        assert!(cache.snapshot_check("p", "linux-x86_64").unwrap().is_none());
-        let db = rusqlite::Connection::open(&path).unwrap();
-        let left: i64 = db
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE name = 'snapshot_checks_v2'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(left, 0);
     }
 
     #[test]
@@ -1312,7 +1595,7 @@ mod tests {
         );
         let conn = rusqlite::Connection::open(&path).unwrap();
         let rows: i64 = conn
-            .query_row("SELECT count(*) FROM pom_cache_v5", [], |row| row.get(0))
+            .query_row("SELECT count(*) FROM pom_cache", [], |row| row.get(0))
             .unwrap();
         assert_eq!(rows, 1);
     }
@@ -1337,7 +1620,7 @@ mod tests {
             )
             .unwrap();
         let peer = rusqlite::Connection::open(&path).unwrap();
-        peer.execute("UPDATE pom_cache_v5 SET content = x'00'", [])
+        peer.execute("UPDATE pom_cache SET content = x'00'", [])
             .unwrap();
         peer.pragma_update(None, "user_version", super::CACHE.generation + 1)
             .unwrap();
@@ -1433,7 +1716,7 @@ mod tests {
         rusqlite::Connection::open(&path)
             .unwrap()
             .execute(
-                "INSERT INTO pom_cache_v5
+                "INSERT INTO pom_cache
                  (repo_url, path, content, sha256, fetched_at, expires_at, checksum_checked)
                  VALUES (?1, ?2, ?3, ?4, unixepoch(), unixepoch() + 3600, 1)",
                 params![
@@ -1457,6 +1740,123 @@ mod tests {
         assert!(holds(theirs, None) && !holds(theirs, Some(earlier)));
     }
 
+    /// A check that read the cache counts as unchanged through its own
+    /// writes, and through another process's before it began, but not
+    /// through one while it ran; any write after it changes the cache for
+    /// the next check, and so does a cache or a table made again.
+    #[test]
+    fn a_row_due_when_written_fetched_again_as_it_was_moves_no_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = MetadataCache::new(&dir.path().join("metadata.db")).unwrap();
+        let path = "g/a/1-SNAPSHOT/maven-metadata.xml";
+        let insert = |content: &[u8], expiry: Expiry, checked: bool| {
+            (cache.insert(
+                CacheTable::VersionList,
+                "https://repo.example/",
+                path,
+                content,
+                expiry,
+                checked,
+            ))
+            .unwrap();
+        };
+        insert(b"<metadata/>", Expiry::After(0), true);
+        let begun = cache.write_count().unwrap();
+        let (generation, second) = cache.unchanged_by_others(&begun).unwrap().unwrap();
+        insert(b"<metadata/>", Expiry::After(0), true);
+        // Another process sees no change; this one read the repository.
+        assert!(!cache.changed_since(second, &generation).unwrap());
+        assert!(cache.unchanged_by_others(&begun).unwrap().is_none());
+        // Another checksum state, other content, or a row not due at once,
+        // in the table or as fetched, is written.
+        insert(b"<metadata/>", Expiry::After(3600), false);
+        for (content, expiry, checked) in [
+            (&b"<metadata/>"[..], Expiry::After(0), false),
+            (&b"<metadata/>"[..], Expiry::After(0), true),
+            (
+                b"<metadata><versioning/></metadata>",
+                Expiry::After(0),
+                true,
+            ),
+            (
+                b"<metadata><versioning/></metadata>",
+                Expiry::After(60),
+                true,
+            ),
+        ] {
+            let begun = cache.write_count().unwrap();
+            let (generation, second) = cache.unchanged_by_others(&begun).unwrap().unwrap();
+            insert(content, expiry, checked);
+            assert!(cache.changed_since(second, &generation).unwrap());
+        }
+    }
+
+    #[test]
+    fn the_cache_counts_who_wrote_since_a_check_began() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metadata.db");
+        let cache = MetadataCache::new(&path).unwrap();
+        let insert = |path: &str| {
+            let expiry = Expiry::After(3600);
+            (cache.insert(
+                CacheTable::Pom,
+                "https://repo.example/",
+                path,
+                b"<pom/>",
+                expiry,
+                true,
+            ))
+            .unwrap();
+        };
+        let peer = rusqlite::Connection::open(&path).unwrap();
+        let foreign = || {
+            peer.execute("UPDATE pom_cache SET checksum_checked = 1", [])
+                .unwrap()
+        };
+        insert("g/a/1/a-1.pom");
+        // Another process's write just before the check began counts not.
+        assert!(foreign() > 0);
+        let begun = cache.write_count().unwrap();
+        insert("g/a/2/a-2.pom");
+        insert("g/a/2/a-2.pom");
+        cache
+            .get(CacheTable::Pom, "https://repo.example/", "g/a/9/a-9.pom")
+            .unwrap();
+        let (generation, second) = cache.unchanged_by_others(&begun).unwrap().unwrap();
+        assert!(!cache.changed_since(second, &generation).unwrap());
+
+        assert!(foreign() > 0);
+        assert!(cache.changed_since(second, &generation).unwrap());
+        assert!(cache.unchanged_by_others(&begun).unwrap().is_none());
+        let begun = cache.write_count().unwrap();
+        let (generation, second) = cache.unchanged_by_others(&begun).unwrap().unwrap();
+        // A second the clock has not reached: it went back since.
+        assert!(cache.changed_since(second + 3600, &generation).unwrap());
+        insert("g/a/3/a-3.pom");
+        assert!(cache.changed_since(second, &generation).unwrap());
+
+        let text = generation.to_string();
+        assert_eq!(text.parse::<CacheGeneration>(), Ok(generation.clone()));
+        drop((cache, peer));
+        std::fs::remove_file(&path).unwrap();
+        let again = MetadataCache::new(&path).unwrap();
+        let mut renewed = again.write_count().unwrap().generation;
+        renewed.writes = generation.writes;
+        assert_ne!(renewed, generation);
+
+        // A table dropped from outside, which no trigger sees, and made
+        // again on the next open.
+        let before = again.write_count().unwrap().generation;
+        drop(again);
+        let outside = rusqlite::Connection::open(&path).unwrap();
+        outside.execute_batch("DROP TABLE pom_cache").unwrap();
+        drop(outside);
+        let reopened = MetadataCache::new(&path).unwrap();
+        let after = reopened.write_count().unwrap().generation;
+        assert_eq!(after.writes, before.writes);
+        assert_ne!(after, before);
+    }
+
     /// A row this process wrote that another process then replaced with
     /// other bytes is not this run's: neither a read nor `holds` takes it for
     /// one, while the row holds the replacement.
@@ -1475,7 +1875,7 @@ mod tests {
             rusqlite::Connection::open(&path)
                 .unwrap()
                 .execute(
-                    "UPDATE pom_cache_v5 SET content = ?1, sha256 = ?2 WHERE path = ?3",
+                    "UPDATE pom_cache SET content = ?1, sha256 = ?2 WHERE path = ?3",
                     params![
                         content,
                         rv_maven_types::Sha256::from_bytes(content).as_str(),
@@ -1553,7 +1953,7 @@ mod tests {
                 .unwrap()[0]
         );
         let conn = rusqlite::Connection::open(&path).unwrap();
-        conn.execute("UPDATE pom_cache_v5 SET fetched_at = ?1 + 600", [now])
+        conn.execute("UPDATE pom_cache SET fetched_at = ?1 + 600", [now])
             .unwrap();
         assert!(!holds(None) && !holds(Some(start)));
         let entry = cache.get(CacheTable::Pom, scope, pom).unwrap().unwrap();

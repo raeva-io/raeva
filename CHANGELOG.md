@@ -5,6 +5,102 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-07
+
+### Breaking
+
+- `raeva.lock` is schema 11. `raeva sync --frozen` refuses a lock written
+  by raeva 0.6 (exit 3); a plain `raeva sync` writes it again.
+- Every `raeva.lock` row pins its file by SHA-256; a row with only a SHA-1
+  is refused (exit 3). `export-checksums` writes `checksums.sha256` alone,
+  its JSON is `path`, `count` and `maven_properties`, and `lock verify`
+  JSON drops `no_checksum` and `no_checksum_artifacts`.
+- The store index and the metadata cache of an older raeva are not
+  upgraded but start anew: the first run on such a home goes online, and
+  a seed saved by 0.6.1 is not restored.
+- An `[[auth]]` entry without an id lists the URLs it is for in `urls`,
+  so that credential goes only to requests under them; raeva no longer
+  works them out from `settings.xml`.
+- `[plugins] trace` is replaced by `[plugins] record`, which `raeva sync
+  --build ... --record` writes; a `raeva.toml` with `trace` is refused
+  (exit 3).
+- `[lock] maven` takes an exact release such as `"3.9.16"`, and default
+  plugin versions come from that release's jars. A line alone is the
+  newest release raeva follows: `"3.9"` is 3.9.16, was 3.9.12, so default
+  plugin versions move.
+
+### Added
+
+- `raeva sync --build <phases>` locks the plugins of that build. It asks
+  the launcher (`./mvnw`, else `mvn`) which Maven it runs, writes
+  `[plugins] lock = true`, the goals and that release into `raeva.toml`
+  and resolves from that Maven's own jars; `--record` also records the
+  build. A failed or stopped sync, also a plain one that records, leaves
+  both files as it found them; one stopped after it kept them exits 0.
+- `raeva mvn <args>` checks `raeva.lock` as `sync --frozen` does, with the
+  `-D`, `-P` and `-s` among the arguments, then runs Maven with `-o` on a
+  fresh copy of the locked files, and exits with Maven's status. It
+  refuses a launcher whose Maven is not the locked release (exit 7), and
+  after a failed build names what Maven missed.
+- `raeva sync --build` and a passing `raeva mvn` end with `raeva.lock pins
+  N files, M of them plugin files; K repository requests made by raeva`.
+  A plain `raeva sync` of a project whose plugins are not locked says how
+  to lock them.
+- `raeva lock diff --check --policy BASE.toml BASE.lock NEW.lock` fails a
+  pull request (exit 1) whose lock changes the bytes of a pinned release
+  file, takes a file from a new origin, or moves a file to another origin,
+  with a hint for each failure. Maven Central's two names count as one.
+- `raeva lock push`, a preview, sends the lock's packages to an org's
+  inventory in raeva Cloud. It is the only command that talks to Cloud.
+- `raeva store gc [--dry-run]` removes stored files no project's lock or
+  recent use needs, and nothing until the store's use record is 30 days
+  old.
+- `raeva seed save` carries what the frozen check of a locked build reads,
+  so it runs offline from a restored seed.
+- `raeva doctor` checks a repository's credentials by asking for a release
+  POM `raeva.lock` pins from it, else for metadata.
+
+### Changed
+
+- A cold `raeva sync` reads dependency POMs ahead of its walk, so it waits
+  for fewer in a row (spring-petclinic at 80 ms per request: 11.5 s to
+  5.4 s).
+- A warm `raeva sync --frozen` asks for nothing it holds: it first checks
+  an unchanged lock from the store and cached answers, so it also passes
+  behind a firewall or a repository answering 503.
+- A lone 429, 502, 503 or 504 without `Retry-After` is asked again after
+  0.25 s instead of holding back every request to its host for 5 to
+  7.5 s; Maven's waits of 5, 10 and 15 s start once such answers repeat.
+- A `-D` or `-P` option makes the lock out of date only where it changes
+  what raeva resolves.
+- A jar is asked of the declared repositories in order, as Maven asks it,
+  and a repository's 404 for a file holds for its update policy.
+
+### Fixed
+
+- Ctrl-C or SIGTERM stops a command within about a second, also one busy
+  building a model.
+- A repository whose connections time out no longer stops a sync after
+  its retries: the search goes on at the next repository.
+- A repository URL names one repository whatever the case of its scheme
+  and host and with or without the default port: such a change no longer
+  makes the lock out of date.
+- A stored file answers for the repository id and URL that served it,
+  and a pinned one also under Maven Central's other name; a frozen check
+  reaches a pinned file through every id declared at the lock's URL.
+- raeva's own messages mask the userinfo of a URL they quote.
+- A `config.toml` `[[auth]]` entry with an id and no `urls` goes only to
+  origins where your `config.toml` declares that id, if it does
+  (`ID_CREDENTIAL_WITHHELD`); settings.xml does not bind it.
+- No `config.toml` credential goes over plain HTTP through a proxy of a
+  settings file the checkout selects.
+- A repository URL's trust comes from every value the URL reads, so a
+  fetched POM cannot choose the host that receives an id's credential.
+- `${os.detected.*}` is set only in a build that loads os-maven-plugin, as
+  in Maven; without it, a dependency whose coordinate keeps one fails the
+  sync (exit 5), naming the dependency and the property.
+- A command raeva suggests carries the run's `-C`.
+
 ## [0.6.1] - 2026-11-26
 
 `raeva.lock` is schema 10. After you upgrade, run `raeva sync` once and
@@ -130,7 +226,7 @@ editing it. This is how it works now.
 - `[lock] maven = "3.10"`, or a Maven Wrapper for 3.10, resolves as Maven
   3.10.0 does. The lock records the line, and `--frozen` refuses a lock
   resolved under the other one
-  ([Maven line](docs/configuration.md#maven-line)).
+  ([Maven line](docs/configuration.md#maven-line-and-release)).
 - raeva reads Maven's options as `mvn` does: it sources the mavenrc files
   with `/bin/sh` (`cmd` on Windows), then reads `MAVEN_ARGS`,
   `.mvn/maven.config` (`-D`, `-P` and `-s`), `.mvn/jvm.config`, and the
@@ -808,6 +904,7 @@ Initial public release.
 - TLS trust is delegated to the OS trust store on every platform via
   `rustls-tls-native-roots`.
 
+[0.7.0]: https://github.com/raeva-io/raeva/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/raeva-io/raeva/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/raeva-io/raeva/compare/v0.5.3...v0.6.0
 [0.5.3]: https://github.com/raeva-io/raeva/compare/v0.5.2...v0.5.3

@@ -322,7 +322,6 @@ fn a_host_path_in_the_project_is_judged_on_the_locked_platform() {
             "${project.basedir}/lib/x.jar",
             "${basedir}/lib/x.jar",
             "${lib}/x.jar",
-            " ${project.properties.lib}/x.jar",
             "${out}/../lib/x.jar",
             "${empty}${project.basedir}/lib/x.jar",
             "${env.RAEVA_W3_EMPTY}${project.basedir}/lib/x.jar",

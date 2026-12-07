@@ -1,0 +1,16 @@
+{
+  "exit_code": 0,
+  "stdout": {
+    "data": {
+      "branch": "main",
+      "commit": "3f2a9c1e5b7d4f6a8c0e2b4d6f8a0c2e4b6d8f0a",
+      "created": true,
+      "current": true,
+      "id": "0193b0d2-5d6e-7c8a-9b1c-2d3e4f5a6b7c",
+      "project": "payments",
+      "url": "/orgs/acme/inventory/pushes/0193b0d2-5d6e-7c8a-9b1c-2d3e4f5a6b7c",
+      "warnings": []
+    },
+    "success": true
+  }
+}

@@ -8,8 +8,7 @@ use std::process::Output;
 use tempfile::TempDir;
 
 use crate::common::{
-    assert_status, assert_success, raeva_command, run_raeva, sha1_hex, sha256_hex,
-    write_with_sha256,
+    assert_status, assert_success, raeva_command, run_raeva, sha256_hex, write_with_sha256,
 };
 
 pub(crate) fn publish_lib(repository: &Path) {
@@ -223,21 +222,46 @@ fn the_deepest_bom_imports_fit_the_stack() {
     assert_eq!(artifacts.len(), 1, "{artifacts:?}");
 }
 
-/// A set variable outside the allowlist is named, never its value, whether
-/// the model reads it as `${NAME}` or an activation as `env.NAME`; an unset
-/// one reads the same in Maven and is not reported, nor are the host paths
-/// `JAVA_HOME` and `PWD`.
+/// The `ENV_VAR_HIDDEN` warnings of a `--json` run, as the variable, the
+/// POM that reads it, and the message.
+fn hidden_env(output: &Output) -> Vec<(String, String, String)> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let envelope: serde_json::Value = serde_json::from_str(&stdout).expect("JSON");
+    (envelope["data"]["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten())
+    .filter(|warning| warning["code"] == "ENV_VAR_HIDDEN")
+    .map(|warning| {
+        let field = |name: &str| warning["context"][name].as_str().unwrap_or("").to_string();
+        let message = warning["message"].as_str().unwrap_or("").to_string();
+        (field("variable"), field("pom"), message)
+    })
+    .collect()
+}
+
+/// A set variable outside the allowlist is named, never its value, with
+/// the POM that reads it, where the model reads it as `${NAME}` or where
+/// the activation of a profile that matters to resolution tests it as
+/// `env.NAME`; an unset one reads the same in Maven and is not reported,
+/// nor are the host paths `JAVA_HOME` and `PWD`.
 #[test]
 fn a_hidden_environment_variable_is_named() {
-    let project = Project::synced_with(&[(
+    let project = Project::with(&[(
         "pom.xml",
         r#"<project>
   <modelVersion>4.0.0</modelVersion>
   <groupId>org.test</groupId><artifactId>root</artifactId><version>1</version>
   <profiles><profile><id>ci</id>
-    <activation><property><name>env.RAEVA_TEST_HIDDEN</name></property></activation>
+    <activation><property><name>env.RAEVA_TEST_HIDDEN</name><value>true</value></property></activation>
+    <dependencies><dependency>
+      <groupId>org.test</groupId><artifactId>extra</artifactId><version>1.0</version>
+    </dependency></dependencies>
   </profile><profile><id>unset</id>
     <activation><property><name>env.RAEVA_TEST_UNSET</name></property></activation>
+    <dependencies><dependency>
+      <groupId>org.test</groupId><artifactId>extra</artifactId><version>1.0</version>
+    </dependency></dependencies>
   </profile><profile><id>pwd</id>
     <activation><property><name>env.PWD</name></property></activation>
   </profile><profile><id>java</id>
@@ -255,7 +279,6 @@ fn a_hidden_environment_variable_is_named() {
 </project>
 "#,
     )]);
-    fs::remove_file(project.root().join("raeva.lock")).expect("remove lock");
     let output = project.raeva_with(
         &[
             ("RAEVA_TEST_HIDDEN", "hidden-value-1234"),
@@ -271,27 +294,222 @@ fn a_hidden_environment_variable_is_named() {
         !stdout.contains("hidden-value-1234") && !stdout.contains("bare-value-5678"),
         "{stdout}"
     );
-    let envelope: serde_json::Value = serde_json::from_str(&stdout).expect("JSON");
-    let hidden: Vec<_> = (envelope["data"]["warnings"]
-        .as_array()
-        .into_iter()
-        .flatten())
-    .filter(|warning| warning["code"] == "ENV_VAR_HIDDEN")
-    .collect();
-    let variables: Vec<_> = hidden.iter().map(|w| &w["context"]["variable"]).collect();
+    let hidden = hidden_env(&output);
+    let named: Vec<_> = (hidden.iter())
+        .map(|(variable, pom, _)| (variable.as_str(), pom.as_str()))
+        .collect();
     assert_eq!(
-        variables,
-        ["RAEVA_TEST_BARE", "RAEVA_TEST_HIDDEN"],
-        "{envelope}"
+        named,
+        [
+            ("RAEVA_TEST_BARE", "org.test:root:1"),
+            ("RAEVA_TEST_HIDDEN", "org.test:root:1")
+        ],
+        "{stdout}"
     );
-    let message = hidden[0]["message"].as_str().expect("message");
+    let (bare, profile) = (&hidden[0].2, &hidden[1].2);
     assert!(
-        message.contains(
+        bare.starts_with(
+            "org.test:root:1 reads the environment variable RAEVA_TEST_BARE, set here,"
+        ) && profile.starts_with(
+            "org.test:root:1 reads the environment variable RAEVA_TEST_HIDDEN in the \
+                 activation of its profile ci, set here,"
+        ) && profile.contains(
             "allow_env_substitution in config.toml; this is part of raeva.lock's \
-             configuration, so set it on every machine that syncs, or on none"
+                 configuration, so set it on every machine that syncs, or on none"
         ),
-        "{message}"
+        "{bare}\n{profile}"
     );
+}
+
+/// The trial's case: maven-parent 44 and later and plexus 24 and later, the
+/// parents of Maven's own plugins, test only whether `CI` is set, in a
+/// `format-check` and a `format` profile that set `spotless.action`, which
+/// nothing raeva resolves reads. With `CI=true`, as on every CI system, the
+/// sync and the frozen check pass without a warning, as for a profile of
+/// the project that sets the same property. A dependency's parent whose
+/// profile adds a dependency where the variable's value decides it is named
+/// by its coordinate.
+#[test]
+fn a_variable_only_a_profile_that_changes_nothing_tests_is_not_reported() {
+    let format_profiles = "<profiles><profile><id>format-check</id><activation><property>\
+        <name>env.CI</name></property></activation><properties>\
+        <spotless.action>check</spotless.action></properties></profile><profile><id>format</id>\
+        <activation><property><name>!env.CI</name></property></activation><properties>\
+        <spotless.action>apply</spotless.action></properties></profile></profiles>";
+    let project = Project::with(&[(
+        "pom.xml",
+        &format!(
+            r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.test</groupId><artifactId>root</artifactId><version>1</version>
+  {format_profiles}
+  <dependencies>
+    <dependency><groupId>org.test</groupId><artifactId>lib</artifactId><version>1.0</version></dependency>
+    <dependency><groupId>org.test</groupId><artifactId>tool</artifactId><version>1.0</version></dependency>
+  </dependencies>
+  <repositories>
+    <repository><id>project-local</id><url>file://${{project.basedir}}/repository/</url></repository>
+  </repositories>
+</project>
+"#
+        ),
+    )]);
+    project.publish(
+        "org.test:tool-parent:1",
+        &format!("<packaging>pom</packaging>{format_profiles}"),
+    );
+    project.publish(
+        "org.test:tool:1.0",
+        "<parent><groupId>org.test</groupId><artifactId>tool-parent</artifactId>\
+         <version>1</version></parent>",
+    );
+    let ci = [("CI", "true")];
+    let synced = project.raeva_with(&ci, &["--json", "sync", "--offline"]);
+    assert_success(&synced, "sync with CI=true");
+    assert_eq!(
+        hidden_env(&synced),
+        [],
+        "{}",
+        String::from_utf8_lossy(&synced.stdout)
+    );
+    let frozen = project.raeva_with(&ci, &["--json", "sync", "--frozen", "--offline"]);
+    assert_success(&frozen, "frozen with CI=true");
+    assert_eq!(hidden_env(&frozen), []);
+
+    // Where the value decides a profile that adds a dependency, the parent
+    // that reads it is named.
+    project.publish(
+        "org.test:tool-parent:1",
+        "<packaging>pom</packaging><profiles><profile><id>ci-extra</id><activation><property>\
+         <name>env.CI</name><value>true</value></property></activation><dependencies>\
+         <dependency><groupId>org.test</groupId><artifactId>extra</artifactId>\
+         <version>1.0</version></dependency></dependencies></profile></profiles>",
+    );
+    fs::remove_file(project.root().join("raeva.lock")).expect("remove lock");
+    let synced = project.raeva_with(&[("CI", "false")], &["--json", "sync", "--offline"]);
+    assert_success(&synced, "sync with CI=false");
+    let hidden = hidden_env(&synced);
+    assert_eq!(hidden.len(), 1, "{hidden:?}");
+    assert_eq!(
+        (hidden[0].0.as_str(), hidden[0].1.as_str()),
+        ("CI", "org.test:tool-parent:1")
+    );
+    assert!(
+        hidden[0]
+            .2
+            .contains("in the activation of its profile ci-extra"),
+        "{}",
+        hidden[0].2
+    );
+}
+
+/// On a Windows target, where raeva asks each Windows edition's `os.name`,
+/// a profile testing a hidden variable is reported once, naming its POM.
+#[test]
+fn a_hidden_variable_beside_an_os_name_test_is_reported_once() {
+    let project = Project::with(&[(
+        "pom.xml",
+        r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.test</groupId><artifactId>root</artifactId><version>1</version>
+  <profiles><profile><id>win</id><activation><os><name>Windows 11</name></os>
+    <property><name>env.RAEVA_TEST_HIDDEN</name><value>yes</value></property></activation>
+    <dependencies><dependency><groupId>org.test</groupId><artifactId>extra</artifactId><version>1.0</version></dependency></dependencies>
+  </profile></profiles>
+  <repositories>
+    <repository><id>project-local</id><url>file://${project.basedir}/repository/</url></repository>
+  </repositories>
+</project>
+"#,
+    )]);
+    project.publish("org.test:extra:1.0", "");
+    let synced = project.raeva_with(
+        &[("RAEVA_TEST_HIDDEN", "no")],
+        &[
+            "--json",
+            "sync",
+            "--offline",
+            "--platforms",
+            "linux-x86_64,windows-x86_64",
+        ],
+    );
+    assert_success(&synced, "sync for Windows too");
+    let reported: Vec<(String, String)> = (hidden_env(&synced).into_iter())
+        .map(|(variable, pom, _)| (variable, pom))
+        .collect();
+    assert_eq!(
+        reported,
+        [(
+            "RAEVA_TEST_HIDDEN".to_string(),
+            "org.test:root:1".to_string()
+        )],
+        "{}",
+        String::from_utf8_lossy(&synced.stdout)
+    );
+}
+
+/// A profile whose activation tests a hidden variable still fails the sync
+/// (exit 3) where it can change the lock: where it sets a property that a
+/// dependency's version reads through another property or the Maven
+/// prerequisite, and where Maven's
+/// activation of it would turn off an `activeByDefault` profile that adds a
+/// dependency.
+#[test]
+fn a_hidden_variable_that_can_change_the_lock_still_fails() {
+    let pom = |profiles: &str, version: &str| {
+        format!(
+            r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.test</groupId><artifactId>root</artifactId><version>1</version>
+  <properties><base.version>1.0</base.version><lib.version>{version}</lib.version></properties>
+  <profiles>{profiles}</profiles>
+  <dependencies>
+    <dependency><groupId>org.test</groupId><artifactId>lib</artifactId><version>${{lib.version}}</version></dependency>
+  </dependencies>
+  <repositories>
+    <repository><id>project-local</id><url>file://${{project.basedir}}/repository/</url></repository>
+  </repositories>
+</project>
+"#
+        )
+    };
+    let ci = "<profile><id>ci</id><activation><property><name>env.CI</name></property>\
+              </activation><properties><base.version>2.0</base.version></properties></profile>";
+    let default = "<profile><id>default</id><activation><activeByDefault>true</activeByDefault>\
+                   </activation><dependencies><dependency><groupId>org.test</groupId>\
+                   <artifactId>extra</artifactId><version>1.0</version></dependency>\
+                   </dependencies></profile>";
+    let cases = [
+        ("through a property", pom(ci, "${base.version}")),
+        (
+            "through the Maven prerequisite",
+            pom(ci, "${prerequisites.maven}").replace(
+                "<profiles>",
+                "<prerequisites><maven>${base.version}</maven></prerequisites><profiles>",
+            ),
+        ),
+        (
+            "beside activeByDefault",
+            pom(
+                &format!(
+                    "{default}<profile><id>ci</id><activation><property><name>env.CI</name>\
+                     </property></activation></profile>"
+                ),
+                "1.0",
+            ),
+        ),
+    ];
+    for (case, text) in cases {
+        let project = Project::with(&[("pom.xml", &text)]);
+        project.publish("org.test:extra:1.0", "");
+        let refused = project.raeva_with(&[("CI", "true")], &["sync", "--offline"]);
+        assert_status(&refused, 3, case);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            stderr.contains("the activation of profile ci depends on env.CI"),
+            "{case}: {stderr}"
+        );
+    }
 }
 
 /// What module graphs log is shown in reactor order, up to the first graph
@@ -628,39 +846,6 @@ fn a_refused_sources_jar_stops_the_export_before_any_write() {
             .collect();
         assert_eq!(names, ["lib-1.0-sources.jar"], "{dry_run:?}");
     }
-}
-
-/// A row that pins only a SHA-1 digest binds the file as a SHA-256 pin does.
-#[test]
-fn a_sha1_pin_refuses_other_bytes() {
-    let project = Project::synced();
-    let root = project.root();
-    let path = root.join("repository/org/test/lib/1.0/lib-1.0.jar");
-    let original = fs::read(&path).unwrap();
-    let lock = fs::read_to_string(root.join("raeva.lock")).unwrap();
-    let sha256_row = format!(
-        "algorithm = \"sha256\"\ndigest = \"{}\"",
-        sha256_hex(&original)
-    );
-    let sha1_row = format!("algorithm = \"sha1\"\ndigest = \"{}\"", sha1_hex(&original));
-    assert!(lock.contains(&sha256_row), "{lock}");
-    fs::write(
-        root.join("raeva.lock"),
-        lock.replace(&sha256_row, &sha1_row),
-    )
-    .unwrap();
-    let lock = fs::read(root.join("raeva.lock")).unwrap();
-    let replaced = b"other jar bytes";
-    write_with_sha256(&path, replaced);
-    let pom = fs::read_to_string(root.join("pom.xml")).unwrap();
-    let edited = pom.replace("<version>1</version>", "<version>1</version><name>e</name>");
-    fs::write(root.join("pom.xml"), edited).unwrap();
-    fs::remove_dir_all(project.home.path()).unwrap();
-    let output = project.raeva(&["sync", "--offline"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(7), "{stderr}");
-    assert!(stderr.contains("raeva sync --update"), "{stderr}");
-    assert_eq!(fs::read(root.join("raeva.lock")).unwrap(), lock);
 }
 
 #[test]

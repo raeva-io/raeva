@@ -18,6 +18,9 @@ pub(crate) struct PluginInputs {
     /// Whether the build keeps a plugin model, and not only the plugin
     /// repositories Maven 3.9 validates.
     pub(crate) model: bool,
+    /// Whether the build keeps it only for its build extensions, so that
+    /// without any it uses no plugin repository.
+    pub(crate) extensions_only: bool,
     pub(crate) plugins: BuildPlugins,
     pub(crate) plugin_repositories: Vec<Repository>,
     pub(crate) info: ProjectInfo,
@@ -34,7 +37,7 @@ impl Project {
     /// and [`EffectivePlugins::management_reads`] instead of being recorded
     /// in the environment the project was built in.
     pub fn plugins(&self) -> Result<Option<EffectivePlugins>, PomError> {
-        self.plugins_with(|mode| super::lifecycle::lifecycle_plugins(&self.packaging, mode))
+        self.plugins_with(|release| super::lifecycle::lifecycle_plugins(&self.packaging, release))
     }
 
     /// [`Self::plugins`] for a packaging a build extension maps: the
@@ -42,19 +45,21 @@ impl Project {
     /// `LifecycleMapping` for the packaging.
     pub fn plugins_with_mapping(
         &self,
-        mapping: &[super::MappedMojo],
+        mapping: &super::LifecycleMapping,
     ) -> Result<Option<EffectivePlugins>, PomError> {
-        self.plugins_with(|mode| Some(super::lifecycle::mapped_lifecycle_plugins(mapping, mode)))
+        self.plugins_with(|release| {
+            Some(super::lifecycle::mapped_lifecycle_plugins(mapping, release))
+        })
     }
 
     fn plugins_with(
         &self,
-        defaults: impl FnOnce(rv_maven_types::MavenMode) -> Option<Vec<Plugin>>,
+        defaults: impl FnOnce(&crate::MavenRelease) -> Option<Vec<Plugin>>,
     ) -> Result<Option<EffectivePlugins>, PomError> {
         let Some(inputs) = (self.plugin_inputs.as_deref()).filter(|inputs| inputs.model) else {
             return Ok(None);
         };
-        let defaults = defaults(inputs.info.environment.maven_mode());
+        let defaults = defaults(inputs.info.environment.maven_release());
         if let Some(error) = &inputs.plugins.error {
             return Err(PomError::InvalidModel(error.clone()));
         }
@@ -98,10 +103,15 @@ impl Project {
         let extensions = (inputs.plugins.extensions.iter())
             .map(|extension| interpolation.extension(extension))
             .collect::<Result<Vec<_>, _>>()?;
+        // A model kept for its build extensions uses its plugin
+        // repositories when it has some, which a plugin's `<extensions>`
+        // decides only once management is merged, below.
+        let pending = inputs.extensions_only && extensions.is_empty();
         let plugin_repositories = crate::project::repositories::resolve_repositories(
             inputs.plugin_repositories.clone(),
             &self.properties,
             &info,
+            !pending,
         )?;
         crate::file_transport::reject_hosts("plugin repository", &plugin_repositories, false)?;
         let mut extension_reads = info.environment.take_reads();
@@ -111,6 +121,25 @@ impl Project {
         super::merge::inject_management(&mut plugins, &management);
         if let Some(defaults) = &defaults {
             super::merge::inject_lifecycle(&mut plugins, &management, defaults);
+            // Maven's reporting converter manages maven-site-plugin, without
+            // a version, where no build plugin is it, and every build then
+            // resolves its newest version: so only a lifecycle mapping with
+            // a `site` lifecycle of its own can leave it out.
+            let site = |plugin: &&Plugin| {
+                plugin.group_id == super::DEFAULT_PLUGIN_GROUP
+                    && plugin.artifact_id == "maven-site-plugin"
+            };
+            if !plugins.iter().any(|plugin| site(&plugin))
+                && !(management.iter().filter(site)).any(|plugin| plugin.version.is_some())
+            {
+                return Err(PomError::Unlockable(format!(
+                    "the lifecycle mapping of packaging '{}' binds no maven-site-plugin, so \
+                     Maven resolves the newest maven-site-plugin in every build: declare \
+                     org.apache.maven.plugins:maven-site-plugin with a version in \
+                     <pluginManagement>",
+                    rv_maven_types::bounded(&self.packaging)
+                )));
+            }
         }
         // Maven's refusal comes before what raeva cannot lock of a plugin.
         for plugin in &plugins {
@@ -148,6 +177,14 @@ impl Project {
         }
         for plugin in &plugins {
             host_reads.extend(management_reads.remove(&plugin.key()).into_iter().flatten());
+        }
+        if pending && plugins.iter().any(Plugin::is_extensions) {
+            let written = (inputs.plugin_repositories.iter()).filter(|repo| !repo.url.is_empty());
+            for (written, repo) in written.zip(&plugin_repositories) {
+                if written.root_declared && !repo.root_declared {
+                    crate::project::repositories::warn_lowered(written.id.as_deref());
+                }
+            }
         }
         super::merge::expand_configuration(&mut plugins);
         super::merge::expand_configuration(&mut management);

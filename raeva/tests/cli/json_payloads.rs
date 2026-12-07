@@ -23,7 +23,8 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 use crate::common::{
-    assert_success, cli_command_dirs, raeva_command, write_empty_pom, write_repo_toml,
+    DOCS_OF_THIS_VERSION, assert_success, cli_command_dirs, raeva_command, write_empty_pom,
+    write_repo_toml,
 };
 
 /// Snapshot names a case below writes, from each `Env::check` call in this file.
@@ -163,7 +164,14 @@ fn host_platform() -> String {
 /// Keys whose values change from run to run, replaced by a placeholder that
 /// still records the value's JSON type. A seed key names the raeva version
 /// and the host platform, and its digest covers them.
-const VOLATILE_KEYS: &[&str] = &["duration_ms", "key", "last_modified", "query_timestamp"];
+const VOLATILE_KEYS: &[&str] = &[
+    "duration_ms",
+    "key",
+    "last_modified",
+    "query_timestamp",
+    "recording_since",
+    "removes_from",
+];
 
 /// The SBOM serial number: a UUID derived from the raeva version and the
 /// platform as well as the content, so it changes with every release and
@@ -197,7 +205,6 @@ fn replace_trailing_uuid(value: Value) -> Value {
 const UNORDERED_KEYS: &[&str] = &[
     "corrupt_artifacts",
     "missing_artifacts",
-    "no_checksum_artifacts",
     "pin_mismatch_artifacts",
     "untrusted_origin_artifacts",
     "warnings",
@@ -261,7 +268,9 @@ fn normalize_string(text: String, replacements: &[(String, String)]) -> String {
     }
     // The CI snippet `raeva doctor` prints names the version to install.
     let version = format!("raeva {} ", env!("CARGO_PKG_VERSION"));
-    let mut out = text.replace(&version, "raeva <raeva-version> ");
+    let mut out = text
+        .replace(&version, "raeva <raeva-version> ")
+        .replace(DOCS_OF_THIS_VERSION, "/blob/v<raeva-version>/");
     for (from, to) in replacements {
         out = out.replace(from.as_str(), to);
     }
@@ -520,6 +529,23 @@ fn tree_unknown_module() {
 }
 
 #[test]
+fn mvn_without_locked_plugins() {
+    let env = Env::new();
+    env.synced_project();
+    env.check("mvn/no-plugins", &env.run(&["mvn", "test"]));
+}
+
+#[test]
+fn mvn_with_a_local_repository() {
+    let env = Env::new();
+    env.synced_project();
+    env.check(
+        "mvn/local-repository",
+        &env.run(&["mvn", "test", "-Dmaven.repo.local=/elsewhere"]),
+    );
+}
+
+#[test]
 fn why_success() {
     let env = Env::new();
     env.synced_project();
@@ -570,6 +596,35 @@ fn seed_save_and_restore() {
 }
 
 #[test]
+fn store_gc_before_and_after_its_first_run_delay() {
+    let env = Env::new();
+    env.synced_project();
+    env.check("store-gc/waiting", &env.run(&["store", "gc", "--dry-run"]));
+    let index = env.home().join("store").join("index.sqlite");
+    let conn = rusqlite::Connection::open(index).expect("open the store index");
+    conn.execute(
+        "UPDATE gc_registry SET started_at = started_at - 40 * 86400",
+        [],
+    )
+    .expect("age the record of lock uses");
+    env.check(
+        "store-gc/success",
+        &env.run(&["store", "gc", "--keep", "0"]),
+    );
+}
+
+#[test]
+fn store_gc_of_a_newer_index() {
+    let env = Env::new();
+    env.synced_project();
+    let index = env.home().join("store").join("index.sqlite");
+    let conn = rusqlite::Connection::open(index).expect("open the store index");
+    conn.pragma_update(None, "user_version", 99)
+        .expect("stamp a newer generation");
+    env.check("store-gc/newer-index", &env.run(&["store", "gc"]));
+}
+
+#[test]
 fn seed_key_no_lock() {
     let env = Env::new();
     write_empty_pom(&env.project().join("pom.xml"));
@@ -599,6 +654,37 @@ fn seed_restore_without_a_seed() {
         "seed-restore/no-seed",
         &env.run(&["seed", "restore", empty.to_str().expect("UTF-8 path")]),
     );
+}
+
+#[test]
+fn lock_push_success_and_refusal() {
+    let mut env = Env::new();
+    fs::copy(
+        fixtures::path("lock-golden/round-trip/raeva.lock"),
+        env.project().join("raeva.lock"),
+    )
+    .expect("stage lock");
+    let push = |env: &Env, server: &StubServer| {
+        let mut command = env.command(&[]);
+        command
+            .env("RAEVA_RETRIES", "0")
+            .env("RAEVA_CLOUD_URL", format!("http://{}", server.addr()))
+            .env("RAEVA_CLOUD_ORG", "acme")
+            .env("RAEVA_CLOUD_TOKEN", "rvt_payload_token")
+            .args(["lock", "push", "--project", "payments", "--branch", "main"])
+            .args(["--commit", "3f2a9c1e5b7d4f6a8c0e2b4d6f8a0c2e4b6d8f0a"])
+            .args(["--committed-at", "2026-11-20T09:14:03Z"]);
+        command.output().expect("lock push")
+    };
+    let created = env.stub(|_| {
+        Response::new(
+            201,
+            r#"{"id":"0193b0d2-5d6e-7c8a-9b1c-2d3e4f5a6b7c","created":true,"project":"payments","commit":"3f2a9c1e5b7d4f6a8c0e2b4d6f8a0c2e4b6d8f0a","branch":"main","current":true,"url":"/orgs/acme/inventory/pushes/0193b0d2-5d6e-7c8a-9b1c-2d3e4f5a6b7c"}"#,
+        )
+    });
+    env.check("lock-push/success", &push(&env, &created));
+    let forbidden = env.stub(|_| Response::new(403, r#"{"error":"forbidden"}"#));
+    env.check("lock-push/forbidden", &push(&env, &forbidden));
 }
 
 #[test]

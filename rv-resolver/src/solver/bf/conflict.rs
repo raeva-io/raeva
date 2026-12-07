@@ -57,24 +57,33 @@ pub(super) struct Unsolvable {
 pub(super) struct Resolved {
     ids: Vec<Option<usize>>,
     winners: HashMap<usize, Option<usize>>,
+    /// The node that stands for each version of a group without a winner.
+    unmediated: HashMap<(usize, Version), usize>,
 }
 
 impl Resolved {
-    /// The winner of `node`'s group.
-    pub(super) fn winner_of(&self, node: usize) -> Option<usize> {
+    /// The winner of `node`'s group, or for a group without one the node
+    /// that stands for `version`, the node's.
+    pub(super) fn winner_of(&self, node: usize, version: &Version) -> Option<usize> {
         let id = self.ids.get(node).copied().flatten()?;
-        self.winners.get(&id).copied().flatten()
+        match self.winners.get(&id).copied()? {
+            Some(winner) => Some(winner),
+            None => self.unmediated.get(&(id, version.clone())).copied(),
+        }
     }
 
-    /// Make `node` the winner of its group if the group has none. A group
-    /// sorted before the cycle that holds its parents gathers nothing, and
-    /// Maven keeps its nodes unmediated, each with its own version and
-    /// scope; the first one left in the tree stands for them.
-    pub(super) fn stand_in(&mut self, node: usize) {
+    /// Make `node` stand for its version if its group has no winner. A
+    /// group sorted before the cycle that holds its parents gathers
+    /// nothing, and Maven 3.9 keeps its nodes unmediated, each with its own
+    /// version and scope, two versions side by side; the first node of each
+    /// version left in the tree stands for that version.
+    pub(super) fn stand_in(&mut self, node: usize, version: &Version) {
         if let Some(id) = self.ids.get(node).copied().flatten()
-            && let Some(winner @ None) = self.winners.get_mut(&id)
+            && let Some(None) = self.winners.get(&id)
         {
-            *winner = Some(node);
+            (self.unmediated)
+                .entry((id, version.clone()))
+                .or_insert(node);
         }
     }
 }
@@ -128,7 +137,11 @@ pub(super) fn resolve(
         state.gather(winner);
     }
     let winners = state.resolved;
-    Ok(Resolved { ids, winners })
+    Ok(Resolved {
+        ids,
+        winners,
+        unmediated: HashMap::new(),
+    })
 }
 
 /// ConflictMarker's key hash: `Objects.hash(artifactId, groupId, extension,

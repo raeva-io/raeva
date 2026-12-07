@@ -109,6 +109,24 @@ pub(crate) fn user_home_define(
     }
 }
 
+/// Whether the `user.home` [`user_home_define`] takes is the checkout's:
+/// set by `.mvn/maven.config` (in `defines`) or `.mvn/jvm.config`, not by
+/// the command line, `MAVEN_ARGS` or a channel of the host.
+pub(crate) fn checkout_sets_user_home(
+    options: &crate::jvm_options::JvmOptions,
+    defines: &crate::maven_config::CommandLine,
+    command_line: &crate::maven_config::CommandLine,
+) -> bool {
+    let sets = |line: &crate::maven_config::CommandLine| {
+        (line.defines.iter())
+            .any(|define| crate::maven_config::define_property(define).0 == USER_HOME)
+    };
+    !sets(command_line)
+        && (sets(defines)
+            || (options.define(USER_HOME))
+                .is_some_and(|define| define.channel == crate::jvm_options::JVM_CONFIG))
+}
+
 const PROJECT_BASEDIR_EXPRESSION: &str = "${MAVEN_PROJECTBASEDIR}";
 
 /// Whether `text` may name `user.home` to a shell, an argument file or the

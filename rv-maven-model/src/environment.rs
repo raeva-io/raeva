@@ -1,6 +1,7 @@
 //! What a model build reads from outside the POMs: the target platform, the
 //! JDK and the environment variables the user allowed POMs to read.
 
+use rv_maven_types::bounded;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -162,7 +163,14 @@ struct Consulted {
     /// it, the flag a `java.version` read sets instead of warning: the read
     /// counts only if its profile can change resolution.
     selection: Option<Arc<AtomicBool>>,
+    /// Where a profile's activation is tested, the hidden variables it
+    /// read, which warn only if the profile can change resolution.
+    hidden: Option<HiddenReads>,
 }
+
+/// The hidden variables a profile's activation read; see
+/// [`ModelEnvironment::collecting_hidden`].
+pub(crate) type HiddenReads = Arc<Mutex<BTreeSet<String>>>;
 
 impl Consulted {
     fn record(&self, input: HostInput) {
@@ -327,7 +335,8 @@ impl HostSnapshot {
             allow_all_env: false,
             linux_release: LinuxRelease::host(),
             classifier_likes: None,
-            maven_mode: rv_maven_types::MavenMode::default(),
+            os_detection: OsDetection::default(),
+            maven: crate::MavenRelease::default(),
             reactor_root: None,
             launcher_root: None,
             root_directory: None,
@@ -352,10 +361,17 @@ impl HostSnapshot {
         self
     }
 
-    /// This snapshot for builds as `mode` builds models.
+    /// This snapshot for builds as `mode` builds models, for the release
+    /// of the line raeva carries the data of.
     #[must_use]
-    pub fn with_maven_mode(mut self, mode: rv_maven_types::MavenMode) -> Self {
-        self.0.maven_mode = mode;
+    pub fn with_maven_mode(self, mode: rv_maven_types::MavenMode) -> Self {
+        self.with_maven_release(crate::MavenRelease::builtin(mode))
+    }
+
+    /// This snapshot for builds as `release` builds models.
+    #[must_use]
+    pub fn with_maven_release(mut self, release: crate::MavenRelease) -> Self {
+        self.0.maven = release;
         self
     }
 
@@ -664,6 +680,14 @@ impl HostSnapshot {
         self.0.java_version.as_deref()
     }
 
+    /// The first profile shown to read the stand-in `java.version`, as
+    /// `profile ID of GROUP:ARTIFACT:VERSION (CONDITION)`.
+    pub fn stand_in_jdk_reader(&self) -> Option<String> {
+        (self.0.defaulted_java.1.lock())
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+    }
+
     /// The `release` file of the JDK Maven's launcher runs, from `JAVA_HOME`
     /// or else `PATH`, when it has one. `JAVA_VERSION` plays no part.
     pub fn jdk_release(&self) -> Option<&JdkRelease> {
@@ -778,7 +802,9 @@ struct EnvironmentInner {
     linux_release: Option<LinuxRelease>,
     /// os-maven-plugin's `os.detection.classifierWithLikes` for the build.
     classifier_likes: Option<ClassifierLikes>,
-    maven_mode: rv_maven_types::MavenMode,
+    /// Whether os-maven-plugin sets `os.detected.*` for the build.
+    os_detection: OsDetection,
+    maven: crate::MavenRelease,
     /// The directory raeva runs in, Maven's `maven.multiModuleProjectDirectory`.
     reactor_root: Option<PathBuf>,
     /// The `maven.multiModuleProjectDirectory` `mvn` sets; see
@@ -848,10 +874,52 @@ impl PartialEq for ClassifierLikes {
 
 impl Eq for ClassifierLikes {}
 
-/// Set once a build read the stand-in `java.version`, shared by every
-/// environment of a snapshot. Two flags always compare equal.
+/// Whether the build loads os-maven-plugin, whose extension sets
+/// `os.detected.*` once Maven has read the projects, with a flag that turns
+/// true once a model looks one of them up without a value of its own. Maven
+/// leaves `${os.detected.classifier}` as written in a build that does not
+/// load the plugin. Clones share the flag, and two values compare equal by
+/// whether the plugin is loaded alone.
 #[derive(Debug, Clone, Default)]
-struct Warned(Arc<AtomicBool>);
+pub struct OsDetection {
+    loaded: bool,
+    read: Arc<AtomicBool>,
+}
+
+impl OsDetection {
+    /// The plugin loaded or not, nothing looked up yet.
+    pub fn new(loaded: bool) -> Self {
+        Self {
+            loaded,
+            read: Arc::default(),
+        }
+    }
+
+    /// Whether the build loads the plugin.
+    pub fn loaded(&self) -> bool {
+        self.loaded
+    }
+
+    /// Whether a model looked up an `os.detected.*` property it does not
+    /// set itself.
+    pub fn read(&self) -> bool {
+        self.read.load(Ordering::Relaxed)
+    }
+}
+
+impl PartialEq for OsDetection {
+    fn eq(&self, other: &Self) -> bool {
+        self.loaded == other.loaded
+    }
+}
+
+impl Eq for OsDetection {}
+
+/// Set once a build read the stand-in `java.version`, with the first
+/// profile shown to read it, shared by every environment of a snapshot. Two
+/// always compare equal.
+#[derive(Debug, Clone, Default)]
+struct Warned(Arc<AtomicBool>, Arc<Mutex<Option<String>>>);
 
 /// A variable `mvn` sets in its JVM's environment itself, whatever the
 /// shell passes it.
@@ -913,7 +981,7 @@ impl EnvironmentInner {
     /// reaches Java.
     fn launcher_set(&self, name: &str) -> Option<LauncherSet<'_>> {
         use LauncherSet::{Unknown, Unset, Value};
-        let maven_310 = self.maven_mode == rv_maven_types::MavenMode::Maven310;
+        let maven_310 = self.maven.mode() == rv_maven_types::MavenMode::Maven310;
         let root = || (self.launcher_root.as_deref()).map_or(Unknown, Value);
         if cfg!(windows) {
             return Some(match name.to_uppercase().as_str() {
@@ -972,23 +1040,56 @@ impl PartialEq for Warned {
 impl Eq for Warned {}
 
 /// The variables outside the allowlist that a POM read, each reported once
-/// per run.
-static HIDDEN_ENV_WARNED: LazyLock<Mutex<BTreeSet<String>>> = LazyLock::new(Mutex::default);
+/// per run and POM.
+static HIDDEN_ENV_WARNED: LazyLock<Mutex<BTreeSet<(String, String)>>> =
+    LazyLock::new(Mutex::default);
 
-/// Warn once per snapshot, naming `pom` when known, where a read of
-/// `java.version` saw the stand-in because no JDK is named.
-fn warn_defaulted_java(inner: &EnvironmentInner, pom: Option<&str>) {
-    if inner.java_version.is_some() || inner.defaulted_java.0.load(Ordering::Relaxed) {
+fn lock_hidden(hidden: &HiddenReads) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+    hidden.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Warn once per run and POM that `pom`, or a POM, read the hidden
+/// variable `name`, `place` saying where.
+fn warn_hidden(name: &str, pom: Option<&str>, place: &str) {
+    let (name, pom, place) = (name.to_string(), pom.map(str::to_string), place.to_string());
+    crate::held::when_shown(move || {
+        let first = (HIDDEN_ENV_WARNED.lock())
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert((name.clone(), pom.clone().unwrap_or_default()));
+        if first {
+            let reader = pom.as_deref().unwrap_or("a POM");
+            tracing::warn!(
+                sec_code = "ENV_VAR_HIDDEN",
+                variable = name,
+                pom = pom.as_deref(),
+                "{reader} reads the environment variable {name}{place}, set here, which raeva \
+                 treats as unset where Maven reads its value; {}",
+                allow_env_fix(&name)
+            );
+        }
+    });
+}
+
+/// Warn once per snapshot, naming the profile and its POM when known, where
+/// a read of `java.version` saw the stand-in because no JDK is named. The
+/// first profile shown to read it is kept for
+/// [`HostSnapshot::stand_in_jdk_reader`].
+fn warn_defaulted_java(inner: &EnvironmentInner, read_by: Option<(&str, String)>) {
+    if inner.java_version.is_some()
+        || (inner.defaulted_java.0.load(Ordering::Relaxed) && read_by.is_none())
+    {
         return;
     }
-    let warned = Arc::clone(&inner.defaulted_java.0);
-    let pom = pom.map(str::to_string);
-    let reader = pom.as_ref().map_or_else(
-        || "the build".to_string(),
-        |pom| format!("the POM of {pom}"),
-    );
+    let Warned(warned, first) = inner.defaulted_java.clone();
+    let pom = read_by.as_ref().map(|(pom, _)| pom.to_string());
+    let read_by = read_by.map(|(_, reader)| reader);
     crate::held::when_shown(move || {
+        if let Some(read_by) = &read_by {
+            (first.lock().unwrap_or_else(|poison| poison.into_inner()))
+                .get_or_insert_with(|| read_by.clone());
+        }
         if !warned.swap(true, Ordering::Relaxed) {
+            let reader = read_by.as_deref().unwrap_or("the build");
             tracing::warn!(
                 sec_code = "JAVA_VERSION_DEFAULTED",
                 pom = pom.as_deref(),
@@ -1128,6 +1229,7 @@ impl std::fmt::Debug for EnvironmentInner {
             .field("allowed", &self.allowed)
             .field("linux_release", &self.linux_release)
             .field("classifier_likes", &self.classifier_likes)
+            .field("os_detection", &self.os_detection)
             .finish_non_exhaustive()
     }
 }
@@ -1262,12 +1364,19 @@ impl ModelEnvironment {
         !self.inner.secret_names.is_empty()
     }
 
-    /// This environment for a build as `mode` builds models.
+    /// This environment for a build as `mode` builds models, for the
+    /// release of the line raeva carries the data of.
     #[must_use]
     pub fn with_maven_mode(&self, mode: rv_maven_types::MavenMode) -> Self {
+        self.with_maven_release(crate::MavenRelease::builtin(mode))
+    }
+
+    /// This environment for a build as `release` builds models.
+    #[must_use]
+    pub fn with_maven_release(&self, release: crate::MavenRelease) -> Self {
         Self {
             inner: Arc::new(EnvironmentInner {
-                maven_mode: mode,
+                maven: release,
                 ..EnvironmentInner::clone(&self.inner)
             }),
             consulted: self.consulted.clone(),
@@ -1276,7 +1385,12 @@ impl ModelEnvironment {
 
     /// The Maven line models are built as.
     pub fn maven_mode(&self) -> rv_maven_types::MavenMode {
-        self.inner.maven_mode
+        self.inner.maven.mode()
+    }
+
+    /// The Maven release models are built for.
+    pub fn maven_release(&self) -> &crate::MavenRelease {
+        &self.inner.maven
     }
 
     /// The directory raeva runs in, when the configuration names it.
@@ -1337,6 +1451,29 @@ impl ModelEnvironment {
             .flat_map(|likes| likes.split(','))
             .map(str::trim)
             .filter(|like| !like.is_empty())
+    }
+
+    /// This environment for a build that loads os-maven-plugin or not, as
+    /// `detection` says; see [`OsDetection`].
+    #[must_use]
+    pub fn with_os_detection(&self, detection: &OsDetection) -> Self {
+        Self {
+            inner: Arc::new(EnvironmentInner {
+                os_detection: detection.clone(),
+                ..EnvironmentInner::clone(&self.inner)
+            }),
+            consulted: self.consulted.clone(),
+        }
+    }
+
+    /// Whether the build loads os-maven-plugin; see [`OsDetection`].
+    pub(crate) fn detects_os(&self) -> bool {
+        self.inner.os_detection.loaded
+    }
+
+    /// Mark an `os.detected.*` property looked up; see [`OsDetection`].
+    pub(crate) fn note_os_detected_read(&self) {
+        self.inner.os_detection.read.store(true, Ordering::Relaxed);
     }
 
     /// Mark the likes of [`Self::with_classifier_likes`] read.
@@ -1441,12 +1578,27 @@ impl ModelEnvironment {
             .unwrap_or(DEFAULT_JAVA_VERSION)
     }
 
-    /// Warn, naming `pom`, that a profile of it that can change resolution
-    /// read `java.version` while selecting profiles.
-    pub(crate) fn warn_java_read_by(&self, pom: &str) {
-        if self.consulted.selection.is_none() && !self.inner.target_jdk {
-            warn_defaulted_java(&self.inner, Some(pom));
+    /// Warn, naming `pom` and its profile `id`, that the profile, which can
+    /// change resolution, read `java.version` while selecting profiles;
+    /// `reads` is what its activation read.
+    pub(crate) fn warn_java_read_by(&self, pom: &str, id: &str, reads: &BTreeSet<HostInput>) {
+        if self.consulted.selection.is_some() || self.inner.target_jdk {
+            return;
         }
+        let tested = reads.iter().find_map(|read| match read {
+            HostInput::Jdk(range) => Some(format!(" (<jdk>{}</jdk>)", bounded(range))),
+            HostInput::Property { name, value } if read.is_java_version() => {
+                let value = bounded(value.as_deref().unwrap_or_default());
+                Some(format!(" (<property> {}={value})", bounded(name)))
+            }
+            _ => None,
+        });
+        let reader = format!(
+            "profile {} of {pom}{}",
+            bounded(id),
+            tested.unwrap_or_default()
+        );
+        warn_defaulted_java(&self.inner, Some((pom, reader)));
     }
 
     pub(crate) fn java_home(&self) -> Option<&str> {
@@ -1528,7 +1680,17 @@ impl ModelEnvironment {
     pub fn detached(&self) -> ModelEnvironment {
         self.with_consulted(Consulted {
             selection: self.consulted.selection.clone(),
+            hidden: self.consulted.hidden.clone(),
             ..Consulted::default()
+        })
+    }
+
+    /// This environment, with the hidden variables a profile activation
+    /// reads through it put in `hidden` instead of warned of.
+    pub(crate) fn collecting_hidden(&self, hidden: &HiddenReads) -> ModelEnvironment {
+        self.with_consulted(Consulted {
+            hidden: Some(Arc::clone(hidden)),
+            ..self.consulted.clone()
         })
     }
 
@@ -1537,7 +1699,11 @@ impl ModelEnvironment {
     /// once its reads are passed on.
     pub(crate) fn detached_apart(&self) -> ModelEnvironment {
         match &self.consulted.selection {
-            Some(_) => self.selection(&Arc::default()),
+            Some(_) => self.with_consulted(Consulted {
+                selection: Some(Arc::default()),
+                hidden: self.consulted.hidden.clone(),
+                ..Consulted::default()
+            }),
             None => self.detached(),
         }
     }
@@ -1656,11 +1822,20 @@ impl ModelEnvironment {
             .flatten()
     }
 
-    /// Report, once per run, that a POM read the variable `name`, which is
-    /// set but not on the allowlist and so reads as unset, where Maven reads
-    /// its value. A name from a nested `${...}` that is not a plain variable
-    /// name is not reported, and no value is.
-    pub(crate) fn warn_hidden_env(&self, name: &str) {
+    /// A copy that records nothing and reports no hidden variable, for a
+    /// probe whose reads the selection makes again.
+    pub(crate) fn quiet(&self) -> ModelEnvironment {
+        self.detached().collecting_hidden(&HiddenReads::default())
+    }
+
+    /// Report, once per run and POM, that `pom`, a POM's coordinate, read
+    /// the variable `name`, which is set but not on the allowlist and so
+    /// reads as unset, where Maven reads its value. A name from a nested
+    /// `${...}` that is not a plain variable name is not reported, and no
+    /// value is. Read in a profile's activation, it is kept for
+    /// [`Self::warn_hidden_env_in_profile`], which reports it only where
+    /// the profile can change resolution.
+    pub(crate) fn warn_hidden_env(&self, name: &str, pom: Option<&str>) {
         let plain = name.len() <= 64
             && !name.is_empty()
             && name
@@ -1676,21 +1851,23 @@ impl ModelEnvironment {
         {
             return;
         }
-        let name = name.to_string();
-        crate::held::when_shown(move || {
-            let first = (HIDDEN_ENV_WARNED.lock())
-                .unwrap_or_else(|poison| poison.into_inner())
-                .insert(name.clone());
-            if first {
-                tracing::warn!(
-                    sec_code = "ENV_VAR_HIDDEN",
-                    variable = name,
-                    "a POM reads the environment variable {name}, which is set here, but raeva \
-                     treats it as unset where Maven reads its value; {}",
-                    allow_env_fix(&name)
-                );
-            }
-        });
+        if let Some(hidden) = &self.consulted.hidden {
+            lock_hidden(hidden).insert(name.to_string());
+            return;
+        }
+        warn_hidden(name, pom, "");
+    }
+
+    /// Report the hidden variables in `hidden` that the activation of the
+    /// profile `profile` of `pom` read, as [`Self::warn_hidden_env`] does.
+    pub(crate) fn warn_hidden_env_in_profile(hidden: &HiddenReads, pom: &str, profile: &str) {
+        let place = format!(
+            " in the activation of its profile {}",
+            rv_maven_types::bounded(profile)
+        );
+        for name in std::mem::take(&mut *lock_hidden(hidden)) {
+            warn_hidden(&name, Some(pom), &place);
+        }
     }
 
     pub(crate) fn env_var(&self, name: &str) -> Option<&str> {
@@ -2515,9 +2692,10 @@ mod tests {
     }
 
     /// A POM activation reads the settings.xml properties its interpolation
-    /// looks up, through a `project.properties.` prefix or a POM property,
-    /// and no other, without copying the settings for each one: many large
-    /// unused properties stay cheap.
+    /// looks up, directly or through a POM property, and no other, without
+    /// copying the settings for each one: many large unused properties stay
+    /// cheap. `${project.properties.p1}` names a property of that full name,
+    /// not `p1`.
     #[test]
     fn activation_records_the_settings_properties_interpolation_reads() {
         let mut pom = crate::Pom::parse(
@@ -2552,10 +2730,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            settings,
-            BTreeSet::from(["p0", "p1", "p2"].map(str::to_string))
-        );
+        assert_eq!(settings, BTreeSet::from(["p0", "p2"].map(str::to_string)));
     }
 
     /// A dependency's POM, such as javassist's with its optional
@@ -2643,7 +2818,7 @@ mod tests {
             let pom = crate::Pom::parse("<project><groupId>g</groupId><artifactId>root</artifactId><version>1</version>\
                 <properties><selector>${lib.version}</selector><lib.version>1</lib.version></properties>\
                 <dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId>\
-                <version>${project.properties.selector}</version></dependency>\
+                <version>${selector}</version></dependency>\
                 <dependency><groupId>g</groupId><artifactId>tests</artifactId><version>${excluded.version}</version><scope>test</scope></dependency></dependencies>\
                 <profiles><profile><id>extra</id><activation><property><name>enable.extra</name></property></activation>\
                 <dependencies><dependency><groupId>g</groupId><artifactId>extra</artifactId><version>1</version></dependency></dependencies>\

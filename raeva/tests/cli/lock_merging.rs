@@ -538,7 +538,9 @@ fn first_module_classifier_likes_cannot_merge_into_a_stale_graph() {
              <dependencies><dependency><groupId>org.test</groupId>\
              <artifactId>native</artifactId><version>1</version>\
              <classifier>${os.detected.classifier}</classifier></dependency></dependencies>\
-             </project>",
+             <build><extensions><extension><groupId>kr.motd.maven</groupId>\
+             <artifactId>os-maven-plugin</artifactId><version>1.7.1</version></extension>\
+             </extensions></build></project>",
         ),
     )
     .unwrap();

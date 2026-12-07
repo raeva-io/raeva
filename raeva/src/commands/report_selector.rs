@@ -24,6 +24,16 @@ pub(crate) struct ReportSelector {
     jdk: Option<String>,
 }
 
+impl ReportSelector {
+    /// `--platform` and `--jdk` with their values, where given.
+    pub(crate) fn options(&self) -> Vec<(&'static str, String)> {
+        let platform =
+            (self.platform.as_ref()).map(|platform| ("--platform", platform.to_string()));
+        let jdk = (self.jdk.clone()).map(|jdk| ("--jdk", jdk));
+        platform.into_iter().chain(jdk).collect()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct ReportTarget {
     pub platform: String,

@@ -4,7 +4,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures::StreamExt;
@@ -14,15 +14,16 @@ use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 
 use crate::auth::{Auth, CredentialFile, SentCredential};
-use crate::error::{IntegritySource, RepoError, Result};
+use crate::error::{IntegritySource, RedirectRejectionKind, RepoError, Result};
+use crate::proxy::{ProxyEndpoint, TunnelAnswer};
 use crate::transport::Routed;
 use rv_config::{redact_url, redacted_url};
 use rv_http::body::{BodyError, read_limited};
-use rv_http::retry::{Cooldowns, Outcome, RetryPolicy};
+use rv_http::retry::{Cooldown, Cooldowns, Outcome, RetryPolicy};
 use rv_http::transient::{
     TunnelRefusal, status_is_transient, transport_is_lookup_failure, transport_is_retryable,
 };
-use rv_maven_types::{ArtifactCoord, Digest, HashAlgorithm};
+use rv_maven_types::{ArtifactCoord, Digest, HashAlgorithm, Sha256};
 use rv_store::{Expect, Expectation, PutError, Staged, Store, Verified};
 
 /// How one attempt of a repository request failed, for the shared retry
@@ -36,6 +37,15 @@ type RetryError = Outcome<RepoError>;
 /// Central's URL.
 #[cfg(any(test, feature = "testing"))]
 pub const CENTRAL_TEST_ENV: &str = "RAEVA_TEST_CENTRAL_ADDR";
+
+/// Test hook: a build with the `testing` feature waits this many
+/// milliseconds for a connection, not 10 seconds.
+#[cfg(any(test, feature = "testing"))]
+pub const CONNECT_TIMEOUT_TEST_ENV: &str = "RAEVA_TEST_CONNECT_TIMEOUT_MS";
+
+/// How long a request waits for a host that has not answered in this run
+/// before the wait is told.
+pub const WAIT_TOLD: Duration = Duration::from_secs(3);
 
 /// The URL a request for `url` is sent to.
 fn wire_url(url: &Url) -> std::borrow::Cow<'_, str> {
@@ -60,23 +70,6 @@ fn request_error(error: reqwest::Error, url: &Url) -> RetryError {
         return RetryError::permanent(RepoError::RedirectRejected { kind, details });
     }
 
-    // A 407 to the `CONNECT` of an `https:` URL is the proxy's refusal, as a
-    // 407 answer to a plain `http:` request is.
-    match rv_http::transient::tunnel_refusal(&error) {
-        Some(TunnelRefusal::AuthRequired) => {
-            return RetryError::permanent(RepoError::Unauthorized {
-                status: StatusCode::PROXY_AUTHENTICATION_REQUIRED,
-                url: redact_url(url),
-                redirected_to: None,
-                sent: None,
-            });
-        }
-        Some(TunnelRefusal::Refused) => {
-            return RetryError::permanent(RepoError::ProxyTunnelRefused(redact_url(url)));
-        }
-        None => {}
-    }
-
     // Strip and reattach a redacted URL so the rendered error never exposes
     // userinfo or presigned query tokens through Debug/Display.
     let error = error.without_url().with_url(redacted_url(url));
@@ -86,6 +79,118 @@ fn request_error(error: reqwest::Error, url: &Url) -> RetryError {
         RetryError::Unresolved(RepoError::Http(error))
     } else {
         RetryError::permanent(RepoError::Http(error))
+    }
+}
+
+/// The failure of the `CONNECT` for `url` behind `error`, naming the proxy
+/// `client` sent it to and its answer, shown for `shown`. hyper-util keeps
+/// the status only of a 200 or an HTTP/1.1 407, so for another refusal the
+/// proxy is asked again: by the request's next attempt, after its wait, so
+/// a busy proxy is not asked twice at once, or at once when no retries are
+/// configured.
+async fn tunnel_error(
+    client: &Routed,
+    error: &reqwest::Error,
+    url: &Url,
+    shown: &Url,
+    config: &FetchConfig,
+) -> Option<RetryError> {
+    let refusal = rv_http::transient::tunnel_refusal(error);
+    if refusal.is_none() && !rv_http::transient::tunnel_closed(error) {
+        return None;
+    }
+    let endpoint = client.proxy_for(url)?;
+    let answer = match refusal {
+        Some(TunnelRefusal::AuthRequired) => {
+            TunnelAnswer::Status(StatusCode::PROXY_AUTHENTICATION_REQUIRED)
+        }
+        Some(TunnelRefusal::Refused) => {
+            match (config.retries > 0).then(|| ON_THE_WAY.try_with(Arc::clone).ok()) {
+                Some(Some(on_the_way)) => {
+                    lock(&on_the_way).tunnel_refused = Some(tunnel_of(endpoint, url));
+                    TunnelAnswer::Unasked
+                }
+                _ => (endpoint.tunnel_answer(url, config.timeout).await)
+                    .err()
+                    .unwrap_or(TunnelAnswer::Unread),
+            }
+        }
+        None => TunnelAnswer::Closed,
+    };
+    Some(tunnel_outcome(endpoint, answer, url, shown, config))
+}
+
+/// The outcome of a `CONNECT` for `url` that the proxy at `endpoint`
+/// answered with `answer`, shown for `shown`. A busy answer is the proxy's
+/// own for a 429 or 503, and for a 502 or 504 that of `url`'s server, which
+/// the proxy could not reach.
+fn tunnel_outcome(
+    endpoint: &ProxyEndpoint,
+    answer: TunnelAnswer,
+    url: &Url,
+    shown: &Url,
+    config: &FetchConfig,
+) -> RetryError {
+    let (proxy, shown) = (endpoint.shown.clone(), redact_url(shown));
+    let error = match answer {
+        TunnelAnswer::Status(StatusCode::PROXY_AUTHENTICATION_REQUIRED) => {
+            RepoError::ProxyCredentials {
+                proxy,
+                url: shown,
+                sent: endpoint.sends_credentials(),
+            }
+        }
+        answer => RepoError::ProxyTunnelFailed {
+            proxy,
+            url: shown,
+            answer,
+        },
+    };
+    match answer {
+        TunnelAnswer::Status(status) if status_is_transient(status) => {
+            let server = match status {
+                StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
+                    proxy_cooldown(config, endpoint)
+                }
+                _ => cooldown_of(config, url),
+            };
+            RetryError::From {
+                server,
+                outcome: Box::new(RetryError::Busy {
+                    error,
+                    status,
+                    retry_after: None,
+                }),
+            }
+        }
+        _ if error.is_transient() => RetryError::transient(error),
+        _ => RetryError::permanent(error),
+    }
+}
+
+/// The cooldown of the requests to `url`'s origin of the kind of the
+/// request under way: optional (see [`optional`]) or not.
+fn cooldown_of(config: &FetchConfig, url: &Url) -> Arc<Cooldown> {
+    let cooldown = match OPTIONAL.try_with(|_| ()) {
+        Ok(()) => config.cooldowns.of_optional(url),
+        Err(_) => config.cooldowns.of(url),
+    };
+    apart_for_guess(config, cooldown)
+}
+
+/// The cooldown of the requests through the proxy at `endpoint`.
+fn proxy_cooldown(config: &FetchConfig, endpoint: &ProxyEndpoint) -> Arc<Cooldown> {
+    apart_for_guess(
+        config,
+        (config.cooldowns).named(&format!("proxy {}", endpoint.shown)),
+    )
+}
+
+/// `cooldown`, or for a guess one of its own under it.
+fn apart_for_guess(config: &FetchConfig, cooldown: Arc<Cooldown>) -> Arc<Cooldown> {
+    match is_guess() {
+        true => config.cooldowns.apart(cooldown),
+        false => cooldown,
     }
 }
 
@@ -107,6 +212,10 @@ pub(crate) struct FetchConfig {
     pub cooldowns: Arc<Cooldowns>,
     /// Which answer refused each origin of `cooldowns`.
     pub refusers: Arc<Refusers>,
+    /// The origins a request found down, and the answers each gave.
+    pub unconnected: Arc<Mutex<Unconnected>>,
+    /// What the run heard of hosts, for its lines to say.
+    pub heard: Arc<Heard>,
     /// Told of every retry, checksum sidecars' included.
     pub progress: Option<Arc<dyn FetchProgress>>,
 }
@@ -122,8 +231,331 @@ impl Default for FetchConfig {
             low_speed_time: Duration::from_secs(network.low_speed_time),
             cooldowns: Arc::default(),
             refusers: Arc::default(),
+            unconnected: Arc::default(),
+            heard: Arc::default(),
             progress: None,
         }
+    }
+}
+
+/// The origins a request found down, every attempt having timed out
+/// connecting with no answer from there since it started, with that
+/// failure: no later request is sent there unless one already under way
+/// connects. Maven tries again for every file.
+#[derive(Default)]
+pub(crate) struct Unconnected {
+    pub(crate) down: HashMap<String, Arc<RepoError>>,
+    /// How many answers each origin gave.
+    answers: HashMap<String, u64>,
+}
+
+impl Unconnected {
+    fn answers(&self, origin: &str) -> u64 {
+        self.answers.get(origin).copied().unwrap_or(0)
+    }
+
+    fn answered(&mut self, origin: &str) {
+        self.down.remove(origin);
+        match self.answers.get_mut(origin) {
+            Some(answers) => *answers += 1,
+            None => {
+                self.answers.insert(origin.to_string(), 1);
+            }
+        }
+    }
+}
+
+/// The hosts a server answered at in this run, and those a wait was told
+/// for, so a line about a host is true for the run and told once. Only
+/// output reads it: no request is sent or held for it.
+#[derive(Default)]
+pub struct Heard(Mutex<HeardHosts>);
+
+#[derive(Default)]
+struct HeardHosts {
+    answered: std::collections::HashSet<String>,
+    waited: std::collections::HashSet<String>,
+    hosts: HashMap<String, Host>,
+}
+
+/// The requests of the run to one host, as its lines and warnings tell
+/// them.
+#[derive(Default)]
+struct Host {
+    under_way: UnderWay,
+    /// How often a client sent it nothing more, every attempt of a request
+    /// there having timed out connecting, how often a line said so, and
+    /// the most attempts such a request made.
+    written_off: usize,
+    told: usize,
+    attempts: usize,
+    /// The repositories requests there were asked for in this run, sent or
+    /// not.
+    asked: std::collections::BTreeSet<Asked>,
+}
+
+/// The time requests to one host were under way, overlapping requests
+/// counted once: from an attempt sent there until the requests there end or
+/// a client writes the host off, as its line says the run goes on without it
+/// from then. An attempt under way there by then runs on, uncounted, and an
+/// attempt refused unsent is not counted.
+#[derive(Debug, Default)]
+struct UnderWay {
+    /// Requests that sent an attempt there since the last write-off and
+    /// have not ended.
+    sent: usize,
+    /// Since when the time counts, unless the host was written off since.
+    since: Option<Instant>,
+    /// The time counted before that.
+    counted: Duration,
+    /// How many write-offs came: a request counts in `sent` of the one it
+    /// last sent an attempt under.
+    generation: u64,
+}
+
+impl UnderWay {
+    /// A request that last sent an attempt under generation `of`, if any,
+    /// sends one; returns the generation it now counts under.
+    fn attempt(&mut self, now: Instant, of: Option<u64>) -> u64 {
+        if of != Some(self.generation) {
+            self.sent += 1;
+        }
+        self.since.get_or_insert(now);
+        self.generation
+    }
+
+    /// A request that last sent an attempt under generation `of` ends; one
+    /// of before the last write-off counts no more.
+    fn end(&mut self, now: Instant, of: u64) {
+        if of == self.generation {
+            self.sent = self.sent.saturating_sub(1);
+            if self.sent == 0 {
+                self.close(now);
+            }
+        }
+    }
+
+    /// The host was written off: the time stops until an attempt is sent
+    /// there again, by a client that has not written it off or in a later
+    /// pass, and the attempts under way run on uncounted.
+    fn stop(&mut self, now: Instant) {
+        self.close(now);
+        self.generation += 1;
+        self.sent = 0;
+    }
+
+    fn close(&mut self, now: Instant) {
+        if let Some(since) = self.since.take() {
+            self.counted += now.saturating_duration_since(since);
+        }
+    }
+
+    fn counted(&self, now: Instant) -> Duration {
+        let running = self.since.map(|since| now.saturating_duration_since(since));
+        self.counted + running.unwrap_or_default()
+    }
+}
+
+/// A request to a host, from [`Heard::sent`] until dropped.
+pub(crate) struct Sent<'a> {
+    heard: &'a Heard,
+    origin: &'a str,
+    /// The [`UnderWay`] generation of its last attempt, [`UNSENT`] before
+    /// one.
+    generation: AtomicU64,
+}
+
+/// [`Sent::generation`] of a request that sent no attempt.
+const UNSENT: u64 = u64::MAX;
+
+impl Sent<'_> {
+    /// The request sends an attempt.
+    fn attempt(&self) {
+        let mut hosts = lock(&self.heard.0);
+        let host = hosts.hosts.entry(self.origin.to_string()).or_default();
+        let of = Some(self.generation.load(Ordering::Relaxed)).filter(|of| *of != UNSENT);
+        let generation = host.under_way.attempt(Instant::now(), of);
+        self.generation.store(generation, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Sent<'_> {
+    fn drop(&mut self) {
+        let generation = *self.generation.get_mut();
+        if generation != UNSENT {
+            let mut hosts = lock(&self.heard.0);
+            let host = hosts.hosts.entry(self.origin.to_string()).or_default();
+            host.under_way.end(Instant::now(), generation);
+        }
+    }
+}
+
+/// A host every attempt of a request timed out connecting to, as
+/// [`Heard::written_off`] gives it.
+#[derive(Clone, Debug)]
+pub struct WrittenOff {
+    /// How long requests to it were under way in this run, overlapping
+    /// requests counted once, from the first attempt sent there until it
+    /// was written off; again in each pass that asked it again.
+    pub waited: Duration,
+    /// The attempts each request made: 1 when retries are off.
+    pub attempts: usize,
+    /// Its origin: scheme, host and port.
+    pub host: String,
+    /// The other repositories asked of it in this run, which share that
+    /// wait, as their warnings name them, three at most: "`a`, `b` and 2
+    /// more". `None` when there are none.
+    pub shared: Option<String>,
+}
+
+/// A host no server answered at in this run, as a line about it names it.
+#[derive(Clone, Debug)]
+pub struct Unanswered {
+    /// Its origin: scheme, host and port.
+    pub origin: String,
+    /// The repositories asked of it in this run, by id, and its origin:
+    /// "repositories `a` and `b` at https://host". The URL path, which may
+    /// hold a token, is left out.
+    pub name: String,
+}
+
+/// What every client of this process shares, once [`Heard::share`] was
+/// called.
+static HEARD: std::sync::OnceLock<Arc<Heard>> = std::sync::OnceLock::new();
+
+impl Heard {
+    /// Let every client built from now on share one, as the clients of one
+    /// command do. Without it, each client has its own.
+    pub fn share() {
+        HEARD.get_or_init(Arc::default);
+    }
+
+    pub(crate) fn for_client() -> Arc<Self> {
+        HEARD.get().cloned().unwrap_or_default()
+    }
+
+    fn answered(&self, origin: &str) {
+        let mut hosts = lock(&self.0);
+        if !hosts.answered.contains(origin) {
+            hosts.answered.insert(origin.to_string());
+        }
+    }
+
+    /// Whether a wait for `origin` is to be told: the first one, while no
+    /// server answered there.
+    fn waiting(&self, origin: &str) -> bool {
+        let mut hosts = lock(&self.0);
+        !hosts.answered.contains(origin) && hosts.waited.insert(origin.to_string())
+    }
+
+    /// Whether a server answered at `origin` in this run.
+    fn has_answered(&self, origin: &str) -> bool {
+        lock(&self.0).answered.contains(origin)
+    }
+
+    /// A request to `origin`, asked for the repository of `asked`, until
+    /// the guard drops.
+    fn sent<'a>(&'a self, origin: &'a str, asked: Option<&Asked>) -> Sent<'a> {
+        if let Some(asked) = asked {
+            let mut hosts = lock(&self.0);
+            let host = hosts.hosts.entry(origin.to_string()).or_default();
+            if !host.asked.contains(asked) {
+                host.asked.insert(asked.clone());
+            }
+        }
+        Sent {
+            heard: self,
+            origin,
+            generation: AtomicU64::new(UNSENT),
+        }
+    }
+
+    /// How lines name the host at `origin`, with the repositories asked of
+    /// it so far.
+    fn unanswered(&self, origin: &str) -> Unanswered {
+        let hosts = lock(&self.0);
+        let asked = hosts.hosts.get(origin).map(|host| &host.asked);
+        Unanswered {
+            origin: origin.to_string(),
+            name: host_name(origin, asked.into_iter().flatten()),
+        }
+    }
+
+    /// A client sends `origin` nothing more after `attempts` that timed out
+    /// connecting, and a line says so when `told`; returns whether a line
+    /// said so before in this run.
+    fn wrote_off(&self, origin: &str, attempts: usize, told: bool) -> bool {
+        let mut hosts = lock(&self.0);
+        let host = hosts.hosts.entry(origin.to_string()).or_default();
+        let before = host.told > 0;
+        host.under_way.stop(Instant::now());
+        host.written_off += 1;
+        host.told += usize::from(told);
+        host.attempts = host.attempts.max(attempts);
+        before
+    }
+
+    /// The host at `origin`, when a client of this run wrote it off, a
+    /// request there was asked for `repository`, as a `REPOSITORY_FALLBACK`
+    /// warning names it as skipped, and no server there answered in the
+    /// run.
+    pub fn written_off(origin: &str, repository: &str) -> Option<WrittenOff> {
+        HEARD
+            .get()?
+            .written_off_at(origin, repository, Instant::now())
+    }
+
+    /// [`Self::written_off`] in this one, at `now`.
+    fn written_off_at(&self, origin: &str, repository: &str, now: Instant) -> Option<WrittenOff> {
+        let hosts = lock(&self.0);
+        if hosts.answered.contains(origin) {
+            return None;
+        }
+        let host = (hosts.hosts.get(origin)).filter(|host| {
+            host.written_off > 0
+                && host
+                    .asked
+                    .iter()
+                    .any(|asked| asked.repository == repository)
+        })?;
+        let others: std::collections::BTreeSet<&str> = (host.asked.iter())
+            .map(|asked| asked.repository.as_str())
+            .filter(|other| *other != repository)
+            .collect();
+        // A repository with no id is named by its URL, which is not shown.
+        let (unnamed, named): (Vec<&str>, Vec<&str>) =
+            (others.into_iter()).partition(|other| other.is_empty() || other.contains("://"));
+        let named: Vec<String> = (named.iter())
+            .map(|other| format!("`{}`", rv_maven_types::bounded(other)))
+            .collect();
+        let shared = (!named.is_empty() || !unnamed.is_empty()).then(|| {
+            listed(
+                &named,
+                unnamed.len(),
+                "a repository with no id",
+                "repositories with no id",
+            )
+        });
+        Some(WrittenOff {
+            waited: host.under_way.counted(now),
+            attempts: host.attempts,
+            host: origin.to_string(),
+            shared,
+        })
+    }
+
+    /// The hosts clients of this run wrote off, at which no server answered
+    /// in the run, named as their lines name them.
+    pub fn all_written_off() -> Vec<String> {
+        let Some(heard) = HEARD.get() else {
+            return Vec::new();
+        };
+        let hosts = lock(&heard.0);
+        let names: std::collections::BTreeSet<String> = (hosts.hosts.iter())
+            .filter(|(origin, host)| host.written_off > 0 && !hosts.answered.contains(*origin))
+            .map(|(origin, host)| host_name(origin, &host.asked))
+            .collect();
+        names.into_iter().collect()
     }
 }
 
@@ -160,6 +592,26 @@ pub trait FetchProgress: Send + Sync {
         _attempts: usize,
     ) {
     }
+    /// [`FetchProgress::on_retry`] for a request to `host`, at which no
+    /// server answered in this run.
+    fn on_unanswered_retry(
+        &self,
+        _host: &Unanswered,
+        url: &str,
+        error: &RepoError,
+        wait: Duration,
+        attempt: usize,
+        attempts: usize,
+    ) {
+        self.on_retry(url, error, wait, attempt, attempts);
+    }
+    /// A request to `host`, at which no server answered this run, has
+    /// waited [`WAIT_TOLD`] for an answer; told once per host.
+    fn on_waiting(&self, _host: &Unanswered) {}
+    /// Every one of the `attempts` of a request to `host` timed out
+    /// connecting, and the client sends nothing more there; `again` when a
+    /// client of this run did so before.
+    fn on_down(&self, _host: &Unanswered, _attempts: usize, _again: bool) {}
 }
 
 /// One transfer as a [`FetchProgress`] sees it: `on_start` when it begins
@@ -218,7 +670,8 @@ impl Drop for Transfer {
     }
 }
 
-const MAX_METADATA_SIZE: u64 = 20 * 1024 * 1024; // 20MB
+/// The largest version listing or other metadata file raeva downloads.
+pub const MAX_METADATA_SIZE: u64 = 20 * 1024 * 1024;
 /// Checksum sidecars (`.sha256`, `.sha1`, `.md5`) carry a single hex token plus an
 /// optional filename, a few dozen bytes in practice. `fetch_text` is only
 /// ever used to pull these sidecars, so it gets a tight dedicated cap rather
@@ -246,6 +699,7 @@ fn classify_response_status_with_headers(
     left_origin: bool,
     headers: Option<&HeaderMap>,
     sent: Option<&SentCredential>,
+    config: &FetchConfig,
 ) -> std::result::Result<(), RetryError> {
     if status.is_success() {
         return Ok(());
@@ -271,6 +725,7 @@ fn classify_response_status_with_headers(
                 url: refuser,
                 redirected_to: refused_after,
                 sent: sent.cloned().map(Box::new),
+                kept: false,
             })
         }
         StatusCode::PROXY_AUTHENTICATION_REQUIRED => {
@@ -279,11 +734,14 @@ fn classify_response_status_with_headers(
                 url: refuser,
                 redirected_to: refused_after,
                 sent: None,
+                kept: false,
             })
         }
         _ if status_is_transient(status) => {
             let retry_after = headers.and_then(rv_http::headers::retry_after);
-            RetryError::Busy {
+            // The answer is that of the server that gave it, not of the
+            // origin that redirected there.
+            let busy = RetryError::Busy {
                 error: RepoError::HttpStatus {
                     status,
                     url: request,
@@ -292,6 +750,13 @@ fn classify_response_status_with_headers(
                 },
                 status,
                 retry_after,
+            };
+            match answered.origin() == requested.origin() {
+                true => busy,
+                false => RetryError::From {
+                    server: cooldown_of(config, answered),
+                    outcome: Box::new(busy),
+                },
             }
         }
         _ => RetryError::permanent(RepoError::HttpStatus {
@@ -328,14 +793,224 @@ async fn drain_error_body(response: reqwest::Response) {
     .await;
 }
 
+/// What the attempts of one request met on the way to its server.
+#[derive(Debug, Default)]
+struct OnTheWay {
+    /// The proxy and target of a refused `CONNECT` not asked about yet:
+    /// the next attempt asks that proxy first.
+    tunnel_refused: Option<(String, String)>,
+    /// The servers on the way whose hold the request waited out: they do
+    /// not hold it back again, so that a server that stays busy does not
+    /// keep it waiting one hold after another.
+    waited: Vec<Arc<Cooldown>>,
+}
+
+/// The proxy at `endpoint` and the host and port of a `CONNECT` to `url`.
+fn tunnel_of(endpoint: &ProxyEndpoint, url: &Url) -> (String, String) {
+    let target = format!(
+        "{}:{}",
+        url.host_str().unwrap_or_default(),
+        url.port_or_known_default().unwrap_or_default()
+    );
+    (endpoint.shown.clone(), target)
+}
+
 tokio::task_local! {
     static ADMITTED: bool;
+    static ON_THE_WAY: Arc<Mutex<OnTheWay>>;
     static OPTIONAL: Arc<Mutex<OptionalAnswer>>;
+    static ASKED: Arc<Asked>;
+    static GUESS: bool;
+}
+
+/// Run `fetch`, when `guess`, as requests for a file the caller only
+/// guesses it will need: each is sent once, what it meets holds back,
+/// refuses, writes off and announces nothing, and a busy answer or a host
+/// that does not answer is kept for no other read, which asks for itself.
+pub async fn guessing<T>(guess: bool, fetch: impl Future<Output = T>) -> T {
+    GUESS.scope(guess, fetch).await
+}
+
+/// Whether the request under way is a guess, see [`guessing`].
+pub(crate) fn is_guess() -> bool {
+    GUESS.try_with(|guess| *guess).unwrap_or(false)
+}
+
+/// The repository a request was asked for, as lines about a host that does
+/// not answer name it, by ids and hosts only, and as a
+/// `REPOSITORY_FALLBACK` warning names it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Asked {
+    /// The settings mirror that serves the repository, when one does, by
+    /// its id: `Some(None)` for a mirror with no id.
+    mirror: Option<Option<String>>,
+    /// The repository's id.
+    id: Option<String>,
+    /// The origin of the repository a mirror serves.
+    mirrored: Option<String>,
+    /// The repository as a `REPOSITORY_FALLBACK` warning names it.
+    repository: String,
+}
+
+impl Asked {
+    fn of(route: &crate::routing::Route<'_>) -> Self {
+        // An id that is a URL is shown as none: its path may hold a token.
+        let id = |id: Option<&str>| {
+            (id.filter(|id| !id.is_empty() && !id.contains("://")))
+                .map(|id| rv_maven_types::bounded(id).to_string())
+        };
+        let repository = crate::repository_fallback::repository_name(&route.endpoint);
+        match &route.mirror {
+            Some(mirror) => Self {
+                mirror: Some(id(mirror.id.as_deref())),
+                id: id(route.origin_id.as_deref()),
+                mirrored: (Url::parse(&route.origin).ok())
+                    .map(|url| url.origin())
+                    .filter(url::Origin::is_tuple)
+                    .map(|origin| origin.ascii_serialization()),
+                repository,
+            },
+            None => Self {
+                mirror: None,
+                id: id(route.endpoint.id.as_deref()),
+                mirrored: None,
+                repository,
+            },
+        }
+    }
+}
+
+/// The repository requests on `route` are asked of, for [`asked`].
+pub(crate) fn asking(route: &crate::routing::Route<'_>) -> Arc<Asked> {
+    Arc::new(Asked::of(route))
+}
+
+/// Run `fetch` as requests asked of the repository of `asked`, so a line
+/// about a host that does not answer names it. Boxed, as the callers'
+/// futures would otherwise outgrow a thread's stack.
+pub(crate) fn asked<T>(
+    asked: Arc<Asked>,
+    fetch: impl Future<Output = T>,
+) -> impl Future<Output = T> {
+    ASKED.scope(asked, Box::pin(fetch))
+}
+
+/// How lines name the host at `origin`: the repositories `asked` of it, by
+/// id, three at most, and the origin, without a URL path, which may hold a
+/// token. A mirror names the repository it serves, and that one's origin
+/// when it serves one only, as a pin mismatch names them: "mirror `m` at
+/// <origin> of repository `r` (<origin>)".
+fn host_name<'a>(origin: &str, asked: impl IntoIterator<Item = &'a Asked>) -> String {
+    let mut plain = Vec::new();
+    let mut mirrors: std::collections::BTreeMap<Option<&str>, Vec<&Asked>> =
+        std::collections::BTreeMap::new();
+    for asked in asked {
+        match &asked.mirror {
+            Some(mirror) => mirrors.entry(mirror.as_deref()).or_default().push(asked),
+            None => plain.push(asked),
+        }
+    }
+    let mirror_name = |mirror: Option<&str>| match mirror {
+        Some(mirror) => format!("mirror `{mirror}`"),
+        None => "a mirror with no id".to_string(),
+    };
+    if let ([], [(mirror, [one])]) = (
+        plain.as_slice(),
+        (mirrors.iter())
+            .map(|(mirror, of)| (*mirror, of.as_slice()))
+            .collect::<Vec<_>>()
+            .as_slice(),
+    ) {
+        return format!("{} at {origin} of {}", mirror_name(*mirror), served(one));
+    }
+    let mut parts = Vec::new();
+    if !plain.is_empty() {
+        parts.push(repositories(&plain));
+    }
+    for (mirror, of) in mirrors {
+        let of = match of.as_slice() {
+            [one] => served(one),
+            of => repositories(of),
+        };
+        parts.push(format!("{} of {of}", mirror_name(mirror)));
+    }
+    match parts.is_empty() {
+        true => origin.to_string(),
+        false => format!("{} at {origin}", and_joined(&capped(parts))),
+    }
+}
+
+/// The repository a mirror serves for `asked`, with its origin.
+fn served(asked: &Asked) -> String {
+    let repository = match &asked.id {
+        Some(id) => format!("repository `{id}`"),
+        None => "a repository with no id".to_string(),
+    };
+    match &asked.mirrored {
+        Some(host) => format!("{repository} ({host})"),
+        None => repository,
+    }
+}
+
+/// The repositories of `asked` by id, each once, three at most, and those
+/// with no id by their count.
+fn repositories(asked: &[&Asked]) -> String {
+    let ids: std::collections::BTreeSet<&str> = asked
+        .iter()
+        .filter_map(|asked| asked.id.as_deref())
+        .collect();
+    // `asked` holds each once, so those with no id are as many as listed.
+    let unnamed = asked.iter().filter(|asked| asked.id.is_none()).count();
+    match (ids.len(), unnamed) {
+        (1, 0) => return format!("repository `{}`", ids.iter().next().unwrap_or(&"")),
+        (0, 1) => return "a repository with no id".to_string(),
+        _ => {}
+    }
+    let named: Vec<String> = ids.iter().map(|id| format!("`{id}`")).collect();
+    format!(
+        "repositories {}",
+        listed(&named, unnamed, "one with no id", "with no id")
+    )
+}
+
+/// `named`, three at most, then how many more there are, or else then the
+/// `unnamed` with no id: `one` for one, "<count> `many`" for more.
+fn listed(named: &[String], unnamed: usize, one: &str, many: &str) -> String {
+    let mut items: Vec<String> = named.iter().take(3).cloned().collect();
+    if named.len() > 3 || (named.len() == 3 && unnamed > 0) {
+        items.push(format!("{} more", named.len() + unnamed - 3));
+    } else {
+        match unnamed {
+            0 => {}
+            1 => items.push(one.to_string()),
+            n => items.push(format!("{n} {many}")),
+        }
+    }
+    and_joined(&items)
+}
+
+/// The first three of `items`, then how many more there are.
+fn capped(mut items: Vec<String>) -> Vec<String> {
+    if items.len() > 3 {
+        let more = items.len() - 3;
+        items.truncate(3);
+        items.push(format!("{more} more"));
+    }
+    items
+}
+
+/// "a", "a and b", "a, b and c".
+fn and_joined(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
 }
 
 /// What became of a request run with [`optional`] that a caller may come to
 /// need after all.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) enum OptionalAnswer {
     /// It got some other answer, or none yet.
     #[default]
@@ -343,12 +1018,14 @@ pub(crate) enum OptionalAnswer {
     /// It was not sent: an optional request to the server, or another
     /// request, had been refused.
     Unsent,
-    /// The server answered `status` with a `Retry-After` past
-    /// [`rv_http::retry::MAX_BUSY_WAIT`], at `answered`.
+    /// The server whose cooldown is named `server` answered `status` with
+    /// a `Retry-After` past [`rv_http::retry::MAX_BUSY_WAIT`], at
+    /// `answered`.
     Refused {
         status: StatusCode,
         retry_after: Duration,
         answered: tokio::time::Instant,
+        server: String,
     },
 }
 
@@ -364,16 +1041,20 @@ struct Refuser {
     until: tokio::time::Instant,
     /// Redacted, as the answer's error names it.
     url: String,
+    redirected_to: Option<String>,
     status: StatusCode,
     retry_after: Duration,
 }
 
 impl Refusers {
-    /// Note that the answer `status` to `url` at `answered` refused its
-    /// origin for `retry_after`.
+    /// Note that the answer `status` to `url` at `answered`, from the
+    /// server whose cooldown is named `server`, after a redirect to
+    /// `redirected_to` if any, refused that server for `retry_after`.
     pub(crate) fn note(
         &self,
+        server: &str,
         url: &Url,
+        redirected_to: Option<String>,
         status: StatusCode,
         retry_after: Duration,
         answered: tokio::time::Instant,
@@ -383,9 +1064,7 @@ impl Refusers {
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let held = refusers
-            .entry(url.origin().ascii_serialization())
-            .or_default();
+        let held = refusers.entry(server.to_string()).or_default();
         let url = redact_url(url);
         let now = tokio::time::Instant::now();
         if (held.iter()).any(|refuser| refuser.url == url && refuser.until >= until) {
@@ -395,16 +1074,19 @@ impl Refusers {
         held.push(Refuser {
             until,
             url,
+            redirected_to,
             status,
             retry_after,
         });
     }
 
-    /// The error of a request to `url` a refusal keeps unsent: that of an
-    /// answer whose refusal of its origin is in force, or else one with
-    /// `status` and `retry_after` for `url` itself.
+    /// The error of a request to `url` that a refusal of the server whose
+    /// cooldown is named `server` keeps unsent: that of an answer whose
+    /// refusal of that server is in force, or else one with `status` and
+    /// `retry_after` for `url` itself.
     pub(crate) fn refused(
         &self,
+        server: &str,
         url: &Url,
         status: StatusCode,
         retry_after: Duration,
@@ -414,7 +1096,7 @@ impl Refusers {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = tokio::time::Instant::now();
-        let refuser = (refusers.get(&url.origin().ascii_serialization())).and_then(|held| {
+        let refuser = (refusers.get(server)).and_then(|held| {
             (held.iter())
                 .filter(|refuser| refuser.until > now)
                 .min_by(|a, b| a.url.cmp(&b.url))
@@ -423,7 +1105,7 @@ impl Refusers {
             Some(refuser) => RepoError::HttpStatus {
                 status: refuser.status,
                 url: refuser.url.clone(),
-                redirected_to: None,
+                redirected_to: refuser.redirected_to.clone(),
                 retry_after: Some(refuser.retry_after),
             },
             None => RepoError::HttpStatus {
@@ -443,9 +1125,10 @@ impl Refusers {
 pub(crate) async fn optional<T>(fetch: impl Future<Output = T>) -> (T, OptionalAnswer) {
     let answer = Arc::new(Mutex::new(OptionalAnswer::default()));
     let output = OPTIONAL.scope(Arc::clone(&answer), fetch).await;
-    let answer = *answer
+    let answer = answer
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     (output, answer)
 }
 
@@ -464,27 +1147,72 @@ where
     let mut retries = 0;
     let refused = AtomicBool::new(false);
     let optional = OPTIONAL.try_with(Arc::clone).ok();
-    let cooldown = match optional {
-        Some(_) => config.cooldowns.of_optional(url),
-        None => config.cooldowns.of(url),
-    };
+    let guess = is_guess();
+    let cooldown = cooldown_of(config, url);
+    let on_the_way = Arc::new(Mutex::new(OnTheWay::default()));
+    let origin = url.origin().ascii_serialization();
+    // A `file:` read has no host to wait for.
+    let remote = url.origin().is_tuple();
+    let asked = ASKED.try_with(Arc::clone).ok();
+    let sent = config.heard.sent(&origin, asked.as_deref());
+    let heard = lock(&config.unconnected).answers(&origin);
+    let attempts = Mutex::new(Attempts::default());
     let result = rv_http::retry::run_admitted(
         ADMITTED.try_with(|admitted| *admitted).unwrap_or(false),
-        &RetryPolicy::new(config.retries, config.timeout),
+        &RetryPolicy::new(if guess { 0 } else { config.retries }, config.timeout),
         &cooldown,
         || {
-            let attempt = op();
+            // Asked after the cooldown, so a refusal in force comes first,
+            // and passed through `connect_outcome`, so an answer before it
+            // still holds the search.
+            let down = lock(&config.unconnected).down.get(&origin).cloned();
+            let attempt = match down {
+                Some(down) => Err(RetryError::permanent(RepoError::Shared(down))),
+                None => {
+                    sent.attempt();
+                    Ok(ON_THE_WAY.scope(Arc::clone(&on_the_way), op()))
+                }
+            };
             let optional = optional.clone();
+            let (origin, attempts, on_the_way) = (&origin, &attempts, &on_the_way);
             async move {
-                let outcome = attempt.await;
-                if let Err(Outcome::Busy {
+                let outcome = match attempt {
+                    Ok(attempt) => {
+                        let mut attempt = std::pin::pin!(attempt);
+                        tokio::select! {
+                            outcome = &mut attempt => outcome,
+                            () = tokio::time::sleep(WAIT_TOLD) => {
+                                if let Some(progress) = &config.progress
+                                    && remote
+                                    && config.heard.waiting(origin)
+                                {
+                                    progress.on_waiting(&config.heard.unanswered(origin));
+                                }
+                                attempt.await
+                            }
+                        }
+                    }
+                    Err(down) => Err(down),
+                };
+                let outcome = connect_outcome(outcome, origin, attempts, config);
+                if let Err(Outcome::Held { server, .. }) = &outcome {
+                    lock(on_the_way).waited.push(Arc::clone(server));
+                }
+                let (busy, server) = match &outcome {
+                    Err(Outcome::From { server, outcome }) => (Some(&**outcome), server.name()),
+                    Err(outcome) => (Some(outcome), None),
+                    Ok(_) => (None, None),
+                };
+                if let Some(Outcome::Busy {
+                    error,
                     status,
                     retry_after: Some(retry_after),
-                    ..
-                }) = &outcome
+                }) = busy
                     && *retry_after > rv_http::retry::MAX_BUSY_WAIT
+                    && !guess
                 {
                     let answered = tokio::time::Instant::now();
+                    let server = server.unwrap_or(origin).to_string();
                     match optional {
                         Some(optional) => {
                             *optional
@@ -494,9 +1222,26 @@ where
                                     status: *status,
                                     retry_after: *retry_after,
                                     answered,
+                                    server,
                                 };
                         }
-                        None => config.refusers.note(url, *status, *retry_after, answered),
+                        None => {
+                            let redirected_to = match error {
+                                RepoError::HttpStatus { redirected_to, .. } => {
+                                    redirected_to.clone()
+                                }
+                                _ => None,
+                            };
+                            let (status, retry_after) = (*status, *retry_after);
+                            (config.refusers).note(
+                                &server,
+                                url,
+                                redirected_to,
+                                status,
+                                retry_after,
+                                answered,
+                            );
+                        }
                     }
                 }
                 outcome
@@ -508,15 +1253,53 @@ where
             // and waits out the same retries.
             if let Some(progress) = &config.progress {
                 let attempts = config.retries.saturating_add(1);
-                progress.on_retry(&redact_url(url), error, wait, retries + 1, attempts);
+                let url = redact_url(url);
+                match !remote || config.heard.has_answered(&origin) {
+                    true => progress.on_retry(&url, error, wait, retries + 1, attempts),
+                    false => progress.on_unanswered_retry(
+                        &config.heard.unanswered(&origin),
+                        &url,
+                        error,
+                        wait,
+                        retries + 1,
+                        attempts,
+                    ),
+                }
             }
         },
-        |status, retry_after| {
+        |server, status, retry_after| {
             refused.store(true, Ordering::Relaxed);
-            config.refusers.refused(url, status, retry_after)
+            let server = server.name().unwrap_or(&origin);
+            config.refusers.refused(server, url, status, retry_after)
         },
     )
     .await;
+    let result = match result {
+        Err(RepoError::Http(error)) if lock(&attempts).timed_out && !guess => {
+            // Every later request shows it, so it names the origin, not
+            // this request's file.
+            let down = Arc::new(RepoError::Http(match Url::parse(&origin) {
+                Ok(origin) => error.with_url(origin),
+                Err(_) => error.without_url(),
+            }));
+            // Decided under one lock with the answers, so an answer that
+            // came while this request waited keeps the origin up.
+            let mut unconnected = lock(&config.unconnected);
+            let unanswered = unconnected.answers(&origin) == heard;
+            let fresh = unanswered
+                && (unconnected.down.insert(origin.clone(), Arc::clone(&down))).is_none();
+            drop(unconnected);
+            if fresh {
+                let told = config.progress.is_some();
+                let again = config.heard.wrote_off(&origin, retries + 1, told);
+                if let Some(progress) = &config.progress {
+                    progress.on_down(&config.heard.unanswered(&origin), retries + 1, again);
+                }
+            }
+            Err(RepoError::Shared(down))
+        }
+        result => result,
+    };
     if let Some(optional) = &optional
         && refused.load(Ordering::Relaxed)
     {
@@ -534,6 +1317,84 @@ where
             error: Box::new(error),
         }
     })
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// What the attempts of one request met so far.
+#[derive(Default)]
+struct Attempts {
+    /// The first answer a server gave, as its error shows it.
+    answer: Option<String>,
+    /// Every attempt so far timed out connecting.
+    timed_out: bool,
+    /// An attempt failed otherwise.
+    other: bool,
+}
+
+/// Whether `error` came before any server answered: the connection or the
+/// host name lookup failed, or raeva refused the address. A TLS handshake
+/// that failed, or ended early, was answered.
+fn unconnected(error: &RepoError) -> bool {
+    match error.cause() {
+        RepoError::Http(http) => {
+            http.is_dns()
+                || error.timed_out_connecting()
+                || rv_http::transient::transport_is_unreachable(http)
+        }
+        RepoError::RedirectRejected { kind, .. } => *kind == RedirectRejectionKind::NonGlobalTarget,
+        RepoError::NonGlobalAddress { .. } | RepoError::ProxiedUntrustedHost(_) => true,
+        _ => false,
+    }
+}
+
+/// `outcome` as the request's attempts so far make it. After an attempt a
+/// server answered, a failure to connect stands for that
+/// answer, which holds the search, as a repository no attempt reached does
+/// not.
+fn connect_outcome<T>(
+    outcome: std::result::Result<T, RetryError>,
+    origin: &str,
+    attempts: &Mutex<Attempts>,
+    config: &FetchConfig,
+) -> std::result::Result<T, RetryError> {
+    if matches!(outcome, Err(Outcome::Held { .. })) {
+        return outcome;
+    }
+    let mut attempts = lock(attempts);
+    let error = outcome.as_ref().err().map(Outcome::error);
+    if !error.is_some_and(unconnected) {
+        lock(&config.unconnected).answered(origin);
+        config.heard.answered(origin);
+        if let Some(error) = error {
+            attempts.answer.get_or_insert_with(|| error.to_string());
+        }
+        attempts.other = true;
+        attempts.timed_out = false;
+        return outcome;
+    }
+    let Err(outcome) = outcome else {
+        unreachable!("an answer connected");
+    };
+    let timed_out = matches!(&outcome, Outcome::Transient(error) if error.timed_out_connecting());
+    attempts.timed_out = timed_out && !attempts.other;
+    attempts.other |= !timed_out;
+    if let Some(answer) = &attempts.answer {
+        let error = RepoError::Transfer(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("{answer}, then no connection"),
+        ));
+        return Err(match outcome {
+            Outcome::Transient(_) => RetryError::transient(error),
+            Outcome::Unresolved(_) => Outcome::Unresolved(error),
+            _ => RetryError::permanent(error),
+        });
+    }
+    Err(outcome)
 }
 
 /// What a bounded read takes: the limit and the name its size error uses.
@@ -601,6 +1462,7 @@ async fn fetch_bounded(
             answer.left_origin,
             Some(response.headers()),
             answer.sent,
+            config,
         ) {
             drain_error_body(response).await;
             return Err(error);
@@ -1064,11 +1926,24 @@ fn take_userinfo(url: &mut Url) -> Option<HopAuth<'static>> {
     })
 }
 
+static REQUESTS: AtomicU64 = AtomicU64::new(0);
+
+/// How many requests this process sent to repositories and mirrors, or
+/// tried to: each redirect followed is one more, one whose connection
+/// failed is one, and one sent again at once because its connection
+/// closed before any answer is one with its first send. What a Maven that
+/// raeva runs, or a plugin, asks is not among them.
+pub fn requests_sent() -> u64 {
+    REQUESTS.load(Ordering::Relaxed)
+}
+
 /// Send a GET of `url`, following redirects by `client`'s rules, and wait
 /// for the headers of the last response without imposing a deadline on its
-/// body. One deadline covers the whole chain.
+/// body. One deadline covers the whole chain. Each request counts toward
+/// [`requests_sent`].
 ///
-/// `auth` goes only to `url`'s origin, and never again once a hop leaves it.
+/// `auth` goes only to `url`'s origin, and never again once a hop leaves it
+/// or the URLs its entry lists.
 /// A hop target's userinfo, which no request puts on the wire, is sent as
 /// Basic auth to that target's origin until a hop leaves it, as Maven does.
 async fn send_for_headers<'a>(
@@ -1083,6 +1958,11 @@ async fn send_for_headers<'a>(
         let mut hop_auth = auth.map(HopAuth::Configured);
         loop {
             let current = chain.last().expect("the chain starts at url");
+            // An entry that lists its URLs goes with no request outside them,
+            // nor with any hop after one.
+            if matches!(&hop_auth, Some(HopAuth::Configured(auth)) if !auth.sends_to(current)) {
+                hop_auth = None;
+            }
             let request = decorate(client.client.get(wire_url(current).as_ref()));
             let request = match &hop_auth {
                 Some(HopAuth::Configured(auth)) => auth.apply(request),
@@ -1098,10 +1978,117 @@ async fn send_for_headers<'a>(
                 (true, true) => url.clone(),
                 (true, false) => current.join("/").unwrap_or_else(|_| current.clone()),
             };
-            let response = request
-                .send()
-                .await
-                .map_err(|error| request_error(error, &shown))?;
+            // The repository answered with a redirect, or the way out is a
+            // proxy that does not answer: either holds the search.
+            let held = |to: String, detail: String| {
+                RetryError::transient(RepoError::Transfer(std::io::Error::other(format!(
+                    "{to}: {detail}"
+                ))))
+            };
+            // A host found down is not asked unless it answered this chain.
+            let before = &chain[..chain.len() - 1];
+            if !before.is_empty()
+                && !before.iter().any(|hop| hop.origin() == current.origin())
+                && (lock(&config.unconnected).down)
+                    .contains_key(&current.origin().ascii_serialization())
+            {
+                let detail = "connection timed out earlier in this run".to_string();
+                return Err(held(redact_url(&shown), detail));
+            }
+            // A server on the way that holds back or refuses its requests
+            // gets none: the request waits for it, or fails with its
+            // refusal.
+            let endpoint = client.proxy_for(current);
+            let proxy = endpoint.map(|endpoint| proxy_cooldown(config, endpoint));
+            let target = (current.origin() != url.origin()).then(|| cooldown_of(config, current));
+            let waited = |server: &Arc<Cooldown>| {
+                ON_THE_WAY
+                    .try_with(|on_the_way| {
+                        let waited = &lock(on_the_way).waited;
+                        waited.iter().any(|other| Arc::ptr_eq(other, server))
+                    })
+                    .unwrap_or(false)
+            };
+            let in_the_way = (proxy.iter().chain(&target)).filter(|server| {
+                server.refusal().is_some() || !(server.is_clear() || waited(server))
+            });
+            if let Some(server) = in_the_way.min_by_key(|server| server.refusal().is_none()) {
+                return Err(RetryError::Held {
+                    error: RepoError::Transfer(std::io::Error::other(format!(
+                        "{}: held back",
+                        redact_url(&shown)
+                    ))),
+                    server: Arc::clone(server),
+                });
+            }
+            if let Some(endpoint) = endpoint
+                && current.scheme() == "https"
+                && ON_THE_WAY
+                    .try_with(|on_the_way| {
+                        lock(on_the_way).tunnel_refused == Some(tunnel_of(endpoint, current))
+                    })
+                    .unwrap_or(false)
+            {
+                match endpoint.tunnel_answer(current, config.timeout).await {
+                    Ok(()) => {
+                        let _ = ON_THE_WAY
+                            .try_with(|on_the_way| lock(on_the_way).tunnel_refused.take());
+                        if let Some(proxy) = &proxy {
+                            proxy.served();
+                        }
+                    }
+                    Err(answer) => {
+                        return Err(tunnel_outcome(endpoint, answer, current, &shown, config));
+                    }
+                }
+            }
+            REQUESTS.fetch_add(1, Ordering::Relaxed);
+            let response = match rv_http::send(request, || client.fresh()).await {
+                Ok(response) => {
+                    config
+                        .heard
+                        .answered(&current.origin().ascii_serialization());
+                    if let Some(proxy) = &proxy {
+                        proxy.served();
+                    }
+                    if !status_is_transient(response.status()) {
+                        cooldown_of(config, current).served();
+                    }
+                    response
+                }
+                Err(error) => {
+                    if let Some(tunnel) =
+                        tunnel_error(client, &error, current, &shown, config).await
+                    {
+                        return Err(tunnel);
+                    }
+                    let proxy = client.proxy_for(current).map(|proxy| proxy.shown.as_str());
+                    let timed_out = error.is_connect() && error.is_timeout();
+                    let redirected = chain.len() > 1 && timed_out;
+                    if redirected || (proxy.is_some() && timed_out) {
+                        let to = proxy.map_or_else(
+                            || redact_url(&shown),
+                            |proxy| format!("the proxy {proxy}"),
+                        );
+                        let detail = rv_http::transient::transport_detail(&error)
+                            .unwrap_or_else(|| "connection failed".to_string());
+                        return Err(held(to, detail));
+                    }
+                    return Err(request_error(error, &shown));
+                }
+            };
+            // A plain `http:` request goes to the proxy itself, so its 407 is
+            // the proxy's; through a tunnel it would be the origin's.
+            if response.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED
+                && current.scheme() == "http"
+                && let Some(endpoint) = client.proxy_for(current)
+            {
+                return Err(RetryError::permanent(RepoError::ProxyCredentials {
+                    proxy: endpoint.shown.clone(),
+                    url: redact_url(&shown),
+                    sent: endpoint.sends_credentials(),
+                }));
+            }
             let target = matches!(
                 response.status(),
                 StatusCode::MOVED_PERMANENTLY
@@ -1150,15 +2137,23 @@ async fn send_for_headers<'a>(
         Err(_) => Err(RetryError::transient(RepoError::Transfer(
             std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                format!(
-                    "timed out after {}s waiting for response headers from {} \
-                     (raise RAEVA_TIMEOUT)",
-                    config.timeout.as_secs(),
-                    redact_url(url)
-                ),
+                NoHeaders {
+                    secs: config.timeout.as_secs(),
+                    shown: redact_url(url),
+                    path: url.path().to_string(),
+                },
             ),
         ))),
     }
+}
+
+/// The timeout of a request that got no response headers in time.
+#[derive(Debug, thiserror::Error)]
+#[error("timed out after {secs}s waiting for response headers from {shown} (raise RAEVA_TIMEOUT)")]
+pub(crate) struct NoHeaders {
+    secs: u64,
+    shown: String,
+    pub(crate) path: String,
 }
 
 /// How an artifact body failed before the store had all of it.
@@ -1382,9 +2377,11 @@ fn artifact_body_stream(
 pub(crate) struct ArtifactChecks<'a> {
     /// The repository's published checksum.
     pub(crate) sidecar: Option<&'a Digest>,
-    /// The checksum raeva.lock pins.
-    pub(crate) pin: Option<&'a Digest>,
+    /// The SHA-256 raeva.lock pins.
+    pub(crate) pin: Option<&'a Sha256>,
     pub(crate) index: Option<&'a ArtifactCoord>,
+    /// The route the bytes came by, which a pin mismatch names.
+    pub(crate) served_by: Option<&'a crate::routing::Route<'a>>,
 }
 
 /// Download an artifact into the store. The bytes are hashed while they are
@@ -1403,10 +2400,7 @@ pub(crate) async fn fetch_artifact_into_store(
     store: &Store,
     checks: ArtifactChecks<'_>,
 ) -> Result<Verified> {
-    let sha1 = [checks.sidecar, checks.pin]
-        .into_iter()
-        .flatten()
-        .any(|digest| digest.algorithm() == HashAlgorithm::Sha1);
+    let sha1 = (checks.sidecar).is_some_and(|digest| digest.algorithm() == HashAlgorithm::Sha1);
     let (staged, transfer, _) = fetch_artifact_staged(
         client,
         url,
@@ -1470,6 +2464,7 @@ pub(crate) async fn fetch_artifact_staged(
                 answer.left_origin,
                 Some(response.headers()),
                 answer.sent,
+                config,
             ) {
                 drain_error_body(response).await;
                 return Err(error);
@@ -1569,6 +2564,12 @@ pub(crate) async fn publish_artifact(
         sidecar: checks.sidecar,
         pin: checks.pin,
     };
+    // Read before the bytes leave for the store, only for other bytes than
+    // the pin's, for the message alone.
+    let unlike = match checks.pin {
+        Some(pin) if pin != staged.blob() => crate::unlike::of_staged(url.path(), &staged).await,
+        _ => None,
+    };
     match store
         .publish_staged::<std::convert::Infallible>(staged, expect, checks.index)
         .await
@@ -1596,12 +2597,17 @@ pub(crate) async fn publish_artifact(
                     IntegritySource::Sidecar,
                 ),
             };
+            let served = (check == IntegritySource::LockPin)
+                .then_some(checks.served_by)
+                .flatten()
+                .map(|route| route.served(unlike));
             Err(RepoError::ChecksumMismatch {
                 subject: subject.into(),
                 artifact: checks.index.map(|key| Box::new(key.clone())),
                 expected,
                 actual,
                 check,
+                served,
             })
         }
         Err(PutError::Store(err)) => Err(RepoError::Store(err)),
@@ -1671,6 +2677,7 @@ pub(crate) fn verify_checksum(bytes: &[u8], checksum: &Digest, path: &str) -> Re
             expected: checksum.clone(),
             actual,
             check: IntegritySource::Sidecar,
+            served: None,
         })
     }
 }
@@ -1679,11 +2686,11 @@ pub(crate) fn verify_checksum(bytes: &[u8], checksum: &Digest, path: &str) -> Re
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use crate::transport::Routed;
 
-    use rv_maven_types::{ArtifactCoord, BlobId};
+    use rv_maven_types::{ArtifactCoord, BlobId, Sha256};
     use rv_store::Store;
     use rv_test_support::http::{Response, StubServer};
     use tokio::io::AsyncWriteExt;
@@ -1822,8 +2829,8 @@ mod tests {
     ) -> crate::error::Result<BlobId> {
         let checks = ArtifactChecks {
             sidecar,
-            pin: None,
             index: key,
+            ..Default::default()
         };
         fetch_artifact_into_store(&client(), url, root, None, cfg, None, store, checks)
             .await
@@ -1870,6 +2877,638 @@ mod tests {
         }
     }
 
+    /// A refusal a redirect target answers refuses that target, not the
+    /// origin that redirected there: another file of the origin is sent,
+    /// and a request to the target is refused unsent with that answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_from_a_redirect_target_refuses_the_target_only() {
+        use reqwest::StatusCode;
+        use reqwest::header::{HeaderMap, RETRY_AFTER};
+
+        let cfg = config(1, Duration::from_secs(30));
+        let origin = Url::parse("https://repo.example/").unwrap();
+        let cdn = Url::parse("https://cdn.example/").unwrap();
+        let requested = origin.join("a.pom").unwrap();
+        let answered = cdn.join("files/a.pom").unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, "600".parse().unwrap());
+        let refused = execute_retry(&cfg, &requested, || async {
+            let status = StatusCode::TOO_MANY_REQUESTS;
+            classify_response_status_with_headers(
+                status,
+                &requested,
+                &answered,
+                true,
+                Some(&headers),
+                None,
+                &cfg,
+            )
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                &refused,
+                RepoError::HttpStatus {
+                    retry_after: Some(_),
+                    ..
+                }
+            ),
+            "{refused:?}"
+        );
+        let sent = AtomicUsize::new(0);
+        let send = || {
+            sent.fetch_add(1, Ordering::SeqCst);
+            async { Ok::<(), RetryError>(()) }
+        };
+        let other = execute_retry(&cfg, &origin.join("b.pom").unwrap(), send).await;
+        assert!(other.is_ok(), "{other:?}");
+        let held = execute_retry(&cfg, &cdn.join("c.pom").unwrap(), send)
+            .await
+            .unwrap_err();
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+        assert!(
+            matches!(&held, RepoError::HttpStatus { status, url, retry_after: Some(wait), .. }
+                if status.as_u16() == 429
+                    && url.ends_with("/a.pom")
+                    && *wait == Duration::from_secs(600)),
+            "{held:?}"
+        );
+    }
+
+    /// A host that answers another request while one waits for it is not
+    /// written off when that one's connection times out: the next request
+    /// is sent, as a checksum sidecar's after its POM's answer is.
+    #[tokio::test]
+    async fn a_host_that_answered_meanwhile_is_not_written_off() {
+        let mute = rv_test_support::net::MutePort::bind();
+        let client = rv_http::client_builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let cfg = config(0, Duration::from_secs(5));
+        let url = Url::parse(&format!("https://{}/a.pom", mute.addr())).unwrap();
+        let waiting = execute_retry(&cfg, &url, || {
+            let request = client.get(url.clone()).send();
+            let url = &url;
+            async move {
+                request
+                    .await
+                    .map(drop)
+                    .map_err(|err| super::request_error(err, url))
+            }
+        });
+        let answered = execute_retry(&cfg, &url, || async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok::<(), RetryError>(())
+        });
+        let (waited, answered) = tokio::join!(waiting, answered);
+        assert!(waited.unwrap_err().timed_out_connecting());
+        answered.unwrap();
+        let tried = AtomicUsize::new(0);
+        execute_retry(&cfg, &url, || {
+            tried.fetch_add(1, Ordering::SeqCst);
+            async { Ok::<(), RetryError>(()) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(tried.load(Ordering::SeqCst), 1);
+    }
+
+    /// A wait for a host that has not answered is told while it lasts, once
+    /// for the run, and so is the host's write-off after it, with the
+    /// attempts made; neither changes what is sent.
+    #[tokio::test]
+    async fn a_wait_for_a_host_that_has_not_answered_is_told() {
+        #[derive(Default)]
+        struct Told(std::sync::Mutex<Vec<String>>);
+        impl FetchProgress for Told {
+            fn on_waiting(&self, host: &super::Unanswered) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(format!("waiting {}", host.name));
+            }
+            fn on_down(&self, host: &super::Unanswered, attempts: usize, again: bool) {
+                let name = &host.name;
+                (self.0.lock().unwrap()).push(format!("down {name} {attempts} {again}"));
+            }
+        }
+        let mute = rv_test_support::net::MutePort::bind();
+        let client = rv_http::client_builder()
+            .no_proxy()
+            .connect_timeout(super::WAIT_TOLD + Duration::from_millis(500))
+            .build()
+            .unwrap();
+        let told = Arc::new(Told::default());
+        let cfg = FetchConfig {
+            progress: Some(told.clone()),
+            ..config(0, Duration::from_secs(30))
+        };
+        let origin = format!("https://{}/", mute.addr());
+        let tried = AtomicUsize::new(0);
+        let request = |path: &str| {
+            let url = Url::parse(&format!("{origin}{path}")).unwrap();
+            let (client, cfg, tried) = (&client, &cfg, &tried);
+            async move {
+                execute_retry(cfg, &url, || {
+                    tried.fetch_add(1, Ordering::SeqCst);
+                    let request = client.get(url.clone()).send();
+                    let url = &url;
+                    async move {
+                        request
+                            .await
+                            .map(drop)
+                            .map_err(|err| super::request_error(err, url))
+                    }
+                })
+                .await
+            }
+        };
+        let (a, b) = tokio::join!(request("a.pom"), request("b.pom"));
+        assert!(a.is_err() && b.is_err());
+        assert!(request("c.pom").await.is_err());
+        assert_eq!(tried.load(Ordering::SeqCst), 2);
+        let told = told.0.lock().unwrap().clone();
+        let host = origin.trim_end_matches('/');
+        assert_eq!(
+            told,
+            [format!("waiting {host}"), format!("down {host} 1 false")]
+        );
+    }
+
+    /// The time requests to a host were under way, as [`super::UnderWay`]
+    /// counts it from instants given.
+    struct Clock {
+        start: Instant,
+        under_way: super::UnderWay,
+    }
+
+    impl Clock {
+        fn new() -> Self {
+            Self {
+                start: Instant::now(),
+                under_way: super::UnderWay::default(),
+            }
+        }
+        fn at(&self, seconds: u64) -> Instant {
+            self.start + Duration::from_secs(seconds)
+        }
+        /// A request sends its first attempt; returns its generation.
+        fn begin(&mut self, seconds: u64) -> u64 {
+            self.under_way.attempt(self.at(seconds), None)
+        }
+        /// A request of generation `of` sends another attempt.
+        fn retry(&mut self, seconds: u64, of: u64) -> u64 {
+            self.under_way.attempt(self.at(seconds), Some(of))
+        }
+        fn end(&mut self, seconds: u64, of: u64) {
+            self.under_way.end(self.at(seconds), of);
+        }
+        fn write_off(&mut self, seconds: u64) {
+            self.under_way.stop(self.at(seconds));
+        }
+        fn counted(&self, seconds: u64) -> u64 {
+            self.under_way.counted(self.at(seconds)).as_secs()
+        }
+    }
+
+    #[test]
+    fn overlapping_requests_to_a_host_count_their_time_once() {
+        let mut clock = Clock::new();
+        let (a, b, c) = (clock.begin(0), clock.begin(1), clock.begin(2));
+        assert_eq!(clock.counted(4), 4);
+        clock.end(5, a);
+        clock.end(6, b);
+        clock.end(8, c);
+        assert_eq!(clock.counted(20), 8);
+    }
+
+    #[test]
+    fn requests_that_overlap_partly_count_the_time_any_was_under_way() {
+        let mut clock = Clock::new();
+        let (a, b) = (clock.begin(0), clock.begin(2));
+        clock.end(4, a);
+        clock.end(6, b);
+        // Nothing under way from 6 to 10.
+        let c = clock.begin(10);
+        clock.end(12, c);
+        assert_eq!(clock.counted(30), 8);
+    }
+
+    /// The count ends with the write-off, as the line says the run goes on
+    /// without the host: an attempt still under way runs on uncounted, and
+    /// a request refused unsent never begins.
+    #[test]
+    fn a_write_off_ends_the_count_while_attempts_run_on() {
+        let mut clock = Clock::new();
+        let (a, b) = (clock.begin(0), clock.begin(3));
+        clock.write_off(10);
+        assert_eq!(clock.counted(11), 10);
+        clock.end(10, a);
+        clock.end(13, b);
+        assert_eq!(clock.counted(20), 10);
+    }
+
+    /// A client that has not written the host off sends it its next
+    /// attempt after another one did: that wait counts again.
+    #[test]
+    fn an_attempt_sent_after_a_write_off_counts_again() {
+        let mut clock = Clock::new();
+        let a = clock.begin(0);
+        let b = clock.begin(1);
+        clock.write_off(10);
+        clock.end(10, a);
+        let b = clock.retry(11, b);
+        clock.write_off(21);
+        clock.end(21, b);
+        assert_eq!(clock.counted(30), 20);
+    }
+
+    /// Each pass asks the host again and counts its own wait; an attempt of
+    /// the first pass that ends during the second neither ends its count
+    /// nor holds it open.
+    #[test]
+    fn two_passes_count_each_wait_once() {
+        let mut clock = Clock::new();
+        let a = clock.begin(0);
+        let straggler = clock.begin(4);
+        clock.write_off(10);
+        clock.end(10, a);
+        let c = clock.begin(20);
+        clock.end(22, straggler);
+        assert_eq!(clock.counted(23), 13);
+        let second = clock.begin(25);
+        clock.write_off(30);
+        clock.end(30, c);
+        assert_eq!(clock.counted(40), 20);
+        // A third pass that ends without a write-off, while an attempt of
+        // the second is still under way, stops counting when it ends.
+        let e = clock.begin(60);
+        clock.end(62, e);
+        assert_eq!(clock.counted(70), 22);
+        clock.end(75, second);
+        assert_eq!(clock.counted(80), 22);
+    }
+
+    /// Whatever the requests, the count never exceeds the time from the
+    /// first one to the last end, the wall time they spanned.
+    #[test]
+    fn the_count_never_exceeds_the_wall_time() {
+        let mut seed = 0x2545_f491_u64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..200 {
+            let mut clock = Clock::new();
+            let mut now = next(5);
+            let first = now;
+            let mut open: Vec<u64> = Vec::new();
+            for _ in 0..40 {
+                now += next(4);
+                match next(5) {
+                    0 | 1 => open.push(clock.begin(now)),
+                    2 if !open.is_empty() => {
+                        let of = open.swap_remove(0);
+                        clock.end(now, of);
+                    }
+                    3 if !open.is_empty() => open[0] = clock.retry(now, open[0]),
+                    _ => clock.write_off(now),
+                }
+            }
+            for of in open.drain(..) {
+                now += next(4);
+                clock.end(now, of);
+            }
+            assert!(clock.counted(now + 100) <= now - first);
+        }
+    }
+
+    fn asked(
+        mirror: Option<Option<&str>>,
+        id: Option<&str>,
+        mirrored: Option<&str>,
+    ) -> super::Asked {
+        let repository = match (mirror.flatten(), id) {
+            (Some(mirror), _) => mirror.to_string(),
+            (None, Some(id)) if mirror.is_none() => id.to_string(),
+            _ => format!("https://h.example/{}/", id.unwrap_or("p")),
+        };
+        super::Asked {
+            mirror: mirror.map(|mirror| mirror.map(str::to_string)),
+            id: id.map(str::to_string),
+            mirrored: mirrored.map(str::to_string),
+            repository,
+        }
+    }
+
+    /// Two repositories on one host the run wrote off share its wait: each
+    /// one's warning gets it and names the other, and an answer there in
+    /// the run takes it back. A request refused unsent adds no time.
+    #[test]
+    fn repositories_on_one_host_share_its_wait_until_it_answers() {
+        let heard = super::Heard::default();
+        let origin = "https://10.255.255.1";
+        let (a, b) = (
+            asked(None, Some("dead-a"), None),
+            asked(None, Some("dead-b"), None),
+        );
+        let begun = Instant::now();
+        let first = heard.sent(origin, Some(&a));
+        first.attempt();
+        let second = heard.sent(origin, Some(&b));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!heard.wrote_off(origin, 4, true));
+        let written_off = begun.elapsed();
+        std::thread::sleep(Duration::from_millis(50));
+        drop((first, second));
+        let of = |repository| heard.written_off_at(origin, repository, Instant::now());
+        let (dead_a, dead_b) = (of("dead-a").unwrap(), of("dead-b").unwrap());
+        assert_eq!(dead_a.waited, dead_b.waited);
+        // From the attempt to the write-off, not to the end of the request.
+        assert!(
+            dead_a.waited >= Duration::from_millis(50) && dead_a.waited <= written_off,
+            "{:?} {written_off:?}",
+            dead_a.waited
+        );
+        assert_eq!(
+            (dead_a.shared.as_deref(), dead_b.shared.as_deref()),
+            (Some("`dead-b`"), Some("`dead-a`"))
+        );
+        assert_eq!(dead_a.host, origin);
+        assert!(of("other").is_none());
+        assert_eq!(
+            heard.unanswered(origin).name,
+            "repositories `dead-a` and `dead-b` at https://10.255.255.1"
+        );
+        heard.answered(origin);
+        assert!(of("dead-a").is_none());
+    }
+
+    #[test]
+    fn a_host_is_named_by_the_ids_asked_of_it_and_its_origin() {
+        let name = |asked: &[super::Asked]| super::host_name("https://h.example", asked);
+        assert_eq!(name(&[]), "https://h.example");
+        assert_eq!(
+            name(&[asked(None, Some("a"), None)]),
+            "repository `a` at https://h.example"
+        );
+        let many: Vec<super::Asked> = (["a", "b", "c", "d", "e"].iter())
+            .map(|id| asked(None, Some(id), None))
+            .collect();
+        assert_eq!(
+            name(&many),
+            "repositories `a`, `b`, `c` and 2 more at https://h.example"
+        );
+        assert_eq!(
+            name(&[asked(None, None, None)]),
+            "a repository with no id at https://h.example"
+        );
+        let mut unnamed = asked(None, None, None);
+        unnamed.repository = "https://h.example/q/".to_string();
+        assert_eq!(
+            name(&[asked(None, None, None), unnamed]),
+            "repositories 2 with no id at https://h.example"
+        );
+        assert_eq!(
+            name(&[asked(
+                Some(Some("inner-mirror")),
+                Some("inner"),
+                Some("https://repo.inner.example")
+            )]),
+            "mirror `inner-mirror` at https://h.example of repository `inner` \
+             (https://repo.inner.example)"
+        );
+        assert_eq!(
+            name(&[asked(
+                Some(None),
+                Some("central"),
+                Some("https://c.example")
+            )]),
+            "a mirror with no id at https://h.example of repository `central` (https://c.example)"
+        );
+        assert_eq!(
+            name(&[
+                asked(None, None, None),
+                asked(
+                    Some(Some("corp")),
+                    Some("central"),
+                    Some("https://c.example")
+                ),
+                asked(
+                    Some(Some("corp")),
+                    Some("central"),
+                    Some("https://c2.example")
+                ),
+                asked(
+                    Some(Some("corp")),
+                    Some("jitpack"),
+                    Some("https://j.example")
+                ),
+            ]),
+            "a repository with no id and mirror `corp` of repositories `central` and `jitpack` \
+             at https://h.example"
+        );
+        let unnamed = |url: &str| {
+            let mut asked = asked(None, None, None);
+            asked.repository = url.to_string();
+            asked
+        };
+        let mut mixed: Vec<super::Asked> = (["a", "b", "c"].iter())
+            .map(|id| asked(None, Some(id), None))
+            .collect();
+        mixed.extend((1..=5).map(|n| unnamed(&format!("https://h.example/{n}/"))));
+        assert_eq!(
+            name(&mixed),
+            "repositories `a`, `b`, `c` and 5 more at https://h.example"
+        );
+        mixed.truncate(5);
+        mixed.remove(2);
+        assert_eq!(
+            name(&mixed),
+            "repositories `a`, `b` and 2 with no id at https://h.example"
+        );
+        let behind = |mirrored: &str| {
+            let mut asked = asked(Some(Some("corp")), None, Some(mirrored));
+            asked.repository = "corp".to_string();
+            asked
+        };
+        assert_eq!(
+            name(&[behind("https://a.example"), behind("https://b.example")]),
+            "mirror `corp` of repositories 2 with no id at https://h.example"
+        );
+        let mirrors: Vec<super::Asked> = (["m1", "m2", "m3", "m4"].iter())
+            .map(|mirror| asked(Some(Some(mirror)), Some("r"), None))
+            .collect();
+        assert_eq!(
+            name(&mirrors),
+            "mirror `m1` of repository `r`, mirror `m2` of repository `r`, mirror `m3` of \
+             repository `r` and 1 more at https://h.example"
+        );
+    }
+
+    /// A route names its repository by the ids the route has: a mirror by
+    /// its own id or as one with none, never by the id it inherits, and an
+    /// id that is a URL as none.
+    #[test]
+    fn a_route_is_named_by_its_ids_and_hosts_only() {
+        use crate::repository::Repository;
+        let name = |mirror_id: Option<&str>, mirror_url: &str, repo_id: &str, repo_url: &str| {
+            let mut mirror = rv_config::MirrorConfig::new(mirror_id, mirror_url);
+            mirror.mirror_of = vec!["*".to_string()];
+            let router = crate::routing::Router::new(
+                crate::mirror::MirrorSelector::from_mirrors(vec![mirror]),
+                crate::auth::AuthStore::default(),
+            );
+            let repo = Repository::new(Some(repo_id.to_string()), repo_url, true, false);
+            let asked = super::Asked::of(&router.route(&repo));
+            super::host_name("https://10.255.255.1", [&asked])
+        };
+        assert_eq!(
+            name(
+                None,
+                "https://10.255.255.1/tok/m2/",
+                "central",
+                "https://repo1.example/maven2/"
+            ),
+            "a mirror with no id at https://10.255.255.1 of repository `central` \
+             (https://repo1.example)"
+        );
+        assert_eq!(
+            name(
+                None,
+                "https://10.255.255.1/b/",
+                "first",
+                "https://10.255.255.1/a/"
+            ),
+            "a mirror with no id at https://10.255.255.1 of repository `first` \
+             (https://10.255.255.1)"
+        );
+        assert_eq!(
+            name(
+                Some("https://10.255.255.1/tok/m2/"),
+                "https://10.255.255.1/tok/m2/",
+                "https://10.255.255.1/tok/r/",
+                "https://repo1.example/maven2/"
+            ),
+            "a mirror with no id at https://10.255.255.1 of a repository with no id \
+             (https://repo1.example)"
+        );
+    }
+
+    /// A guess is sent once, and a connection of its that timed out leaves
+    /// the origin to the other requests, which make their own attempts.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_guess_that_timed_out_connecting_leaves_the_origin_to_the_others() {
+        let silent = rv_test_support::net::SilentPort::bind();
+        let client = rv_http::client_builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_millis(100))
+            .build()
+            .unwrap();
+        let cfg = config(1, Duration::from_secs(5));
+        let url = Url::parse(&format!("http://{}/a.pom", silent.addr())).unwrap();
+        let tried = AtomicUsize::new(0);
+        let send = || {
+            tried.fetch_add(1, Ordering::SeqCst);
+            let request = client.get(url.clone()).send();
+            async {
+                request
+                    .await
+                    .map(drop)
+                    .map_err(|err| super::request_error(err, &url))
+            }
+        };
+        let guess = super::guessing(true, execute_retry(&cfg, &url, send)).await;
+        assert!(guess.unwrap_err().timed_out_connecting());
+        assert_eq!(tried.load(Ordering::SeqCst), 1);
+        execute_retry(&cfg, &url, send).await.unwrap_err();
+        assert_eq!(tried.load(Ordering::SeqCst), 3);
+    }
+
+    /// A connection that timed out on every attempt passes the search on,
+    /// and no request is sent to that origin again until one under way
+    /// there connects.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_origin_whose_connections_time_out_is_not_asked_again() {
+        let silent = rv_test_support::net::SilentPort::bind();
+        let client = rv_http::client_builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_millis(100))
+            .build()
+            .unwrap();
+        let cfg = config(1, Duration::from_secs(5));
+        let url = Url::parse(&format!("http://{}/a.pom", silent.addr())).unwrap();
+        let tried = AtomicUsize::new(0);
+        let send = || {
+            tried.fetch_add(1, Ordering::SeqCst);
+            let request = client.get(url.clone()).send();
+            async {
+                request
+                    .await
+                    .map(drop)
+                    .map_err(|err| super::request_error(err, &url))
+            }
+        };
+        let err = execute_retry(&cfg, &url, send).await.unwrap_err();
+        assert!(
+            err.timed_out_connecting() && err.moves_to_next_repository(),
+            "{err:?}"
+        );
+        assert!(!err.holds_search(), "{err:?}");
+        assert_eq!(tried.load(Ordering::SeqCst), 2);
+        let unsent = execute_retry(&cfg, &url, send).await.unwrap_err();
+        assert_eq!(tried.load(Ordering::SeqCst), 2);
+        assert!(
+            unsent.timed_out_connecting() && unsent.moves_to_next_repository(),
+            "{unsent:?}"
+        );
+        assert!(!unsent.to_string().contains("a.pom"), "{unsent}");
+        // A request already under way that connects takes the origin back.
+        let origin = url.origin().ascii_serialization();
+        super::connect_outcome(Ok(()), &origin, &std::sync::Mutex::default(), &cfg).unwrap();
+        execute_retry(&cfg, &url, send).await.unwrap_err();
+        assert_eq!(tried.load(Ordering::SeqCst), 4);
+        super::lock(&cfg.unconnected).down.clear();
+
+        // After a server answered, a connection that times out holds the
+        // search, and the origin is not marked.
+        let answered = AtomicUsize::new(0);
+        let err = execute_retry(&cfg, &url, || {
+            let first = answered.fetch_add(1, Ordering::SeqCst) == 0;
+            let request = client.get(url.clone()).send();
+            let url = &url;
+            async move {
+                if first {
+                    return Err(RetryError::transient(RepoError::HttpStatus {
+                        status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                        url: "http://repo.example/a.pom".into(),
+                        redirected_to: None,
+                        retry_after: None,
+                    }));
+                }
+                request
+                    .await
+                    .map(drop)
+                    .map_err(|err| super::request_error(err, url))
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            err.holds_search() && err.to_string().contains("503"),
+            "{err}"
+        );
+        execute_retry(&cfg, &url, send).await.unwrap_err();
+        assert_eq!(tried.load(Ordering::SeqCst), 6);
+    }
+
     /// A request whose retry another request's refusal ends reports that
     /// refusal, not the attempts it never made.
     #[tokio::test(start_paused = true)]
@@ -1905,6 +3544,80 @@ mod tests {
                 if status.as_u16() == 429 && *wait == Duration::from_secs(600)),
             "{first:?}"
         );
+    }
+
+    /// A refusal still in force answers before an origin found down, as
+    /// does an answer an earlier attempt got, and a lookup that fails after
+    /// a server answered is made once more, not twice.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_and_a_second_lookup_outrank_an_origin_found_down() {
+        use reqwest::StatusCode;
+
+        let cfg = config(3, Duration::from_secs(30));
+        let url = Url::parse("https://repo.example/a.pom").unwrap();
+        let unreachable = || RepoError::NonGlobalAddress {
+            url: "https://repo.example/a.pom".into(),
+            addr: std::net::Ipv4Addr::LOCALHOST.into(),
+        };
+        let tried = AtomicUsize::new(0);
+        execute_retry(&cfg, &url, || {
+            let attempt = tried.fetch_add(1, Ordering::SeqCst);
+            async move {
+                match attempt {
+                    0 => Err(RetryError::transient(RepoError::Transfer(
+                        std::io::ErrorKind::ConnectionReset.into(),
+                    ))),
+                    1 | 2 => Err(super::Outcome::Unresolved(unreachable())),
+                    _ => Ok(()),
+                }
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(tried.load(Ordering::SeqCst), 3);
+
+        execute_retry(&cfg, &url, || async {
+            Err::<(), _>(RetryError::Busy {
+                error: RepoError::Transfer(std::io::ErrorKind::Other.into()),
+                status: StatusCode::TOO_MANY_REQUESTS,
+                retry_after: Some(Duration::from_secs(600)),
+            })
+        })
+        .await
+        .unwrap_err();
+        let origin = url.origin().ascii_serialization();
+        (super::lock(&cfg.unconnected).down).insert(origin, Arc::new(unreachable()));
+        let held = execute_retry(&cfg, &url, || async { Ok::<(), RetryError>(()) })
+            .await
+            .unwrap_err();
+        assert!(held.holds_search(), "{held:?}");
+
+        // A request that met a 503 before the origin was found down.
+        let cfg = config(3, Duration::from_secs(30));
+        let origin = url.origin().ascii_serialization();
+        let tried = AtomicUsize::new(0);
+        let request = execute_retry(&cfg, &url, || {
+            tried.fetch_add(1, Ordering::SeqCst);
+            async {
+                Err::<(), _>(RetryError::transient(RepoError::HttpStatus {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    url: "https://repo.example/a.pom".into(),
+                    redirected_to: None,
+                    retry_after: None,
+                }))
+            }
+        });
+        let found_down = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            (super::lock(&cfg.unconnected).down).insert(origin.clone(), Arc::new(unreachable()));
+        };
+        let (answered, ()) = tokio::join!(request, found_down);
+        let answered = answered.unwrap_err();
+        assert!(
+            answered.holds_search() && answered.to_string().contains("503"),
+            "{answered}"
+        );
+        assert_eq!(tried.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -1960,11 +3673,14 @@ mod tests {
         use reqwest::StatusCode;
         use reqwest::header::{HeaderMap, HeaderValue};
 
+        let cfg = FetchConfig::default();
+
         let url = Url::parse("https://alice:hunter2@repo.example/com/foo/1.0/foo.jar").unwrap();
         for status in [401, 403, 404, 407, 418, 503] {
             let status = StatusCode::from_u16(status).unwrap();
-            let err = classify_response_status_with_headers(status, &url, &url, false, None, None)
-                .unwrap_err();
+            let err =
+                classify_response_status_with_headers(status, &url, &url, false, None, None, &cfg)
+                    .unwrap_err();
             let rendered = format!("{err:?}");
             assert!(
                 !rendered.contains("hunter2") && !rendered.contains("alice"),
@@ -1978,6 +3694,7 @@ mod tests {
             false,
             None,
             None,
+            &cfg,
         )
         .unwrap_err()
         .into_error()
@@ -1996,6 +3713,7 @@ mod tests {
             false,
             Some(&headers),
             None,
+            &cfg,
         )
         .unwrap_err();
         assert!(
@@ -2033,7 +3751,7 @@ mod tests {
         let server = StubServer::start(move |_| Response::new(200, payload.clone()));
         let url = Url::parse(&format!("http://{}/a.jar", server.addr())).expect("url");
         let key = ArtifactCoord::new("com.example", "a", "1.0.0", "jar", None);
-        let wrong = Digest::Sha256("1".repeat(64).parse().unwrap());
+        let wrong: Sha256 = "1".repeat(64).parse().unwrap();
         let cfg = retrying(2);
         let checks = ArtifactChecks {
             pin: Some(&wrong),
@@ -2049,6 +3767,7 @@ mod tests {
             expected,
             actual,
             check: IntegritySource::LockPin,
+            served: None,
         }) = result
         else {
             panic!("expected a lock pin mismatch, got {result:?}");
@@ -2061,7 +3780,10 @@ mod tests {
             )
         );
         assert_eq!(artifact.as_deref(), Some(&key));
-        assert_eq!((expected, actual), (wrong, Digest::Sha256(served.clone())));
+        assert_eq!(
+            (expected, actual),
+            (Digest::Sha256(wrong), Digest::Sha256(served.clone()))
+        );
         assert_eq!(server.answered(), 1);
         server.stop();
         assert_eq!(BlobId::from_file(&store.get_path(&served)).unwrap(), served);
@@ -2100,7 +3822,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = Store::open(dir.path()).expect("open");
         let payload = vec![7u8; 100_000];
-        let digest = Digest::Sha256(BlobId::from_bytes(&payload));
+        let digest = BlobId::from_bytes(&payload);
         let server = StubServer::start(move |_| Response::new(200, payload.clone()));
         let url = format!("http://user:secret@{}/a.jar?token=t0k", server.addr());
         let url = Url::parse(&url).expect("url");
@@ -2108,7 +3830,7 @@ mod tests {
         let cfg = retrying(0);
         let recorded = Arc::new(RecordedProgress::default());
         let progress: Arc<dyn FetchProgress> = recorded.clone();
-        let wrong = Digest::Sha256("1".repeat(64).parse().unwrap());
+        let wrong: Sha256 = "1".repeat(64).parse().unwrap();
         for pin in [&digest, &wrong] {
             let checks = ArtifactChecks {
                 pin: Some(pin),
@@ -2492,8 +4214,8 @@ mod tests {
         }
     }
 
-    /// A link that stays inside the repository is followed, as Maven and
-    /// raeva 0.5 follow it, however it gets there. One that leads out, or
+    /// A link that stays inside the repository is followed, as Maven
+    /// follows it, however it gets there. One that leads out, or
     /// round a loop, is refused as a repository failure, and one inside
     /// that names nothing is a missing file.
     #[cfg(unix)]

@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The clean and site lifecycles of maven-core's META-INF/plexus/components.xml (Apache-2.0). -->
+<component-set>
+  <components>
+    <component>
+      <role>org.apache.maven.lifecycle.Lifecycle</role>
+      <implementation>org.apache.maven.lifecycle.Lifecycle</implementation>
+      <role-hint>clean</role-hint>
+      <configuration>
+        <id>clean</id>
+        
+        <phases>
+          <phase>pre-clean</phase>
+          <phase>clean</phase>
+          <phase>post-clean</phase>
+        </phases>
+        <default-phases>
+          <clean>
+            org.apache.maven.plugins:maven-clean-plugin:3.2.0:clean
+          </clean>
+        </default-phases>
+        
+      </configuration>
+    </component>
+    <component>
+      <role>org.apache.maven.lifecycle.Lifecycle</role>
+      <implementation>org.apache.maven.lifecycle.Lifecycle</implementation>
+      <role-hint>site</role-hint>
+      <configuration>
+        <id>site</id>
+        
+        <phases>
+          <phase>pre-site</phase>
+          <phase>site</phase>
+          <phase>post-site</phase>
+          <phase>site-deploy</phase>
+        </phases>
+        <default-phases>
+          <site>
+            org.apache.maven.plugins:maven-site-plugin:3.12.1:site
+          </site>
+          <site-deploy>
+            org.apache.maven.plugins:maven-site-plugin:3.12.1:deploy
+          </site-deploy>
+        </default-phases>
+        
+      </configuration>
+    </component>
+  </components>
+</component-set>

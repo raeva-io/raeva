@@ -287,7 +287,7 @@ fn fallback_repository(project: &TempDir, first: &StubServer, second: &StubServe
     url
 }
 
-fn check_repository_fallback(first: &str, reason: &str) {
+fn check_repository_fallback(first: &str, reason: &str, env: &[(&str, &str)]) {
     let second = tempfile::tempdir().expect("repository");
     for (name, bytes) in LIBRARY {
         crate::common::write_with_sha256(&second.path().join(name.trim_start_matches('/')), bytes);
@@ -312,7 +312,10 @@ fn check_repository_fallback(first: &str, reason: &str) {
     for json in [false, true] {
         let home = tempfile::tempdir().expect("home");
         let args: &[&str] = if json { &["--json", "sync"] } else { &["sync"] };
-        let output = run_raeva(project.path(), home.path(), args);
+        let output = (raeva_command(project.path(), home.path()).envs(env.iter().copied()))
+            .args(args)
+            .output()
+            .expect("run raeva");
         assert_success(&output, "repository fallback");
         let messages = if json {
             let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
@@ -358,13 +361,117 @@ fn check_repository_fallback(first: &str, reason: &str) {
 
 #[test]
 fn sync_warns_on_repository_fallback_after_dns_failure() {
-    check_repository_fallback("https://corp.raeva.invalid", "host name did not resolve");
+    check_repository_fallback(
+        "https://corp.raeva.invalid",
+        "host name did not resolve",
+        &[],
+    );
 }
 
 #[test]
 fn sync_warns_on_repository_fallback_after_connection_refused() {
     let refusing = rv_test_support::net::RefusingPort::bind();
-    check_repository_fallback(&format!("http://{}", refusing.addr()), "connection refused");
+    check_repository_fallback(
+        &format!("http://{}", refusing.addr()),
+        "connection refused",
+        &[],
+    );
+}
+
+/// A repository whose connections time out is passed over as one that
+/// refuses them, as Maven passes it, once its retries are spent.
+#[cfg(target_os = "linux")]
+#[test]
+fn sync_warns_on_repository_fallback_after_a_connection_timeout() {
+    let silent = rv_test_support::net::SilentPort::bind();
+    check_repository_fallback(
+        &format!("http://{}", silent.addr()),
+        "connection timed out",
+        &[
+            (rv_repo::CONNECT_TIMEOUT_TEST_ENV, "100"),
+            ("RAEVA_RETRIES", "1"),
+        ],
+    );
+}
+
+/// Several files behind a repository whose connections time out give one
+/// warning, and once the first request there has timed out, no other is
+/// sent: `io.raeva:a` needs `b`, which needs `c`, so each POM is asked for
+/// after the one before it timed out there. Its port takes connections and
+/// never answers, so the TLS handshake is what times out.
+#[test]
+fn a_repository_whose_connections_time_out_is_not_asked_again() {
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
+    let mute = rv_test_support::net::MutePort::bind();
+    let second = tempfile::tempdir().expect("repository");
+    for (artifact, dependency) in [("a", Some("b")), ("b", Some("c")), ("c", None)] {
+        let dir = second.path().join(format!("io/raeva/{artifact}/1.0"));
+        let dependencies = dependency.map_or(String::new(), |dependency| {
+            format!(
+                "<dependencies><dependency><groupId>io.raeva</groupId>\
+                 <artifactId>{dependency}</artifactId><version>1.0</version>\
+                 </dependency></dependencies>"
+            )
+        });
+        crate::common::write_with_sha256(
+            &dir.join(format!("{artifact}-1.0.pom")),
+            format!(
+                "<project><modelVersion>4.0.0</modelVersion><groupId>io.raeva</groupId>\
+                 <artifactId>{artifact}</artifactId><version>1.0</version>{dependencies}\
+                 </project>"
+            )
+            .as_bytes(),
+        );
+        crate::common::write_with_sha256(&dir.join(format!("{artifact}-1.0.jar")), b"jar");
+    }
+    let project = tempfile::tempdir().expect("project");
+    std::fs::write(
+        project.path().join("pom.xml"),
+        "<project><modelVersion>4.0.0</modelVersion><groupId>com.example</groupId>\
+         <artifactId>app</artifactId><version>1.0</version><dependencies><dependency>\
+         <groupId>io.raeva</groupId><artifactId>a</artifactId><version>1.0</version>\
+         </dependency></dependencies></project>",
+    )
+    .expect("write pom.xml");
+    let url = url::Url::from_directory_path(second.path()).expect("repository URL");
+    std::fs::write(
+        project.path().join("raeva.toml"),
+        format!(
+            "[[repositories]]\nid = \"corp\"\nurl = \"https://{}/\"\n\n\
+             [[repositories]]\nid = \"central\"\nurl = \"{url}\"\n",
+            mute.addr()
+        ),
+    )
+    .expect("write raeva.toml");
+    let home = tempfile::tempdir().expect("home");
+    let output = raeva_command(project.path(), home.path())
+        .env(
+            rv_repo::CONNECT_TIMEOUT_TEST_ENV,
+            TIMEOUT.as_millis().to_string(),
+        )
+        .env("RAEVA_RETRIES", "0")
+        .arg("sync")
+        .output()
+        .expect("run raeva");
+    assert_success(&output, "sync past a repository that times out");
+    let said = String::from_utf8_lossy(&output.stderr);
+    let warnings: Vec<&str> = (said.lines())
+        .filter(|line| line.contains("REPOSITORY_FALLBACK"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{said}");
+    for expected in [
+        "Repository `corp` failed for",
+        "(connection timed out)",
+        "more files)",
+    ] {
+        assert!(warnings[0].contains(expected), "{said}");
+    }
+    // The first POM and its `.sha256` are asked together, and nothing after
+    // the first connection timed out: 13 connections without the write-off.
+    let taken = mute.connections();
+    assert!(!taken.is_empty(), "{said}");
+    let late = (taken.iter()).filter(|at| at.duration_since(taken[0]) >= TIMEOUT);
+    assert_eq!(late.count(), 0, "{taken:?}: {said}");
 }
 
 #[test]
@@ -377,7 +484,7 @@ fn sync_warns_on_repository_fallback_after_http_500() {
                 Response::new(500, "")
             }
         });
-        check_repository_fallback(&format!("http://{}", first.addr()), "HTTP 500");
+        check_repository_fallback(&format!("http://{}", first.addr()), "HTTP 500", &[]);
     }
 }
 
@@ -599,7 +706,8 @@ fn a_rejected_credential_on_download_is_named_rejected() {
             home.path().join("config.toml"),
             format!(
                 "[[repositories]]\nid = \"corp\"\nurl = \"{base}/maven/canary/\"\n\n\
-                 [[auth]]\nusername = \"ci\"\npassword = \"{password}\"\n"
+                 [[auth]]\nusername = \"ci\"\npassword = \"{password}\"\n\
+                 urls = [\"{base}/maven/\"]\n"
             ),
         )
         .expect("write config.toml");
@@ -735,4 +843,142 @@ fn a_401_after_a_dropped_password_names_the_decryption() {
         details.starts_with("401 (no credentials were sent; the encrypted password"),
         "{details}"
     );
+}
+
+/// A private repository holds what the project uses, not the
+/// `org.apache:maven` metadata: once raeva.lock pins a POM from it, doctor
+/// asks for that POM, through the mirror and with the credential sync
+/// uses, so right credentials pass and wrong ones fail. Without a lock,
+/// and for a repository the lock pins nothing from, doctor asks for the
+/// metadata, and a 404 says the repository answered.
+#[test]
+fn doctor_probes_a_pom_the_lock_pins_from_a_private_repository() {
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server = StubServer::start({
+        let asked = std::sync::Arc::clone(&asked);
+        move |request| {
+            asked.lock().unwrap().push(request.path.clone());
+            let private = ["/private/", "/mirror/"]
+                .iter()
+                .any(|prefix| request.path.starts_with(prefix));
+            match request.header("authorization") {
+                _ if !private => Response::new(404, ""),
+                Some("Basic Y2k6czNjcmV0") if request.path.contains("/io/raeva/") => {
+                    library_response(&request.path)
+                }
+                Some("Basic Y2k6czNjcmV0") => Response::new(404, ""),
+                _ => Response::new(401, ""),
+            }
+        }
+    });
+    let base = format!("http://{}", server.addr());
+    let project = tempfile::tempdir().expect("project dir");
+    std::fs::write(
+        project.path().join("pom.xml"),
+        format!(
+            "<project><modelVersion>4.0.0</modelVersion><groupId>com.example</groupId>\
+             <artifactId>app</artifactId><version>1.0</version><repositories><repository>\
+             <id>corp</id><url>{base}/private/</url></repository></repositories>\
+             <dependencies><dependency><groupId>io.raeva</groupId><artifactId>lib</artifactId>\
+             <version>1.0</version></dependency></dependencies></project>"
+        ),
+    )
+    .expect("write pom.xml");
+    write_repo_toml(project.path(), "local", &format!("{base}/empty/"));
+    let pom = "io/raeva/lib/1.0/lib-1.0.pom";
+    let metadata = "org/apache/maven/maven-metadata.xml";
+    for mirrored in [false, true] {
+        let settings = |password: &str| {
+            let (mirror, server_id) = match mirrored {
+                true => (
+                    format!(
+                        "<mirrors><mirror><id>m</id><url>{base}/mirror/</url>\
+                         <mirrorOf>corp</mirrorOf></mirror></mirrors>"
+                    ),
+                    "m",
+                ),
+                false => (String::new(), "corp"),
+            };
+            format!(
+                "<settings>{mirror}<servers><server><id>{server_id}</id><username>ci</username>\
+                 <password>{password}</password></server></servers></settings>"
+            )
+        };
+        let home = tempfile::tempdir().expect("home");
+        std::fs::create_dir_all(home.path().join(".m2")).expect("settings dir");
+        let write_settings = |password: &str| {
+            std::fs::write(home.path().join(".m2/settings.xml"), settings(password))
+                .expect("write settings.xml");
+        };
+        let doctor = || {
+            let output = run_raeva(project.path(), home.path(), &["--json", "doctor"]);
+            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+            let envelope: serde_json::Value = serde_json::from_str(&stdout).expect("doctor JSON");
+            let row = |prefix: &str| {
+                let checks = envelope["data"]["checks"].as_array().expect("checks");
+                let row = (checks.iter())
+                    .find(|check| {
+                        check["check"]
+                            .as_str()
+                            .is_some_and(|c| c.starts_with(prefix))
+                    })
+                    .unwrap_or_else(|| panic!("no {prefix} row: {stdout}"));
+                (
+                    row["status"].as_str().unwrap_or_default().to_string(),
+                    row["details"].as_str().unwrap_or_default().to_string(),
+                )
+            };
+            (row("corp"), row("local"))
+        };
+        write_settings("s3cret");
+        let _ = std::fs::remove_file(project.path().join("raeva.lock"));
+        assert_success(&run_raeva(project.path(), home.path(), &["sync"]), "sync");
+        asked.lock().unwrap().clear();
+        let ((status, details), (local_status, local)) = doctor();
+        let shown = if mirrored { "m" } else { "corp" };
+        assert_eq!(status, "ok", "{details}");
+        assert_eq!(
+            details,
+            format!("served {pom} with credentials for id '{shown}'")
+        );
+        let pom_at = match mirrored {
+            true => format!("/mirror/{pom}"),
+            false => format!("/private/{pom}"),
+        };
+        assert!(
+            asked.lock().unwrap().contains(&pom_at),
+            "{:?}",
+            asked.lock().unwrap()
+        );
+        // The lock pins nothing from `local`: the metadata, as before.
+        assert_eq!(local_status, "inconclusive", "{local}");
+        assert!(
+            local.starts_with(&format!(
+                "404 for the org.apache:maven metadata at {metadata}, which a private \
+                 repository need not hold (no credentials were sent): the repository answered, \
+                 but the repository's content is not checked;"
+            )),
+            "{local}"
+        );
+
+        write_settings("wrong");
+        let ((status, details), _) = doctor();
+        assert_eq!(status, "fail", "{details}");
+        assert!(details.starts_with("401 ("), "{details}");
+
+        write_settings("s3cret");
+        std::fs::remove_file(project.path().join("raeva.lock")).expect("remove raeva.lock");
+        let ((status, details), _) = doctor();
+        assert_eq!(status, "inconclusive", "{details}");
+        assert!(
+            details.starts_with(&format!(
+                "404 for the org.apache:maven metadata at {metadata}, which a private \
+                 repository need not hold (credentials for id '{shown}' were sent): the \
+                 repository answered, but neither the repository's content nor the \
+                 credentials are checked;"
+            )),
+            "{details}"
+        );
+    }
+    server.stop();
 }

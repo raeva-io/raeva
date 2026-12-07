@@ -175,6 +175,18 @@ fn xml_escape(s: &str) -> String {
     quick_xml::escape::escape(s).into_owned()
 }
 
+/// Write `contents` as a new file at `dest` in a private repository, where
+/// nothing else writes: an entry already there fails rather than be
+/// truncated or followed.
+pub(crate) fn write_new(dest: &Path, contents: &[u8]) -> Result<()> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)?;
+    io::Write::write_all(&mut file, contents)?;
+    Ok(())
+}
+
 /// Atomically write `contents` to `dest`, creating parent directories as
 /// needed. A file that already holds `contents` is left alone: rewriting it
 /// costs a sync per file on every repeated export.
@@ -620,10 +632,20 @@ impl RemoteRepositoriesAccumulator {
     /// through another repository, adds its entries and drops none, since
     /// strict `mvn -o` refuses a file whose entries do not name one of the
     /// build's repositories. Only the entries of a forgotten file are
-    /// dropped. A file that would not change is not rewritten.
-    pub(crate) fn write_all(&self) -> Result<()> {
+    /// dropped. A file that would not change is not rewritten. `in_place`
+    /// writes each at its name, for a private repository.
+    pub(crate) fn write_all(&self, in_place: bool) -> Result<()> {
         for (dir, markers) in &self.dirs {
             let dest = dir.join("_remote.repositories");
+            if in_place {
+                if !markers.entries.is_empty() {
+                    write_new(
+                        &dest,
+                        render_remote_repositories(&markers.entries).as_bytes(),
+                    )?;
+                }
+                continue;
+            }
             let existing = match read_regular_file(&dest) {
                 Ok(bytes) => bytes.and_then(|bytes| String::from_utf8(bytes).ok()),
                 Err(err) if err.kind() == io::ErrorKind::NotFound => None,
@@ -1031,12 +1053,12 @@ its format can be changed without prior notice."
         let mut first = RemoteRepositoriesAccumulator::default();
         first.record(&vdir, "demo-1.0.jar", "central");
         first.record(&vdir, "demo-1.0.pom", "central");
-        first.write_all().expect("write pass 1");
+        first.write_all(false).expect("write pass 1");
 
         // Pass 2 (e.g. --with-sources): only the sources jar.
         let mut second = RemoteRepositoriesAccumulator::default();
         second.record(&vdir, "demo-1.0-sources.jar", "central");
-        second.write_all().expect("write pass 2");
+        second.write_all(false).expect("write pass 2");
 
         let body = fs::read_to_string(vdir.join("_remote.repositories")).expect("read merged");
         assert!(
@@ -1063,7 +1085,7 @@ its format can be changed without prior notice."
         for id in ["other", "probe"] {
             let mut pass = RemoteRepositoriesAccumulator::default();
             pass.record(&vdir, "a-1.0.jar", id);
-            pass.write_all().expect("write");
+            pass.write_all(false).expect("write");
         }
         let body = fs::read_to_string(vdir.join("_remote.repositories")).expect("read");
         assert!(body.contains("a-1.0.jar>other="), "{body}");
@@ -1110,7 +1132,7 @@ its format can be changed without prior notice."
         acc.record(&dir_a, "x-1.0.pom", "central");
         acc.record(&dir_b, "y-2.0.pom", "corp");
         assert!(!acc.is_empty());
-        acc.write_all().expect("write markers");
+        acc.write_all(false).expect("write markers");
 
         let a = fs::read_to_string(dir_a.join("_remote.repositories")).expect("read a");
         assert!(a.contains("x-1.0.jar>central="));

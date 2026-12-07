@@ -1,8 +1,8 @@
 use rv_test_support::{fixtures, golden};
 
 use crate::common::{
-    assert_status, assert_success, cli_command_dirs, cli_global_flags, raeva_command, run_raeva,
-    temp_project,
+    DOCS_OF_THIS_VERSION, assert_status, assert_success, cli_command_dirs, cli_global_flags,
+    raeva_command, run_raeva, temp_project,
 };
 
 #[test]
@@ -25,24 +25,20 @@ fn help_keeps_its_quick_start() {
         .and_then(|rest| rest.split("Usage:").next())
         .expect("quick start in help");
     let readme = fixtures::workspace_file("README.md");
-    let mut commands = Vec::new();
-    // The offline recipes are the README's.
-    for section in ["## Quick start", "## Offline builds"] {
-        let before = commands.len();
-        for line in fixtures::markdown_fenced_lines(fixtures::markdown_section(&readme, section)) {
-            let command = line.trim().split('#').next().unwrap_or("").trim();
-            if !command.is_empty() {
-                commands.push(command.to_string());
-            }
-        }
-        assert!(
-            commands.len() > before,
-            "README {section} has no commands in a code fence"
-        );
-    }
+    // The README's quick start shows a transcript: a command is a `$ ` line.
+    let commands: Vec<&str> =
+        fixtures::markdown_fenced_lines(fixtures::markdown_section(&readme, "## Quick start"))
+            .into_iter()
+            .filter_map(|line| line.strip_prefix("$ "))
+            .map(str::trim)
+            .collect();
+    assert!(
+        !commands.is_empty(),
+        "README quick start has no `$ ` command in a code fence"
+    );
     for command in commands {
         assert!(
-            quick.contains(&command),
+            quick.contains(command),
             "help quick start missing {command:?}: {quick}"
         );
     }
@@ -127,12 +123,13 @@ fn complete_from_the_host_does_not_take_over_the_command() {
     assert!(script.contains("-F _clap_complete_raeva raeva"), "{script}");
 }
 
-/// Adding a command must fail here until the README Commands table names it.
+/// Adding a command must fail here until the docs/commands.md table names
+/// it.
 #[test]
-fn the_readme_lists_every_command() {
-    let readme = fixtures::workspace_file("README.md");
+fn the_commands_doc_lists_every_command() {
+    let doc = fixtures::workspace_file("docs/commands.md");
     let mut listed = Vec::new();
-    for part in fixtures::markdown_first_column_parts(&readme, "## Commands") {
+    for part in fixtures::markdown_first_column_parts(&doc, "## Commands") {
         let rest = part
             .strip_prefix("raeva ")
             .unwrap_or_else(|| panic!("Commands table cell must start with raeva: {part:?}"));
@@ -143,7 +140,7 @@ fn the_readme_lists_every_command() {
     assert_eq!(
         listed,
         cli_command_dirs(),
-        "README Commands table and CLI commands differ"
+        "docs/commands.md table and CLI commands differ"
     );
 }
 
@@ -175,18 +172,18 @@ fn the_readme_links_every_doc() {
     );
 }
 
-/// Adding a global option must fail here until the README Commands section
-/// names it. `--help` and `--version` are clap's.
+/// Adding a global option must fail here until docs/commands.md names it.
+/// `--help` and `--version` are clap's.
 #[test]
-fn the_readme_lists_every_global_flag() {
-    let readme_text = fixtures::workspace_file("README.md");
-    let readme = fixtures::markdown_section(&readme_text, "## Commands");
+fn the_commands_doc_lists_every_global_flag() {
+    let doc = fixtures::workspace_file("docs/commands.md");
+    let section = fixtures::markdown_section(&doc, "## Options every command takes");
     let flags = cli_global_flags();
     assert!(!flags.is_empty(), "raeva --help must list global options");
     for (long, short) in flags {
-        let named = readme.contains(&format!("--{long}"))
-            || short.is_some_and(|flag| readme.contains(&format!("-{flag}")));
-        assert!(named, "README Commands section must name --{long}");
+        let named = section.contains(&format!("--{long}"))
+            || short.is_some_and(|flag| section.contains(&format!("-{flag}")));
+        assert!(named, "docs/commands.md options section must name --{long}");
     }
 }
 
@@ -320,6 +317,30 @@ fn every_workspace_crate_is_accounted_for() {
     }
 }
 
+/// crates.io and the installed MSI link to the docs of the release they
+/// come from, as the binary's own messages do; a version bump fails here
+/// until both follow it.
+#[test]
+fn package_docs_links_name_this_release() {
+    let docs = concat!(
+        "https://github.com/raeva-io/raeva/tree/v",
+        env!("CARGO_PKG_VERSION"),
+        "/docs"
+    );
+    let manifest: toml::Value =
+        toml::from_str(&fixtures::workspace_file("raeva/Cargo.toml")).expect("raeva/Cargo.toml");
+    assert_eq!(
+        manifest["package"]["documentation"].as_str(),
+        Some(docs),
+        "raeva/Cargo.toml documentation"
+    );
+    let wix = fixtures::workspace_file("raeva/wix/main.wxs");
+    assert!(
+        wix.contains(&format!("<Property Id='ARPHELPLINK' Value='{docs}'/>")),
+        "raeva/wix/main.wxs ARPHELPLINK is not {docs}"
+    );
+}
+
 /// A new file or directory under `dir` must fail here until `source`
 /// declares it. Directory modules are checked the same way via their
 /// `mod.rs`, so a stray file in `common/` or `schemas/` fails too.
@@ -434,6 +455,22 @@ fn the_docs_name_every_env_var_the_code_reads() {
     }
 }
 
+/// The example of `lock push --help` can be pasted as it is.
+#[test]
+fn lock_push_help_gives_a_commit_that_can_be_pasted() {
+    let (project, home) = temp_project();
+    let output = raeva_command(project.path(), home.path())
+        .args(["lock", "push", "--help"])
+        .output()
+        .expect("run raeva lock push --help");
+    assert_success(&output, "lock push --help");
+    let help = String::from_utf8(output.stdout).expect("UTF-8 help");
+    assert!(
+        help.contains("--commit \"$(git rev-parse HEAD)\" --dry-run") && !help.contains("HEAD_SHA"),
+        "{help}"
+    );
+}
+
 /// The help of the commands people read first, compared with the files under
 /// `test-fixtures/help/`. Regenerate with `RAEVA_TEST_BLESS=1 cargo test -p
 /// raeva --test cli -- help_matches` and review the diff.
@@ -457,6 +494,29 @@ fn help_matches_the_snapshots() {
             .expect("run raeva --help");
         assert_success(&output, name);
         let help = String::from_utf8(output.stdout).expect("UTF-8 help");
+        let help = help.replace(DOCS_OF_THIS_VERSION, "/blob/v<raeva-version>/");
         golden::assert_golden(&fixtures::path("help").join(format!("{name}.txt")), &help);
     }
+}
+
+/// Every argument after `mvn` is Maven's, so `raeva mvn --help` shows
+/// raeva's options before `mvn` and lists no `-D`, `-P` or `-s` of raeva's
+/// own, which `raeva -DskipTests mvn test` refuses.
+#[test]
+fn mvn_help_shows_where_raeva_s_options_and_maven_s_go() {
+    let (project, home) = temp_project();
+    let help = raeva_command(project.path(), home.path())
+        .args(["mvn", "--help"])
+        .output()
+        .expect("run raeva mvn --help");
+    assert_success(&help, "mvn --help");
+    let help = String::from_utf8(help.stdout).expect("UTF-8 help");
+    assert!(
+        help.contains("Usage: raeva [OPTIONS] mvn [MAVEN_ARGS]..."),
+        "{help}"
+    );
+    for option in ["--define", "--activate-profiles", "--settings"] {
+        assert!(!help.contains(option), "{option}: {help}");
+    }
+    assert!(help.contains("--json"), "{help}");
 }

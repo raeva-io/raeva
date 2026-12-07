@@ -14,7 +14,6 @@ fn strings(values: &[&str]) -> Vec<String> {
 
 fn full_resolution_inputs() -> ResolutionInputs {
     ResolutionInputs {
-        profile_selections: Vec::new(),
         active_profiles: strings(&["ci", "release", "ci"]),
         inactive_profiles: strings(&["slow"]),
         repositories: vec![
@@ -46,10 +45,12 @@ fn full_resolution_inputs() -> ResolutionInputs {
         transitive_repository_allowlist: strings(&["https://b.example/", "https://a.example/"]),
         jdks: Vec::new(),
         maven: MavenMode::Maven39,
+        maven_changes: vec!["RangeCandidatesExpanded".into()],
         settings_profiles: Vec::new(),
         settings_model_repositories: Vec::new(),
         ambient: BTreeMap::new(),
         repository_filters: None,
+        extensions: None,
     }
 }
 
@@ -61,11 +62,11 @@ fn config_hash_is_stable() {
     );
     assert_eq!(
         config_hash(&full_resolution_inputs()),
-        "d6b353af13ee3bc358c3a54513aee2fa47eec54adcdf88702c3c0d1951e1b8fd"
+        "848303237b58920adc937a5b98426934b8710daee970a95050b5c8e72f49de70"
     );
     assert_eq!(
         config_hash(&ambient_resolution_inputs()),
-        "b065e24cc21e873f4193385639dd8084a8d89bcb98953309a5210ca72193a45d"
+        "195ece355f339d50caa96199bd6f62a50eea55f0ca39739a69481eaed35663dd"
     );
 }
 
@@ -92,9 +93,11 @@ fn config_hash_frames_every_input() {
         "update policy": |i| i.repositories[1].releases_update_policy = "daily".into();
         "transitive repositories": |i| i.allow_transitive_repositories = false;
         "-itr": |i| i.ignore_transitive_repositories = true;
-        "command line": |i| i.profile_selections.push("-Pci".into());
         "maven mode": |i| i.maven = MavenMode::Maven310;
+        "maven release": |i| i.maven_changes.push("RootDirectoryPrefixedOnly".into());
+        "no maven release changes": |i| i.maven_changes.clear();
         "repository filters": |i| i.repository_filters = Some(String::new());
+        "extensions": |i| i.extensions = Some(String::new());
     }
     let with_filters = || ResolutionInputs {
         repository_filters: Some("file groupId-r1.txt 00".into()),
@@ -103,15 +106,6 @@ fn config_hash_frames_every_input() {
     each_change_differs! { config_hash, with_filters() => ResolutionInputs;
         "filter text": |i| i.repository_filters.as_mut().unwrap().push('0');
         "no filters": |i| i.repository_filters = None;
-    }
-    let with_profile_selections = || ResolutionInputs {
-        profile_selections: strings(&["-Pci", "-P!slow"]),
-        ..full_resolution_inputs()
-    };
-    each_change_differs! { config_hash, with_profile_selections() => ResolutionInputs;
-        "argument order": |i| i.profile_selections.reverse();
-        "argument value": |i| i.profile_selections[0].push('0');
-        "no arguments": |i| i.profile_selections.clear();
     }
     each_change_differs! { config_hash, ambient_resolution_inputs() => ResolutionInputs;
         "profile order": |i| i.settings_profiles.reverse();

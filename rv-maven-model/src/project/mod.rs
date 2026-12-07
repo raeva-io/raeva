@@ -202,6 +202,7 @@ impl Project {
                     inputs.plugin_repositories.clone(),
                     &self.properties,
                     &info,
+                    false,
                 )?
                 .iter()
                 .map(repository_id)
@@ -346,7 +347,7 @@ impl crate::model::Activated {
         // Expose interpolated repositories before importing BOMs. A BOM may
         // exist only in a parent-declared repository whose URL uses properties.
         let repositories =
-            resolve_repositories(pom.repositories, &effective_properties, &project_info)
+            resolve_repositories(pom.repositories, &effective_properties, &project_info, true)
                 .map_err(blame)?;
         if policy.root {
             crate::file_transport::reject_hosts("repository", &repositories, false)
@@ -446,6 +447,7 @@ impl crate::model::Activated {
         let plugin_inputs = policy.root.then(|| {
             Box::new(crate::plugin::PluginInputs {
                 model,
+                extensions_only: policy.plugins == crate::PluginModel::Extensions,
                 plugins: pom.plugins.map(|plugins| *plugins).unwrap_or_default(),
                 plugin_repositories: pom.plugin_repositories,
                 info: project_info.clone(),

@@ -26,11 +26,13 @@ See [Exit codes](json-output.md#exit-codes).
 | 0 | No unsuppressed findings counted toward `--fail-on` meet its threshold. |
 | 1 | Unsuppressed findings counted toward `--fail-on` meet its threshold (`VULNERABILITIES_FOUND`). |
 | 2 | The scan did not complete for a cause no other code describes, such as an OSV error answer or a response `raeva` cannot use. |
-| 3, 4, 7 | Incomplete scan: 3 for invalid configuration, a missing or invalid `raeva.lock`, `--baseline`, or `--vex` file, or an untrusted certificate; 4 when OSV cannot be reached or keeps answering 429, 502, 503 or 504; 7 when `raeva.lock` is out of date. |
+| 3, 4, 5, 7 | Incomplete scan: 3 for invalid configuration, a missing or invalid `raeva.lock`, `--baseline`, or `--vex` file, an untrusted certificate, a proxy that wants credentials or refused the ones sent (a 407), or a JDK version the check of `raeva.lock` needs that nothing names (`JDK_VERSION_UNNAMED`); 4 when OSV or a Maven repository cannot be reached or OSV keeps answering 429, 502, 503 or 504; 5 when the POMs, changed since `raeva.lock`, do not resolve; 7 when `raeva.lock` is out of date. |
 
 When OSV names a record that `raeva vuln` then cannot fetch, the scan is
 incomplete. It prints the findings it has, names the missing records, and
 exits with the fetch-error code (2 when those codes differ), never 0 or 1.
+A proxy that answers the request for a record with a 407 makes it exit 3
+with `PROXY_AUTH`, as it does for the query.
 `raeva --json vuln` sets `complete` to false and lists `failed_records`.
 SARIF gets `executionSuccessful: false`.
 
@@ -79,6 +81,17 @@ package to another target, or moving it there, does not make its findings
 new. A missing, unreadable, empty, malformed, or incompatible baseline fails
 with exit 3 (`INVALID_PROJECT_INPUT`). Relative baseline paths are relative
 to the working directory. Query or record-fetch failures fail the scan.
+
+A failing baseline scan prints after the table, for each new finding at
+or above `--fail-on` and each module it is active in that no statement
+assesses yet, the [`raeva vuln triage`](#recording-a-statement) command
+that records it as reviewed, with `JUSTIFICATION` to fill in and the
+scan's `--platform`, `--jdk` and `--include-test`, into the first `--vex`
+file, or `vex.json` with `--author NAME` when none was given. Run with the same
+`--vex` file, the scan then passes on those findings. The check reads
+statements only from its `--vex` files, so in CI take that file from the
+base branch, as the [CI recipe](ci.md#check-a-pull-request) does, not from
+the pull request.
 
 For a pull request, save the base branch's `raeva.lock` as `base.lock`, then
 run `raeva vuln --baseline base.lock`. If the base has no lock, choose
@@ -204,8 +217,8 @@ or several exits 2.
 ## `raeva sbom`
 
 `raeva sbom` writes CycloneDX 1.5 JSON from `raeva.lock` to stdout, or to
-the file `-o` names. It includes locked SHA-256 hashes. An artifact pinned
-only by SHA-1 has none. It does not query OSV.
+the file `-o` names. It includes the SHA-256 hash `raeva.lock` pins for each
+artifact. It does not query OSV.
 
 By default, the document combines all recorded targets when their selected
 module graphs and evidence agree. Identical graphs are deduplicated;

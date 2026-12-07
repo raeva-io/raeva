@@ -7,8 +7,6 @@
       "downloaded": 0,
       "missing": 0,
       "missing_artifacts": [],
-      "no_checksum": 0,
-      "no_checksum_artifacts": [],
       "pin_mismatch": 0,
       "pin_mismatch_artifacts": [],
       "untrusted_origin": 0,

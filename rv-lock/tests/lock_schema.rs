@@ -17,7 +17,7 @@ fn every_field_lock() -> String {
     let digest = "a".repeat(64);
     format!(
         r#"
-schema_version = 10
+schema_version = 11
 config_hash = "{MODEL_HASH}"
 
 [resolution]
@@ -107,11 +107,12 @@ fn every_rule_of_the_schema_is_enforced_on_read() {
         "coordinate = \"com.example:parent:1\"" => "x = 1\ncoordinate = \"com.example:parent:1\"", r#"field "x" in support POM 'com.example:parent:1'"#;
         "parent/\"\n" => "parent/\"\nsnapshot = { timestamp = \"20240101.010101\" }\n", r#"missing field "build_number" in the snapshot table of support POM"#;
         // Schema versions.
-        "schema_version = 10" => "schema_version = 5", "unsupported lockfile schema version 5";
-        "schema_version = 10" => "schema_version = 99", "unsupported lockfile schema version 99";
-        "schema_version = 10" => "schema_version = \"6\"", "must be a whole number";
-        "schema_version = 10" => "", r#"missing field "schema_version""#;
-        "schema_version = 10" => "schema_version = 9", "unsupported lockfile schema version 9";
+        "schema_version = 11" => "schema_version = 5", "unsupported lockfile schema version 5, written by raeva 0.6.0 or older";
+        "schema_version = 11" => "schema_version = 99", "unsupported lockfile schema version 99; this raeva reads schema 11 only, so upgrade";
+        "schema_version = 11" => "schema_version = \"6\"", "must be a whole number";
+        "schema_version = 11" => "", r#"missing field "schema_version""#;
+        "schema_version = 11" => "schema_version = 9", "unsupported lockfile schema version 9, written by raeva 0.6.0 or older; this raeva reads schema 11 only";
+        "schema_version = 11" => "schema_version = 10", "unsupported lockfile schema version 10, written by raeva 0.6.1 or a later 0.6 release; this raeva reads schema 11 only";
         // The shared record of a target.
         "\n\n[resolution]" => "\nmaven = \"3.10\"\n\n[resolution]", "";
         "\n\n[resolution]" => "\nmaven = \"3.9\"\n\n[resolution]", r#"maven "3.9" must be "3.10" or left out"#;
@@ -121,7 +122,7 @@ fn every_rule_of_the_schema_is_enforced_on_read() {
         "digest = \"{A}\"" => "digest = \"aaaa\"", "expected 64 hex characters";
         "algorithm = \"sha256\"" => "algorithm = \"md5\"", "unsupported checksum algorithm 'md5'";
         "[[platforms.artifacts.checksums]]" => "{CHECKSUM}", "duplicate sha256";
-        "pom_sha256 = \"{A}\"\nsnapshot = { timestamp = \"20240101.010101\", build_number = 3 }\n[platforms.artifacts.coordinate]\ngroup = \"com.example\"\nartifact = \"alpha\"\nversion = \"1.0-SNAPSHOT\"\npackaging = \"jar\"\nclassifier = \"tests\"\n[[platforms.artifacts.checksums]]\nalgorithm = \"sha256\"\ndigest = \"{A}\"\n" => "pom_sha256 = \"{A}\"\nchecksums = []\n[platforms.artifacts.coordinate]\ngroup = \"com.example\"\nartifact = \"alpha\"\nversion = \"1.0-SNAPSHOT\"\npackaging = \"jar\"\nclassifier = \"tests\"\n", "has no checksum";
+        "pom_sha256 = \"{A}\"\nsnapshot = { timestamp = \"20240101.010101\", build_number = 3 }\n[platforms.artifacts.coordinate]\ngroup = \"com.example\"\nartifact = \"alpha\"\nversion = \"1.0-SNAPSHOT\"\npackaging = \"jar\"\nclassifier = \"tests\"\n[[platforms.artifacts.checksums]]\nalgorithm = \"sha256\"\ndigest = \"{A}\"\n" => "pom_sha256 = \"{A}\"\nchecksums = []\n[platforms.artifacts.coordinate]\ngroup = \"com.example\"\nartifact = \"alpha\"\nversion = \"1.0-SNAPSHOT\"\npackaging = \"jar\"\nclassifier = \"tests\"\n", "has no sha256 checksum";
         "pom_sha256 = \"{A}\"" => "pom_sha256 = \"nothex\"", "must be 64 hex characters";
         // A row without a companion POM is a dependency no repository has one for.
         "pom_sha256 = \"{A}\"\n" => "", "";
@@ -234,7 +235,8 @@ fn every_rule_of_the_schema_is_enforced_on_read() {
         "[\"env.CI\"]" => "[\"jdk:1 is true\", \"jdk:1 is false\"]", "listed with both outcomes";
         "build_number = 3" => "build_number = 4294967296", "snapshot build_number 4294967296 for";
         "build_number = 3" => "build_number = -1", "must be between 0 and 4294967295";
-        "timestamp = \"2024" => "timestamp = \"x2024", "must use YYYYMMDD.HHMMSS";
+        "timestamp = \"2024" => "timestamp = \"x2024", "";
+        "timestamp = \"2024" => "timestamp = \"x/2024", "must be text a version may hold";
         // Metadata lines.
         "\tcentral\"" => "\"", "malformed repo_ids entry";
         "maven2/\tcentral\"" => "maven2/\tcentral\\n{REPO}\tcentral\"", "duplicate repo_ids";
@@ -660,6 +662,24 @@ fn a_symlinked_lock_is_not_written() {
     assert!(!dir.path().join("missing.lock").exists());
 }
 
+/// A lock written again keeps its mode.
+#[cfg(unix)]
+#[test]
+fn a_rewritten_lock_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("raeva.lock");
+    let lock = lock_with_origin("https://repo.example/maven2/");
+    lock.write_atomic(&path).expect("write");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    let other = lock_with_origin("https://other.example/");
+    other.write_atomic(&path).expect("rewrite");
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+}
+
 fn lock_with_origin(repo_url: &str) -> Lockfile {
     let mut external = row("alpha", 'a');
     external.repo_url = repo_url.to_string();
@@ -731,7 +751,7 @@ fn a_lock_that_breaks_a_rule_is_not_written() {
             p.modules[0].edges.push(edge);
         };
         "has no modules": |p| p.modules.clear();
-        "has no checksum": |p| p.artifacts[0].checksums.clear();
+        "has no sha256 checksum": |p| p.artifacts[0].checksums.clear();
         "conflicting pom_sha256": |p| {
             let mut tests = row("alpha", 'a');
             tests.coordinate =
@@ -748,13 +768,6 @@ fn a_lock_that_breaks_a_rule_is_not_written() {
         };
         // The graph digests cover pom_sha256 only, so a pom-packaged row
         // pinned another way would let an edit choose its bytes.
-        "pins payload sha1:": |p| {
-            let mut bom = row("bom", 'c');
-            bom.coordinate = ArtifactCoord::new("com.example", "bom", "1", "pom", None);
-            bom.checksums = vec![Digest::parse("sha1", &"e".repeat(40)).unwrap()];
-            p.modules[0].packages.push(package(&bom.coordinate));
-            p.artifacts.push(bom);
-        };
         "pom_sha256 none;": |p| {
             let mut bom = row("bom", 'c');
             bom.coordinate = ArtifactCoord::new("com.example", "bom", "1", "pom", None);
@@ -845,6 +858,42 @@ fn a_lock_that_breaks_a_rule_is_not_written() {
         .expect_err("two pins for one parent")
         .to_string();
     assert!(err.contains("conflicting pins for support POM"), "{err}");
+}
+
+/// A row pins its file by SHA-256. One that records only a SHA-1 is refused
+/// on read, in a side of a merge conflict, by the schema and on write; a
+/// SHA-1 beside the SHA-256 is kept.
+#[test]
+fn a_row_without_a_sha256_checksum_is_refused() {
+    let base = every_field_lock();
+    let sha256 = format!("algorithm = \"sha256\"\ndigest = \"{}\"", "a".repeat(64));
+    let sha1 = format!("algorithm = \"sha1\"\ndigest = \"{}\"", "b".repeat(40));
+    let sha1_only = base.replacen(&sha256, &sha1, 1);
+    let beside = base.replacen(
+        &sha256,
+        &format!("{sha1}\n[[platforms.artifacts.checksums]]\n{sha256}"),
+        1,
+    );
+    let refused = "artifact 'com.example:alpha:1.0-SNAPSHOT:jar:tests' on platform \
+                   'linux-x86_64' has no sha256 checksum";
+    let err = read(&sha1_only).expect_err("a SHA-1-only row");
+    assert!(err.is_incompatible_lockfile(), "{err}");
+    assert!(err.to_string().contains(refused), "{err}");
+    let kept = read(&beside).expect("a SHA-1 beside the SHA-256");
+    assert_eq!(kept.platforms[0].artifacts[0].checksums.len(), 2);
+
+    let err = rv_lock::conflict::recover_pins(&sha1_only).expect_err("a SHA-1-only row");
+    assert!(err.contains("has no sha256 checksum"), "{err}");
+
+    let schema = schema();
+    assert!(!schema_takes(&schema, &sha1_only));
+    assert!(schema_takes(&schema, &beside));
+
+    let mut lock = lock_with_origin("https://repo.example/maven2/");
+    lock.platforms[0].artifacts[0].checksums =
+        vec![Digest::parse("sha1", &"b".repeat(40)).unwrap()];
+    let err = write(&lock).expect_err("a SHA-1-only row").to_string();
+    assert!(err.contains("has no sha256 checksum"), "{err}");
 }
 
 /// Maven 3.9 only warns about a `:` in a project version, so a reactor
@@ -1209,7 +1258,7 @@ fn companion_snapshot_build_round_trips_and_is_strict() {
     );
     for table in [
         "pom_snapshot = { timestamp = \"20240101.010101\", build_number = 3 }\n",
-        "pom_snapshot = { timestamp = \"bad\", build_number = 1 }\n",
+        "pom_snapshot = { timestamp = \"bad/\", build_number = 1 }\n",
         "pom_snapshot = { timestamp = \"20240101.010101\", build_number = 1, extra = true }\n",
     ] {
         assert!(read(&base.replace("snapshot =", &format!("{table}snapshot ="))).is_err());

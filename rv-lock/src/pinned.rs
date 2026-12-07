@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rv_maven_types::{ArtifactCoord, Digest};
+use rv_maven_types::{ArtifactCoord, Gav, Sha256};
 
 use crate::lock::{LockArtifact, LockPlatform, Lockfile, SupportPom};
 use crate::plugins::PluginFiles;
@@ -24,8 +24,8 @@ pub enum PinnedRow<'a> {
 pub struct PinnedFile<'a> {
     /// The file, with the timestamped version of a snapshot build.
     pub key: ArtifactCoord,
-    /// The checksum its bytes must match.
-    pub pin: Digest,
+    /// The SHA-256 its bytes must match.
+    pub pin: Sha256,
     /// The origins the row records as serving it, first the one it was
     /// fetched from.
     pub origins: Vec<&'a str>,
@@ -57,7 +57,7 @@ impl PinnedFile<'_> {
 
 /// Each file of `files`, once by file and pin, with the origins of every
 /// row that pins it.
-pub type PinnedFiles<'a> = BTreeMap<(ArtifactCoord, Digest), BTreeSet<&'a str>>;
+pub type PinnedFiles<'a> = BTreeMap<(ArtifactCoord, Sha256), BTreeSet<&'a str>>;
 
 /// `files` as [`PinnedFiles`]: platforms share most rows.
 pub fn pinned_once<'a>(files: impl IntoIterator<Item = PinnedFile<'a>>) -> PinnedFiles<'a> {
@@ -73,7 +73,7 @@ fn rows<'a>(
     support_poms: &'a BTreeMap<String, SupportPom>,
 ) -> impl Iterator<Item = PinnedFile<'a>> {
     let artifacts = artifacts.iter().flat_map(|artifact| {
-        let file = artifact.pin().map(|pin| PinnedFile {
+        let file = artifact.sha256().map(|pin| PinnedFile {
             key: artifact.coord(),
             pin: pin.clone(),
             origins: artifact.file_origins().collect(),
@@ -81,7 +81,7 @@ fn rows<'a>(
         });
         let pom = artifact.pom_sha256.as_ref().map(|pom| PinnedFile {
             key: ArtifactCoord::of(artifact.pom_gav(), "pom", None),
-            pin: Digest::Sha256(pom.clone()),
+            pin: pom.clone(),
             origins: artifact.pom_origins().collect(),
             row: PinnedRow::Pom(artifact),
         });
@@ -92,8 +92,8 @@ fn rows<'a>(
     let support = support_poms.iter().filter_map(|(coord, pin)| {
         Some(PinnedFile {
             key: ArtifactCoord::of(pin.file_gav(coord)?, "pom", None),
-            pin: Digest::Sha256(pin.sha256.clone()),
-            origins: vec![pin.repo_url.as_str()],
+            pin: pin.sha256.clone(),
+            origins: pin.origins().collect(),
             row: PinnedRow::Support(coord, pin),
         })
     });
@@ -104,6 +104,28 @@ impl LockPlatform {
     /// Each file this platform's rows pin, as often as rows pin it.
     pub fn pinned_files(&self) -> impl Iterator<Item = PinnedFile<'_>> {
         rows(&self.artifacts, &self.support_poms)
+    }
+
+    /// The origins this platform's plugin tables record for the file of
+    /// `row` beyond those the row records, as `lock diff --check` counts
+    /// them: a companion POM's leave out those that served the sets the
+    /// file without it.
+    pub(crate) fn table_origins(&self, row: PinnedRow<'_>) -> Vec<&str> {
+        let Some(tables) = &self.plugins else {
+            return Vec::new();
+        };
+        let (read, without) = match row {
+            PinnedRow::File(artifact) => (tables.shared_origins.get(&artifact.coordinate), None),
+            PinnedRow::Pom(artifact) => (
+                tables.shared_origins.get(&artifact.coordinate),
+                tables.shared_without_pom.get(&artifact.coordinate),
+            ),
+            PinnedRow::Support(coord, _) => (tables.shared_pom_origins.get(coord), None),
+        };
+        (read.into_iter().flatten())
+            .filter(|origin| without.is_none_or(|without| !without.contains(*origin)))
+            .map(String::as_str)
+            .collect()
     }
 }
 
@@ -119,6 +141,29 @@ impl Lockfile {
     /// records for it.
     pub fn pinned_files(&self) -> PinnedFiles<'_> {
         pinned_once(self.platforms.iter().flat_map(LockPlatform::pinned_files))
+    }
+
+    /// Each file of the lock the store can hold, with the pin its bytes
+    /// match: the files [`Self::pinned_files`] walks, the plugin rows among
+    /// them, each module extension jar, a plain `-SNAPSHOT` one too, and the
+    /// `[maven_release]` jars.
+    pub fn store_pins(&self) -> BTreeSet<(ArtifactCoord, Sha256)> {
+        let mut pins: BTreeSet<_> = self.pinned_files().into_keys().collect();
+        let extensions = (self.platforms.iter())
+            .flat_map(|entry| &entry.modules)
+            .flat_map(|module| &module.extensions);
+        pins.extend(extensions.map(|jar| (jar.coord(), jar.sha256.clone())));
+        if let Some(release) = &self.maven_release {
+            for (artifact, sha256) in [
+                ("maven-core", &release.maven_core_sha256),
+                ("maven-model-builder", &release.maven_model_builder_sha256),
+            ] {
+                let Ok(sha256) = sha256.parse() else { continue };
+                let gav = Gav::new("org.apache.maven", artifact, &release.version);
+                pins.insert((ArtifactCoord::of(gav, "jar", None), sha256));
+            }
+        }
+        pins
     }
 }
 
@@ -158,5 +203,45 @@ mod tests {
             ]
         );
         assert_eq!(lock.pinned_files().len(), 3);
+    }
+
+    /// The store's pins of a lock add to its rows each extension jar, a
+    /// plain `-SNAPSHOT` one too, and the Maven release jars.
+    #[test]
+    fn store_pins_add_extension_jars_and_the_maven_release() {
+        use rv_maven_types::{ArtifactCoord, Gav, MavenFingerprint, Sha256};
+        let mut lock = linux_lock("1.0", 'a');
+        let module = &mut lock.platforms[0].modules[0];
+        for (version, sha) in [("2", 'b'), ("3-SNAPSHOT", 'c')] {
+            module.extensions.push(crate::lock::ExtensionJar {
+                gav: Gav::new("com.example", "ext", version),
+                classifier: None,
+                sha256: sha.to_string().repeat(64).parse().unwrap(),
+            });
+        }
+        lock.maven_release = Some(MavenFingerprint {
+            version: "3.10.0".to_string(),
+            maven_core_sha256: "d".repeat(64),
+            maven_model_builder_sha256: "e".repeat(64),
+        });
+        let sha = |c: char| -> Sha256 { c.to_string().repeat(64).parse().unwrap() };
+        let key = |group: &str, artifact: &str, version: &str, extension: &str| {
+            ArtifactCoord::new(group, artifact, version, extension, None)
+        };
+        let expected = [
+            (key("com.example", "a", "1.0", "jar"), sha('a')),
+            (key("com.example", "a", "1.0", "pom"), sha('7')),
+            (key("com.example", "ext", "2", "jar"), sha('b')),
+            (key("com.example", "ext", "3-SNAPSHOT", "jar"), sha('c')),
+            (
+                key("org.apache.maven", "maven-core", "3.10.0", "jar"),
+                sha('d'),
+            ),
+            (
+                key("org.apache.maven", "maven-model-builder", "3.10.0", "jar"),
+                sha('e'),
+            ),
+        ];
+        assert_eq!(lock.store_pins(), expected.into());
     }
 }

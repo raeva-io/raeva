@@ -364,11 +364,11 @@ fn a_settings_repository_does_not_admit_http_on_any_platform() {
 
 /// Maven drops the host of a `file:` URL and reads its path on the machine
 /// it runs on: on Windows, Maven 3.9.12 and 3.10.0 read
-/// `file://127.0.0.1/x07/fix/r2/` as `C:\x07\fix\r2`, which raeva 0.6.0
-/// skipped as a private host, so the two locked different versions. raeva
-/// refuses such a URL
-/// wherever the project or the configuration names it, in both modes, by
-/// the repository's id and before it fetches anything or writes the lock.
+/// `file://127.0.0.1/x07/fix/r2/` as `C:\x07\fix\r2`, so skipping it as
+/// a private host would lock other versions than Maven reads. raeva refuses
+/// such a URL wherever the project or the configuration names it, in both
+/// modes, by the repository's id and before it fetches anything or writes
+/// the lock.
 /// `localhost` names this machine, as `file:///` does.
 #[test]
 fn a_file_url_with_a_host_is_refused() {

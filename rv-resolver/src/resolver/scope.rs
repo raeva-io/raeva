@@ -1003,16 +1003,18 @@ impl ModelSource for ModelScope<'_> {
         Some(self.offer(bom_gav(bom), kept))
     }
 
-    /// Maven 3.9 keeps the first build of a BOM in its session cache for
-    /// every later import of the coordinates, whatever the importer, so a
-    /// dependency's import takes what a project build with the user
-    /// properties made. Maven 3.10 builds each import again.
+    /// Maven keeps the first build of a BOM in its session cache for every
+    /// later import of the coordinates, whatever the importer, so before
+    /// 3.10.2 a dependency's import takes what a project build made.
     async fn cached_import(
         &self,
         bom: ImportCoord<'_>,
         fits: &(dyn Fn(&ImportedBom) -> bool + Sync),
     ) -> Option<Arc<ImportedBom>> {
-        if self.backend.mode() != MavenMode::Maven39 {
+        if self.trust == RepoTrust::Transitive
+            && (self.backend.ctx.config.lock.maven.release)
+                .has(rv_maven_model::MavenChange::DependencyImportsApart)
+        {
             return None;
         }
         self.backend.lineage_read();
@@ -1096,9 +1098,9 @@ impl ModelScope<'_> {
     }
 
     /// Keep what a project build imported as `bom` in the module's model
-    /// cache, in the Maven 3.9 mode; see [`ModelSource::cached_import`].
+    /// cache; see [`ModelSource::cached_import`].
     fn cache_import(&self, bom: PomGav, kept: Arc<KeptImport>) {
-        if self.trust == RepoTrust::Root && self.backend.mode() == MavenMode::Maven39 {
+        if self.trust == RepoTrust::Root {
             (lock(&self.backend.read_models).imports)
                 .entry(bom)
                 .or_insert(kept);
@@ -1153,7 +1155,11 @@ impl ModelScope<'_> {
     ) -> Result<(), ResolveError> {
         // A lineage URL as written that holds an expression has no scheme
         // for the parent lookup, so it serves nothing without a mirror, but
-        // holds its id as Maven's model resolver does.
+        // holds its id as Maven's model resolver does. In the project's own
+        // lineage a file: URL whose host holds one serves raeva nothing with
+        // a mirror either, as raeva refuses it as written: its effective
+        // declaration, once interpolated, is the one a refusal is reported
+        // for.
         let config = &self.backend.ctx.config;
         // Under `-itr` Maven's model resolver for a dependency's or a
         // plugin's model adds no repository its POMs declare.
@@ -1198,12 +1204,16 @@ impl ModelScope<'_> {
             );
         }
         let declared = repositories;
+        let importing = !lock(&self.import_repos).is_empty();
+        let lineage = self.trust == RepoTrust::Root && !importing;
         // Nor does a layout as written that holds one name a layout.
         let (repositories, unserved): (Vec<_>, Vec<_>) = (repositories.iter()).partition(|repo| {
             let layout = (repo.layout.as_deref()).is_some_and(|layout| layout.contains("${"));
             replace
                 || !repo.url.contains("${") && !layout
                 || rv_repo::mirror_serves(config, &rv_repo::Repository::from((*repo).clone()))
+                    && !(lineage
+                        && rv_maven_model::file_transport::host_refusal(&repo.url).is_some())
         });
         let unserved: Vec<_> = (unserved.into_iter())
             .map(|repo| rv_repo::Repository::from(repo.clone()))
@@ -1219,7 +1229,6 @@ impl ModelScope<'_> {
         if replace && self.trust == RepoTrust::Root {
             self.split_route(&repos)?;
         }
-        let importing = !lock(&self.import_repos).is_empty();
         let admitted = match self.trust {
             RepoTrust::Root if !importing => {
                 if replace {
@@ -1722,11 +1731,11 @@ mod tests {
 
     fn backend(allow_transitive_repositories: bool) -> ModelService {
         let paths = ResolvedPaths::for_testing().expect("paths");
+        // In the test home, which the context's config holds and drops after the store.
+        let store = Arc::new(Store::open(&paths.store_dir).expect("store"));
         let mut config =
             Config::for_testing_with_repos(std::path::PathBuf::from("."), paths, Vec::new());
         config.security.allow_transitive_repositories = allow_transitive_repositories;
-        let store_tmp = tempfile::tempdir().unwrap();
-        let store = Arc::new(Store::open(store_tmp.path()).expect("store"));
         let platform = Platform::new("linux", "x86_64").unwrap();
         let ctx = ResolveContext::new(config, Vec::new(), store, platform, None);
         ModelService::new(&ctx, Vec::new())
@@ -2015,6 +2024,7 @@ mod tests {
         let other = super::super::backend::SupportPomProvenance {
             repo_id: String::new(),
             repo_url: "https://repo.example/".to_string(),
+            other_origins: Default::default(),
             snapshot: None,
             sha256: "0".repeat(64),
         };
@@ -2118,15 +2128,14 @@ mod tests {
     }
 
     /// The POMs at `files` served from one repository, each path in
-    /// `delays` answered 50 ms late, in a context over a store in the
-    /// returned directory.
+    /// `delays` answered 50 ms late, in a context over a store in its
+    /// test home.
     fn delayed_context(
         files: &[(&str, &str)],
         delays: &[&str],
     ) -> (
         ResolveContext,
         Arc<crate::resolver::pom_source::MemoryPomSource>,
-        tempfile::TempDir,
     ) {
         let files: std::collections::HashMap<String, Vec<u8>> = (files.iter())
             .map(|(path, pom)| (path.to_string(), pom.as_bytes().to_vec()))
@@ -2138,9 +2147,8 @@ mod tests {
             source = source.with_delay(path, std::time::Duration::from_millis(50));
         }
         let source = Arc::new(source);
-        let store_tmp = tempfile::tempdir().unwrap();
-        let store = Arc::new(Store::open(store_tmp.path()).expect("store"));
         let paths = ResolvedPaths::for_testing().expect("paths");
+        let store = Arc::new(Store::open(&paths.store_dir).expect("store"));
         let config =
             Config::for_testing_with_repos(std::path::PathBuf::from("."), paths, Vec::new());
         let ctx = ResolveContext::new(
@@ -2151,7 +2159,7 @@ mod tests {
             None,
         )
         .with_pom_source(source.clone());
-        (ctx, source, store_tmp)
+        (ctx, source)
     }
 
     /// A project that imports the BOM `g:<bom>:1`.
@@ -2208,7 +2216,7 @@ mod tests {
     /// build and reuse it instead of building the BOM beside it.
     #[tokio::test(start_paused = true)]
     async fn modules_wait_for_the_build_of_a_bom_under_way() {
-        let (ctx, _, _store) = delayed_context(&SLOW_BOM, &["g/base/1/base-1.pom"]);
+        let (ctx, _) = delayed_context(&SLOW_BOM, &["g/base/1/base-1.pom"]);
         let kept = Arc::<super::KeptImports>::default();
         let importer = bom_importer("bom");
         let modules = (0..4).map(|_| module_model(&ctx, &kept, &importer));
@@ -2241,7 +2249,7 @@ mod tests {
              <packaging>pom</packaging><repositories><repository><id>r</id>\
              <url>ftp://r.example/</url></repository></repositories></project>",
         )];
-        let (ctx, source, _store) = delayed_context(&files, &["g/bom/1/bom-1.pom"]);
+        let (ctx, source) = delayed_context(&files, &["g/bom/1/bom-1.pom"]);
         let kept = Arc::<super::KeptImports>::default();
         let importer = bom_importer("bom");
         let log = rv_test_support::capture_warnings(|| {
@@ -2265,7 +2273,7 @@ mod tests {
     /// module waiting for it builds the BOM itself.
     #[tokio::test(start_paused = true)]
     async fn a_cancelled_bom_build_wakes_the_modules_waiting_for_it() {
-        let (ctx, _, _store) = delayed_context(&SLOW_BOM, &["g/base/1/base-1.pom"]);
+        let (ctx, _) = delayed_context(&SLOW_BOM, &["g/base/1/base-1.pom"]);
         let kept = Arc::<super::KeptImports>::default();
         let importer = bom_importer("bom");
         let cancelled = tokio::time::timeout(
@@ -2293,7 +2301,7 @@ mod tests {
              <version>1</version></parent><artifactId>bom</artifactId>\
              <packaging>pom</packaging></project>",
         )];
-        let (ctx, source, _store) = delayed_context(&files, &["g/gone/1/gone-1.pom"]);
+        let (ctx, source) = delayed_context(&files, &["g/gone/1/gone-1.pom"]);
         let kept = Arc::<super::KeptImports>::default();
         let importer = bom_importer("bom");
         let (first, second) = tokio::time::timeout(
@@ -2331,7 +2339,7 @@ mod tests {
         };
         let (x, y) = (bom("x", "y"), bom("y", "x"));
         let files = [("g/x/1/x-1.pom", x.as_str()), ("g/y/1/y-1.pom", y.as_str())];
-        let (ctx, _, _store) = delayed_context(&files, &["g/x/1/x-1.pom", "g/y/1/y-1.pom"]);
+        let (ctx, _) = delayed_context(&files, &["g/x/1/x-1.pom", "g/y/1/y-1.pom"]);
         let kept = Arc::<super::KeptImports>::default();
         let (x, y) = (bom_importer("x"), bom_importer("y"));
         let (first, second) = tokio::time::timeout(

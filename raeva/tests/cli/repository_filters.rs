@@ -137,6 +137,45 @@ fn maven_310(project: &Path) {
     .unwrap();
 }
 
+/// A probe the filter keeps from a repository sends no request, so
+/// `doctor` says so rather than report an answered 404.
+#[test]
+fn doctor_says_a_filter_kept_its_probe_from_a_repository() {
+    let Fixture {
+        base: _base,
+        home,
+        project,
+        r1,
+        r2: _r2,
+    } = fixture();
+    let rrf = project.join(".mvn/rrf");
+    fs::create_dir_all(&rrf).unwrap();
+    fs::write(
+        project.join(".mvn/maven.config"),
+        "-Daether.remoteRepositoryFilter.groupId=true\n\
+         -Daether.remoteRepositoryFilter.groupId.basedir=${session.rootDirectory}/.mvn/rrf/\n",
+    )
+    .unwrap();
+    fs::write(rrf.join("groupId-r1.txt"), "org.ex.b\n").unwrap();
+    assert_success(&run_raeva(&project, home.path(), &["sync"]), "sync");
+    // The pinned POM doctor asks r1 for is now outside r1's groups.
+    fs::write(rrf.join("groupId-r1.txt"), "org.none\n").unwrap();
+    let before = r1.requests().len();
+    let doctor = run_raeva(&project, home.path(), &["--json", "doctor"]);
+    assert_eq!(r1.requests().len(), before, "{doctor:?}");
+    let envelope: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    let row = (envelope["data"]["checks"].as_array().unwrap().iter())
+        .find(|check| check["check"] == "r1")
+        .unwrap();
+    let details = row["details"].as_str().unwrap();
+    assert!(!details.contains("answered"), "{row}");
+    assert!(
+        details.starts_with("not asked for org/ex/b/b1/1.0/b1-1.0.pom")
+            && details.contains("no request was sent"),
+        "{row}"
+    );
+}
+
 /// The groupId filter of `.mvn/maven.config`, whose basedir is
 /// `${session.rootDirectory}/.mvn/rrf/`, keeps `r1` from the groups its
 /// file does not list, exactly as Maven 3.9 matches them; the rule file is

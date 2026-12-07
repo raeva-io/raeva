@@ -1,19 +1,33 @@
-//! Which Maven line raeva resolves as: `[lock] maven` in raeva.toml, else the
-//! version `.mvn/wrapper/maven-wrapper.properties` downloads, else 3.9.
+//! Which Maven release raeva resolves for: `[lock] maven` in raeva.toml
+//! (a line or an exact release), else the version
+//! `.mvn/wrapper/maven-wrapper.properties` downloads, else 3.9. raeva never
+//! asks the `mvn` on `PATH`; a command that runs one names it explicitly
+//! ([`crate::Config::select_launcher_maven`]).
 
 use std::path::{Path, PathBuf};
 
+use rv_maven_model::MavenRelease;
 use rv_maven_types::{MavenMode, quoted};
 
 use crate::{ConfigError, ConfigOrigin};
 
-/// The Maven mode a project selects, and what selected it.
+/// The Maven release a project selects, and what selected it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MavenSelection {
-    /// The selected mode.
-    pub mode: MavenMode,
+    /// The selected release: the one raeva carries the data of for a
+    /// selection of a line, until a lock's record names another of it.
+    pub release: MavenRelease,
     /// What selected it.
     pub source: MavenModeSource,
+    /// Whether the source names the exact release, not only its line.
+    pub exact: bool,
+}
+
+impl MavenSelection {
+    /// The selected line.
+    pub fn mode(&self) -> MavenMode {
+        self.release.mode()
+    }
 }
 
 /// What selected a [`MavenSelection`].
@@ -32,6 +46,11 @@ pub enum MavenModeSource {
         /// The version its distribution file names.
         version: String,
     },
+    /// The Maven a command runs, by its home directory.
+    Launcher(PathBuf),
+    /// The record of the existing raeva.lock, for a selection that named
+    /// only the line.
+    Lock,
 }
 
 impl std::fmt::Display for MavenModeSource {
@@ -42,8 +61,24 @@ impl std::fmt::Display for MavenModeSource {
             Self::Wrapper { path, version } => {
                 write!(f, "{} (Maven {})", path.display(), quoted(version))
             }
+            Self::Launcher(home) => write!(f, "the Maven in {}", home.display()),
+            Self::Lock => f.write_str("the maven_release of raeva.lock"),
         }
     }
+}
+
+/// The line `[lock] maven` names, or the exact 3.9.x or 3.10.x release.
+fn configured_release(text: &str) -> Option<(MavenRelease, bool)> {
+    if let Some(mode) = MavenMode::parse(text) {
+        return Some((MavenRelease::builtin(mode), false));
+    }
+    exact_release(text).map(|release| (release, true))
+}
+
+/// The release `version` names when it is a 3.9.x or 3.10.x release.
+fn exact_release(version: &str) -> Option<MavenRelease> {
+    MavenMode::of_exact_release(version)?;
+    MavenRelease::of_version(version)
 }
 
 /// The selection with the `[lock] maven` value of `config` (the raeva.toml
@@ -58,16 +93,18 @@ pub(crate) fn select(
     strict: bool,
 ) -> Result<MavenSelection, ConfigError> {
     if let Some(text) = config {
-        let mode = MavenMode::parse(text).ok_or_else(|| ConfigError::Invalid {
+        let (release, exact) = configured_release(text).ok_or_else(|| ConfigError::Invalid {
             origin: ConfigOrigin::ProjectConfig(config_path.to_path_buf()),
             message: format!(
-                "lock.maven is {}; it must be \"3.9\" or \"3.10\"",
-                quoted(text)
+                "lock.maven is {}; it must be \"3.9\", \"3.10\" or a 3.9.x or 3.10.x release \
+                 such as \"3.9.16\"",
+                quoted(&crate::redact_urls_in(text))
             ),
         })?;
         return Ok(MavenSelection {
-            mode,
+            release,
             source: MavenModeSource::Config(config_path.to_path_buf()),
+            exact,
         });
     }
     let path = mvn_dir.join("wrapper").join("maven-wrapper.properties");
@@ -75,6 +112,19 @@ pub(crate) fn select(
         Ok(selection) => Ok(selection.unwrap_or_default()),
         Err(error) if strict => Err(error),
         Err(_) => Ok(MavenSelection::default()),
+    }
+}
+
+/// The properties file of the Maven Wrapper in `mvn_dir`, a `.mvn`
+/// directory, and the exact 3.9.x or 3.10.x release it downloads, whatever
+/// `[lock] maven` selects. `None` without one, for mvnd or another line, and
+/// for a file raeva cannot read.
+pub fn wrapper_release(mvn_dir: &Path) -> Option<(PathBuf, String)> {
+    let path = mvn_dir.join("wrapper").join("maven-wrapper.properties");
+    let selection = wrapper_selection(&path).ok()??;
+    match (selection.exact, selection.source) {
+        (true, MavenModeSource::Wrapper { path, version }) => Some((path, version)),
+        _ => None,
     }
 }
 
@@ -108,8 +158,14 @@ fn wrapper_selection(path: &Path) -> Result<Option<MavenSelection>, ConfigError>
             quoted(file)
         )));
     };
+    // A 3.9.x or 3.10.x distribution is that release; mvnd and Maven 3.0
+    // to 3.8 resolve as 3.9 with the release raeva carries.
+    let exact = (file.starts_with("apache-maven-"))
+        .then(|| exact_release(version))
+        .flatten();
     Ok(Some(MavenSelection {
-        mode,
+        exact: exact.is_some(),
+        release: exact.unwrap_or_else(|| MavenRelease::builtin(mode)),
         source: MavenModeSource::Wrapper {
             path: path.to_path_buf(),
             version: version.to_string(),
@@ -120,6 +176,14 @@ fn wrapper_selection(path: &Path) -> Result<Option<MavenSelection>, ConfigError>
 /// The last path segment of `url`, without a query or fragment.
 fn distribution_file(url: &str) -> &str {
     let url = url.trim();
+    // Past a `user:password@` part first, which may hold a `?` or `#`.
+    let url = match url.split_once("://") {
+        Some((_, rest)) => {
+            let authority = &rest[..rest.find(['/', '\\']).unwrap_or(rest.len())];
+            authority.rfind('@').map_or(rest, |at| &rest[at + 1..])
+        }
+        None => url,
+    };
     let url = url.split(['?', '#']).next().unwrap_or(url);
     // No `user:password@` part, even where no path follows it.
     url.rsplit(['/', '\\', '@']).next().unwrap_or(url)
@@ -272,10 +336,21 @@ mod tests {
     }
 
     fn mode(wrapper: &str) -> Result<MavenMode, String> {
-        select_with(Some(wrapper), None).map(|selection| selection.mode)
+        select_with(Some(wrapper), None).map(|selection| selection.mode())
     }
 
     const CENTRAL: &str = "https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven";
+
+    /// A value cut short for the message is cut after its password is
+    /// hidden, which a cut before the `@` would leave in view.
+    #[test]
+    fn a_wrong_lock_maven_hides_a_long_password() {
+        let password = "p".repeat(200);
+        let error =
+            select_with(None, Some(&format!("https://ci:{password}@h.example/"))).unwrap_err();
+        assert!(!error.contains("ppppp"), "{error}");
+        assert!(error.contains("https://h.example/"), "{error}");
+    }
 
     #[test]
     fn the_wrapper_distribution_selects_the_mode() {
@@ -313,7 +388,7 @@ mod tests {
                        https\\://repo/apache-maven-3.9.12-bin.zip\n  distributionUrl : https\\://repo/\\\n    \
                        apache-maven-3.10.0-bin.zip  \r\n";
         let selection = select_with(Some(escaped), None).unwrap();
-        assert_eq!(selection.mode, MavenMode::Maven310);
+        assert_eq!(selection.mode(), MavenMode::Maven310);
         assert!(
             matches!(&selection.source, MavenModeSource::Wrapper { version, .. } if version == "3.10.0"),
             "{selection:?}"
@@ -332,12 +407,73 @@ mod tests {
         );
         let wrapper = format!("distributionUrl={CENTRAL}/4.0.0/apache-maven-4.0.0-bin.zip\n");
         let selection = select_with(Some(&wrapper), Some("3.10")).unwrap();
-        assert_eq!(selection.mode, MavenMode::Maven310);
+        assert_eq!(selection.mode(), MavenMode::Maven310);
         assert!(matches!(selection.source, MavenModeSource::Config(_)));
-        let error = select_with(None, Some("3.10.0")).unwrap_err();
-        assert!(
-            error.contains("lock.maven is \"3.10.0\"; it must be \"3.9\" or \"3.10\""),
-            "{error}"
+        assert!(!selection.exact);
+        for text in [
+            "3.10.0.1", "3.8.4", "3.11.0", "3.9.16-", "3.9.x", "3.9.16 ", "3.9.+1",
+        ] {
+            let error = select_with(None, Some(text)).unwrap_err();
+            assert!(
+                error.contains("it must be \"3.9\", \"3.10\" or a 3.9.x or 3.10.x"),
+                "{error}"
+            );
+        }
+        assert!(select_with(None, Some(&"9".repeat(40))).is_err());
+    }
+
+    /// `[lock] maven` and a wrapper's Maven 3.9.x or 3.10.x distribution
+    /// select that exact release; mvnd and Maven 3.8 select the line.
+    #[test]
+    fn an_exact_release_is_selected_as_named() {
+        let selection = select_with(None, Some("3.9.12")).unwrap();
+        assert!(selection.exact);
+        assert_eq!(selection.release.version(), "3.9.12");
+        assert!(!selection.release.has_data());
+        let selection = select_with(None, Some("3.10.2")).unwrap();
+        assert_eq!(
+            (
+                selection.mode(),
+                selection.exact,
+                selection.release.has_data()
+            ),
+            (MavenMode::Maven310, true, true)
+        );
+        let wrapper =
+            |url: &str| select_with(Some(&format!("distributionUrl={url}\n")), None).unwrap();
+        let selection = wrapper(&format!("{CENTRAL}/3.9.16/apache-maven-3.9.16-bin.zip"));
+        assert_eq!(
+            (selection.release.version(), selection.exact),
+            ("3.9.16", true)
+        );
+        let selection = wrapper(&format!(
+            "{CENTRAL}/3.10.0-rc-1/apache-maven-3.10.0-rc-1-bin.zip"
+        ));
+        assert_eq!(
+            (selection.release.version(), selection.exact),
+            ("3.10.0-rc-1", true)
+        );
+        let selection = wrapper(&format!("{CENTRAL}/3.8.4/apache-maven-3.8.4-bin.tar.gz"));
+        assert_eq!(
+            (selection.release.version(), selection.exact),
+            ("3.9.16", false)
+        );
+        let selection = wrapper("https://h/maven/mvnd/1.0.6/maven-mvnd-1.0.6-linux-amd64.zip");
+        assert_eq!(
+            (selection.release.version(), selection.exact),
+            ("3.9.16", false)
+        );
+        // The configuration wins over the wrapper's release.
+        let selection = select_with(
+            Some(&format!(
+                "distributionUrl={CENTRAL}/3.9.16/apache-maven-3.9.16-bin.zip\n"
+            )),
+            Some("3.9"),
+        )
+        .unwrap();
+        assert_eq!(
+            (selection.release.version(), selection.exact),
+            ("3.9.16", false)
         );
     }
 
@@ -357,6 +493,10 @@ mod tests {
                 "maven-mvnd-2.0.0-linux-amd64.zip",
             ),
             ("https://u:secret@host/maven.zip".to_string(), "maven.zip"),
+            (
+                "https://u:secret?x#y@host/maven.zip".to_string(),
+                "maven.zip",
+            ),
             ("https://u:secret@host".to_string(), "host"),
             (
                 "https://u:secret@host?f=apache-maven-3.9.9-bin.zip".to_string(),

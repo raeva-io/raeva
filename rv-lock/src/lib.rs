@@ -20,6 +20,7 @@
 
 mod ambient;
 mod checksums;
+pub use checksums::Admitted;
 mod codec;
 pub mod conflict;
 pub mod drift;
@@ -48,15 +49,15 @@ pub use lock::{
     RepoIds, SupportPom, TargetReads, split_support_pom_coord,
 };
 pub use lock_origin::{
-    LockOrigins, OriginAlias, OriginSelection, file_url_path, is_http_origin,
-    is_project_relative_origin, is_recordable_repo_id, normalize_repo_url, recorded_key,
-    redact_origin,
+    CENTRAL_ORIGINS, LockOrigins, OriginAlias, OriginSelection, compared_origin, file_url_path,
+    is_central_origin, is_http_origin, is_project_relative_origin, is_recordable_repo_id,
+    normalize_repo_url, recorded_key, redact_origin,
 };
 pub use pinned::{PinnedFile, PinnedFiles, PinnedRow, pinned_once};
 pub use platform::{InvalidPlatform, Platform};
 pub use plugins::{
     DescriptorReads, PluginFiles, PluginPrefix, PluginRole, PluginSet, PluginTables, PomReader,
-    PomReads, pomless_read, read_difference, several_unrecordable_plugin_origins,
+    PomReads, pomless_read, read_difference, same_origin, several_unrecordable_plugin_origins,
     unrecordable_plugin_origin, unrecorded_origins,
 };
 pub use rv_maven_types::{InvalidScope, Scope, SnapshotStamp};

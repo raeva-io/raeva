@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::Path;
 use std::time::Duration;
@@ -14,6 +15,8 @@ use crate::output::{CommandOutput, Human, Report, Table, WarningCode};
 use crate::session::Session;
 
 mod preflight;
+
+pub(crate) use preflight::model_extensions;
 
 const DOCTOR_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -141,7 +144,7 @@ pub(crate) async fn run(_args: &DoctorArgs, session: &Session) -> Result<Report>
         // A real `RepoClient` applies what a sync applies: mirrors,
         // credentials, proxies and the redirect policy.
         match build_probe_client(&config).await {
-            Ok((client, _cache_guard)) => probe_all(&config, &client, &mut rows).await,
+            Ok(probe) => probe_all(&config, &probe.client, &mut rows).await,
             Err(err) => rows.push(Row::new(
                 "repository client",
                 format!(
@@ -280,8 +283,11 @@ fn java4shell_row(
         "{jdk} may be affected by CVE-2026-114938 (Java4Shell) on this CPU, which has AVX-512 \
          VBMI, unless it carries the {JAVA4SHELL_UPDATE} security update"
     );
-    let remedy = "update the JDK, or add -XX:-UseBASE64Intrinsics to MAVEN_OPTS or \
-                  .mvn/jvm.config (https://github.com/raeva-io/raeva/blob/main/docs/ci.md#java4shell)";
+    let remedy = format!(
+        "update the JDK, or add -XX:-UseBASE64Intrinsics to MAVEN_OPTS or .mvn/jvm.config \
+         ({}ci.md#java4shell)",
+        crate::DOCS
+    );
     let date = (release.version_date.as_deref())
         .map(str::trim)
         .filter(|date| is_iso_date(date));
@@ -406,23 +412,35 @@ fn store_row(store: &Path) -> Row {
 }
 
 /// A client whose metadata cache is a throwaway directory, so every probe
-/// goes to the network, with one attempt and a bounded timeout. The
-/// `TempDir` must outlive the client.
-async fn build_probe_client(config: &Config) -> Result<(RepoClient, tempfile::TempDir)> {
-    let cache_dir = tempfile::tempdir().map_err(CliError::io_at(std::env::temp_dir()))?;
+/// goes to the network, with one attempt and a bounded timeout.
+struct ProbeClient {
+    client: RepoClient,
+    // Dropped after the client, which holds the cache in it open: Windows
+    // deletes no directory with an open file in it.
+    _cache: tempfile::TempDir,
+}
+
+async fn build_probe_client(config: &Config) -> Result<ProbeClient> {
+    let cache = tempfile::tempdir().map_err(CliError::io_at(std::env::temp_dir()))?;
     let mut probe_config = config.clone();
-    probe_config.paths.store_dir = cache_dir.path().join("store");
+    probe_config.paths.store_dir = cache.path().join("store");
     probe_config.network.timeout = DOCTOR_REQUEST_TIMEOUT.as_secs();
     probe_config.network.retries = 0;
     let client = crate::commands::sync::Mode::probe()
         .client(&probe_config)
         .await?;
-    Ok((client, cache_dir))
+    Ok(ProbeClient {
+        client,
+        _cache: cache,
+    })
 }
 
 struct ProbeTarget {
     repository: Repository,
     declared_in: Option<String>,
+    /// The `[lock] jdks` target whose POMs declare it, whose credential
+    /// scope a sync there reads.
+    platform: Option<rv_lock::Platform>,
     /// A plugin repository: of settings.xml, which plugin locking reads, or
     /// of a project POM (`declared_in`).
     plugins: bool,
@@ -446,6 +464,7 @@ async fn probe_all(config: &Config, client: &RepoClient, rows: &mut Vec<Row>) {
         .map(|repo| ProbeTarget {
             repository: Repository::from(repo),
             declared_in: None,
+            platform: None,
             plugins: false,
         })
         .collect();
@@ -481,7 +500,7 @@ async fn probe_all(config: &Config, client: &RepoClient, rows: &mut Vec<Row>) {
             continue;
         }
         let admission =
-            (client.policy()).admit([target.repository.clone()], rv_repo::Declaration::LocalPom);
+            (client.policy()).admit([target.repository.clone()], declaration(&target.repository));
         if !admission.blocked_http.is_empty() {
             refused_rows.push(Row::new(
                 label,
@@ -493,6 +512,7 @@ async fn probe_all(config: &Config, client: &RepoClient, rows: &mut Vec<Row>) {
         targets.extend(
             (admission.admitted.into_iter()).map(|repository| ProbeTarget {
                 declared_in: target.declared_in.clone(),
+                platform: target.platform.clone(),
                 repository,
                 plugins: target.plugins,
             }),
@@ -511,25 +531,34 @@ async fn probe_all(config: &Config, client: &RepoClient, rows: &mut Vec<Row>) {
             .map(|repo| ProbeTarget {
                 repository: Repository::from(repo),
                 declared_in: None,
+                platform: None,
                 plugins: true,
             })
             .collect();
         targets.extend(plugin_targets);
     }
-    let user_origins: HashSet<String> = config
-        .user_endpoint_urls()
-        .iter()
-        .map(|url| http_origin(url))
-        .filter(|origin| !origin.is_empty())
-        .collect();
-    rows.extend(
-        futures::future::join_all(
-            (targets.iter()).map(|target| probe(config, client, target, &user_origins)),
-        )
-        .await,
-    );
+    let lock = crate::commands::util::read_lockfile_at(&config.lock_path).ok();
+    let origins = rv_lock::LockOrigins::for_root(&config.project_root);
+    let probes = (targets.iter()).map(|target| {
+        let pom = (lock.as_ref()).and_then(|lock| pinned_pom(lock, &origins, target));
+        probe(config, client, target, pom)
+    });
+    rows.extend(futures::future::join_all(probes).await);
     rows.extend(refused_rows);
     rows.extend(project_row);
+}
+
+/// How a probe admits a repository the project's POMs declare: with the
+/// project's standing only when the POMs vouch for it.
+fn declaration(repository: &Repository) -> rv_repo::Declaration {
+    match local_declaration(repository) {
+        true => rv_repo::Declaration::LocalPom,
+        false => rv_repo::Declaration::RemoteParent,
+    }
+}
+
+fn local_declaration(repository: &Repository) -> bool {
+    repository.provenance() == rv_repo::Provenance::LocalPom
 }
 
 /// Repositories the project's own POMs declare that configuration does not
@@ -567,7 +596,7 @@ fn project_repositories(
         repository.id == default.id
             && !(defaults.iter()).any(|other| normalize_repo_url(&other.url) == repository.url)
             && (client.policy())
-                .admit([repository.clone()], rv_repo::Declaration::LocalPom)
+                .admit([repository.clone()], declaration(repository))
                 .admitted
                 .len()
                 == 1
@@ -576,7 +605,7 @@ fn project_repositories(
         .iter()
         .filter(|default| {
             default.id.is_some()
-                && (targets.iter().flatten()).all(|(_, declared, _)| {
+                && (targets.iter().flat_map(|(_, modules)| modules)).all(|(_, declared, _)| {
                     declared
                         .iter()
                         .any(|repository| replaces(default, repository))
@@ -584,8 +613,9 @@ fn project_repositories(
         })
         .map(|default| normalize_repo_url(&default.url))
         .collect();
-    let mut seen: HashSet<(String, Option<String>)> = (config.repositories().iter())
-        .map(|repo| probe_key(&repo.url, &repo.id))
+    // Each target's index in `declared`; none for a configured one.
+    let mut seen: HashMap<(String, Option<String>), Option<usize>> = (config.repositories().iter())
+        .map(|repo| (probe_key(&repo.url, &repo.id), None))
         .collect();
     let secrets = config.secret_named_inputs();
     let names = config.secret_input_names();
@@ -598,37 +628,113 @@ fn project_repositories(
         config.plugins.is_some() && (repo.id.as_deref()).is_none_or(|id| !settings_ids.contains(id))
     };
     let mut declared = Vec::new();
-    for (path, repositories, plugin_repositories) in targets.into_iter().flatten() {
-        let read = (plugin_repositories.into_iter()).filter(|repo| {
-            read_by_sync(repo)
-                || rv_repo::secret_url_refusal(&repo.url, repo.url_reads(), &secrets, &names)
+    for (platform, modules) in targets {
+        for (path, repositories, plugin_repositories) in modules {
+            let read = (plugin_repositories.into_iter()).filter(|repo| {
+                read_by_sync(repo)
+                    || rv_repo::secret_url_refusal(&repo.url, repo.url_reads(), &secrets, &names)
+                        .is_some()
+                    || rv_repo::secret_id_refusal(
+                        repo.id.as_deref(),
+                        repo.id_reads(),
+                        &secrets,
+                        &names,
+                    )
                     .is_some()
-                || rv_repo::secret_id_refusal(repo.id.as_deref(), repo.id_reads(), &secrets, &names)
-                    .is_some()
-        });
-        let tagged = (repositories.into_iter().map(|repo| (repo, false)))
-            .chain(read.map(|repo| (repo, true)));
-        for (repository, plugins) in tagged {
-            if seen.insert(probe_key(&repository.url, &repository.id)) {
-                declared.push(ProbeTarget {
+            });
+            let tagged = (repositories.into_iter().map(|repo| (repo, false)))
+                .chain(read.map(|repo| (repo, true)));
+            for (repository, plugins) in tagged {
+                let target = ProbeTarget {
                     repository,
                     declared_in: Some(path.clone()),
+                    platform: platform.clone(),
                     plugins,
-                });
+                };
+                match seen.entry(probe_key(&target.repository.url, &target.repository.id)) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(Some(declared.len()));
+                        declared.push(target);
+                    }
+                    // A declaration the POMs vouch for is probed as one.
+                    Entry::Occupied(entry) => {
+                        if let Some(index) = *entry.get()
+                            && local_declaration(&target.repository)
+                            && !local_declaration(&declared[index].repository)
+                        {
+                            declared[index] = target;
+                        }
+                    }
+                }
             }
         }
     }
     Ok((declared, replaced))
 }
 
-/// Fetch the probe file's metadata the way a sync would, through any mirror
-/// and with the credential sync would send.
+/// A release POM without a classifier that raeva.lock pins from
+/// `target`'s repository, by the URL the lock records as its origin, among
+/// the dependencies' files, then the plugin tables'. A sync that reads it asks that repository for it,
+/// through the same mirror and with the same credential as a probe of it,
+/// and a private repository that need not hold the `org.apache:maven`
+/// metadata holds it. Not by the empty origin, which stands for whichever
+/// mirror served a repository whose URL the lock cannot record.
+fn pinned_pom(
+    lock: &rv_lock::Lockfile,
+    origins: &rv_lock::LockOrigins,
+    target: &ProbeTarget,
+) -> Option<rv_maven_types::ArtifactCoord> {
+    let repository = &target.repository;
+    if !repository.releases_enabled {
+        return None;
+    }
+    // A row of a snapshot build may name a file version of no snapshot
+    // shape, as a JitPack build does.
+    let snapshot = |file: &rv_lock::PinnedFile<'_>| match file.row {
+        rv_lock::PinnedRow::File(row) | rv_lock::PinnedRow::Pom(row) => row.is_snapshot(),
+        rv_lock::PinnedRow::Support(coord, pin) => {
+            pin.snapshot.is_some() || rv_maven_types::is_snapshot_version(coord)
+        }
+    };
+    let from_it = |file: &rv_lock::PinnedFile<'_>| {
+        file.key.extension() == "pom"
+            && file.key.classifier().is_none()
+            && !rv_maven_types::is_snapshot_version(file.key.version())
+            && !snapshot(file)
+            && (file.origins.iter())
+                .any(|origin| !origin.is_empty() && origins.matches(origin, &repository.url))
+    };
+    for platform in &lock.platforms {
+        if let Some(file) = platform.pinned_files().find(from_it) {
+            return Some(file.key);
+        }
+        if let Some(plugins) = platform.plugin_files()
+            && let Some(file) = plugins.pinned_files().find(from_it)
+        {
+            return Some(file.key);
+        }
+    }
+    None
+}
+
+/// Fetch a file the way a sync would, through any mirror and with the
+/// credential sync would send: `pom`, a POM raeva.lock pins from the
+/// repository, else the probe file's metadata.
 async fn probe(
     config: &Config,
     client: &RepoClient,
     target: &ProbeTarget,
-    user_origins: &HashSet<String>,
+    pom: Option<rv_maven_types::ArtifactCoord>,
 ) -> Row {
+    let scoped = (target.platform.as_ref()).map(|platform| {
+        let config = config.for_platforms([(platform.os(), platform.arch(), platform.jdk())]);
+        let client = client.for_platform(&config);
+        (config, client)
+    });
+    let (config, client) = match &scoped {
+        Some((config, client)) => (config, client),
+        None => (config, client),
+    };
     let origin = &target.repository;
     let route = client.route(origin);
     let mut label = origin
@@ -692,20 +798,63 @@ async fn probe(
             Outcome::Config,
         );
     }
-    let path = probe_metadata_path(&coord);
+    let (path, fetched) = match &pom {
+        Some(pom) => {
+            let request =
+                rv_repo::ArtifactRequest::new(pom.group_id(), pom.artifact_id(), pom.version())
+                    .with_packaging("pom");
+            let fetched = client.fetch_pom(origin, &request).await.map(|_| ());
+            (request.to_path(), fetched)
+        }
+        None => {
+            let fetched = client.fetch_metadata(origin, &coord).await.map(|_| ());
+            (probe_metadata_path(&coord), fetched)
+        }
+    };
+    let (asked, advice) = match pom {
+        Some(_) => (
+            format!("{path}, a POM raeva.lock pins from this repository"),
+            "a raeva sync that needs it and does not hold it fails, unless another repository \
+             serves it",
+        ),
+        None => (
+            format!(
+                "the org.apache:maven metadata at {path}, which a private repository need not \
+                 hold"
+            ),
+            "check it by fetching a file you know it holds, such as one you published; a raeva \
+             sync that the store already answers sends no request",
+        ),
+    };
     let withheld = scope_withholds(config, &route.endpoint);
     let credential = withheld.is_none().then(|| {
+        let layers = config.auth_layers();
         credential_source(
-            config.auth(),
+            [layers.project(), layers.user(), layers.settings()],
             &route.endpoint,
-            route.cross_origin || !user_origins.contains(&http_origin(&route.endpoint.url)),
         )
     });
-    let credential = credential.flatten();
-    let (mut details, outcome) = match client.fetch_metadata(origin, &coord).await {
+    // A fetched POM's trust keeps an id's entry from an origin nothing the
+    // project trusts names; an entry without an id that lists the URL goes.
+    let unvouched = client.withholds_id_credential(origin)
+        && matches!(credential, Some(Some(CredentialSource::ConfigId(_))));
+    // The user's config.toml entry for the id, with no urls, stays with
+    // the origins that config.toml declares the id at, and nothing else
+    // answers in its place.
+    let off_user = client.withholds_user_entry(origin);
+    let credential = (credential.flatten())
+        .filter(|_| !unvouched && !off_user && client.sends_credential(origin));
+    let (mut details, outcome) = match fetched {
         Ok(_) => match &credential {
             Some(credential) => (
                 format!("served {path} with {}", credential.label()),
+                Outcome::Ok,
+            ),
+            None if off_user => (
+                format!(
+                    "served {path} without credentials; {}",
+                    user_entry_hint(&route.endpoint)
+                ),
                 Outcome::Ok,
             ),
             None => (format!("served {path}"), Outcome::Ok),
@@ -720,7 +869,14 @@ async fn probe(
                 .map(|credential| (credential, &unset[..]));
             let dropped = (route.endpoint.id.as_deref()).filter(|id| hints.password_dropped(id));
             let unsent = match (withheld, dropped) {
+                _ if off_user => user_entry_hint(&route.endpoint),
                 (Some(id), _) => scope_hint(id),
+                (None, _) if unvouched => "the module that declares this repository has a \
+                    parent fetched from a repository and its URL reads an expression, so the \
+                    credential for its id goes only to an origin your configuration or a local \
+                    POM names; raeva sync sends it once its resolution finds the URL is the \
+                    project's own"
+                    .to_string(),
                 (None, Some(_)) => format!(
                     "the encrypted password of the settings.xml server with this id could not \
                      be decrypted; give raeva the settings-security.xml with its master password \
@@ -739,9 +895,12 @@ async fn probe(
                 }
                 _ => unsent,
             };
-            classify_probe_error(err, &path, &settings, credential, &unsent)
+            classify_probe_error(err, (&asked, advice), &settings, credential, &unsent)
         }
     };
+    if off_user && outcome == Outcome::Inconclusive {
+        details.push_str(&format!("; {}", user_entry_hint(&route.endpoint)));
+    }
     // The mirror stands in for Central when it is the one Central routes to.
     let central = Repository::new(
         Some("central".to_string()),
@@ -780,15 +939,11 @@ impl CredentialSource {
 }
 
 /// The credential sync would attach to the resolved repository, in
-/// rv-repo's `AuthStore` precedence: an entry for its id, then the default
-/// entry unless `withhold_default`. Sync withholds the default from a mirror
-/// on another host than the repository it replaced, and from an origin that
-/// no repository or mirror in config.toml or settings.xml names.
-fn credential_source(
-    auth: &[AuthConfig],
-    resolved: &Repository,
-    withhold_default: bool,
-) -> Option<CredentialSource> {
+/// rv-repo's `AuthStore` lookup over `files` (raeva.toml, config.toml,
+/// settings.xml): the first entry with its id in each file, where one that
+/// names no credential field leaves the id to the next file, and then the
+/// first entry without an id whose `urls` take the URL.
+fn credential_source(files: [&[AuthConfig]; 3], resolved: &Repository) -> Option<CredentialSource> {
     // A `file:` repository is read from disk, with no credential.
     if resolved
         .url
@@ -797,22 +952,26 @@ fn credential_source(
     {
         return None;
     }
-    // The first entry with the id that answers: a `<server>` whose password
-    // was dropped answers with no credential, and the default does not
-    // answer in its place.
-    if let Some(id) = resolved.id.as_deref()
-        && let Some(entry) = (auth.iter())
-            .filter(|entry| entry.id.as_deref() == Some(id))
-            .find(|entry| entry.password_dropped || usable(entry))
-    {
-        return (!entry.password_dropped).then(|| CredentialSource::ConfigId(id.to_string()));
+    if let Some(id) = resolved.id.as_deref() {
+        for entries in files {
+            let Some(entry) = entries.iter().find(|entry| entry.id.as_deref() == Some(id)) else {
+                continue;
+            };
+            if !entry.password_dropped
+                && entry.token.is_none()
+                && entry.username.is_none()
+                && entry.password.is_none()
+            {
+                continue;
+            }
+            // A `<server>` whose password was dropped sends nothing, and the
+            // default does not answer in its place.
+            return (!entry.password_dropped && entry.sends_to(&resolved.url))
+                .then(|| CredentialSource::ConfigId(id.to_string()));
+        }
     }
-    if withhold_default {
-        return None;
-    }
-    auth.iter()
-        .filter(|entry| usable(entry))
-        .find(|entry| entry.id.is_none())
+    (files.into_iter().flatten())
+        .find(|entry| entry.id.is_none() && entry.sends_to(&resolved.url))
         .map(|_| CredentialSource::ConfigDefault)
 }
 
@@ -875,6 +1034,18 @@ fn scope_hint(id: &str) -> String {
     )
 }
 
+/// Why the user's config.toml entry for `resolved`'s id was not sent. The
+/// origin is not shown: sync's `ID_CREDENTIAL_WITHHELD` warning names it.
+fn user_entry_hint(resolved: &Repository) -> String {
+    let id = crate::output::inline_text(resolved.id.as_deref().unwrap_or_default());
+    format!(
+        "the [[auth]] entry for id '{id}' in your config.toml lists no urls, so it was \
+         withheld: it goes only to the origins at which your config.toml declares '{id}', \
+         and this repository's origin is not one of them; list this repository's URL in the \
+         entry's urls if it should get the credential"
+    )
+}
+
 fn http_origin(url: &str) -> String {
     url::Url::parse(url.trim())
         .ok()
@@ -912,13 +1083,13 @@ fn probe_metadata_path(coord: &Coord) -> String {
     }
 }
 
-/// The details and outcome of a failed probe. For a 401 or 403, the hint
-/// tells "nothing was sent" from "credentials were sent and rejected"; a
-/// 404 says whether `credential` was sent, with the unset variables it
-/// names, as some repositories answer a wrong one with 404.
+/// The details and outcome of a failed probe for the file `asked` names,
+/// with what to do after a 404. For a 401 or 403, the hint tells "nothing was sent" from "credentials were sent and
+/// rejected"; a 404 says whether `credential` was sent, with the unset
+/// variables it names, as some repositories answer a wrong one with 404.
 fn classify_probe_error(
     err: RepoError,
-    path: &str,
+    (asked, advice): (&str, &str),
     settings: &str,
     credential: Option<(&CredentialSource, &[String])>,
     unsent: &str,
@@ -927,6 +1098,15 @@ fn classify_probe_error(
         RepoError::Unauthorized { sent, url, .. } => (sent.as_deref(), url.as_str()),
         _ => (None, ""),
     };
+    if err.is_filtered() {
+        return (
+            format!(
+                "not asked for {asked}: the remote repository filters keep it from this \
+                 repository, so no request was sent and the repository is not checked"
+            ),
+            Outcome::Inconclusive,
+        );
+    }
     match err.status_code() {
         Some(code @ (401 | 403)) => {
             let details = match sent {
@@ -972,9 +1152,8 @@ fn classify_probe_error(
             };
             (
                 format!(
-                    "404 for the org.apache:maven metadata at {path} ({sent}), so {unchecked}; \
-                     check it by fetching a file you know it holds, such as one you published; \
-                     a raeva sync that the store already answers sends no request"
+                    "404 for {asked} ({sent}): the repository answered, but {unchecked}; \
+                     {advice}"
                 ),
                 Outcome::Inconclusive,
             )
@@ -1096,11 +1275,11 @@ mod tests {
 
     async fn probe_project(root: &std::path::Path, file: &str, configured: &str) -> Vec<Row> {
         let config = config_in(root, file, configured);
-        let (client, _cache) = super::build_probe_client(&config)
+        let probe = super::build_probe_client(&config)
             .await
             .expect("probe client");
         let mut rows = Vec::new();
-        super::probe_all(&config, &client, &mut rows).await;
+        super::probe_all(&config, &probe.client, &mut rows).await;
         rows
     }
 
@@ -1365,12 +1544,11 @@ mod tests {
         )
     }
 
-    /// A default credential that sync withholds, here from a repository only
-    /// raeva.toml names, is not reported as sent. Named in config.toml, the
-    /// same repository gets it.
+    /// An entry without an id whose urls do not list the repository is not
+    /// reported as sent; listing it, it is sent.
     #[tokio::test]
     async fn a_withheld_default_credential_is_not_reported_as_sent() {
-        for (file, sent) in [("raeva.toml", false), ("config.toml", true)] {
+        for (path, sent) in [("other", false), ("repo", true)] {
             let authorized = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let seen = authorized.clone();
             let server = StubServer::start(move |request| {
@@ -1385,10 +1563,11 @@ mod tests {
             let root = tempfile::tempdir().expect("tempdir");
             let rows = probe_project(
                 root.path(),
-                file,
+                "config.toml",
                 &format!(
-                    "[[repositories]]\nid = \"corp\"\nurl = \"http://{}/repo/\"\n{}\n\
-                     [[auth]]\nusername = \"u\"\npassword = \"p\"\n",
+                    "[[repositories]]\nid = \"corp\"\nurl = \"http://{0}/repo/\"\n{1}\n\
+                     [[auth]]\nusername = \"u\"\npassword = \"p\"\n\
+                     urls = [\"http://{0}/{path}/\"]\n",
                     server.addr(),
                     local_central(&central),
                 ),
@@ -1398,14 +1577,14 @@ mod tests {
             assert_eq!(
                 authorized.load(std::sync::atomic::Ordering::SeqCst),
                 sent,
-                "{file}"
+                "{path}"
             );
             let details = &rows[0].details;
-            assert_eq!(rows[0].outcome, Outcome::Auth, "{file}: {details}");
+            assert_eq!(rows[0].outcome, Outcome::Auth, "{path}: {details}");
             assert_eq!(
                 details.contains("default credentials were sent but rejected"),
                 sent,
-                "{file}: {details}"
+                "{path}: {details}"
             );
         }
     }
@@ -1476,6 +1655,70 @@ mod tests {
         assert!(open.contains("(no credentials were sent)"), "{open}");
     }
 
+    /// The user's config.toml entry for an id that config.toml declares at
+    /// another origin only is not reported as sent to the project's
+    /// repository with that id, and the row says why rather than asking for
+    /// a `<server>`, which would not be sent either.
+    #[tokio::test]
+    async fn a_user_entry_kept_to_its_own_origins_is_not_reported_as_sent() {
+        for status in [200, 401, 404] {
+            let authorized = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let seen = authorized.clone();
+            let server = StubServer::start(move |request| {
+                if request.header("authorization").is_some() {
+                    seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                match (status, request.path.ends_with("/maven-metadata.xml")) {
+                    (200, true) => Response::new(
+                        200,
+                        "<metadata><groupId>org.apache</groupId><artifactId>maven\
+                         </artifactId><versioning><versions><version>1</version>\
+                         </versions></versioning></metadata>",
+                    ),
+                    (200, false) => Response::new(404, ""),
+                    _ => Response::new(status, ""),
+                }
+            });
+            let own = StubServer::start(|_| Response::new(404, ""));
+            let root = tempfile::tempdir().expect("tempdir");
+            std::fs::write(
+                root.path().join("raeva.toml"),
+                format!(
+                    "[[repositories]]\nid = \"corp\"\nurl = \"http://{}/v/\"\n{}",
+                    server.addr(),
+                    local_central(&own),
+                ),
+            )
+            .expect("raeva.toml");
+            let rows = probe_project(
+                root.path(),
+                "config.toml",
+                &format!(
+                    "[[mirrors]]\nid = \"corp\"\nmirror_of = [\"other\"]\n\
+                     url = \"http://{}/m/\"\n\n[[auth]]\nid = \"corp\"\ntoken = \"t\"\n",
+                    own.addr()
+                ),
+            )
+            .await;
+            server.stop();
+            assert!(
+                !authorized.load(std::sync::atomic::Ordering::SeqCst),
+                "{status}"
+            );
+            let row = (rows.iter())
+                .find(|row| row.check.starts_with("corp"))
+                .unwrap_or_else(|| panic!("no corp row"));
+            let details = &row.details;
+            assert!(
+                !details.contains("credentials for id 'corp'")
+                    && !details.contains("add a <server>")
+                    && details.contains("withheld")
+                    && details.contains("config.toml"),
+                "{status}: {details}"
+            );
+        }
+    }
+
     /// A repository whose URL raeva cannot read, which sync skips with a
     /// warning as Maven does, is a warning rather than a network failure,
     /// and its scheme is not shown.
@@ -1537,8 +1780,9 @@ mod tests {
             (
                 "corp",
                 format!(
-                    "404 for the org.apache:maven metadata at {path} (credentials for id \
-                     'corp' were sent), so neither the repository's content nor the \
+                    "404 for the org.apache:maven metadata at {path}, which a private \
+                     repository need not hold (credentials for id 'corp' were sent): the \
+                     repository answered, but neither the repository's content nor the \
                      credentials are checked; check it by fetching a file you know it holds, \
                      such as one you published; a raeva sync that the store already answers \
                      sends no request"
@@ -1547,8 +1791,9 @@ mod tests {
             (
                 "open",
                 format!(
-                    "404 for the org.apache:maven metadata at {path} (no credentials were \
-                     sent), so the repository's content is not checked; check it by fetching \
+                    "404 for the org.apache:maven metadata at {path}, which a private \
+                     repository need not hold (no credentials were sent): the repository \
+                     answered, but the repository's content is not checked; check it by fetching \
                      a file you know it holds, such as one you published; a raeva sync that the \
                      store already answers sends no request"
                 ),
@@ -1557,10 +1802,11 @@ mod tests {
             (
                 "env",
                 format!(
-                    "404 for the org.apache:maven metadata at {path} (credentials for id 'env' \
-                     were sent; RAEVA_DOCTOR_UNSET_TOKEN is not set, so the repository received \
-                     the literal text ${{env.RAEVA_DOCTOR_UNSET_TOKEN}} from {}), so neither \
-                     the repository's content nor the credentials are checked; check it by \
+                    "404 for the org.apache:maven metadata at {path}, which a private \
+                     repository need not hold (credentials for id 'env' were sent; \
+                     RAEVA_DOCTOR_UNSET_TOKEN is not set, so the repository received the \
+                     literal text ${{env.RAEVA_DOCTOR_UNSET_TOKEN}} from {}): the repository \
+                     answered, but neither the repository's content nor the credentials are checked; check it by \
                      fetching a file you know it holds, such as one you published; a raeva sync \
                      that the store already answers sends no request",
                     root.path().join(".m2").join("settings.xml").display()
@@ -1925,10 +2171,10 @@ mod tests {
                 "raeva.toml",
                 &format!("[lock]\njdks = {jdks}\n"),
             );
-            let (client, _cache) = super::build_probe_client(&config)
+            let probe = super::build_probe_client(&config)
                 .await
                 .expect("probe client");
-            let (_, defaults) = super::project_repositories(&config, &client)
+            let (_, defaults) = super::project_repositories(&config, &probe.client)
                 .unwrap_or_else(|row| panic!("{}", row.details));
             assert_eq!(!defaults.is_empty(), replaced, "{jdks}: {defaults:?}");
         }
@@ -1960,10 +2206,10 @@ mod tests {
         )
         .expect("write pom.xml");
         let config = config_in(root.path(), "raeva.toml", "");
-        let (client, _cache) = super::build_probe_client(&config)
+        let probe = super::build_probe_client(&config)
             .await
             .expect("probe client");
-        let (declared, replaced) = super::project_repositories(&config, &client)
+        let (declared, replaced) = super::project_repositories(&config, &probe.client)
             .unwrap_or_else(|row| panic!("{}", row.details));
         assert!(replaced.is_empty(), "{replaced:?}");
         assert!(declared.is_empty());
@@ -2090,48 +2336,68 @@ mod tests {
         dropped.password_dropped = true;
         let mut default = AuthConfig::new(None);
         default.token = Some(secrecy::SecretString::from("default-token".to_string()));
+        default.urls = vec!["https://repo.example/".to_string()];
         let mut project = AuthConfig::new(Some("corp"));
         project.token = Some(secrecy::SecretString::from("corp-token".to_string()));
         let corp = repository(Some("corp"), "https://repo.example/maven2/");
-        let auth = vec![default.clone(), dropped.clone()];
-        assert_eq!(credential_source(&auth, &corp, false), None);
-        let auth = vec![project, default, dropped];
+        let (default, dropped) = (&[default][..], &[dropped][..]);
+        assert_eq!(credential_source([default, &[], dropped], &corp), None);
+        let project = [project, default[0].clone()];
         assert_eq!(
-            credential_source(&auth, &corp, false),
+            credential_source([&project, &[], dropped], &corp),
             Some(CredentialSource::ConfigId("corp".to_string()))
         );
     }
 
+    /// The entry with the repository's id answers within its urls, then the
+    /// first entry without an id whose urls list the URL.
     #[test]
-    fn credential_source_prefers_id_match_and_suppresses_default_cross_host() {
+    fn credential_source_prefers_id_match_and_follows_listed_urls() {
         let auth: Vec<AuthConfig> =
             toml::from_str::<std::collections::BTreeMap<String, Vec<AuthConfig>>>(
                 "[[auth]]\nid = \"corp\"\ntoken = \"corp-token\"\n\n\
-                 [[auth]]\ntoken = \"default-token\"\n\n[[auth]]\nid = \"empty\"\n",
+                 [[auth]]\nid = \"bound\"\ntoken = \"bound-token\"\n\
+                 urls = [\"https://other.example/\"]\n\n\
+                 [[auth]]\ntoken = \"default-token\"\nurls = [\"https://repo.example/maven2\"]\n\n\
+                 [[auth]]\nid = \"empty\"\n\n\
+                 [[auth]]\nid = \"dup\"\n\n\
+                 [[auth]]\nid = \"dup\"\ntoken = \"dup-token\"\n",
             )
             .expect("parse auth")
             .remove("auth")
             .expect("auth entries");
-        let url = "https://repo.example/maven2/";
+        let (url, unlisted) = (
+            "https://repo.example/maven2/",
+            "https://repo.example/maven2-x/",
+        );
         assert_eq!(
-            credential_source(&auth, &repository(Some("corp"), url), true),
+            credential_source([&auth, &[], &[]], &repository(Some("corp"), unlisted)),
             Some(CredentialSource::ConfigId("corp".to_string()))
         );
         assert_eq!(
-            credential_source(&auth, &repository(Some("other"), url), false),
+            credential_source([&auth, &[], &[]], &repository(Some("other"), url)),
             Some(CredentialSource::ConfigDefault)
         );
         assert_eq!(
-            credential_source(&auth, &repository(Some("other"), url), true),
+            credential_source([&auth, &[], &[]], &repository(Some("other"), unlisted)),
+            None
+        );
+        assert_eq!(
+            credential_source([&auth, &[], &[]], &repository(Some("bound"), url)),
             None
         );
         // An entry without a usable credential never matches its id.
         assert_eq!(
-            credential_source(&auth, &repository(Some("empty"), url), true),
+            credential_source([&auth, &[], &[]], &repository(Some("empty"), unlisted)),
+            None
+        );
+        // Only the first entry with an id in a file answers for it.
+        assert_eq!(
+            credential_source([&auth, &[], &[]], &repository(Some("dup"), unlisted)),
             None
         );
         let local = repository(Some("corp"), "FILE:///srv/repo/");
-        assert_eq!(credential_source(&auth, &local, false), None);
+        assert_eq!(credential_source([&auth, &[], &[]], &local), None);
     }
 
     #[test]

@@ -109,6 +109,13 @@ pub enum PomError {
     /// it.
     #[error("property cycle detected: {}", cycle(.0))]
     PropertyCycle(Vec<String>),
+    /// A [`Self::PropertyCycle`] among the properties of the active
+    /// settings.xml profiles alone.
+    #[error(
+        "property cycle among the properties of the active settings.xml profiles: {}",
+        cycle(.0)
+    )]
+    SettingsPropertyCycle(Vec<String>),
     /// No source has the parent with this group, artifact and version.
     #[error("parent not found: {}:{}:{}", bounded(.0), bounded(.1), bounded(.2))]
     ParentNotFound(String, String, String),

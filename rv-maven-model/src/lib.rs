@@ -53,6 +53,7 @@ pub mod file_transport;
 mod handler;
 pub mod held;
 mod inheritance;
+mod maven_release;
 pub mod mavenrc;
 mod metadata;
 mod model;
@@ -82,7 +83,7 @@ pub use effective::{EffectiveDescriptor, Gav};
 pub use environment::{AVX512_VBMI_TEST_ENV, JAVA_PATH_TEST_ENV, OS_RELEASE_TEST_ENV};
 pub use environment::{
     ClassifierLikes, HostInput, HostReads, HostSnapshot, JdkRelease, ModelEnvironment,
-    ModelEnvironmentBuilder, avx512_vbmi_cpu, launcher_root,
+    ModelEnvironmentBuilder, OsDetection, avx512_vbmi_cpu, launcher_root,
 };
 pub use error::{ParentCoordMismatch, PomError};
 pub use handler::{
@@ -92,15 +93,19 @@ pub use handler::{
 pub use inheritance::{
     MAX_PARENT_CHAIN_DEPTH, local_parent_in_range, parent_has_expression, parent_version_range,
 };
+pub use maven_release::{
+    BUILD_PROPERTIES_ENTRY, COMPONENTS_ENTRY, DEFAULT_BINDINGS_ENTRY, MavenChange, MavenDataError,
+    MavenFiles, MavenRelease, PLUGIN_VERSIONS_ENTRY, SUPER_POM_ENTRY,
+};
 pub use mavenrc::mavenrc_paths;
 pub use metadata::EffectiveMetadata;
 pub use plugin::{
-    ConfigNode, CoreExtension, DEFAULT_PLUGIN_GROUP, EffectivePlugins, Extension, MappedMojo,
-    Plugin, PluginDescriptor, PluginExecution, ProcessorPath, ProcessorPaths,
+    ConfigNode, CoreExtension, DEFAULT_PLUGIN_GROUP, EffectivePlugins, Extension, LifecycleMapping,
+    MappedMojo, Plugin, PluginDescriptor, PluginExecution, ProcessorPath, ProcessorPaths,
     parse_core_extensions, parse_exported_artifacts, parse_lifecycle_mappings,
     parse_plugin_descriptor,
 };
-pub use pom::{License, Parent, Pom, Relocation};
+pub use pom::{Coordinate, License, Parent, Pom, Relocation, UnversionedPlugins};
 pub use profile::Profile;
 pub use project::{ImportedBom, Project};
 pub use provenance::Provenance;

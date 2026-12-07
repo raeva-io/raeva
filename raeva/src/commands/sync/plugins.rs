@@ -1,20 +1,23 @@
 //! The plugin tables of raeva.lock, resolved and checked when the
 //! `[plugins]` table of raeva.toml asks for them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
 use std::sync::Arc;
 
 use futures::StreamExt;
 
 use rv_config::Config;
 use rv_lock::{LockPlatform, Lockfile, Platform, PluginFiles};
-use rv_maven_types::Sha256;
+use rv_maven_model::MavenRelease;
+use rv_maven_types::{MavenFingerprint, Sha256};
 use rv_repo::RepoClient;
 use rv_resolver::{PluginRequest, Resolver, SetReads};
 use rv_store::Store;
 
+use super::Mode;
 use super::resolve::ModulePomReads;
-use super::trace::{keyed_jvm_options, traces_hold};
+use super::trace::traces_hold;
 use crate::commands::lock_inputs::ReactorModel;
 use crate::error::{CliError, Result};
 use crate::output::Output;
@@ -43,11 +46,12 @@ pub(super) fn refuse_split_repository_id(config: &Config, models: &[ReactorModel
         reason: format!(
             "the repository id '{}' names {} for dependencies and {} for plugins: Maven gives a \
              module the POM an extension or plugin read under that id, which raeva sees only \
-             with '[plugins] lock = true' in raeva.toml; set that, or give the two \
-             repositories ids of their own",
+             with '[plugins] lock = true' in raeva.toml; set that, or run '{}', which writes \
+             it, or give the two repositories ids of their own",
             rv_maven_types::bounded(&id),
             rv_config::redact_url(&repository),
             rv_config::redact_url(&plugin_repository),
+            crate::output::command_line("sync --build <phases>"),
         ),
     })
 }
@@ -66,7 +70,7 @@ pub(super) fn traced(arg: &str) -> rv_config::PluginsConfig {
     let mut trace = rv_config::PluginTrace::default();
     trace.args = vec![arg.to_string()];
     let mut plugins = rv_config::PluginsConfig::default();
-    plugins.trace = Some(trace);
+    plugins.record = Some(trace);
     plugins
 }
 
@@ -76,7 +80,10 @@ fn unwanted() -> CliError {
         "raeva.lock holds plugin tables, which raeva.toml does not ask for with [plugins] \
          lock = true"
             .to_string(),
-        "Run 'raeva sync' and commit raeva.lock",
+        format!(
+            "Run '{}' and commit raeva.lock",
+            crate::output::command_line("sync")
+        ),
     )
 }
 
@@ -98,6 +105,9 @@ pub(super) fn fresh(
     models: &[ReactorModel],
     platforms: &[Platform],
 ) -> Result<bool> {
+    if lock.maven_release.as_ref() != config.lock.maven.release.fingerprint() {
+        return Ok(false);
+    }
     for entry in (lock.platforms.iter()).filter(|entry| platforms.contains(&entry.platform)) {
         let Some(files) = entry.plugin_files() else {
             return Ok(false);
@@ -176,7 +186,10 @@ pub(super) fn kept(config: &Config, lock: &Lockfile, platform: &Platform) -> Res
     };
     match entry.plugins.as_ref() {
         _ if !wanted(config) => Ok(true),
-        Some(tables) if lock.maven == config.lock.maven.mode => {
+        Some(tables)
+            if lock.maven == config.lock.maven.mode()
+                && lock.maven_release.as_ref() == config.lock.maven.release.fingerprint() =>
+        {
             let inputs = inputs_digest(config, goals(config), lock, entry, &tables.host_inputs)?;
             Ok(tables.inputs == inputs && traces_hold(config, tables))
         }
@@ -218,8 +231,13 @@ pub(super) async fn attach(
     failed: Option<Vec<Platform>>,
     output: &Output,
     pom_reads: Option<&ModulePomReads>,
-) -> Result<()> {
+) -> Result<Tables> {
     let goals = goals(config);
+    let release = release_data(config)?;
+    lock.maven_release = Some(release.clone());
+    // `held`'s tables stay only where it records the release resolved now.
+    let held_release = held.and_then(|held| held.maven_release.as_ref());
+    let same_release = held_release == Some(release);
     let module_reads = |platform: &Platform| {
         (pom_reads.into_iter().flatten())
             .find(|(read, _)| read == platform)
@@ -227,6 +245,7 @@ pub(super) async fn attach(
     };
     let update = client.updates();
     // `held`'s tables of a platform stay only once a check of them passed.
+    let checked_here = failed.is_none() && held.is_some() && !update;
     let failed = match (failed, held.filter(|_| !update)) {
         (Some(failed), _) => Some(failed),
         (None, Some(held)) => {
@@ -245,6 +264,7 @@ pub(super) async fn attach(
         .map(|entry| entry.platform.clone())
         .collect();
     let mut resolved: Vec<(Platform, PluginFiles)> = Vec::new();
+    let mut tables = Tables::Resolved;
     for at in 0..lock.platforms.len() {
         let entry = &lock.platforms[at];
         let kept = (held.into_iter())
@@ -256,6 +276,17 @@ pub(super) async fn attach(
             // A platform kept from `held`, whose tables held there. Every
             // name `held` records has its value still, so the configuration
             // hash differs only by names the platforms resolved here read.
+            (Some(_), None) if !same_release => {
+                return Err(stale(format!(
+                    "raeva.lock's plugin tables for {} were resolved for {}, and this sync \
+                     does not resolve that platform for Maven {}",
+                    entry.platform,
+                    held_release.map_or("no recorded Maven release".to_string(), |held| {
+                        format!("Maven {}", held.version)
+                    }),
+                    release.version
+                )));
+            }
             (Some(mut kept), None) => {
                 kept.tables.inputs =
                     inputs_digest(config, goals, lock, entry, &kept.tables.host_inputs)?;
@@ -263,9 +294,15 @@ pub(super) async fn attach(
             }
             (Some(kept), Some(_))
                 if !update
+                    && same_release
                     && verified(&entry.platform)
                     && stays(config, client.policy(), lock, entry, &kept, models)? =>
             {
+                tables = match (checked_here, tables) {
+                    (true, Tables::Resolved) => Tables::CheckedHere,
+                    (true, tables) => tables,
+                    (false, _) => Tables::Unchecked,
+                };
                 kept
             }
             (kept, Some(model)) => {
@@ -275,7 +312,7 @@ pub(super) async fn attach(
                 }
                 let modules = module_reads(&entry.platform);
                 let mut files =
-                    resolve(config, &resolver, goals, entry, model, lock, modules).await?;
+                    resolve(config, &resolver, goals, entry, model, lock, modules, false).await?;
                 let fresh = files.clone();
                 // A trace stays only from tables a check passed.
                 if let Some(kept) = kept.filter(|_| !update && verified(&entry.platform)) {
@@ -295,7 +332,7 @@ pub(super) async fn attach(
                     Some(&fresh),
                 );
                 if repos.undeclared(entry, &files).is_some() {
-                    files.retain_sets(|set| set.role != rv_lock::PluginRole::Trace);
+                    files.retain_sets(|set| set.role != rv_lock::PluginRole::Record);
                 }
                 resolved.push((entry.platform.clone(), fresh));
                 files
@@ -303,24 +340,38 @@ pub(super) async fn attach(
             (None, None) => continue,
         };
         if !trace_stays(config, &entry.platform, &files.tables, update)? {
-            files.retain_sets(|set| set.role != rv_lock::PluginRole::Trace);
+            files.retain_sets(|set| set.role != rv_lock::PluginRole::Record);
         }
         lock.platforms[at].set_plugins(files, &lock.repo_ids)?;
     }
     // Kept tables are not resolved again, but the modules' reads still meet
     // the Maven 3.9 refusal of a read without a POM.
-    if config.lock.maven.mode == rv_maven_types::MavenMode::Maven39 {
+    if config.lock.maven.mode() == rv_maven_types::MavenMode::Maven39 {
         for (_, modules) in pom_reads.into_iter().flatten() {
             refuse_maven39_reads(modules, &[])?;
         }
     }
     let platforms: Vec<Platform> = models.iter().map(|model| model.platform.clone()).collect();
-    fetch(config, store, client, lock, models, &platforms, &resolved).await
+    fetch(config, store, client, lock, models, &platforms, &resolved).await?;
+    Ok(tables)
+}
+
+/// How [`attach`] gave `models`' platforms their plugin tables.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tables {
+    /// Every one was resolved again.
+    Resolved,
+    /// Some were kept from `held` once the frozen check of `held`'s tables
+    /// passed in this run, which stands for a check of the lock written only
+    /// where that lock is `held`.
+    CheckedHere,
+    /// Some were kept unchecked here.
+    Unchecked,
 }
 
 /// Add the trace `kept` holds to `files`, which a resolution gave.
 fn carry_trace(files: &mut PluginFiles, mut kept: PluginFiles) {
-    kept.retain_sets(|set| set.role == rv_lock::PluginRole::Trace);
+    kept.retain_sets(|set| set.role == rv_lock::PluginRole::Record);
     let mut origins: Vec<String> = Vec::new();
     for artifact in kept.artifacts {
         if !(files.artifacts.iter()).any(|held| held.coordinate == artifact.coordinate) {
@@ -332,9 +383,18 @@ fn carry_trace(files: &mut PluginFiles, mut kept: PluginFiles) {
     }
     for (coordinate, pom) in kept.poms {
         if let std::collections::btree_map::Entry::Vacant(entry) = files.poms.entry(coordinate) {
-            origins.push(pom.repo_url.clone());
+            origins.extend(pom.origins().map(str::to_string));
             entry.insert(pom);
         }
+    }
+    for (coordinate, read) in kept.tables.shared_pom_origins {
+        origins.extend(read.iter().cloned());
+        (files
+            .tables
+            .shared_pom_origins
+            .entry(coordinate)
+            .or_default())
+        .extend(read);
     }
     for (coordinate, read) in kept.tables.shared_origins {
         origins.extend(read.iter().cloned());
@@ -374,7 +434,7 @@ fn carry_traces(
                 && !platforms.contains(&version.platform))
     }) {
         if let Some(mut kept) = version.plugin_files() {
-            kept.retain_sets(|set| set.role == rv_lock::PluginRole::Trace);
+            kept.retain_sets(|set| set.role == rv_lock::PluginRole::Record);
             if !kept.tables.sets.is_empty() {
                 traces.push((version.platform == *platform, kept));
             }
@@ -390,7 +450,7 @@ fn carry_traces(
     }
     let mut merged = PluginFiles::new(files.tables.inputs.clone());
     let mut keys = String::from("merged\n");
-    let mut set = rv_lock::PluginSet::new("", rv_lock::PluginRole::Trace);
+    let mut set = rv_lock::PluginSet::new("", rv_lock::PluginRole::Record);
     for (_, kept) in traces {
         for each in kept.tables.sets {
             keys.push_str(&format!("{}\n", each.key));
@@ -405,6 +465,14 @@ fn carry_traces(
         merged.poms.extend(kept.poms);
         for (coordinate, read) in kept.tables.shared_origins {
             (merged.tables.shared_origins.entry(coordinate).or_default()).extend(read);
+        }
+        for (coordinate, read) in kept.tables.shared_pom_origins {
+            (merged
+                .tables
+                .shared_pom_origins
+                .entry(coordinate)
+                .or_default())
+            .extend(read);
         }
         for (coordinate, read) in kept.tables.shared_without_pom {
             (merged
@@ -449,10 +517,18 @@ fn refuse_maven39_reads(modules: &[(String, rv_lock::PomReads)], sets: &[SetRead
         }))
         .collect();
     if let Some(reads) = rv_lock::read_difference(&readers) {
+        let shown = |pom: Option<rv_maven_types::Sha256>| {
+            pom.map(|pom| rv_resolver::pom_read(pom.as_ref(), None))
+        };
+        let idle = (sets.iter())
+            .find(|set| set.idle && (set.name == reads.first || set.name == reads.second))
+            .map(|set| set.name.as_str().into());
         return Err(rv_resolver::ResolveError::SharedDescriptorDiffers {
             coord: reads.coord,
             first: reads.first,
             second: reads.second,
+            poms: Box::new((shown(reads.first_pom), shown(reads.second_pom))),
+            idle,
         }
         .into());
     }
@@ -468,7 +544,9 @@ fn refuse_maven39_reads(modules: &[(String, rv_lock::PomReads)], sets: &[SetRead
 
 /// The plugin files of `entry`'s build in `lock`, with what the resolution
 /// read from the host and the inputs digest that covers it. `modules` holds
-/// what its modules read of POMs, by path, where this run resolved them.
+/// what its modules read of POMs, by path, where this run resolved them;
+/// `checked` is set for a frozen check, which writes nothing.
+#[allow(clippy::too_many_arguments)]
 async fn resolve(
     config: &Config,
     resolver: &Resolver,
@@ -477,6 +555,7 @@ async fn resolve(
     model: &ReactorModel,
     lock: &Lockfile,
     modules: Option<&[(String, rv_lock::PomReads)]>,
+    checked: bool,
 ) -> Result<PluginFiles> {
     let mut request = PluginRequest::new(goals.to_vec());
     request.test_classpaths = (entry.modules.iter())
@@ -491,7 +570,7 @@ async fn resolve(
         )
         .await?;
     files.relativize_read_origins(&rv_lock::LockOrigins::for_root(&config.project_root))?;
-    let maven39 = config.lock.maven.mode == rv_maven_types::MavenMode::Maven39;
+    let maven39 = config.lock.maven.mode() == rv_maven_types::MavenMode::Maven39;
     let split_id = model.workspace.split_repository_id(config).is_some();
     if let Some(reads) = files
         .descriptor_differences(entry, maven39, split_id)
@@ -499,11 +578,16 @@ async fn resolve(
         .next()
     {
         let (coord, first, second) = (reads.coord, reads.first, reads.second);
+        let shown = |pom: Option<rv_maven_types::Sha256>| {
+            pom.map(|pom| rv_resolver::pom_read(pom.as_ref(), None))
+        };
         return Err(match maven39 {
             true => rv_resolver::ResolveError::SharedDescriptorDiffers {
                 coord,
                 first,
                 second,
+                poms: Box::new((shown(reads.first_pom), shown(reads.second_pom))),
+                idle: None,
             },
             false => rv_resolver::ResolveError::OnePomPerVersion {
                 coord,
@@ -534,7 +618,13 @@ async fn resolve(
             .into());
         }
     }
-    (files.pin_poms_rows_lack(entry, &lock.repo_ids))
+    // A frozen check compares the reads beside the lock's rows by what they
+    // record instead, as this host may read a file elsewhere than the host
+    // that wrote the lock.
+    let unlabelled = (!checked)
+        .then(|| files.unlabelled_row_pom(entry, &lock.repo_ids))
+        .flatten();
+    (unlabelled.map_or_else(|| files.pin_poms_rows_lack(entry), Err))
         .map_err(|coord| rv_resolver::ResolveError::UnrecordablePluginPom { coord })?;
     let (host_inputs, _) = crate::commands::lock_inputs::recorded_inputs(config, reads, false)?;
     files.tables.inputs = inputs_digest(config, goals, lock, entry, &host_inputs)?;
@@ -561,6 +651,7 @@ pub(crate) fn check_held(
                 .to_string(),
         ));
     };
+    check_release(config, lock)?;
     for entry in (lock.platforms.iter()).filter(|entry| platforms.contains(&entry.platform)) {
         let on = format!("platform '{}'", entry.platform);
         let Some(tables) = entry.plugins.as_ref() else {
@@ -585,36 +676,10 @@ pub(crate) fn check_held(
         }
         if !traces_hold(config, tables) {
             return Err(match config.plugin_trace() {
-                Some(_) => {
-                    let here: Vec<String> = (keyed_jvm_options(config).into_iter())
-                        .map(|(name, (_, channel))| format!("-D{name} in {channel}"))
-                        .collect();
-                    let mut here = match here.is_empty() {
-                        true => "none here".to_string(),
-                        false => format!("here {}", here.join(", ")),
-                    };
-                    if let Some(reason) = config.trace_key_unread() {
-                        here.push_str(&format!(
-                            "; every host-owned -D option is in the key, as raeva cannot read \
-                             the project's files: {}",
-                            rv_maven_types::bounded(reason)
-                        ));
-                    }
-                    CliError::lockfile_mismatch_with(
-                        format!(
-                            "raeva.lock holds a trace for {on} of another build than [plugins] \
-                             trace and mvn in raeva.toml name with this run's -P and -D \
-                             options, active_profiles and inactive_profiles, and the -D options \
-                             of MAVEN_OPTS and the JVM option variables ({here})"
-                        ),
-                        "Give the build the same options where 'raeva sync' traces it and \
-                         where --frozen checks it, or move the -D options to .mvn/jvm.config; \
-                         if the build changed, run 'raeva sync' and commit raeva.lock",
-                    )
-                }
+                Some(_) => recording_changed(&on),
                 None => stale(format!(
-                    "raeva.lock holds a trace for {on}, which raeva.toml does not ask for with \
-                     [plugins] trace"
+                    "raeva.lock holds a recording for {on}, which raeva.toml does not ask for with \
+                     [plugins] record"
                 )),
             });
         }
@@ -622,8 +687,225 @@ pub(crate) fn check_held(
     Ok(())
 }
 
+/// Why the recording raeva.lock holds for `on` is of another build.
+fn recording_changed(on: &str) -> CliError {
+    CliError::unlocked_build(
+        format!(
+            "raeva.lock holds a recording for {on} of another build: the phases and goals of \
+             [plugins] record, plugins.mvn or the build's plugins changed since it was recorded"
+        ),
+        format!(
+            "Record the build again with '{}' and commit raeva.lock",
+            crate::output::command_line("sync --build <the phases and goals> --record")
+        ),
+    )
+}
+
+/// The release the plugin tables follow: the one the project names
+/// exactly, else the one `recorded`, raeva.lock's record, names where it is
+/// of the selected line, else the one raeva carries for the line.
+fn target_release(
+    config: &Config,
+    recorded: Option<&MavenFingerprint>,
+) -> (MavenRelease, rv_config::MavenModeSource) {
+    let selected = &config.lock.maven;
+    match recorded {
+        Some(record)
+            if !selected.exact
+                && rv_maven_types::MavenMode::of_release(&record.version)
+                    == Some(selected.mode()) =>
+        {
+            let release = (MavenRelease::of_version(&record.version))
+                .unwrap_or_else(|| selected.release.clone());
+            (release, rv_config::MavenModeSource::Lock)
+        }
+        _ => (selected.release.clone(), selected.source.clone()),
+    }
+}
+
+/// Have `config` follow the release [`target_release`] gives for `lock`,
+/// with its data where raeva carries it or the store holds the jars the
+/// lock records, for a check that fetches nothing.
+pub(crate) fn follow_recorded_release(config: &mut Config, lock: &Lockfile) -> Result<()> {
+    let (mut target, source) = target_release(config, lock.maven_release.as_ref());
+    // The data of a release the lock records, from the jars in the store,
+    // also where raeva carries other jars of it, as a launcher's may be.
+    let launcher = matches!(source, rv_config::MavenModeSource::Launcher(_));
+    if let Some(record) = (lock.maven_release.as_ref()).filter(|record| {
+        !launcher && target.fingerprint() != Some(record) && record.version == target.version()
+    }) && let Ok(store) = Store::open(&config.paths.store_dir)
+        && let Some(read) = rv_resolver::stored_maven_release(&store, record)
+    {
+        target = read;
+    }
+    if target != config.lock.maven.release {
+        config.set_maven_release(target, source)?;
+    }
+    Ok(())
+}
+
+/// Give `config` the data of the Maven release the plugin tables follow
+/// ([`target_release`]) before any model is built, from the jars of that
+/// release, which the store holds or the plugin repositories serve,
+/// checked against the lock's record. `launcher`, the home of the Maven
+/// that will run the build, wins over raeva.toml and the wrapper, and its
+/// own jars give the data. `frozen` refuses a lock resolved for another
+/// release before anything is fetched.
+pub(crate) async fn select_release(
+    config: &mut Config,
+    frozen: bool,
+    mode: Mode,
+    launcher: Option<&Path>,
+) -> Result<()> {
+    if let Some(home) = launcher {
+        let release = rv_resolver::read_maven_home(home)?;
+        if wanted(config) {
+            // In the store, a later run without this Maven finds the jars
+            // the lock records.
+            let store = Store::open(&config.paths.store_dir)?;
+            let (_, core, model_builder) =
+                rv_config::maven_home_jars(home).map_err(rv_resolver::ResolveError::from)?;
+            for jar in [core, model_builder] {
+                store.put_bytes(&std::fs::read(&jar)?).await?;
+            }
+        }
+        config.select_launcher_maven(release, home)?;
+    }
+    if !wanted(config) {
+        return Ok(());
+    }
+    let recorded = (crate::commands::util::read_lockfile_at(&config.lock_path).ok())
+        .and_then(|lock| lock.maven_release);
+    // A frozen check of a lock that records no release refuses it, or the
+    // missing lock, without that release's data.
+    if frozen && recorded.is_none() {
+        return Ok(());
+    }
+    let (target, source) = target_release(config, recorded.as_ref());
+    if let Some(why) = target.unlockable_build() {
+        return Err(CliError::Config(rv_config::ConfigError::Invalid {
+            origin: rv_config::ConfigOrigin::ProjectConfig(config.project_root.join("raeva.toml")),
+            message: format!("{source} selects Maven {}: {why}", target.version()),
+        }));
+    }
+    if frozen
+        && let Some(record) = &recorded
+        && record.version != target.version()
+    {
+        return Err(stale(format!(
+            "raeva.lock's plugin tables were resolved for Maven {}, but {} selects Maven {}",
+            record.version,
+            config.lock.maven.source,
+            target.version()
+        )));
+    }
+    let pinned = recorded
+        .as_ref()
+        .filter(|record| record.version == target.version());
+    // The jars a launcher's Maven gave the record, where the store holds
+    // them, over the other jars raeva carries of that release.
+    let stored = (pinned.filter(|record| {
+        launcher.is_none() && target.has_data() && target.fingerprint() != Some(record)
+    }))
+    .and_then(|record| {
+        let store = Store::open(&config.paths.store_dir).ok()?;
+        rv_resolver::stored_maven_release(&store, record)
+    });
+    // Otherwise a release with data keeps it even where the record names
+    // other jars: check_release refuses, or the resolution follows, the
+    // jars that run.
+    if let Some(read) = stored {
+        config.set_maven_release(read, source)?;
+    } else if !target.has_data() {
+        let store = Store::open(&config.paths.store_dir)?;
+        let client = mode.client(config).await?;
+        let read =
+            rv_resolver::fetch_maven_release(config, &client, &store, &target, pinned).await?;
+        config.set_maven_release(read, source)?;
+    } else if target != config.lock.maven.release {
+        config.set_maven_release(target, source)?;
+    }
+    Ok(())
+}
+
+/// The fingerprint of the release `config` follows, which plugin
+/// resolution needs the data of.
+fn release_data(config: &Config) -> Result<&MavenFingerprint> {
+    let release = &config.lock.maven.release;
+    release.fingerprint().ok_or_else(|| {
+        CliError::Resolve(rv_resolver::ResolveError::MavenData {
+            version: release.version().to_string(),
+            reason: format!(
+                "its jars are not in the store; run '{}' with network access first",
+                crate::output::command_line("sync --frozen")
+            ),
+        })
+    })
+}
+
+/// Refuse plugin tables resolved for another Maven release than the
+/// project selects, or from other files of it.
+fn check_release(config: &Config, lock: &Lockfile) -> Result<()> {
+    let selected = &config.lock.maven;
+    let Some(recorded) = lock.maven_release.as_ref() else {
+        return Err(stale(format!(
+            "raeva.lock's plugin tables record no Maven release; {} selects Maven {}",
+            selected.source,
+            selected.release.version()
+        )));
+    };
+    if recorded.version != selected.release.version() {
+        return Err(stale(format!(
+            "raeva.lock's plugin tables were resolved for Maven {}, but {} selects Maven {}",
+            recorded.version,
+            selected.source,
+            selected.release.version()
+        )));
+    }
+    if (selected.release.fingerprint()).is_some_and(|read| read != recorded) {
+        let version = &recorded.version;
+        let made = format!(
+            "raeva.lock's plugin tables were made with a Maven {version} whose own jars differ \
+             from the ones this run reads"
+        );
+        // A release without data raeva carries is read from the jars the
+        // lock records, and the store answers for them where it holds them:
+        // other jars are a launcher's or those raeva carries the data of.
+        return Err(match &selected.source {
+            rv_config::MavenModeSource::Launcher(_) => CliError::unlocked_build(
+                format!("{made}: those of {}", selected.source),
+                format!(
+                    "Run the build with the Maven raeva.lock was made with, or make raeva.lock \
+                     again for this Maven with '{}' and commit it",
+                    crate::output::command_line("sync --build <the phases and goals>")
+                ),
+            ),
+            _ => CliError::unlocked_build(
+                format!(
+                    "{made}: this run has the data raeva carries of the released {version} \
+                     jars, as this raeva home's store lacks the jars raeva.lock records"
+                ),
+                format!(
+                    "Run the check through '{}' with the Maven raeva.lock was made with, which \
+                     also puts its jars in this home's store, or make raeva.lock again for the \
+                     released jars with '{}' and commit it",
+                    crate::output::command_line("mvn"),
+                    crate::output::command_line("sync")
+                ),
+            ),
+        });
+    }
+    Ok(())
+}
+
 fn stale(what: String) -> CliError {
-    CliError::lockfile_mismatch_with(what, "Run 'raeva sync' and commit raeva.lock")
+    CliError::unlocked_build(
+        what,
+        format!(
+            "Run '{}' and commit raeva.lock",
+            crate::output::command_line("sync")
+        ),
+    )
 }
 
 /// `--frozen`: refuse plugin tables [`check_held`] refuses or that a
@@ -669,7 +951,7 @@ pub(crate) async fn check_frozen(
 }
 
 /// Refuse a lock whose `platforms` of this machine's OS and architecture
-/// hold no trace of the build `[plugins] trace` names.
+/// hold no trace of the build `[plugins] record` names.
 pub(crate) fn check_traced(config: &Config, lock: &Lockfile, platforms: &[Platform]) -> Result<()> {
     let host = Platform::current()?.os_arch();
     let here = (lock.platforms.iter())
@@ -679,7 +961,7 @@ pub(crate) fn check_traced(config: &Config, lock: &Lockfile, platforms: &[Platfo
         && !super::trace::traced_here(config, here)?
     {
         return Err(stale(format!(
-            "raeva.lock has no trace for {host} of the build [plugins] trace and mvn in \
+            "raeva.lock has no recording for {host} of the build [plugins] record and mvn in \
              raeva.toml name"
         )));
     }
@@ -697,6 +979,8 @@ pub(crate) async fn check_resolved(
     models: &[ReactorModel],
     platforms: &[Platform],
 ) -> Result<Vec<(Platform, PluginFiles)>> {
+    release_data(config)?;
+    let client = client.not_reading_ahead();
     if client.is_offline() {
         seed_poms(config, &store, &client, lock, models, platforms).await;
     }
@@ -704,10 +988,19 @@ pub(crate) async fn check_resolved(
     let policy = client.policy().clone();
     let policy = &policy;
     let config_arc = Arc::new(config.clone());
-    let uncapped = Resolver::new(Arc::clone(&config_arc), Arc::clone(&store), client.clone());
     // While the inputs match, the tables' version choices stand, as the
     // dependencies' do, and a resolution without them is what a lock they do
     // not replay must match. After a POM edit only that resolution counts.
+    // Unchanged inputs are first checked from what raeva holds, under the
+    // lock's choices; anything but a pass is checked again from scratch.
+    let held_resolver = Resolver::new(
+        Arc::clone(&config_arc),
+        Arc::clone(&store),
+        client.clone().holding_lock_choices(),
+    )
+    .with_locked_plugin_versions(lock);
+    let client = client.with_fresh_memory();
+    let uncapped = Resolver::new(Arc::clone(&config_arc), Arc::clone(&store), client.clone());
     let capped = Resolver::new(config_arc, store, client).with_locked_plugin_versions(lock);
     let mut each = Vec::new();
     for entry in (lock.platforms.iter()).filter(|entry| platforms.contains(&entry.platform)) {
@@ -715,8 +1008,11 @@ pub(crate) async fn check_resolved(
             .plugin_files()
             .expect("check_held refuses a platform without tables");
         let model = super::model_for(models, &entry.platform);
+        let inputs =
+            current_inputs_digest(config, goals, lock, entry, model, &held.tables.host_inputs)?;
+        let inputs_match = held.tables.inputs == inputs;
         let check = async |resolver: &Resolver, held_choices: bool| -> Result<PluginFiles> {
-            let resolved = resolve(config, resolver, goals, entry, model, lock, None).await?;
+            let resolved = resolve(config, resolver, goals, entry, model, lock, None, true).await?;
             let repos =
                 PluginRepositories::new(config, policy, models, &entry.platform, Some(&resolved));
             match plugin_drift(
@@ -727,31 +1023,41 @@ pub(crate) async fn check_resolved(
                 &repos,
                 held_choices,
             ) {
-                Some(what) => Err(stale(format!("{what} on platform '{}'", entry.platform))),
+                Some(what) => {
+                    let what = format!("{what} on platform '{}'", entry.platform);
+                    Err(match inputs_match {
+                        true => CliError::lockfile_mismatch_with(
+                            what,
+                            super::resolve::inputs_match_hint(),
+                        ),
+                        false => stale(what),
+                    })
+                }
                 None => Ok(resolved),
             }
         };
-        let inputs =
-            current_inputs_digest(config, goals, lock, entry, model, &held.tables.host_inputs)?;
-        let resolved = if held.tables.inputs != inputs {
+        let again = async || match check(&capped, true).await {
+            Ok(resolved) => Ok(resolved),
+            // As for the dependencies: when only the unreplayed resolution
+            // resolves, the lock is out of date.
+            Err(err) if capped.replayed_locked_versions() => match check(&uncapped, false).await {
+                Ok(resolved) => Ok(resolved),
+                Err(drift @ CliError::LockfileMismatch { .. })
+                    if super::resolve::no_locked_version(&err) =>
+                {
+                    Err(drift)
+                }
+                Err(_) => Err(err),
+            },
+            Err(err) => Err(err),
+        };
+        let resolved = if !inputs_match {
             check(&uncapped, false).await?
         } else {
-            match check(&capped, true).await {
+            match check(&held_resolver, true).await {
                 Ok(resolved) => resolved,
-                // As for the dependencies: when only the unreplayed
-                // resolution resolves, the lock is out of date.
-                Err(err) if capped.replayed_locked_versions() => {
-                    match check(&uncapped, false).await {
-                        Ok(resolved) => resolved,
-                        Err(drift @ CliError::LockfileMismatch { .. })
-                            if super::resolve::no_locked_version(&err) =>
-                        {
-                            return Err(drift);
-                        }
-                        Err(_) => return Err(err),
-                    }
-                }
-                Err(err) => return Err(err),
+                Err(first) => (again().await)
+                    .map_err(|second| super::resolve::checked_again(config, first, second))?,
             }
         };
         each.push((entry.platform.clone(), resolved));
@@ -774,28 +1080,55 @@ async fn seed_poms(
     platforms: &[Platform],
 ) {
     let client = client.clone().with_lock_pins(lock).keeping_cached_poms();
+    let lock_origins = rv_lock::LockOrigins::for_root(&config.project_root);
     for entry in (lock.platforms.iter()).filter(|entry| platforms.contains(&entry.platform)) {
         let Some(held) = entry.plugin_files() else {
             continue;
         };
         let repos = PluginRepositories::new(config, client.policy(), models, &entry.platform, None);
         for file in held.pinned_files() {
-            let Some(sha256) = (file.pin.as_sha256()).filter(|_| file.key.extension() == "pom")
-            else {
+            if file.key.extension() != "pom" {
                 continue;
-            };
+            }
+            let sha256 = &file.pin;
             for repo in (file.origins.iter())
                 .filter(|url| url.is_empty())
                 .flat_map(|url| repos.known_at(url))
             {
                 let _ = rv_repo::cache_pinned_pom(store, &client, repo, &file.key, sha256).await;
             }
-            // Each id of the URL may route through its own mirror.
+            // Each id of the URL may route through its own mirror. A
+            // declaration at the URL keeps the spelling the sync stored the
+            // POM under, such as a link's; an id none carries, such as a
+            // remote parent's, is read at the URL as recorded, a
+            // project-relative origin at the directory it names here.
             for url in file.origins.iter().filter(|url| !url.is_empty()) {
-                let ids = held.tables.repo_ids.get(*url).into_iter().flatten();
+                let recorded = held.tables.repo_ids.get(*url);
+                let declared: Vec<_> = (repos.known_at(url))
+                    .filter(|repo| {
+                        recorded
+                            .is_none_or(|ids| repo.id.as_ref().is_some_and(|id| ids.contains(id)))
+                    })
+                    .collect();
+                for repo in &declared {
+                    let _ =
+                        rv_repo::cache_pinned_pom(store, &client, repo, &file.key, sha256).await;
+                }
+                let ids = recorded.into_iter().flatten();
                 let ids: Vec<_> = ids.cloned().map(Some).collect();
-                for id in if ids.is_empty() { vec![None] } else { ids } {
-                    let repo = rv_repo::Repository::new(id, *url, true, true);
+                let at = match rv_lock::is_project_relative_origin(url) {
+                    true => lock_origins.project_url(url),
+                    false => Some(url.to_string()),
+                };
+                let Some(at) = at else {
+                    continue;
+                };
+                let ids = if ids.is_empty() { vec![None] } else { ids };
+                for id in ids
+                    .into_iter()
+                    .filter(|id| declared.iter().all(|repo| repo.id != *id))
+                {
+                    let repo = rv_repo::Repository::new(id, at.as_str(), true, true);
                     let _ =
                         rv_repo::cache_pinned_pom(store, &client, &repo, &file.key, sha256).await;
                 }
@@ -828,29 +1161,26 @@ pub(super) async fn fetch(
         let repos =
             PluginRepositories::new(config, client.policy(), models, &entry.platform, resolved);
         let used = UsedFiles::of(entry);
+        let reads = ReadingSets::of(&held.tables.sets);
         for file in held.pinned_files().filter(|file| !used.holds(file)) {
-            let candidates = repos.candidates(
-                client.policy(),
-                &held.tables.repo_ids,
-                &held.tables.sets,
-                &file,
-            )?;
+            let candidates =
+                repos.candidates(client.policy(), &held.tables.repo_ids, &reads, &file)?;
             wanted.push((file.key, file.pin, candidates));
         }
     }
     // The pins also let an offline resolution read the POMs, as a restore
     // of the dependencies caches theirs.
     let client = client.with_lock_pins(lock);
+    let origins = rv_lock::LockOrigins::for_root(&config.project_root);
     let mut fetched = futures::stream::iter(wanted.into_iter().enumerate())
         .map(|(index, (coordinate, pin, candidates))| {
-            let (store, client) = (&store, &client);
+            let (store, client, origins) = (&store, &client, &origins);
             async move {
                 let fetched = async {
-                    let repo = fetch_pinned(store, client, &coordinate, &pin, &candidates).await?;
-                    if let Some(sha256) = pin.as_sha256()
-                        && coordinate.extension() == "pom"
-                    {
-                        rv_repo::cache_pinned_pom(store, client, repo, &coordinate, sha256).await?;
+                    let repo = fetch_pinned(store, client, origins, &coordinate, &pin, &candidates)
+                        .await?;
+                    if coordinate.extension() == "pom" {
+                        rv_repo::cache_pinned_pom(store, client, repo, &coordinate, &pin).await?;
                     }
                     Ok::<_, CliError>(())
                 };
@@ -870,47 +1200,51 @@ pub(super) async fn fetch(
 /// `candidates` that serves it, the recorded repository first, and return
 /// that repository. A file stored intact from one of them is kept, which
 /// the export takes from there. As a restore of the dependencies does, the
-/// search goes on only past a repository that lacks the file, and only
-/// for a SHA-256 pin: other bytes, bytes without their checksum file and a
-/// failing server end it.
+/// search goes on only past a repository that lacks the file: other bytes,
+/// bytes without their checksum file and a failing server end it.
 async fn fetch_pinned<'r>(
     store: &Store,
     client: &RepoClient,
+    origins: &rv_lock::LockOrigins,
     coordinate: &rv_maven_types::ArtifactCoord,
-    pin: &rv_maven_types::Digest,
+    pin: &rv_maven_types::Sha256,
     candidates: &'r [rv_repo::Repository],
 ) -> Result<&'r rv_repo::Repository> {
-    if let Some(sha256) = pin.as_sha256() {
-        let served = store.served_by(coordinate, sha256).await?;
-        // The store names a repository whose URL the lock cannot record
-        // by its stand-in.
-        let stored = (candidates.iter()).find(|repo| {
-            let stored = rv_config::stored_repository(&repo.url);
-            (served.iter()).any(|(url, _)| same_repository(url, stored))
-        });
-        if let Some(repo) = stored
-            && (store.verify_blobs(std::slice::from_ref(sha256), 1).await?).contains(sha256)
-        {
-            return Ok(repo);
-        }
+    let served = store.served_by(coordinate, pin).await?;
+    // The store names a repository whose URL the lock cannot record by its
+    // stand-in. Only the route a request for the candidate takes, its
+    // endpoint and id, counts.
+    let stored = (candidates.iter()).find(|repo| {
+        let route = client.served_route(repo);
+        (served.iter()).any(|row| rv_repo::same_route(origins, row, &route))
+    });
+    if let Some(repo) = stored
+        && (store.verify_blobs(std::slice::from_ref(pin), 1).await?).contains(pin)
+    {
+        return Ok(repo);
     }
     let request = rv_repo::ArtifactRequest::from(coordinate);
     let mut first = None;
+    let mut fallback = rv_repo::RepositoryFallback::default();
     for repo in candidates {
         let options = rv_repo::FetchArtifact {
             pin: Some(pin),
             index: Some(coordinate),
         };
         match client.fetch_artifact(repo, &request, store, options).await {
-            Ok(_) => return Ok(repo),
+            Ok(fetched) => {
+                fallback.served(&client.effective_repository(repo), &request, fetched.path);
+                return Ok(repo);
+            }
             Err(
                 err @ (rv_repo::RepoError::ChecksumMismatch { .. }
-                | rv_repo::RepoError::MissingChecksum(_)),
+                | rv_repo::RepoError::MissingChecksum { .. }),
             ) => return Err(err.into()),
             Err(err) if err.is_transient() || matches!(err.status_code(), Some(500..=599)) => {
                 return Err(err.into());
             }
             Err(err) => {
+                fallback.failed(&client.effective_repository(repo), &err);
                 first.get_or_insert(err);
             }
         }
@@ -939,8 +1273,15 @@ fn plugin_drift(
     capped: bool,
 ) -> Option<String> {
     let sets: Vec<_> = (held.tables.sets.iter())
-        .filter(|set| set.role != rv_lock::PluginRole::Trace)
+        .filter(|set| set.role != rv_lock::PluginRole::Record)
         .collect();
+    // A set searches a recorded origin under its URL, or under Central's
+    // other name where the ids agree, as a row the modules use records it.
+    let read_ids = &held.tables.repo_ids;
+    let holds = |origin: &str, searched: &str| {
+        rv_lock::same_origin(origin, searched, row_ids, read_ids)
+            || rv_lock::same_origin(origin, searched, read_ids, read_ids)
+    };
     let mut fresh = resolved.tables.clone();
     fresh
         .sets
@@ -1006,7 +1347,7 @@ fn plugin_drift(
     // those of the declared repositories its files came from, under the
     // ids they are declared with. A file from a repository nothing
     // declares is refused below, or when it is fetched.
-    let traced = (held.tables.sets.iter()).any(|set| set.role == rv_lock::PluginRole::Trace);
+    let traced = (held.tables.sets.iter()).any(|set| set.role == rv_lock::PluginRole::Record);
     let ids_kept = (fresh.repo_ids.iter()).all(|(origin, ids)| {
         (held.tables.repo_ids.get(origin)).is_some_and(|held| held.is_superset(ids))
     });
@@ -1035,6 +1376,9 @@ fn plugin_drift(
                 .to_string(),
         );
     }
+    // The export lists each range's versions under the repositories the
+    // lock records, which decide what an offline build of each set can take,
+    // and the tables do not record which set read which list.
     if held.tables.range_versions != fresh.range_versions {
         return Some(
             "the versions the plugin tables' ranges took differ from a resolution of the same \
@@ -1056,43 +1400,97 @@ fn plugin_drift(
     let serve = |reads: &dyn Fn(&rv_lock::PluginSet) -> bool, recorded: &[&str]| {
         recorded.iter().all(|url| repos.declares(url))
             && (sets.iter().filter(|set| reads(set))).all(|set| {
-                (set.repo_urls.iter())
-                    .any(|url| recorded.iter().any(|origin| same_repository(origin, url)))
+                (set.repo_urls.iter()).any(|url| recorded.iter().any(|origin| holds(origin, url)))
             })
     };
-    // The sets that read the file and search one of `recorded`, which read
-    // its POM where `recorded` served it.
+    // A set reads a file once, from the first repository it searches that
+    // serves it, so each origin the lock records for the file must be the
+    // first of them some set that reads it searches. Which of those serves
+    // first can change while the pin holds the bytes: a repository that
+    // lacked the file serves it since, or a `*` mirror answers for the
+    // first one searched, so the resolution's origins are not compared.
+    // `beside` are origins the lock records that a set may reach first
+    // without each needing a set that does, as a row the modules use keeps
+    // its own for the dependencies' check.
+    let read_first = |reads: &dyn Fn(&rv_lock::PluginSet) -> bool,
+                      held: BTreeSet<String>,
+                      fresh: BTreeSet<String>,
+                      beside: &BTreeSet<String>| {
+        // Central's two names under one id are one origin.
+        let first = |set: &rv_lock::PluginSet| {
+            (set.repo_urls.iter())
+                .find(|searched| (held.iter().chain(beside)).any(|origin| holds(origin, searched)))
+                .cloned()
+        };
+        let read: Vec<String> = (sets.iter().filter(|set| reads(set)))
+            .filter_map(|set| first(set))
+            .collect();
+        held == fresh
+            || held
+                .iter()
+                .all(|origin| read.iter().any(|url| holds(origin, url)))
+    };
+    // The sets that read a file of the row's version and search one of
+    // `recorded`, which read its POM where `recorded` served it: the files
+    // of one version, a classifier's too, share the POM the export labels.
     let readers = |row: &rv_lock::LockArtifact, recorded: &[&str]| -> Vec<usize> {
         (sets.iter().enumerate())
-            .filter(|(_, set)| set.artifacts.contains(&row.coordinate))
+            .filter(|(_, set)| (set.artifacts.iter()).any(|file| file.gav == row.coordinate.gav))
             .filter(|(_, set)| {
-                (set.repo_urls.iter())
-                    .any(|url| recorded.iter().any(|origin| same_repository(origin, url)))
+                (set.repo_urls.iter()).any(|url| recorded.iter().any(|origin| holds(origin, url)))
             })
             .map(|(at, _)| at)
             .collect()
     };
-    let relocated =
-        |row: &rv_lock::LockArtifact, fresh: &rv_lock::LockArtifact, shared: &BTreeSet<String>| {
-            let reads = |set: &rv_lock::PluginSet| set.artifacts.contains(&row.coordinate);
-            let poms: Vec<&str> = row.pom_origins().collect();
-            let files: Vec<&str> = match used.contains(&row.coordinate) {
-                true => (row.file_origins())
-                    .chain(shared.iter().map(String::as_str))
-                    .collect(),
-                false => row.file_origins().collect(),
-            };
-            !row.is_snapshot()
-                && row.pin().is_some_and(|pin| pin.as_sha256().is_some())
-                && serve(&reads, &files)
-                && (used.contains(&row.coordinate)
-                    || row.pom_sha256.is_none()
-                    || (poms
-                        .iter()
-                        .all(|url| repos.declares(url) && !readers(row, &[url]).is_empty())
-                        && readers(row, &poms)
-                            == readers(row, &fresh.pom_origins().collect::<Vec<_>>())))
+    // `shared` and `fresh_shared` are the origins the sets read a file the
+    // modules use from beside the row's, in the lock and in the resolution.
+    let relocated = |row: &rv_lock::LockArtifact,
+                     fresh: &rv_lock::LockArtifact,
+                     shared: &BTreeSet<String>,
+                     fresh_shared: &BTreeSet<String>| {
+        let reads = |set: &rv_lock::PluginSet| set.artifacts.contains(&row.coordinate);
+        let poms: Vec<&str> = row.pom_origins().collect();
+        let files: Vec<&str> = match used.contains(&row.coordinate) {
+            true => (row.file_origins())
+                .chain(shared.iter().map(String::as_str))
+                .collect(),
+            false => row.file_origins().collect(),
         };
+        // The origins of a row the modules use are the dependencies' to
+        // check; those the sets add beside them are the tables'.
+        let first = match used.contains(&row.coordinate) {
+            true => read_first(
+                &reads,
+                shared.clone(),
+                fresh_shared.clone(),
+                &origins(&mut row.file_origins()),
+            ),
+            false => {
+                read_first(
+                    &reads,
+                    origins(&mut row.file_origins()),
+                    origins(&mut fresh.file_origins()),
+                    &BTreeSet::new(),
+                ) && read_first(
+                    &reads,
+                    origins(&mut row.pom_origins()),
+                    origins(&mut fresh.pom_origins()),
+                    &BTreeSet::new(),
+                )
+            }
+        };
+        !row.is_snapshot()
+            && first
+            && serve(&reads, &files)
+            && (files.iter().chain(&poms)).all(|url| repos.serves(url, row.coordinate.version()))
+            && (used.contains(&row.coordinate)
+                || row.pom_sha256.is_none()
+                || (poms
+                    .iter()
+                    .all(|url| repos.declares(url) && !readers(row, &[url]).is_empty())
+                    && readers(row, &poms)
+                        == readers(row, &fresh.pom_origins().collect::<Vec<_>>())))
+    };
     for artifact in &resolved.artifacts {
         let same = (held.artifacts.iter()).find(|row| row.coordinate == artifact.coordinate);
         let shared = (held.tables.shared_origins.get(&artifact.coordinate)).into_iter();
@@ -1100,10 +1498,13 @@ fn plugin_drift(
         // A trace gives a row whose POM the resolution did not read the one
         // the build read.
         let pom_read = artifact.pom_sha256.is_some() || !traced;
+        // The origins the export leaves the row's POM off.
+        let without = (held.tables.shared_without_pom.get(&artifact.coordinate)).into_iter();
+        let without = origins(&mut without.flatten().map(String::as_str));
         if same.is_none_or(|row| {
             // The dependencies' check holds a row they use to its checksums.
             (match used.contains(&row.coordinate) {
-                true => row.pin() != artifact.pin(),
+                true => row.sha256() != artifact.sha256(),
                 false => row.checksums != artifact.checksums,
             }) || (artifact.pom_sha256.is_some() && row.pom_sha256 != artifact.pom_sha256)
                 || (!used.contains(&row.coordinate)
@@ -1111,7 +1512,7 @@ fn plugin_drift(
                         || (pom_read
                             && origins(&mut row.pom_origins())
                                 != origins(&mut artifact.pom_origins())))
-                    && !relocated(row, artifact, &shared))
+                    && !relocated(row, artifact, &shared, &BTreeSet::new()))
                 || (used.contains(&row.coordinate) && {
                     let fresh = origins(&mut rv_lock::unrecorded_origins(
                         row,
@@ -1121,7 +1522,7 @@ fn plugin_drift(
                     ));
                     // A trace adds the origins its files came from.
                     (!fresh.is_subset(&shared) || (!traced && fresh != shared))
-                        && !relocated(row, artifact, &shared)
+                        && !relocated(row, artifact, &shared, &fresh)
                 })
                 || (used.contains(&row.coordinate) && row.pom_sha256.is_some() && {
                     // The origins that served the file without the row's
@@ -1141,6 +1542,34 @@ fn plugin_drift(
                     };
                     !fresh.is_subset(&held) || (!traced && fresh != held)
                 })
+                || (used.contains(&row.coordinate)
+                    && row.pom_sha256.is_some()
+                    && artifact.pom_sha256.is_none()
+                    && !traced
+                    && {
+                        // The sets read the file without the row's POM, so
+                        // the export must leave it off each origin they add;
+                        // a trace may have read it.
+                        !shared.is_subset(&without)
+                    })
+                || (used.contains(&row.coordinate)
+                    && row.pom_sha256.is_some()
+                    && artifact.pom_sha256.is_some()
+                    && {
+                        // The export labels the row's POM with its POM
+                        // origins and those the sets add, under one of which
+                        // each set that reads the file takes the POM, or the
+                        // sets read it only from them, along a POM's path
+                        // that adds one.
+                        let labels: Vec<&str> = (row.pom_origins())
+                            .chain(shared.difference(&without).map(String::as_str))
+                            .collect();
+                        let labelled = |url: &str| labels.iter().any(|label| holds(label, url));
+                        !(artifact.pom_origins().all(labelled)
+                            || (sets.iter())
+                                .filter(|set| set.artifacts.contains(&row.coordinate))
+                                .all(|set| set.repo_urls.iter().any(|url| labelled(url))))
+                    })
         }) {
             return Some(format!(
                 "the plugin file {} differs from a resolution of the same inputs",
@@ -1148,28 +1577,94 @@ fn plugin_drift(
             ));
         }
     }
-    // A POM of a file a row pins would serve the row's readers too, so it
-    // stays where the resolution read it.
+    // The export labels a support POM's path for a row of its version
+    // without a POM too, whose readers `mvn -o` would give the POM under
+    // a repository Maven reads none from, so it stays where the resolution
+    // read it.
     let companion = |coordinate: &str| {
         (entry.artifacts.iter().chain(&held.artifacts)).any(|row| {
             let gav = &row.coordinate;
-            format!("{}:{}:{}", gav.group_id(), gav.artifact_id(), gav.version()) == coordinate
+            row.pom_sha256.is_none()
+                && format!("{}:{}:{}", gav.group_id(), gav.artifact_id(), gav.version())
+                    == coordinate
         })
     };
-    let relocated_pom = |coordinate: &str, row: &rv_lock::SupportPom| {
+    // The origins the export labels the POM of `coordinate`'s version with
+    // for the rows of that version: a support POM may move only among them,
+    // as one elsewhere would give the POM to a set that reads a file of the
+    // version there, which a row's pin does not show it read.
+    let row_labels = |coordinate: &str| -> Vec<String> {
+        (entry.artifacts.iter().chain(&held.artifacts))
+            .filter(|row| {
+                let gav = &row.coordinate;
+                format!("{}:{}:{}", gav.group_id(), gav.artifact_id(), gav.version()) == coordinate
+            })
+            .flat_map(|row| {
+                let tables = &held.tables;
+                let shared = tables.shared_origins.get(&row.coordinate).into_iter();
+                let without = tables.shared_without_pom.get(&row.coordinate);
+                (row.pom_origins().map(str::to_string)).chain(
+                    shared
+                        .flatten()
+                        .filter(move |url| without.is_none_or(|without| !without.contains(*url)))
+                        .cloned(),
+                )
+            })
+            .collect()
+    };
+    // `labels` are the origins the export labels a POM with, `added` those
+    // of them the sets add, and `fresh` those the resolution read it from.
+    let relocated_pom = |coordinate: &str,
+                         row: &rv_lock::SupportPom,
+                         labels: BTreeSet<String>,
+                         added: BTreeSet<String>,
+                         fresh: BTreeSet<String>| {
         let reads = |set: &rv_lock::PluginSet| set.poms.iter().any(|pom| pom == coordinate);
+        let urls: Vec<&str> = labels.iter().map(String::as_str).collect();
         row.snapshot.is_none()
             && !companion(coordinate)
-            && rv_lock::split_support_pom_coord(coordinate)
-                .is_some_and(|(_, _, version)| !rv_maven_types::is_snapshot_version(version))
-            && serve(&reads, &[row.repo_url.as_str()])
+            && {
+                let rows = row_labels(coordinate);
+                rows.is_empty()
+                    || (labels.iter()).all(|url| rows.iter().any(|label| holds(label, url)))
+            }
+            && rv_lock::split_support_pom_coord(coordinate).is_some_and(|(_, _, version)| {
+                !rv_maven_types::is_snapshot_version(version)
+                    && urls.iter().all(|url| repos.serves(url, version))
+            })
+            && serve(&reads, &urls)
+            && {
+                let beside = labels.difference(&added).cloned().collect();
+                read_first(&reads, added, fresh, &beside)
+            }
     };
     for (coordinate, pom) in &resolved.poms {
+        // The modules' check holds the row of a POM they read too, and the
+        // tables the other origins the sets read it from.
+        let shared = |row: &rv_lock::SupportPom| {
+            let own = origins(&mut row.origins());
+            let fresh = origins(&mut pom.origins());
+            let fresh: BTreeSet<String> = fresh.difference(&own).cloned().collect();
+            let held = (held.tables.shared_pom_origins.get(coordinate)).into_iter();
+            let held = origins(&mut held.flatten().map(String::as_str));
+            (!fresh.is_subset(&held) || (!traced && fresh != held)) && {
+                // The row's own origins are the modules' to check.
+                let labels = own.union(&held).cloned().collect();
+                !relocated_pom(coordinate, row, labels, held, fresh)
+            }
+        };
         if held.poms.get(coordinate).is_none_or(|row| {
             row.sha256 != pom.sha256
                 || (!read.contains(coordinate)
-                    && !same_repository(&row.repo_url, &pom.repo_url)
-                    && !relocated_pom(coordinate, row))
+                    && origins(&mut row.origins()) != origins(&mut pom.origins())
+                    && !relocated_pom(
+                        coordinate,
+                        row,
+                        origins(&mut row.origins()),
+                        origins(&mut row.origins()),
+                        origins(&mut pom.origins()),
+                    ))
+                || (read.contains(coordinate) && shared(row))
         }) {
             return Some(format!(
                 "the plugin POM {coordinate} differs from a resolution of the same inputs"
@@ -1189,7 +1684,7 @@ fn undeclared(url: &str) -> String {
     )
 }
 
-pub(super) fn same_repository(a: &str, b: &str) -> bool {
+pub(crate) fn same_repository(a: &str, b: &str) -> bool {
     rv_repo::normalize_repo_url(a) == rv_repo::normalize_repo_url(b)
 }
 
@@ -1203,7 +1698,7 @@ pub(super) fn known_repositories<'a>(
     models: impl IntoIterator<Item = &'a ReactorModel>,
 ) -> Vec<rv_repo::Repository> {
     let declared = (models.into_iter()).flat_map(|model| {
-        (model.declared_plugin_repositories()).chain(model.declared_repositories())
+        (model.vouched_plugin_repositories()).chain(model.vouched_repositories())
     });
     (config.profile_plugin_repositories().iter())
         .chain(config.plugin_repositories())
@@ -1224,9 +1719,12 @@ pub(super) fn known_repositories<'a>(
 /// declare serves as declared, under an id the tables record only among
 /// those at its exact URL. One only a resolution of the tables in this run
 /// read, such as a remote parent's, serves as that resolution read it.
-pub(super) struct PluginRepositories<'a> {
+pub(crate) struct PluginRepositories<'a> {
     origins: rv_lock::LockOrigins,
     known: Vec<rv_repo::Repository>,
+    /// The origin key of each of `known`, which every file's candidates
+    /// compare.
+    known_keys: Vec<Option<String>>,
     resolved: Option<&'a PluginFiles>,
 }
 
@@ -1234,7 +1732,7 @@ impl<'a> PluginRepositories<'a> {
     /// The repositories of `platform`: those `config` and its `models`
     /// declare, and those `resolved`, its tables as this run resolved
     /// them, read.
-    pub(super) fn new(
+    pub(crate) fn new(
         config: &Config,
         policy: &rv_repo::RepositoryPolicy,
         models: &[ReactorModel],
@@ -1245,20 +1743,41 @@ impl<'a> PluginRepositories<'a> {
         // picks that a partial sync leaves out, takes the run's models'.
         let own = models.iter().any(|model| model.platform == *platform);
         let models = (models.iter()).filter(|model| !own || model.platform == *platform);
+        Self::of(
+            rv_lock::LockOrigins::for_root(&config.project_root),
+            known_repositories(config, policy, models),
+            resolved,
+        )
+    }
+
+    fn of(
+        origins: rv_lock::LockOrigins,
+        known: Vec<rv_repo::Repository>,
+        resolved: Option<&'a PluginFiles>,
+    ) -> Self {
+        let known_keys = (known.iter()).map(|repo| origins.key(&repo.url)).collect();
         Self {
-            origins: rv_lock::LockOrigins::for_root(&config.project_root),
-            known: known_repositories(config, policy, models),
+            origins,
+            known,
+            known_keys,
             resolved,
         }
     }
 
     /// Those the configuration and the POMs declare.
-    pub(super) fn known(&self) -> &[rv_repo::Repository] {
+    pub(crate) fn known(&self) -> &[rv_repo::Repository] {
         &self.known
     }
 
-    fn known_at<'s>(&'s self, url: &'s str) -> impl Iterator<Item = &'s rv_repo::Repository> {
-        (self.known.iter()).filter(move |repo| self.origins.matches(url, &repo.url))
+    /// Those at `url`, as [`rv_lock::LockOrigins::matches`] compares them.
+    fn known_at<'s>(
+        &'s self,
+        url: &str,
+    ) -> impl Iterator<Item = &'s rv_repo::Repository> + use<'s> {
+        let recorded = rv_lock::recorded_key(url);
+        (self.known.iter().zip(&self.known_keys))
+            .filter(move |(_, key)| key.as_deref() == Some(recorded.as_str()))
+            .map(|(repo, _)| repo)
     }
 
     fn resolved_at(&self, url: &str) -> bool {
@@ -1269,6 +1788,18 @@ impl<'a> PluginRepositories<'a> {
     /// Whether one of these is at `url`.
     pub(super) fn declares(&self, url: &str) -> bool {
         self.known_at(url).next().is_some() || self.resolved_at(url)
+    }
+
+    /// Whether every one of these at `url` serves `version` under its
+    /// policy, as a resolution asks only such a repository and the lock
+    /// does not say which declaration a set searched; one only a resolution
+    /// names serves what it read there.
+    fn serves(&self, url: &str, version: &str) -> bool {
+        let mut known = self.known_at(url).peekable();
+        match known.peek() {
+            Some(_) => known.all(|repo| repo.allows_version(version)),
+            None => self.resolved_at(url),
+        }
     }
 
     /// The first origin a row or POM of `files`, the plugin tables of
@@ -1288,6 +1819,7 @@ impl<'a> PluginRepositories<'a> {
             .filter(|file| !used.holds(file))
             .flat_map(|file| file.origins)
             .chain((files.tables.shared_origins.values().flatten()).map(String::as_str))
+            .chain((files.tables.shared_pom_origins.values().flatten()).map(String::as_str))
             .find(|url| !self.declares(url))
     }
 
@@ -1298,26 +1830,32 @@ impl<'a> PluginRepositories<'a> {
     }
 
     /// The repositories to ask for `file`, which the plugin tables record
-    /// with `repo_ids` and `sets`: those its row records, in order, and for
-    /// a SHA-256 pin then those this run's resolution read it from and
-    /// those of these the sets that read it search, once by URL.
-    fn candidates(
+    /// with `repo_ids` and whose sets `reads` indexes: the one its row
+    /// records, then the other ids declared at that URL, each with its own
+    /// route and credential, then those of the row's other origins, those
+    /// this run's resolution read it from and those of these the sets that
+    /// read it search, once by URL and id.
+    pub(crate) fn candidates(
         &self,
         policy: &rv_repo::RepositoryPolicy,
         repo_ids: &rv_lock::RepoIds,
-        sets: &[rv_lock::PluginSet],
+        reads: &ReadingSets<'_>,
         file: &rv_lock::PinnedFile<'_>,
     ) -> Result<Vec<rv_repo::Repository>> {
         let mut candidates: Vec<rv_repo::Repository> = Vec::new();
         let mut add = |repo: rv_repo::Repository| {
-            if !(candidates.iter()).any(|known| same_repository(&known.url, &repo.url)) {
+            if !(candidates.iter())
+                .any(|known| same_repository(&known.url, &repo.url) && known.id == repo.id)
+            {
                 candidates.push(repo);
             }
         };
         let (recorded, others) = file.origins.split_first().expect("a file has an origin");
         add(self.repository(policy, repo_ids, recorded)?);
-        if file.pin.as_sha256().is_none() {
-            return Ok(candidates);
+        let others_at = (self.known_at(recorded))
+            .filter(|repo| repo.id.is_some() && repo.allows_version(file.key.version()));
+        for repo in others_at {
+            add(repo.clone());
         }
         for url in others {
             add(self.repository(policy, repo_ids, url)?);
@@ -1333,15 +1871,11 @@ impl<'a> PluginRepositories<'a> {
         }
         // Then the other repositories the sets that read the file search,
         // as Maven would ask them.
-        let reads = |set: &&rv_lock::PluginSet| match file.row {
-            rv_lock::PinnedRow::File(row) | rv_lock::PinnedRow::Pom(row) => {
-                set.artifacts.contains(&row.coordinate)
-            }
-            rv_lock::PinnedRow::Support(coordinate, _) => {
-                set.poms.iter().any(|pom| pom == coordinate)
-            }
-        };
-        let searched = (sets.iter().filter(reads)).flat_map(|set| &set.repo_urls);
+        // Many sets search one URL; a URL gives the same repository each
+        // time, which `add` keeps once.
+        let mut seen = std::collections::HashSet::new();
+        let searched = (reads.of_file(file).flat_map(|set| &set.repo_urls))
+            .filter(|url| seen.insert(url.as_str()));
         for url in searched.filter(|url| self.declares(url)) {
             if let Ok(repo) = self.repository(policy, repo_ids, url)
                 && repo.allows_version(file.key.version())
@@ -1404,7 +1938,17 @@ pub(super) async fn resolved(
         return Ok(None);
     };
     let resolver = Resolver::new(Arc::new(config.clone()), store, client);
-    let files = resolve(config, &resolver, goals(config), entry, model, lock, None).await?;
+    let files = resolve(
+        config,
+        &resolver,
+        goals(config),
+        entry,
+        model,
+        lock,
+        None,
+        false,
+    )
+    .await?;
     Ok(Some(files))
 }
 
@@ -1415,6 +1959,54 @@ fn recorded_urls(files: &PluginFiles) -> impl Iterator<Item = &str> {
         .chain((tables.sets.iter()).flat_map(|set| set.repo_urls.iter().map(String::as_str)))
         .chain(tables.repo_ids.keys().map(String::as_str))
         .chain((tables.shared_origins.values()).flat_map(|read| read.iter().map(String::as_str)))
+        .chain(
+            (tables.shared_pom_origins.values()).flat_map(|read| read.iter().map(String::as_str)),
+        )
+}
+
+/// The plugin sets of a platform that read each file, by row and by
+/// support POM, as the tables order them.
+pub(crate) struct ReadingSets<'s> {
+    sets: &'s [rv_lock::PluginSet],
+    rows: HashMap<&'s rv_maven_types::ArtifactCoord, Vec<usize>>,
+    poms: HashMap<&'s str, Vec<usize>>,
+}
+
+impl<'s> ReadingSets<'s> {
+    pub(crate) fn of(sets: &'s [rv_lock::PluginSet]) -> Self {
+        let mut rows: HashMap<_, Vec<usize>> = HashMap::new();
+        let mut poms: HashMap<_, Vec<usize>> = HashMap::new();
+        for (index, set) in sets.iter().enumerate() {
+            for row in &set.artifacts {
+                let at = rows.entry(row).or_default();
+                if at.last() != Some(&index) {
+                    at.push(index);
+                }
+            }
+            for pom in &set.poms {
+                let at = poms.entry(pom.as_str()).or_default();
+                if at.last() != Some(&index) {
+                    at.push(index);
+                }
+            }
+        }
+        Self { sets, rows, poms }
+    }
+
+    /// The sets that read `file`.
+    pub(crate) fn of_file(
+        &self,
+        file: &rv_lock::PinnedFile<'_>,
+    ) -> impl Iterator<Item = &'s rv_lock::PluginSet> + use<'s, '_> {
+        let at = match file.row {
+            rv_lock::PinnedRow::File(row) | rv_lock::PinnedRow::Pom(row) => {
+                self.rows.get(&row.coordinate)
+            }
+            rv_lock::PinnedRow::Support(coordinate, _) => self.poms.get(coordinate),
+        };
+        let sets = self.sets;
+        at.into_iter().flatten().map(move |&index| &sets[index])
+    }
 }
 
 /// The rows and support POMs a platform's modules use, which the
@@ -1482,12 +2074,27 @@ fn digest(
     model_hash: &str,
     host_inputs: &std::collections::BTreeSet<rv_lock::AmbientInput>,
 ) -> Result<Sha256> {
-    let mut text = format!("maven {}\n", lock.maven.version());
+    // The release the tables follow and the jars its data came from; for
+    // a check that has not read them, those raeva.lock records for it.
+    let release = &config.lock.maven.release;
+    let recorded =
+        (lock.maven_release.as_ref()).filter(|record| record.version == release.version());
+    let mut text = match release.fingerprint().or(recorded) {
+        Some(fingerprint) => format!(
+            "maven {} {} {}\n",
+            fingerprint.version,
+            fingerprint.maven_core_sha256,
+            fingerprint.maven_model_builder_sha256
+        ),
+        None => format!("maven {} unread\n", release.version()),
+    };
     text.push_str(&format!(
         "config {}\nline {}\nmodel {model_hash}\n",
         lock.config_hash.as_deref().unwrap_or("-"),
         lock.maven.as_str(),
     ));
+    // `config_hash` covers it as well, but doctor checks the tables without
+    // that hash.
     let extensions = config.mvn_dir().join("extensions.xml");
     let extensions = rv_config::read_optional_project_input(&extensions)?;
     let extensions = extensions.map(|bytes| rv_lock::inputs::text_sha256(&bytes).to_string());
@@ -1567,6 +2174,183 @@ fn digest(
 mod tests {
     use rv_repo::Provenance;
 
+    /// A jar of stored `entries`.
+    fn jar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let (mut out, mut directory) = (Vec::new(), Vec::new());
+        for (name, contents) in entries {
+            let offset = out.len() as u32;
+            let sizes = [contents.len() as u32; 2].map(u32::to_le_bytes).concat();
+            out.extend_from_slice(b"PK\x03\x04\x14\0\0\0\0\0\0\0\0\0\0\0\0\0");
+            out.extend_from_slice(&sizes);
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(contents);
+            directory.extend_from_slice(b"PK\x01\x02\x14\0\x14\0\0\0\0\0\0\0\0\0\0\0\0\0");
+            directory.extend_from_slice(&sizes);
+            directory.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            directory.extend_from_slice(&[0; 12]);
+            directory.extend_from_slice(&offset.to_le_bytes());
+            directory.extend_from_slice(name.as_bytes());
+        }
+        let start = out.len() as u32;
+        let count = (entries.len() as u16).to_le_bytes();
+        out.extend_from_slice(&directory);
+        out.extend_from_slice(b"PK\x05\x06\0\0\0\0");
+        out.extend_from_slice(&[count, count].concat());
+        out.extend_from_slice(&(directory.len() as u32).to_le_bytes());
+        out.extend_from_slice(&start.to_le_bytes());
+        out.extend_from_slice(&[0, 0]);
+        out
+    }
+
+    /// A Maven home of `version` whose jars hold the data files of the
+    /// checked-in release `data`.
+    fn maven_home(version: &str, data: &str) -> tempfile::TempDir {
+        let file = |name: &str| {
+            std::fs::read(format!(
+                "{}/../rv-maven-model/maven-releases/{data}/{name}",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap()
+        };
+        let mut core = vec![(
+            "org/apache/maven/messages/build.properties",
+            file("build.properties"),
+        )];
+        if data.starts_with("3.10") {
+            core.push((
+                "org/apache/maven/lifecycle/providers/plugin-versions.properties",
+                file("plugin-versions.properties"),
+            ));
+        } else {
+            core.push((
+                "META-INF/plexus/default-bindings.xml",
+                file("default-bindings.xml"),
+            ));
+            core.push(("META-INF/plexus/components.xml", file("components.xml")));
+        }
+        let entries = |files: &[(&'static str, Vec<u8>)]| -> Vec<u8> {
+            let borrowed: Vec<(&str, &[u8])> = files
+                .iter()
+                .map(|(name, bytes)| (*name, bytes.as_slice()))
+                .collect();
+            jar(&borrowed)
+        };
+        let home = tempfile::TempDir::new().unwrap();
+        let lib = home.path().join("lib");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::write(
+            lib.join(format!("maven-core-{version}.jar")),
+            entries(&core),
+        )
+        .unwrap();
+        std::fs::write(
+            lib.join(format!("maven-model-builder-{version}.jar")),
+            entries(&[(
+                "org/apache/maven/model/pom-4.0.0.xml",
+                file("pom-4.0.0.xml"),
+            )]),
+        )
+        .unwrap();
+        home
+    }
+
+    /// The Maven that runs the build wins over the wrapper: its own jars
+    /// give the tables' data, nothing is fetched, and a lock resolved for
+    /// the wrapper's release or other jars is refused naming that home. A
+    /// home of the other line is refused.
+    #[tokio::test]
+    async fn the_launcher_maven_wins_over_the_wrapper() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut config = rv_config::Config::for_testing(
+            dir.path().to_path_buf(),
+            rv_config::ResolvedPaths::from_raeva_home(dir.path().join("home")),
+        );
+        config.plugins = Some(rv_config::PluginsConfig::default());
+        let wrapper = rv_config::MavenModeSource::Wrapper {
+            path: dir.path().join(".mvn/wrapper/maven-wrapper.properties"),
+            version: "3.9.14".to_string(),
+        };
+        let release = rv_maven_model::MavenRelease::of_version("3.9.14").unwrap();
+        config.set_maven_release(release, wrapper).unwrap();
+        let home = maven_home("3.9.12", "3.9.12");
+        // A linked jar, as Debian's Maven links its own, is read.
+        #[cfg(unix)]
+        {
+            let core = home.path().join("lib/maven-core-3.9.12.jar");
+            std::fs::rename(&core, home.path().join("maven-core.jar")).unwrap();
+            std::os::unix::fs::symlink(home.path().join("maven-core.jar"), &core).unwrap();
+        }
+        // Offline, so a fetch would fail.
+        let mode = super::Mode::check(true);
+        super::select_release(&mut config, false, mode, Some(home.path()))
+            .await
+            .unwrap();
+        let selected = &config.lock.maven;
+        assert_eq!(selected.release.version(), "3.9.12");
+        assert_eq!(
+            selected.release.fingerprint().unwrap(),
+            &rv_config::maven_home_fingerprint(home.path()).unwrap()
+        );
+        assert_eq!(
+            selected.source,
+            rv_config::MavenModeSource::Launcher(home.path().to_path_buf())
+        );
+        let store = rv_store::Store::open(&config.paths.store_dir).unwrap();
+        let stored =
+            rv_resolver::stored_maven_release(&store, selected.release.fingerprint().unwrap());
+        assert_eq!(
+            stored.as_ref(),
+            Some(&selected.release),
+            "the home's jars are stored"
+        );
+        assert_eq!(
+            (config.model_environment("linux", "x86_64", None))
+                .maven_release()
+                .version(),
+            "3.9.12",
+            "maven.version activation follows the launcher"
+        );
+
+        let mut lock = rv_lock::Lockfile::new();
+        lock.maven_release = selected.release.fingerprint().cloned();
+        super::check_release(&config, &lock).unwrap();
+        let mut other = lock.maven_release.clone().unwrap();
+        other.maven_core_sha256 = "0".repeat(64);
+        lock.maven_release = Some(other);
+        let error = super::check_release(&config, &lock)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("made with a Maven 3.9.12 whose own jars differ"),
+            "{error}"
+        );
+        assert!(
+            error.contains(&home.path().display().to_string()),
+            "{error}"
+        );
+        lock.maven_release =
+            rv_maven_model::MavenRelease::builtin(rv_maven_types::MavenMode::Maven39)
+                .fingerprint()
+                .cloned();
+        let error = super::check_release(&config, &lock)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("resolved for Maven 3.9.16, but the Maven in"),
+            "{error}"
+        );
+
+        let other_line = maven_home("3.10.0", "3.10.0");
+        let error = super::select_release(&mut config, false, mode, Some(other_line.path()))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is Maven 3.10.0"), "{error}");
+        assert!(error.contains("set maven = \"3.10.0\""), "{error}");
+    }
+
     /// A stale trace stays only on this machine's OS and architecture, for
     /// the trace that replaces it, and not under `--update`.
     #[test]
@@ -1580,7 +2364,7 @@ mod tests {
         let mut tables = PluginFiles::new(rv_maven_types::Sha256::from_bytes(b"inputs")).tables;
         tables
             .sets
-            .push(PluginSet::new("sha256:old", rv_lock::PluginRole::Trace));
+            .push(PluginSet::new("sha256:old", rv_lock::PluginRole::Record));
         let host = Platform::current().unwrap();
         let other = match host.os() {
             "windows" => Platform::new("linux", host.arch()),
@@ -1597,7 +2381,7 @@ mod tests {
         );
         assert!(
             !stays(&config, &host, false),
-            "raeva.toml asks for no trace"
+            "raeva.toml asks for no recording"
         );
         config.plugins = Some(super::traced("verify"));
         assert!(stays(&config, &host, false));
@@ -1619,7 +2403,7 @@ mod tests {
             let mut row = LockArtifact::new(coordinate.clone(), "https://r.example/");
             row.checksums = vec![Digest::Sha256(Sha256::from_bytes(artifact.as_bytes()))];
             let mut files = PluginFiles::new(inputs.clone());
-            let mut set = PluginSet::new("sha256:key", rv_lock::PluginRole::Trace);
+            let mut set = PluginSet::new("sha256:key", rv_lock::PluginRole::Record);
             set.artifacts.push(coordinate);
             files.tables.sets.push(set);
             files.artifacts.push(row);
@@ -1651,6 +2435,61 @@ mod tests {
         untraced.remove_plugins();
         let other = carried(vec![untraced, version(&jdk, "a")]);
         assert_ne!(other.tables.sets[0].key, "sha256:key");
+    }
+
+    /// A pinned file the first candidate answers 410 for comes from the
+    /// next one, with a warning of the 410.
+    #[tokio::test]
+    async fn a_pinned_file_past_a_gone_repository_warns() {
+        use crate::output::{WarningCode, WarningCollector, WarningCollectorLayer};
+        use rv_test_support::http::{Response, StubServer};
+        use tracing_subscriber::layer::SubscriberExt;
+
+        const JAR: &[u8] = b"pinned jar";
+        let pin = rv_maven_types::Sha256::from_bytes(JAR);
+        let gone = StubServer::start(|_| Response::new(410, ""));
+        let sidecar = pin.as_str().to_string();
+        let serving = StubServer::start(move |request| match request.path.as_str() {
+            "/t/demo/1/demo-1.jar" => Response::new(200, JAR),
+            "/t/demo/1/demo-1.jar.sha256" => Response::new(200, sidecar.clone()),
+            _ => Response::new(404, ""),
+        });
+        let urls = [&gone, &serving].map(|server| format!("http://{}/", server.addr()));
+        let dir = tempfile::TempDir::new().unwrap();
+        let config = rv_config::Config::for_testing_with_repos(
+            dir.path().to_path_buf(),
+            rv_config::ResolvedPaths::from_raeva_home(dir.path().join("home")),
+            vec![
+                rv_config::RepoConfig::new(Some("gone"), &urls[0]),
+                rv_config::RepoConfig::new(Some("serving"), &urls[1]),
+            ],
+        );
+        let client = rv_repo::RepoClient::new(&config).await.unwrap();
+        let store = rv_store::Store::open(&config.paths.store_dir).unwrap();
+        let candidates = [("gone", &urls[0]), ("serving", &urls[1])]
+            .map(|(id, url)| rv_repo::Repository::new(Some(id.to_string()), url, true, false));
+        let coordinate = rv_maven_types::ArtifactCoord::new("t", "demo", "1", "jar", None);
+
+        let collector = std::sync::Arc::new(WarningCollector::default());
+        let sink = collector.clone();
+        let subscriber =
+            tracing_subscriber::registry().with(WarningCollectorLayer::new(move |warning| {
+                sink.push(warning)
+            }));
+        let _default = tracing::subscriber::set_default(subscriber);
+        let origins = rv_lock::LockOrigins::for_root(dir.path());
+        let repo = super::fetch_pinned(&store, &client, &origins, &coordinate, &pin, &candidates)
+            .await
+            .unwrap();
+        assert_eq!(repo.id.as_deref(), Some("serving"));
+        let warnings = collector.take();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].code, WarningCode::RepositoryFallback);
+        assert!(
+            warnings[0].message.contains("HTTP 410"),
+            "{}",
+            warnings[0].message
+        );
     }
 
     /// A repository the configuration declares keeps what it may do, and
@@ -1734,14 +2573,14 @@ mod tests {
         let repo = |id: Option<&str>, url: &str| {
             rv_repo::Repository::new(id.map(str::to_string), url, true, false)
         };
-        super::PluginRepositories {
-            origins: rv_lock::LockOrigins::for_root(std::path::Path::new("/project")),
-            known: vec![
+        super::PluginRepositories::of(
+            rv_lock::LockOrigins::for_root(std::path::Path::new("/project")),
+            vec![
                 repo(None, "https://r.example/"),
                 repo(Some("first"), "https://first.example/"),
             ],
-            resolved: None,
-        }
+            None,
+        )
     }
 
     /// A POM the trace gave a row a resolution leaves without one is no
@@ -1825,8 +2664,8 @@ mod tests {
         // A support POM moves to another declared repository its sets
         // search, unless a row pins a file of its coordinate, whose readers
         // it would serve too.
-        let parent = |key: &str, at: &str| {
-            let mut files = searching(files(None), &both);
+        let parent_of = |pom: Option<&[u8]>, key: &str, at: &str| {
+            let mut files = searching(files(pom), &both);
             files.tables.sets[0].poms.push(key.to_string());
             (files.poms).insert(
                 key.to_string(),
@@ -1834,11 +2673,84 @@ mod tests {
             );
             files
         };
+        let parent = |key: &str, at: &str| parent_of(None, key, at);
         assert_eq!(
             drift(parent("g:p:1", both[0]), parent("g:p:1", both[1])),
             None
         );
         assert!(drift(parent("g:a:1", both[0]), parent("g:a:1", both[1])).is_some());
+        // Beside a row that pins the POM, only to the row's own POM origin.
+        let pinned = |at: &str| parent_of(Some(b"parent"), "g:a:1", at);
+        assert_eq!(drift(pinned(both[1]), pinned(both[0])), None);
+        assert!(drift(pinned(both[0]), pinned(both[1])).is_some());
+    }
+
+    /// A plugin file recorded under a declared repository its set searches,
+    /// before or after the one a resolution reads it from, is no drift, as
+    /// the pin holds the bytes; one whose policy refuses releases, which no
+    /// resolution asks, is. Nor is a POM moved where another set that reads
+    /// a file of its version, a classifier's, would take it too.
+    #[test]
+    fn a_plugin_file_keeps_a_repository_that_serves_its_version() {
+        use rv_maven_types::{ArtifactCoord, Digest, Sha256};
+        let both = ["https://first.example/", "https://r.example/"];
+        let row = |coordinate: &ArtifactCoord, at: &str| {
+            let mut row = rv_lock::LockArtifact::new(coordinate.clone(), at);
+            row.checksums = vec![Digest::Sha256(Sha256::from_bytes(b"jar"))];
+            row.pom_sha256 = Some(Sha256::from_bytes(b"pom"));
+            row
+        };
+        let jar = ArtifactCoord::new("g", "a", "1", "jar", None);
+        let tests = ArtifactCoord::new("g", "a", "1", "jar", Some("tests"));
+        let files = |at: &str, poms: &[&str], sibling: bool| {
+            let mut files = rv_lock::PluginFiles::new(Sha256::from_bytes(b"inputs"));
+            let mut set = rv_lock::PluginSet::new("sha256:p", rv_lock::PluginRole::Plugin);
+            set.artifacts.push(jar.clone());
+            set.repo_urls = both.iter().map(ToString::to_string).collect();
+            files.tables.sets.push(set);
+            let mut file = row(&jar, at);
+            file.pom_repo_urls = poms.iter().map(ToString::to_string).collect();
+            files.artifacts.push(file);
+            if sibling {
+                let mut set = rv_lock::PluginSet::new("sha256:q", rv_lock::PluginRole::Plugin);
+                set.artifacts.push(tests.clone());
+                set.repo_urls = vec![both[1].to_string()];
+                files.tables.sets.push(set);
+                let mut file = row(&tests, both[1]);
+                file.pom_repo_urls = vec![both[0].to_string()];
+                files.artifacts.push(file);
+            }
+            files
+        };
+        let entry = rv_lock::LockPlatform::new("linux-x86_64".parse().unwrap(), "");
+        let drift = |held: &rv_lock::PluginFiles,
+                     resolved: &rv_lock::PluginFiles,
+                     repos: &super::PluginRepositories<'_>| {
+            super::plugin_drift(
+                &entry,
+                held,
+                resolved,
+                &rv_lock::RepoIds::new(),
+                repos,
+                true,
+            )
+        };
+        let resolved = files(both[0], &[], false);
+        let later = files(both[1], &[both[0]], false);
+        assert_eq!(drift(&later, &resolved, &declared()), None);
+        assert_eq!(drift(&resolved, &later, &declared()), None);
+        let mut known = declared().known;
+        known[0] = rv_repo::Repository::new(None, both[1], false, false);
+        let no_releases = super::PluginRepositories::of(
+            rv_lock::LockOrigins::for_root(std::path::Path::new("/project")),
+            known,
+            None,
+        );
+        assert!(drift(&later, &resolved, &no_releases).is_some());
+        let resolved = files(both[0], &[], true);
+        assert_eq!(drift(&resolved, &resolved, &declared()), None);
+        let moved = files(both[0], &[both[1]], true);
+        assert!(drift(&moved, &resolved, &declared()).is_some());
     }
 
     /// A trace carries the origin it read a row the modules use from, and a
@@ -1852,7 +2764,7 @@ mod tests {
         let mut row = rv_lock::LockArtifact::new(coordinate.clone(), "https://r.example/");
         row.checksums = vec![Digest::Sha256(Sha256::from_bytes(b"jar"))];
         let mut kept = rv_lock::PluginFiles::new(Sha256::from_bytes(b"inputs"));
-        let mut set = rv_lock::PluginSet::new("sha256:key", rv_lock::PluginRole::Trace);
+        let mut set = rv_lock::PluginSet::new("sha256:key", rv_lock::PluginRole::Record);
         set.artifacts.push(coordinate.clone());
         kept.tables.sets.push(set);
         (kept.tables.shared_origins).insert(coordinate.clone(), [traced.clone()].into());
@@ -1900,6 +2812,417 @@ mod tests {
         };
         assert_eq!(relabelled("added"), None);
         assert!(relabelled("evil").is_some());
+    }
+
+    /// A row the modules use, which a plugin also reads from the same
+    /// repository, holds no other origin for the plugin that no read backs:
+    /// the set reads it from the first of its repositories that serves it.
+    #[test]
+    fn a_shared_row_holds_no_plugin_origin_no_read_backs() {
+        use rv_maven_types::{ArtifactCoord, Digest, Gav, Sha256};
+        let coordinate = ArtifactCoord::new("g", "a", "1", "jar", None);
+        let mut row = rv_lock::LockArtifact::new(coordinate.clone(), "https://r.example/");
+        row.checksums = vec![Digest::Sha256(Sha256::from_bytes(b"jar"))];
+        let mut resolved = rv_lock::PluginFiles::new(Sha256::from_bytes(b"inputs"));
+        let mut set = rv_lock::PluginSet::new("sha256:key", rv_lock::PluginRole::Plugin);
+        set.artifacts.push(coordinate.clone());
+        set.repo_urls = vec!["https://r.example/".into(), "https://first.example/".into()];
+        resolved.tables.sets.push(set);
+        resolved.artifacts.push(row);
+        let mut entry = rv_lock::LockPlatform::new("linux-x86_64".parse().unwrap(), "");
+        let mut module = rv_lock::LockModule::new("pom.xml", Gav::new("g", "app", "1"), "jar");
+        (module.packages).push(rv_lock::LockModulePackage::new(coordinate.clone(), None));
+        entry.modules.push(module);
+        let drift = |held: &rv_lock::PluginFiles| {
+            super::plugin_drift(
+                &entry,
+                held,
+                &resolved,
+                &rv_lock::RepoIds::new(),
+                &declared(),
+                false,
+            )
+        };
+        assert_eq!(drift(&resolved), None);
+        let mut added = resolved.clone();
+        (added.tables.shared_origins)
+            .insert(coordinate, ["https://first.example/".to_string()].into());
+        assert!(drift(&added).is_some());
+    }
+
+    /// A row the modules use under Central's default name serves a set that
+    /// searches Central under Maven 3.9's super POM's name first, where both
+    /// carry one id, as `mvn -o` reads the file under it; under another id
+    /// the set searches another repository first, which never served it.
+    #[test]
+    fn a_shared_row_under_centrals_other_name_serves_a_set_under_one_id() {
+        use rv_maven_types::{ArtifactCoord, Digest, Gav, Sha256};
+        const REPO1: &str = "https://repo1.maven.org/maven2/";
+        const SUPER: &str = "https://repo.maven.apache.org/maven2/";
+        const FIRST: &str = "https://first.example/";
+        let coordinate = ArtifactCoord::new("g", "a", "1", "jar", None);
+        let files = |at: &str| {
+            let mut row = rv_lock::LockArtifact::new(coordinate.clone(), at);
+            row.checksums = vec![Digest::Sha256(Sha256::from_bytes(b"jar"))];
+            let mut files = rv_lock::PluginFiles::new(Sha256::from_bytes(b"inputs"));
+            let mut set = rv_lock::PluginSet::new("sha256:key", rv_lock::PluginRole::Plugin);
+            set.artifacts.push(coordinate.clone());
+            set.repo_urls = vec![SUPER.into(), FIRST.into()];
+            files.tables.sets.push(set);
+            let ids = |id: &str| std::collections::BTreeSet::from([id.to_string()]);
+            files.tables.repo_ids = [
+                (SUPER.to_string(), ids("central")),
+                (FIRST.into(), ids("first")),
+            ]
+            .into_iter()
+            .collect();
+            files.artifacts.push(row);
+            files
+        };
+        let mut entry = rv_lock::LockPlatform::new("linux-x86_64".parse().unwrap(), "");
+        let mut module = rv_lock::LockModule::new("pom.xml", Gav::new("g", "app", "1"), "jar");
+        (module.packages).push(rv_lock::LockModulePackage::new(coordinate.clone(), None));
+        entry.modules.push(module);
+        let repo =
+            |id: &str, url: &str| rv_repo::Repository::new(Some(id.to_string()), url, true, false);
+        let repos = super::PluginRepositories::of(
+            rv_lock::LockOrigins::for_root(std::path::Path::new("/project")),
+            vec![
+                repo("central", REPO1),
+                repo("central", SUPER),
+                repo("first", FIRST),
+            ],
+            None,
+        );
+        let drift = |id: &str| {
+            let row_ids = [(REPO1.to_string(), [id.to_string()].into())]
+                .into_iter()
+                .collect();
+            super::plugin_drift(
+                &entry,
+                &files(REPO1),
+                &files(FIRST),
+                &row_ids,
+                &repos,
+                false,
+            )
+        };
+        assert_eq!(drift("central"), None);
+        assert!(drift("other").is_some());
+    }
+
+    /// A parent the modules and the plugins read, recorded where the
+    /// resolution's plugins did not read it, holds while each set that reads
+    /// it searches the recorded repository first; it fails once a set that
+    /// reads it does not search there.
+    #[test]
+    fn a_shared_parent_keeps_a_repository_each_set_that_reads_it_searches() {
+        use rv_maven_types::{Gav, Sha256};
+        const KEY: &str = "g:p:1";
+        let [first, r] = ["https://first.example/", "https://r.example/"];
+        let mut entry = rv_lock::LockPlatform::new("linux-x86_64".parse().unwrap(), "");
+        let mut module = rv_lock::LockModule::new("pom.xml", Gav::new("g", "app", "1"), "jar");
+        module.support_poms.push(KEY.to_string());
+        entry.modules.push(module);
+        let files = |at: &str, second: &[&str]| {
+            let mut files = rv_lock::PluginFiles::new(Sha256::from_bytes(b"inputs"));
+            for (key, repos) in [("sha256:a", &[first, r][..]), ("sha256:b", second)] {
+                let mut set = rv_lock::PluginSet::new(key, rv_lock::PluginRole::Plugin);
+                set.poms.push(KEY.to_string());
+                set.repo_urls = repos.iter().map(ToString::to_string).collect();
+                files.tables.sets.push(set);
+            }
+            (files.poms).insert(
+                KEY.to_string(),
+                rv_lock::SupportPom::new(at, Sha256::from_bytes(b"parent")),
+            );
+            files
+        };
+        let drift = |held, resolved| {
+            super::plugin_drift(
+                &entry,
+                &held,
+                &resolved,
+                &rv_lock::RepoIds::new(),
+                &declared(),
+                true,
+            )
+        };
+        assert_eq!(drift(files(r, &[r]), files(first, &[r])), None);
+        assert!(drift(files(r, &[first]), files(first, &[first])).is_some());
+    }
+
+    /// Repositories at `urls`, `a`, `b` and so on, each under its own id,
+    /// for the plugin tests of recorded origins.
+    fn known(urls: &[&str]) -> super::PluginRepositories<'static> {
+        super::PluginRepositories::of(
+            rv_lock::LockOrigins::for_root(std::path::Path::new("/project")),
+            (urls.iter())
+                .map(|url| rv_repo::Repository::new(Some(url.to_string()), *url, true, false))
+                .collect(),
+            None,
+        )
+    }
+
+    /// The export labels the POM of a row the modules use with the row's
+    /// POM origins and the origins the sets add: a set that reads the POM
+    /// must search one of them, so an origin edited out of
+    /// `shared_origins` fails though the file comes from the row's own.
+    #[test]
+    fn a_shared_row_keeps_a_pom_label_for_each_set_that_reads_it() {
+        use rv_maven_types::{ArtifactCoord, Digest, Gav, Sha256};
+        let [a, b, c] = [
+            "https://a.example/",
+            "https://b.example/",
+            "https://c.example/",
+        ];
+        let coordinate = ArtifactCoord::new("g", "x", "1", "jar", None);
+        let files = |pom_at: &[&str], shared: &[&str], second: bool| {
+            let mut row = rv_lock::LockArtifact::new(coordinate.clone(), a);
+            row.checksums = vec![Digest::Sha256(Sha256::from_bytes(b"jar"))];
+            row.pom_sha256 = Some(Sha256::from_bytes(b"pom"));
+            row.pom_repo_urls = pom_at.iter().map(ToString::to_string).collect();
+            let mut files = rv_lock::PluginFiles::new(Sha256::from_bytes(b"inputs"));
+            let mut set = rv_lock::PluginSet::new("sha256:key", rv_lock::PluginRole::Plugin);
+            set.artifacts.push(coordinate.clone());
+            set.repo_urls = vec![b.into(), a.into()];
+            files.tables.sets.push(set);
+            if second {
+                let mut set = rv_lock::PluginSet::new("sha256:other", rv_lock::PluginRole::Plugin);
+                set.artifacts.push(coordinate.clone());
+                set.repo_urls = vec![a.into(), c.into()];
+                files.tables.sets.push(set);
+            }
+            if !shared.is_empty() {
+                let shared = shared.iter().map(ToString::to_string).collect();
+                files
+                    .tables
+                    .shared_origins
+                    .insert(coordinate.clone(), shared);
+            }
+            files.artifacts.push(row);
+            files
+        };
+        let mut entry = rv_lock::LockPlatform::new("linux-x86_64".parse().unwrap(), "");
+        let mut module = rv_lock::LockModule::new("pom.xml", Gav::new("g", "app", "1"), "jar");
+        (module.packages).push(rv_lock::LockModulePackage::new(coordinate.clone(), None));
+        entry.modules.push(module);
+        let repos = known(&[a, b, c]);
+        let drift = |held: &rv_lock::PluginFiles, second: bool| {
+            let read: &[&str] = if second { &[b, c] } else { &[b] };
+            let resolved = files(read, &[], second);
+            let ids = rv_lock::RepoIds::new();
+            super::plugin_drift(&entry, held, &resolved, &ids, &repos, false)
+        };
+        assert_eq!(drift(&files(&[c], &[b], false), false), None);
+        assert!(drift(&files(&[c], &[], false), false).is_some());
+        // Another set that reads the POM where the lock labels it does not
+        // make up for the first.
+        assert_eq!(drift(&files(&[c], &[b], true), true), None);
+        assert!(drift(&files(&[c], &[], true), true).is_some());
+        // Nor does an origin the export leaves the POM off, though a
+        // recorded build may have read the file there without it.
+        let recorded = |mut files: rv_lock::PluginFiles| {
+            let set = rv_lock::PluginSet::new("sha256:build", rv_lock::PluginRole::Record);
+            files.tables.sets.push(set);
+            files
+        };
+        let mut without = recorded(files(&[c], &[b], false));
+        (without.tables.shared_without_pom).insert(coordinate.clone(), [b.to_string()].into());
+        let resolved = files(&[b], &[], false);
+        let ids = rv_lock::RepoIds::new();
+        assert_eq!(
+            super::plugin_drift(&entry, &without, &resolved, &ids, &repos, false),
+            Some("the plugin file g:x:1:jar differs from a resolution of the same inputs".into())
+        );
+        let held = recorded(files(&[c], &[b], false));
+        assert_eq!(
+            super::plugin_drift(&entry, &held, &resolved, &ids, &repos, false),
+            None
+        );
+        // Where the sets read the file without the POM, an origin added
+        // beside the row's would give it to them.
+        let mut pomless = files(&[c], &[], false);
+        pomless.artifacts[0].pom_sha256 = None;
+        pomless.artifacts[0].pom_repo_urls.clear();
+        let ids = rv_lock::RepoIds::new();
+        let check = |held: &rv_lock::PluginFiles| {
+            super::plugin_drift(&entry, held, &pomless, &ids, &repos, false)
+        };
+        assert_eq!(check(&files(&[c], &[], false)), None);
+        assert!(check(&files(&[c], &[b], false)).is_some());
+    }
+
+    /// A support POM beside a row that pins the same POM moves to the
+    /// row's own POM origin, which the export labels the path with anyway;
+    /// moved elsewhere it would give the POM to a set that reads a file of
+    /// its version there, which the row's pin does not show it read.
+    #[test]
+    fn a_support_pom_beside_a_pinned_row_keeps_the_sets_of_its_files() {
+        use rv_maven_types::{ArtifactCoord, Digest, Sha256};
+        const KEY: &str = "g:a:1";
+        let [a, b] = ["https://a.example/", "https://b.example/"];
+        let coordinate = ArtifactCoord::new("g", "a", "1", "jar", None);
+        let files = |pom_at: &str, file_set: &[&str]| {
+            let mut files = rv_lock::PluginFiles::new(Sha256::from_bytes(b"inputs"));
+            let mut row = rv_lock::LockArtifact::new(coordinate.clone(), b);
+            row.checksums = vec![Digest::Sha256(Sha256::from_bytes(b"jar"))];
+            row.pom_sha256 = Some(Sha256::from_bytes(b"pom"));
+            files.artifacts.push(row);
+            let mut reads_file = rv_lock::PluginSet::new("sha256:a", rv_lock::PluginRole::Plugin);
+            reads_file.artifacts.push(coordinate.clone());
+            reads_file.repo_urls = file_set.iter().map(ToString::to_string).collect();
+            let mut reads_pom = rv_lock::PluginSet::new("sha256:b", rv_lock::PluginRole::Plugin);
+            reads_pom.poms.push(KEY.to_string());
+            reads_pom.repo_urls = vec![a.into(), b.into()];
+            files.tables.sets = vec![reads_file, reads_pom];
+            (files.poms).insert(
+                KEY.to_string(),
+                rv_lock::SupportPom::new(pom_at, Sha256::from_bytes(b"pom")),
+            );
+            files
+        };
+        let entry = rv_lock::LockPlatform::new("linux-x86_64".parse().unwrap(), "");
+        let repos = known(&[a, b]);
+        let drift = |held, resolved| {
+            let ids = rv_lock::RepoIds::new();
+            super::plugin_drift(&entry, &held, &resolved, &ids, &repos, true)
+        };
+        assert_eq!(drift(files(b, &[a, b]), files(a, &[a, b])), None);
+        assert!(drift(files(a, &[a, b]), files(b, &[a, b])).is_some());
+        // An origin the sets add to the row labels it too, unless the sets
+        // read the file there without the POM.
+        let shared = |without: bool| {
+            let mut files = files(a, &[a, b]);
+            let tables = &mut files.tables;
+            (tables.shared_origins).insert(coordinate.clone(), [a.to_string()].into());
+            if without {
+                (tables.shared_without_pom).insert(coordinate.clone(), [a.to_string()].into());
+            }
+            files
+        };
+        assert_eq!(drift(shared(false), files(b, &[a, b])), None);
+        assert!(drift(shared(true), files(b, &[a, b])).is_some());
+    }
+
+    /// A parent the modules read from a repository the plugins do not
+    /// search, and the plugins from their own, passes where both read it
+    /// from Central now; one the plugins' sets no longer search fails.
+    #[test]
+    fn a_shared_parent_holds_only_the_plugins_origins_to_their_search_order() {
+        use rv_maven_types::{Gav, Sha256};
+        const KEY: &str = "g:p:1";
+        let [modules, plugins, central] = [
+            "https://m.example/",
+            "https://p.example/",
+            "https://z.example/",
+        ];
+        let mut entry = rv_lock::LockPlatform::new("linux-x86_64".parse().unwrap(), "");
+        let mut module = rv_lock::LockModule::new("pom.xml", Gav::new("g", "app", "1"), "jar");
+        module.support_poms.push(KEY.to_string());
+        entry.modules.push(module);
+        let files = |at: &str, shared: &[&str], searched: &[&str]| {
+            let mut files = rv_lock::PluginFiles::new(Sha256::from_bytes(b"inputs"));
+            let mut set = rv_lock::PluginSet::new("sha256:a", rv_lock::PluginRole::Plugin);
+            set.poms.push(KEY.to_string());
+            set.repo_urls = searched.iter().map(ToString::to_string).collect();
+            files.tables.sets.push(set);
+            (files.poms).insert(
+                KEY.to_string(),
+                rv_lock::SupportPom::new(at, Sha256::from_bytes(b"parent")),
+            );
+            if !shared.is_empty() {
+                let shared = shared.iter().map(ToString::to_string).collect();
+                files
+                    .tables
+                    .shared_pom_origins
+                    .insert(KEY.to_string(), shared);
+            }
+            files
+        };
+        let repos = known(&[modules, plugins, central]);
+        let drift = |searched: &[&str]| {
+            let held = files(modules, &[plugins], searched);
+            let resolved = files(central, &[], searched);
+            let ids = rv_lock::RepoIds::new();
+            super::plugin_drift(&entry, &held, &resolved, &ids, &repos, true)
+        };
+        assert_eq!(drift(&[plugins, central]), None);
+        assert!(drift(&[central]).is_some());
+    }
+
+    /// A plugin's range listed by another repository fails, though it took
+    /// the same version: the export lists the version under the recorded
+    /// repository, and the tables do not say which set read which list.
+    #[test]
+    fn a_plugin_range_listed_by_another_repository_fails() {
+        let [a, b, c] = [
+            "https://a.example/",
+            "https://b.example/",
+            "https://c.example/",
+        ];
+        let files = |version: &str, origin: &str| {
+            let mut files = rv_lock::PluginFiles::new(rv_maven_types::Sha256::from_bytes(b"in"));
+            let mut set = rv_lock::PluginSet::new("sha256:a", rv_lock::PluginRole::Plugin);
+            set.repo_urls = vec![a.into(), b.into()];
+            files.tables.sets.push(set);
+            files.tables.range_versions.push(rv_lock::RangeVersion {
+                group: "g".to_string(),
+                artifact: "d".to_string(),
+                version: version.to_string(),
+                origin: origin.to_string(),
+            });
+            files
+        };
+        let entry = rv_lock::LockPlatform::new("linux-x86_64".parse().unwrap(), "");
+        let repos = known(&[a, b, c]);
+        let drift = |version: &str, origin: &str| {
+            let ids = rv_lock::RepoIds::new();
+            super::plugin_drift(
+                &entry,
+                &files(version, origin),
+                &files("1", b),
+                &ids,
+                &repos,
+                true,
+            )
+        };
+        assert_eq!(drift("1", b), None);
+        assert!(drift("1", a).is_some());
+        assert!(drift("2", b).is_some());
+        assert!(drift("1", "https://undeclared.example/").is_some());
+        assert!(drift("1", c).is_some());
+    }
+
+    /// A declared repository serves a version only under its own policy,
+    /// though a resolution lists it among the repositories it searched, and
+    /// under every declaration at its URL; one only a resolution names
+    /// serves what that resolution read.
+    #[test]
+    fn a_declared_repository_serves_by_its_own_policy() {
+        let [snapshots, remote] = ["https://s.example/", "https://remote.example/"];
+        let mut resolved = rv_lock::PluginFiles::new(rv_maven_types::Sha256::from_bytes(b"in"));
+        let mut set = rv_lock::PluginSet::new("sha256:a", rv_lock::PluginRole::Plugin);
+        set.repo_urls = vec![snapshots.into(), remote.into()];
+        resolved.tables.sets.push(set);
+        let origins = || rv_lock::LockOrigins::for_root(std::path::Path::new("/project"));
+        let repos = super::PluginRepositories::of(
+            origins(),
+            vec![rv_repo::Repository::new(None, snapshots, false, true)],
+            Some(&resolved),
+        );
+        assert!(!repos.serves(snapshots, "1"));
+        assert!(repos.serves(snapshots, "1-SNAPSHOT"));
+        assert!(repos.serves(remote, "1"));
+        let both = super::PluginRepositories::of(
+            origins(),
+            vec![
+                rv_repo::Repository::new(None, snapshots, false, true),
+                rv_repo::Repository::new(None, snapshots, true, true),
+            ],
+            Some(&resolved),
+        );
+        assert!(!both.serves(snapshots, "1"));
     }
 
     /// A frozen check that holds a plugin at the version the lock took

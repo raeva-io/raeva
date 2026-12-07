@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use clap::Args;
 
 use rv_lock::Lockfile;
-use rv_maven_types::{CoordinateField, HashAlgorithm, layout, validate_coordinate_component};
+use rv_maven_types::{CoordinateField, layout, validate_coordinate_component};
 
 use crate::commands::{path_to_forward_slashes, write_atomic};
 use crate::error::{CliError, Result};
@@ -33,10 +33,9 @@ in .mvn/maven.config, with the project's absolute path:
   -Daether.trustedChecksumsSource.summaryFile.basedir=<project>/.mvn/checksums
   -Daether.trustedChecksumsSource.summaryFile.originAware=false
 
-Without the snapshots property, Maven checks no SNAPSHOT file. Use \
-SHA-256,SHA-1 as the algorithms when checksums.sha1 is written. Unless \
+Without the snapshots property, Maven checks no SNAPSHOT file. Unless \
 [plugins] lock = true in raeva.toml locks them, build plugins are not in \
-raeva.lock, nor without [plugins] trace what they download while they run, so \
+raeva.lock, nor without [plugins] record what they download while they run, so \
 -Daether.artifactResolver.postProcessor.trustedChecksums.failIfMissing=true \
 also refuses every plugin file Maven resolves. In a reactor, run package or a \
 later phase: before package, Maven resolves a sibling module to its \
@@ -52,16 +51,12 @@ pub(crate) fn run(_args: &ExportChecksumsArgs, session: &Session) -> Result<Repo
     // In the `.mvn` that `mvn` reads: one made in the project would move
     // its project directory there from a `.mvn` above.
     let mvn_dir = config.mvn_dir();
-    let (sha256_path, sha1_path) = write_checksums_files(&mvn_dir, &split)?;
-    let mut paths = vec![sha256_path];
-    if split.sha1_count > 0 {
-        paths.push(sha1_path);
-    }
-    let maven_properties = maven_properties(&mvn_dir.join("checksums"), &split);
+    let path = write_checksums_files(&mvn_dir, &split)?;
+    crate::restore::keep([]);
+    let maven_properties = maven_properties(&mvn_dir.join("checksums"));
     Ok(Report::data(ExportChecksumsReport {
-        sha256_count: split.sha256_count,
-        sha1_count: split.sha1_count,
-        paths,
+        count: split.count,
+        path,
         maven_properties,
     }))
 }
@@ -69,18 +64,12 @@ pub(crate) fn run(_args: &ExportChecksumsArgs, session: &Session) -> Result<Repo
 /// The `-D` options that make Maven 3.9 check its downloads and its local
 /// repository against the files in `basedir`. The summary files say nothing
 /// about the repository a file came from, hence `originAware=false`.
-fn maven_properties(basedir: &Path, split: &ChecksumFiles) -> Vec<String> {
-    let algorithms = if split.sha1_count > 0 {
-        "SHA-256,SHA-1"
-    } else {
-        "SHA-256"
-    };
+fn maven_properties(basedir: &Path) -> Vec<String> {
     vec![
         "-Daether.artifactResolver.postProcessor.trustedChecksums=true".to_string(),
         "-Daether.artifactResolver.postProcessor.trustedChecksums.snapshots=true".to_string(),
-        format!(
-            "-Daether.artifactResolver.postProcessor.trustedChecksums.checksumAlgorithms={algorithms}"
-        ),
+        "-Daether.artifactResolver.postProcessor.trustedChecksums.checksumAlgorithms=SHA-256"
+            .to_string(),
         "-Daether.trustedChecksumsSource.summaryFile=true".to_string(),
         format!(
             "-Daether.trustedChecksumsSource.summaryFile.basedir={}",
@@ -91,60 +80,45 @@ fn maven_properties(basedir: &Path, split: &ChecksumFiles) -> Vec<String> {
 }
 
 struct ExportChecksumsReport {
-    sha256_count: usize,
-    sha1_count: usize,
-    paths: Vec<PathBuf>,
+    count: usize,
+    path: PathBuf,
     maven_properties: Vec<String>,
 }
 
 impl CommandOutput for ExportChecksumsReport {
     fn to_json(&self) -> serde_json::Result<serde_json::Value> {
-        let paths: Vec<String> = self
-            .paths
-            .iter()
-            .map(|path| path_to_forward_slashes(path))
-            .collect();
         Ok(serde_json::json!({
-            "count": self.sha256_count + self.sha1_count,
-            "sha256_count": self.sha256_count,
-            "sha1_count": self.sha1_count,
-            "path": paths[0],
-            "paths": paths,
+            "count": self.count,
+            "path": path_to_forward_slashes(&self.path),
             "maven_properties": self.maven_properties,
         }))
     }
 
     fn render_human(&self, human: &mut Human<'_>) -> io::Result<()> {
-        let mut line = format!("Wrote {} SHA-256", self.sha256_count);
-        if self.sha1_count > 0 {
-            line.push_str(&format!(" and {} SHA-1", self.sha1_count));
-        }
-        line.push_str(if self.sha256_count + self.sha1_count == 1 {
-            " checksum"
-        } else {
-            " checksums"
-        });
-        human.success(line)?;
+        human.success(format!(
+            "Wrote {} SHA-256 {}",
+            self.count,
+            if self.count == 1 {
+                "checksum"
+            } else {
+                "checksums"
+            }
+        ))?;
         human.note("Maven 3.9 checks them when run with:")?;
         for property in &self.maven_properties {
             human.note(format!("  {property}"))?;
         }
-        // The paths are the result, on stdout under --quiet too, so
-        // `$(raeva --quiet export-checksums)` sees them.
-        for path in &self.paths {
-            human.line(path.display().to_string())?;
-        }
+        // The path is the result, on stdout under --quiet too, so
+        // `$(raeva --quiet export-checksums)` sees it.
+        human.line(self.path.display().to_string())?;
         Ok(())
     }
 }
 
-/// Split of checksum entries by algorithm, ready to write to the two
-/// Trusted Checksums summary files (`checksums.sha256`, `checksums.sha1`).
+/// The Trusted Checksums summary file `checksums.sha256`, ready to write.
 struct ChecksumFiles {
     sha256: String,
-    sha1: String,
-    sha256_count: usize,
-    sha1_count: usize,
+    count: usize,
 }
 
 #[derive(Default)]
@@ -183,12 +157,9 @@ impl SummaryLines {
 /// `SNAPSHOT` also the plain `-SNAPSHOT` copies, which Maven resolves when its
 /// settings name another repository id than the export's labels. Without the
 /// POMs, `failIfMissing` fails on the first one Maven reads. They also cover
-/// the build extension jars the modules pin. Each entry routes
-/// to the file matching its pin's algorithm, so a SHA-1-only repository keeps
-/// a complete checksum file rather than losing its SHA-1-pinned packages.
+/// the build extension jars the modules pin.
 fn build_checksums_files(lock: &Lockfile) -> Result<ChecksumFiles> {
     let mut sha256 = SummaryLines::default();
-    let mut sha1 = SummaryLines::default();
 
     let mut artifacts = BTreeMap::new();
     for platform in &lock.platforms {
@@ -209,7 +180,7 @@ fn build_checksums_files(lock: &Lockfile) -> Result<ChecksumFiles> {
             files.push(directory.clone());
         }
         for file_version in &files {
-            if let Some(checksum) = artifact.pin() {
+            if let Some(checksum) = artifact.sha256() {
                 let path = maven_repo_path_for(
                     coordinate.group_id(),
                     coordinate.artifact_id(),
@@ -218,12 +189,7 @@ fn build_checksums_files(lock: &Lockfile) -> Result<ChecksumFiles> {
                     coordinate.extension(),
                     coordinate.classifier(),
                 )?;
-                let lines = match checksum.algorithm() {
-                    HashAlgorithm::Sha256 => &mut sha256,
-                    HashAlgorithm::Sha1 => &mut sha1,
-                    HashAlgorithm::Md5 => unreachable!("raeva.lock refuses md5 checksums"),
-                };
-                lines.add(path, checksum.hex().to_string())?;
+                sha256.add(path, checksum.as_str().to_string())?;
             }
             if let Some(pom) = artifact.pom_sha256.as_ref() {
                 let path = maven_repo_path_for(
@@ -276,21 +242,19 @@ fn build_checksums_files(lock: &Lockfile) -> Result<ChecksumFiles> {
 
     Ok(ChecksumFiles {
         sha256: sha256.render(),
-        sha1: sha1.render(),
-        sha256_count: sha256.0.len(),
-        sha1_count: sha1.0.len(),
+        count: sha256.0.len(),
     })
 }
 
-/// Write the checksum files into `<mvn_dir>/checksums/`, creating the
-/// directories, and return the paths of the SHA-256 and SHA-1 files.
+/// Write the checksum file into `<mvn_dir>/checksums/`, creating the
+/// directories, and return its path.
 ///
 /// A cloned repository decides what `.mvn` holds, so a symbolic link (on
 /// Windows also a junction) at `.mvn`, `.mvn/checksums` or either file is
 /// refused: following it would let the repository point this write at any
-/// directory or file the user can write. Each file is replaced by an atomic
+/// directory or file the user can write. The file is replaced by an atomic
 /// rename, which never writes through a link at the file's own name.
-fn write_checksums_files(mvn_dir: &Path, split: &ChecksumFiles) -> Result<(PathBuf, PathBuf)> {
+fn write_checksums_files(mvn_dir: &Path, split: &ChecksumFiles) -> Result<PathBuf> {
     let checksums_dir = mvn_dir.join("checksums");
     real_directory(mvn_dir)?;
     real_directory(&checksums_dir)?;
@@ -302,29 +266,9 @@ fn write_checksums_files(mvn_dir: &Path, split: &ChecksumFiles) -> Result<(PathB
     // `checksums-sha256` is not picked up by Maven, so the Trusted
     // Checksums sidecar would be a silent no-op.
     let sha256_path = checksums_dir.join("checksums.sha256");
-    let sha1_path = checksums_dir.join("checksums.sha1");
     regular_file_or_missing(&sha256_path)?;
-    regular_file_or_missing(&sha1_path)?;
-
     write_atomic(&sha256_path, split.sha256.as_bytes())?;
-
-    // A lockfile produced against a SHA-1-only repository legitimately
-    // contains SHA-1 pins. Maven's Trusted Checksums read a parallel
-    // `checksums.sha1` file, so emit SHA-1-pinned entries there rather
-    // than dropping them and shipping a `checksums.sha256` file with
-    // missing rows.
-    if split.sha1_count > 0 {
-        write_atomic(&sha1_path, split.sha1.as_bytes())?;
-    } else {
-        // Avoid leaving a stale file from a previous run.
-        match fs::remove_file(&sha1_path) {
-            Err(err) if err.kind() != io::ErrorKind::NotFound => {
-                return Err(CliError::io_at(sha1_path)(err));
-            }
-            _ => {}
-        }
-    }
-    Ok((sha256_path, sha1_path))
+    Ok(sha256_path)
 }
 
 /// Create `path` as a directory unless it exists, and refuse it unless it is
@@ -372,8 +316,9 @@ fn is_link(metadata: &fs::Metadata) -> bool {
 fn refuse_link(path: &Path) -> CliError {
     CliError::Message(format!(
         "refusing to write checksums through {}: it is a symbolic link or junction; \
-         remove it and run `raeva export-checksums` again",
-        path.display()
+         remove it and run `{}` again",
+        path.display(),
+        crate::output::command_line("export-checksums")
     ))
 }
 
@@ -530,7 +475,7 @@ mod tests {
                 ),
             ]
         );
-        assert_eq!(split.sha256_count, 12);
+        assert_eq!(split.count, 12);
     }
 
     /// A parent the lock records only by its timestamped builds is written
@@ -578,9 +523,7 @@ mod tests {
     fn sha256_split(line_count: usize) -> ChecksumFiles {
         ChecksumFiles {
             sha256: "0".repeat(64) + "  g/a/1/a-1.jar\n",
-            sha1: String::new(),
-            sha256_count: line_count,
-            sha1_count: 0,
+            count: line_count,
         }
     }
 
@@ -656,12 +599,6 @@ mod tests {
         let err =
             write_checksums_files(&project.path().join(".mvn"), &sha256_split(1)).unwrap_err();
         assert!(err.to_string().contains("symbolic link"), "{err}");
-
-        // A stale sha1 link is refused before anything is written.
-        fs::remove_file(checksums.join("checksums.sha256")).unwrap();
-        symlink(&victim, checksums.join("checksums.sha1")).unwrap();
-        write_checksums_files(&project.path().join(".mvn"), &sha256_split(1)).unwrap_err();
-        assert!(!checksums.join("checksums.sha256").exists());
 
         assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1);

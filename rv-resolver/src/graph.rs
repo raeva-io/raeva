@@ -35,6 +35,22 @@ impl RepoRef {
     pub(crate) fn is(&self, repo: &Repository) -> bool {
         *self.url == *repo.url && self.id.as_deref() == repo.id.as_deref()
     }
+
+    /// Whether `repo` is asked for a SNAPSHOT build this repository's
+    /// metadata named: this repository alone, as Maven's artifact resolver
+    /// asks it, or, for a build raeva.lock pins and this run keeps
+    /// (`locked`), any at its URL, as a restore asks: the lock records the
+    /// URL, and each id reaches it with its own credential. Ask this
+    /// repository first; a frozen check, which reads no metadata, takes
+    /// the first declared at the URL as it.
+    pub(crate) fn asks_build(&self, repo: &Repository, locked: bool) -> bool {
+        match locked {
+            true => {
+                rv_repo::normalize_repo_url(&self.url) == rv_repo::normalize_repo_url(&repo.url)
+            }
+            false => self.is(repo),
+        }
+    }
 }
 
 /// A resolved artifact node. Group/artifact identifiers and `repo_url` are
@@ -54,6 +70,11 @@ pub(crate) struct Node {
     /// The repository whose metadata named this SNAPSHOT build. As in
     /// Maven, the build's files come from it alone.
     pub build_repo: Option<RepoRef>,
+    /// The build `coord` names when its version is one a `SNAPSHOT`
+    /// resolved to through its metadata, which may name a build Maven reads
+    /// as a release, such as JitPack's `main-0d99b1a098-1` of
+    /// `main-SNAPSHOT`.
+    pub snapshot: Option<rv_maven_types::SnapshotStamp>,
     /// Per-path admitted transitive repositories in effect at this node.
     pub repos: crate::context::RepoContext,
     pub checksum: Option<Sha256>,

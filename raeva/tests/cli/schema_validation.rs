@@ -50,7 +50,7 @@ fn lock_schema_rejects_hostile_rows() {
     let mut document = serde_json::to_value(document).expect("convert lock to JSON value");
     document["resolution"] = json!({
         "ambient_inputs": ["java.version"],
-        "command_line": ["-DskipTests", "-P!dev"],
+        "command_line": ["-DskipTests", "-Dlib.flag"],
     });
     let schema = validator(RAEVA_LOCK_SCHEMA);
     assert!(schema.is_valid(&document));
@@ -132,8 +132,8 @@ fn lock_schema_rejects_hostile_rows() {
         ["/resolution", { "command_line": ["-Xmx1g"] }],
         ["/resolution", { "command_line": ["-DskipTests=true"] }],
         ["/resolution", { "command_line": ["-D"] }],
-        ["/resolution", { "command_line": ["-Pci\u{1b}[31m"] }],
-        ["/resolution", { "command_line": ["-Pci\u{e0001}"] }],
+        ["/resolution", { "command_line": ["-Dci\u{1b}[31m"] }],
+        ["/resolution", { "command_line": ["-Pci"] }],
         ["/resolution", { "command_line": ["-Da b"] }],
         ["", { "metadata": { "future_key": "x" } }],
         ["/resolution", { "ambient_inputs": ["jdk:[17,)"] }],
@@ -227,6 +227,37 @@ fn lock_schema_rejects_hostile_rows() {
         assert_eq!(schema.is_valid(&lock), valid, "{count}");
         fs::write(&path, toml::to_string(&lock).expect("lock as TOML")).expect("write lock");
         assert_eq!(rv_lock::Lockfile::read(&path).is_ok(), valid, "{count}");
+    }
+    let set_coordinates = |role: &str, coordinate: &str| {
+        let mut plugins = document.clone();
+        plugins["platforms"][0]["plugins"] = json!({
+            "inputs": "a".repeat(64),
+            "sets": [{"key": format!("sha256:{}", "a".repeat(64)), "role": role, "coordinates": [coordinate]}],
+        });
+        schema.is_valid(&plugins)
+    };
+    for (role, coordinate, valid) in [
+        ("plugin", "g:p:1.0", true),
+        ("processor-path", "g:a:jar:1", true),
+        ("test-provider", "g:a:jar:tests:1", true),
+        ("processor-path", "g:a:a%3Ab%20c%25:1", true),
+        ("processor-path", "g:a:a b:1", false),
+        ("processor-path", "g:a:50%:1", false),
+        ("plugin", "https://ci:s3cret@repo.example/m2/", false),
+        (
+            "processor-path",
+            "https://ci:s3cret@repo.example/m2/",
+            false,
+        ),
+        ("plugin", "g:p:jar:1", false),
+        ("processor-path", "g:a:1", false),
+        ("plugin", "g:p:", false),
+    ] {
+        assert_eq!(
+            set_coordinates(role, coordinate),
+            valid,
+            "{role} {coordinate}"
+        );
     }
     let mut lock = document.clone();
     lock["resolution"]["ambient_inputs"] = json!([

@@ -3,6 +3,7 @@
 pub mod fixtures;
 pub mod golden;
 pub mod http;
+pub mod launcher;
 pub mod net;
 pub mod tls;
 
@@ -48,6 +49,20 @@ pub fn capture_warnings(body: impl FnOnce()) -> String {
     with_default(subscriber, body);
     let bytes = std::mem::take(&mut *log.0.lock().unwrap_or_else(PoisonError::into_inner));
     String::from_utf8(bytes).expect("UTF-8 log")
+}
+
+/// A zip archive without entries whose comment is `text`: a jar raeva
+/// takes without a checksum file, whose bytes differ with `text`.
+pub fn jar(text: &[u8]) -> Vec<u8> {
+    let mut body = b"PK\x05\x06".to_vec();
+    body.extend([0; 16]);
+    body.extend(
+        u16::try_from(text.len())
+            .expect("a zip comment")
+            .to_le_bytes(),
+    );
+    body.extend(text);
+    body
 }
 
 #[derive(Clone, Default)]

@@ -50,6 +50,12 @@ pub(crate) struct ResolutionKeys {
     /// plugin the lineage declares outside its profiles or binds by its
     /// packaging; `None` otherwise.
     plugins: Option<HashSet<String>>,
+    /// The `g:a` of each plugin the lineage manages with a version outside
+    /// its profiles, or the super POM manages.
+    versioned: HashSet<String>,
+    /// The `g:a` of each plugin a profile of the lineage that may be active
+    /// declares.
+    profiles_run: HashSet<String>,
     /// When only a profile that changes the build extensions counts, the
     /// `g:a` of each plugin the lineage gives an `<extensions>` value
     /// anywhere.
@@ -97,6 +103,8 @@ impl ResolutionKeys {
             names: HashSet::new(),
             role,
             plugins: None,
+            versioned: HashSet::new(),
+            profiles_run: HashSet::new(),
             extensions: None,
             reaching: HashMap::new(),
             all_reach: true,
@@ -242,16 +250,20 @@ impl ResolutionKeys {
         // Only the input POM's: Maven does not inherit `<prerequisites>`.
         let prerequisites =
             (chain.first()).and_then(|pom| pom.prerequisites.as_ref()?.maven.as_deref());
+        // An unprefixed name reads a property of that name first.
+        let property_first = ctx.properties.contains_key("prerequisites.maven")
+            || (chain.iter()).any(|pom| pom.properties.get("prerequisites.maven").is_some());
         let drain = |keys: &mut Self, pending: &mut Vec<String>| {
             while let Some(name) = pending.pop() {
                 for value in definitions.get(name.as_str()).into_iter().flatten() {
                     keys.read(value, pending);
                 }
-                if matches!(
-                    name.as_str(),
-                    "project.prerequisites.maven" | "pom.prerequisites.maven"
-                ) && let Some(value) = prerequisites
-                {
+                let reads_prerequisite = match name.as_str() {
+                    "project.prerequisites.maven" | "pom.prerequisites.maven" => true,
+                    "prerequisites.maven" => !property_first,
+                    _ => false,
+                };
+                if reads_prerequisite && let Some(value) = prerequisites {
                     keys.read(value, pending);
                 }
                 for value in build_field(&name)
@@ -330,10 +342,12 @@ impl ResolutionKeys {
 
     /// Whether `profile` changes what a build that locks its plugins
     /// resolves: it declares plugin repositories, a default goal, a plugin
-    /// the build would not run otherwise, or for a plugin the build runs,
-    /// or manages one for, a version, dependencies, an `<extensions>` value
-    /// or a parameter plugin resolution reads. One that only configures a
-    /// plugin the build runs anyway does not.
+    /// the build would not run otherwise, for a plugin the build or another
+    /// profile that may be active runs, or manages one for, a version,
+    /// dependencies, an `<extensions>` value or a parameter plugin
+    /// resolution reads, or manages without a version a plugin the build
+    /// does not run and nothing else manages with one. One that only
+    /// configures a plugin the build runs anyway does not.
     fn changes_plugins(&self, profile: &Profile) -> bool {
         let Some(known) = &self.plugins else {
             return false;
@@ -362,13 +376,27 @@ impl ResolutionKeys {
             holds_key(known, &key)
                 || (sections.plugins.iter()).any(|own| same_key(&own.key(), &key))
         };
+        // Another profile may run it where this one manages it.
+        let may_run = |sections: &BuildPlugins, plugin: &Plugin| {
+            runs(sections, plugin) || holds_key(&self.profiles_run, &plugin.key())
+        };
+        // Maven gives a managed plugin without a version that the build
+        // does not run, and nothing else manages with one, the version its
+        // metadata leads to.
+        let resolved_alone = |sections: &BuildPlugins, plugin: &Plugin| {
+            plugin.version.is_none()
+                && !runs(sections, plugin)
+                && !self.versioned.contains(&plugin.key())
+        };
         !profile.plugin_repositories.is_empty()
             || profile.build.default_goal.is_some()
             || profile.plugins.as_deref().is_some_and(|sections| {
                 (sections.plugins.iter())
                     .any(|plugin| changes(plugin) || !known.contains(&plugin.key()))
-                    || (sections.plugin_management.iter())
-                        .any(|plugin| changes(plugin) && runs(sections, plugin))
+                    || (sections.plugin_management.iter()).any(|plugin| {
+                        (changes(plugin) && may_run(sections, plugin))
+                            || resolved_alone(sections, plugin)
+                    })
             })
     }
 
@@ -383,6 +411,11 @@ impl ResolutionKeys {
         pending: &mut Vec<String>,
     ) {
         let mut known: HashSet<String> = HashSet::new();
+        // A profile that `-P` or a condition may activate.
+        let may_activate = |profile: &&Profile| {
+            !ctx.inactive_profiles.contains(&profile.id)
+                && (profile.activation.is_some() || ctx.active_profiles.contains(&profile.id))
+        };
         fn sections(pom: &Pom) -> impl Iterator<Item = &BuildPlugins> {
             let profiles = (pom.profiles.iter()).filter_map(|profile| profile.plugins.as_deref());
             pom.plugins.as_deref().into_iter().chain(profiles)
@@ -394,14 +427,31 @@ impl ResolutionKeys {
             self.extensions = Some(marked.map(Plugin::key).collect());
         }
         let packaging = (chain.first()).and_then(|pom| pom.packaging.as_deref());
-        let mode = ctx.environment.maven_mode();
-        let bound = crate::plugin::lifecycle::lifecycle_plugins(packaging.unwrap_or("jar"), mode);
+        let bound = crate::plugin::lifecycle::lifecycle_plugins(
+            packaging.unwrap_or("jar"),
+            ctx.environment.maven_release(),
+        );
         let release = crate::plugin::lifecycle::super_pom_release_plugins(ctx);
         let release = release.map(|(plugins, _)| plugins).unwrap_or_default();
         known.extend((bound.into_iter().flatten().chain(release)).map(|plugin| plugin.key()));
+        let super_pom =
+            crate::plugin::lifecycle::super_pom_plugin_management(ctx.environment.maven_release());
+        self.versioned.extend(super_pom.iter().map(Plugin::key));
         for pom in chain {
             let own = pom.plugins.as_deref();
             known.extend((own.into_iter()).flat_map(|own| own.plugins.iter().map(Plugin::key)));
+            let profiles = (pom.profiles.iter()).filter(may_activate);
+            self.profiles_run.extend(
+                profiles
+                    .filter_map(|profile| profile.plugins.as_deref())
+                    .flat_map(|sections| sections.plugins.iter().map(Plugin::key)),
+            );
+            let managed = own.into_iter().flat_map(|own| &own.plugin_management);
+            self.versioned.extend(
+                managed
+                    .filter(|plugin| plugin.version.is_some())
+                    .map(Plugin::key),
+            );
             for sections in sections(pom) {
                 let plugins = sections.plugins.iter().chain(&sections.plugin_management);
                 for plugin in plugins {
@@ -440,10 +490,16 @@ impl ResolutionKeys {
                 .cloned()
                 .collect();
             self.read_repositories(&repositories, pending);
-            if let Some(goal) = pom.build.default_goal.as_ref()
-                && self.extensions.is_none()
-            {
-                self.read(goal, pending);
+            if self.extensions.is_none() {
+                let profiles = (pom.profiles.iter())
+                    .filter(may_activate)
+                    .map(|profile| &profile.build.default_goal);
+                for goal in std::iter::once(&pom.build.default_goal)
+                    .chain(profiles)
+                    .flatten()
+                {
+                    self.read(goal, pending);
+                }
             }
         }
         self.plugins = Some(known);
@@ -630,6 +686,7 @@ impl ResolutionKeys {
                 declared_url: _,
                 url_reads: _,
                 id_reads: _,
+                written_url_expression: _,
                 layout: _,
                 written_layout,
             } = repository;
@@ -654,18 +711,8 @@ impl ResolutionKeys {
 
     fn read(&mut self, text: &str, pending: &mut Vec<String>) {
         for name in expression_names(text) {
-            let mut add = |name: &str| {
-                if self.names.insert(name.to_string()) {
-                    pending.push(name.to_string());
-                }
-            };
-            add(name);
-            // `${project.properties.x}` and `${pom.properties.x}` read `x`.
-            if let Some(key) = name
-                .strip_prefix("project.properties.")
-                .or_else(|| name.strip_prefix("pom.properties."))
-            {
-                add(key);
+            if self.names.insert(name.to_string()) {
+                pending.push(name.to_string());
             }
         }
     }
@@ -931,11 +978,7 @@ fn filled(
         open: HashSet<String>,
     }
     impl Walk<'_> {
-        fn verdict(&mut self, name: &str) -> Verdict {
-            let key = name
-                .strip_prefix("project.properties.")
-                .or_else(|| name.strip_prefix("pom.properties."))
-                .unwrap_or(name);
+        fn verdict(&mut self, key: &str) -> Verdict {
             if let Some(known) = self.known.get(key) {
                 return *known;
             }
@@ -1744,7 +1787,8 @@ mod tests {
 
     /// In a build that locks its plugins, a project profile that changes
     /// what the plugin resolution reads is an input; one that configures a
-    /// plugin the build runs anyway, or manages one it does not run, is not.
+    /// plugin the build runs anyway, or manages one it does not run with a
+    /// version, is not.
     /// Read for the build extensions, only a profile that adds one, sets
     /// the version of one or a property it reads, is. A coordinate written
     /// with `${...}` may name any plugin.
@@ -1888,6 +1932,169 @@ mod tests {
         assert_eq!(relevant(PluginModel::All), [true, true, false]);
         assert_eq!(relevant(PluginModel::Extensions), [false; 3]);
         assert_eq!(relevant(PluginModel::Off), [false; 3]);
+    }
+
+    /// With the plugins locked, a profile that manages a plugin without a
+    /// version the build does not run is an input, as Maven gives such a
+    /// plugin the version its metadata leads to, and so is one that sets a
+    /// property the default goal of a profile that may be active reads.
+    #[test]
+    fn a_versionless_managed_plugin_or_a_profile_goal_property_is_a_plugin_build_input() {
+        let mut pom = Pom::parse_with_plugins(
+            "<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version>\
+             <profiles><profile><id>managed</id><activation><jdk>[21,)</jdk></activation>\
+             <build><pluginManagement><plugins><plugin><groupId>t</groupId>\
+             <artifactId>check</artifactId></plugin></plugins></pluginManagement></build>\
+             </profile><profile><id>build</id><build><defaultGoal>${task}</defaultGoal>\
+             </build></profile><profile><id>task</id><activation><jdk>[21,)</jdk>\
+             </activation><properties><task>t:check:1:run</task></properties></profile>\
+             </profiles></project>",
+        )
+        .unwrap();
+        pom.load_plugins().unwrap();
+        let relevant = |plugins, ctx: &ActivationContext| {
+            let keys = super::ResolutionKeys::of_lineage(
+                std::slice::from_ref(&pom),
+                ctx,
+                super::LineageRole::Project,
+                plugins,
+            );
+            (pom.profiles.iter())
+                .map(|profile| keys.is_relevant(profile))
+                .collect::<Vec<_>>()
+        };
+        let build = ActivationContext {
+            active_profiles: vec!["build".to_string()],
+            ..ActivationContext::default()
+        };
+        assert_eq!(relevant(PluginModel::All, &build), [true, true, true]);
+        assert_eq!(relevant(PluginModel::Off, &build), [false; 3]);
+        // A profile that is never active reads no goal.
+        let idle = ActivationContext::default();
+        assert_eq!(relevant(PluginModel::All, &idle), [true, true, false]);
+        let mut off = build.clone();
+        off.inactive_profiles = vec!["build".to_string()];
+        assert_eq!(relevant(PluginModel::All, &off), [true, true, false]);
+    }
+
+    /// With the plugins locked, a profile that manages, at a version or
+    /// with dependencies, a plugin only another profile declares is an
+    /// input where that profile may be active, through `-P` or a condition,
+    /// and not where it is disabled or nothing can activate it.
+    #[test]
+    fn managing_a_plugin_another_profile_runs_is_a_plugin_build_input() {
+        let mut pom = Pom::parse_with_plugins(
+            "<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version>\
+             <profiles><profile><id>runs</id><build><plugins><plugin><groupId>t</groupId>\
+             <artifactId>x</artifactId><version>1</version></plugin></plugins></build>\
+             </profile><profile><id>jdk</id><activation><jdk>[21,)</jdk></activation>\
+             <build><plugins><plugin><groupId>t</groupId><artifactId>y</artifactId>\
+             </plugin></plugins></build></profile><profile><id>x</id><activation>\
+             <jdk>[17,)</jdk></activation><build><pluginManagement><plugins><plugin>\
+             <groupId>t</groupId><artifactId>x</artifactId><version>2</version></plugin>\
+             </plugins></pluginManagement></build></profile><profile><id>y</id>\
+             <activation><jdk>[17,)</jdk></activation><build><pluginManagement><plugins>\
+             <plugin><groupId>t</groupId><artifactId>y</artifactId><dependencies>\
+             <dependency><groupId>t</groupId><artifactId>d</artifactId><version>1</version>\
+             </dependency></dependencies><version>1</version></plugin></plugins>\
+             </pluginManagement></build></profile></profiles></project>",
+        )
+        .unwrap();
+        pom.load_plugins().unwrap();
+        let relevant = |ctx: &ActivationContext| {
+            let keys = super::ResolutionKeys::of_lineage(
+                std::slice::from_ref(&pom),
+                ctx,
+                super::LineageRole::Project,
+                PluginModel::All,
+            );
+            (pom.profiles.iter())
+                .map(|profile| keys.is_relevant(profile))
+                .collect::<Vec<_>>()
+        };
+        let selected = ActivationContext {
+            active_profiles: vec!["runs".to_string()],
+            ..ActivationContext::default()
+        };
+        assert_eq!(relevant(&selected), [true, true, true, true]);
+        assert_eq!(
+            relevant(&ActivationContext::default()),
+            [true, true, false, true]
+        );
+        let disabled = ActivationContext {
+            inactive_profiles: vec!["runs".to_string(), "jdk".to_string()],
+            ..ActivationContext::default()
+        };
+        assert_eq!(relevant(&disabled), [true, true, false, false]);
+    }
+
+    /// A profile that manages a plugin without a version changes nothing
+    /// where the POM, a parent or the super POM manages it with one.
+    #[test]
+    fn a_versionless_managed_plugin_with_a_version_elsewhere_is_not_an_input() {
+        let profile = "<profiles><profile><id>jdk</id><activation><jdk>[21,)</jdk>\
+            </activation><build><pluginManagement><plugins><plugin><groupId>t</groupId>\
+            <artifactId>check</artifactId><configuration><x>1</x></configuration></plugin>\
+            <plugin><artifactId>maven-antrun-plugin</artifactId></plugin></plugins>\
+            </pluginManagement></build></profile></profiles>";
+        let managed = "<build><pluginManagement><plugins><plugin><groupId>t</groupId>\
+            <artifactId>check</artifactId><version>1</version></plugin></plugins>\
+            </pluginManagement></build>";
+        let parse = |text: &str| {
+            let mut pom = Pom::parse_with_plugins(text).unwrap();
+            pom.load_plugins().unwrap();
+            pom
+        };
+        let own = parse(&format!(
+            "<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version>\
+             {managed}{profile}</project>"
+        ));
+        let child = parse(&format!(
+            "<project><parent><groupId>g</groupId><artifactId>p</artifactId>\
+             <version>1</version></parent><artifactId>a</artifactId>{profile}</project>"
+        ));
+        let parent = parse(&format!(
+            "<project><groupId>g</groupId><artifactId>p</artifactId><version>1</version>\
+             <packaging>pom</packaging>{managed}</project>"
+        ));
+        for (case, chain) in [("own", vec![own]), ("parent", vec![child, parent])] {
+            let keys = super::ResolutionKeys::of_lineage(
+                &chain,
+                &ActivationContext::default(),
+                super::LineageRole::Project,
+                PluginModel::All,
+            );
+            assert!(!keys.is_relevant(&chain[0].profiles[0]), "{case}");
+        }
+    }
+
+    /// A profile that sets a property the Maven prerequisite reads is an
+    /// input where a dependency reads the prerequisite unprefixed, unless a
+    /// property of that name answers first.
+    #[test]
+    fn a_property_read_through_an_unprefixed_maven_prerequisite_is_an_input() {
+        for (properties, expected) in [
+            ("", true),
+            ("<prerequisites.maven>1</prerequisites.maven>", false),
+        ] {
+            let pom = Pom::parse(&format!(
+                "<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version>\
+                 <prerequisites><maven>${{v}}</maven></prerequisites><properties><v>1</v>\
+                 {properties}</properties><profiles><profile><id>ci</id><activation>\
+                 <jdk>[21,)</jdk></activation><properties><v>2</v></properties></profile>\
+                 </profiles><dependencies><dependency><groupId>g</groupId>\
+                 <artifactId>lib</artifactId><version>${{prerequisites.maven}}</version>\
+                 </dependency></dependencies></project>"
+            ))
+            .unwrap();
+            let keys = super::ResolutionKeys::of_lineage(
+                std::slice::from_ref(&pom),
+                &ActivationContext::default(),
+                super::LineageRole::Project,
+                PluginModel::Off,
+            );
+            assert_eq!(keys.is_relevant(&pom.profiles[0]), expected, "{properties}");
+        }
     }
 
     /// `${lib.${flavor}}` is the one name `lib.${flavor`, so a profile that

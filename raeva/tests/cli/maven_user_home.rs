@@ -570,7 +570,7 @@ fn assert_refuses(output: &std::process::Output, case: &str, needle: &str) {
 
 /// A1: a byte that is not UTF-8 elsewhere in a JVM option variable leaves
 /// its `-Duser.home` as `mvn` passes it, which Maven 3.9.12 and 3.10.0
-/// read; 0.6.0 took the variable as unset.
+/// read; the variable is not taken as unset.
 #[cfg(unix)]
 #[test]
 fn a_user_home_beside_bytes_that_are_not_utf8_is_read() {
@@ -655,9 +655,8 @@ fn maven_310_writes_an_ampersand_directory_in_as_sed_does() {
 
 /// `mvn` passes `MAVEN_ARGS`, as the mavenrc files leave it, before its
 /// own arguments, so a `-s` there chooses the settings file Maven reads,
-/// even over the command line's, and raeva reads that file; 0.6.0 refused
-/// it even beside the same `-s` on raeva's command line. A `-gs` there
-/// refuses.
+/// even over the command line's, and raeva reads that file, also beside
+/// the same `-s` on raeva's command line. A `-gs` there refuses.
 #[test]
 fn a_settings_file_in_maven_args_is_read() {
     let (base, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

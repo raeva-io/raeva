@@ -1,0 +1,26 @@
+# Each MavenChange of rv-maven-model/src/maven_release.rs, the probes.py
+# probe whose result it changes (- for none), the first release that has it
+# and the first after that does not (- for none). A test there fails when a
+# change has no row or its releases differ from MavenRelease::has, and
+# probes.py expects exactly these differences between the releases it runs.
+BuildsFollowed                          -                   3.9.1   -
+CommandLineInterpolated                 -                   3.9.2   -
+MavenConfigUtf8                         -                   3.9.12  -
+ProjectBasedirInFileActivation          -                   3.9.5   -
+ActivationConditionsInterpolated        -                   3.9.7   -
+OsVersionAsWritten                      -                   3.9.7   -
+OsConditionsReadUserProperties          os-override         3.9.7   -
+OsConditionsCaseSensitive               -                   3.9.7   3.9.8
+DuplicateProfileIdsShareActivation      repeated-id         3.9.7   3.9.8
+PluginJavaPrerequisite                  -                   3.9.12  -
+PluginJavaEightInRanges                 -                   3.9.13  -
+ProjectPluginGroups                     -                   3.9.12  -
+PrefixMetadataFirst                     -                   3.9.12  3.9.16
+PrefixNamedPluginsFirst                 -                   3.9.16  -
+RangeCandidatesExpanded                 -                   3.10.1  -
+RepositoryProfilesWithoutOwnProperties  -                   3.10.1  -
+FullInterpolationActivatesProfiles      -                   3.10.1  -
+UninheritedPluginNeedsExecution         -                   3.10.2  -
+DependencyImportsApart                  -                   3.10.2  -
+CoreMappingsBeatExtensions              lifecycle-mapping   3.10.1  3.10.2
+RootDirectoryPrefixedOnly               root-directory      3.10.1  -

@@ -247,7 +247,7 @@ impl SessionModels {
         self.workspace.sorted(&edges, &plugins)
     }
 
-    /// What Maven 3.9's session cache holds for the import `bom` for module
+    /// What Maven's session cache holds for the import `bom` for module
     /// `index`: Maven builds every project before it collects a graph, so
     /// a project build sees the imports of the project builds before it,
     /// and anything later sees those of every project build. What a graph

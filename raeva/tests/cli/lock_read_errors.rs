@@ -1,15 +1,17 @@
 //! Exit codes when raeva.lock cannot be read as a file.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 
 use crate::common::{assert_status, raeva_command, temp_project, write_empty_pom};
 
 /// An unreadable raeva.lock is a local IO failure (exit 1, code IO), not a
 /// configuration problem. Scripts that treat CONFIG as "edit raeva.toml" must
 /// not see permission errors there.
+#[cfg(unix)]
 #[test]
 fn an_unreadable_lockfile_exits_1_with_io() {
+    use std::os::unix::fs::PermissionsExt;
+
     let (project, home) = temp_project();
     write_empty_pom(&project.path().join("pom.xml"));
     let synced = raeva_command(project.path(), home.path())
@@ -206,7 +208,7 @@ fn a_missing_lockfile_sync_cannot_create_does_not_ask_for_a_sync() {
         assert_eq!(envelope["hints"], serde_json::json!([]), "{envelope}");
     }
     let old = project.path().join("old.lock");
-    fs::write(&old, "schema_version = 10\n").expect("write old lock");
+    fs::write(&old, "schema_version = 11\n").expect("write old lock");
     let missing = project.path().join("nowhere");
     let envelope = raeva(&missing, &["--json", "lock", "diff", old.to_str().unwrap()]);
     assert_eq!(envelope["code"], "CONFIG", "{envelope}");
@@ -217,6 +219,38 @@ fn a_missing_lockfile_sync_cannot_create_does_not_ask_for_a_sync() {
             .contains(&format!("project root not found: {}", missing.display())),
         "{envelope}"
     );
+}
+
+/// A lock `lock diff` is given that is not the project's own names its
+/// path, and no hint has the project's raeva.lock rewritten for it.
+#[test]
+fn a_lock_diff_input_another_project_holds_is_named_without_a_sync() {
+    let (project, home) = temp_project();
+    write_empty_pom(&project.path().join("pom.xml"));
+    let other = tempfile::TempDir::new().unwrap();
+    write_empty_pom(&other.path().join("pom.xml"));
+    let old = other.path().join("raeva.lock");
+    for text in [
+        "schema_version = 10\n",
+        "schema_version = 11\n[[platforms]\n",
+    ] {
+        fs::write(&old, text).unwrap();
+        let output = raeva_command(project.path(), home.path())
+            .args(["--json", "lock", "diff", old.to_str().unwrap()])
+            .output()
+            .expect("raeva");
+        assert_status(&output, 3, text);
+        let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(envelope["code"], "LOCKFILE_INVALID", "{envelope}");
+        assert!(
+            (envelope["error"].as_str().unwrap()).contains(&old.display().to_string()),
+            "{envelope}"
+        );
+        assert!(
+            !envelope["hints"].to_string().contains("sync"),
+            "{envelope}"
+        );
+    }
 }
 
 /// `--frozen` beside a raeva.lock but no pom.xml is the wrong directory, as

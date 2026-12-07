@@ -219,9 +219,11 @@ struct PoolKey {
 /// DependencyResolutionSkipper with its default GACE key: the first node
 /// of an artifact expanded is taken to win, a later one at another version
 /// is not expanded, and one at the same version only where it is further
-/// left than the one expanded.
+/// left than the one expanded. From Maven 3.10.1 a node a range asked for
+/// is expanded at any version and taken for no artifact's winner version.
 #[derive(Default)]
 struct Skipper {
+    expands_ranges: bool,
     coordinates: HashMap<usize, (usize, usize)>,
     sequences: HashMap<usize, usize>,
     forced: HashSet<usize>,
@@ -231,15 +233,23 @@ struct Skipper {
 }
 
 impl Skipper {
-    /// Whether to skip `node` of `artifact`, below `parents`.
-    fn skip(&mut self, node: usize, artifact: &ArtifactKey, parents: &[usize]) -> bool {
+    /// Whether to skip `node` of `artifact`, below `parents`; `ranged` when
+    /// a range or `[x]` asked for it.
+    fn skip(
+        &mut self,
+        node: usize,
+        artifact: &ArtifactKey,
+        parents: &[usize],
+        ranged: bool,
+    ) -> bool {
         let depth = parents.len() + 1;
         let sequence = self.sequences.entry(depth).or_default();
         *sequence += 1;
         let coordinate = (depth, *sequence);
         self.coordinates.insert(node, coordinate);
-        let conflict = (self.winner_versions.get(&artifact.key))
-            .is_some_and(|version| *version != artifact.version);
+        let conflict = !(ranged && self.expands_ranges)
+            && (self.winner_versions.get(&artifact.key))
+                .is_some_and(|version| *version != artifact.version);
         let resolve = if conflict {
             false
         } else if self.winners.contains(artifact) {
@@ -266,12 +276,14 @@ impl Skipper {
 
     /// Take `artifact`, at the end of `path`, for the winner, unless it is
     /// below a node expanded only as a duplicate; whether it took it.
-    fn cache(&mut self, artifact: &ArtifactKey, path: &[usize]) -> bool {
+    fn cache(&mut self, artifact: &ArtifactKey, path: &[usize], ranged: bool) -> bool {
         if path.iter().any(|node| self.forced.contains(node)) {
             return false;
         }
         self.winners.insert(artifact.clone());
-        (self.winner_versions).insert(artifact.key.clone(), Arc::clone(&artifact.version));
+        if !(ranged && self.expands_ranges) {
+            (self.winner_versions).insert(artifact.key.clone(), Arc::clone(&artifact.version));
+        }
         true
     }
 }
@@ -317,6 +329,8 @@ struct Walk<'s, 'a, B: Backend> {
     /// what they exclude.
     root_declared: HashSet<(String, String)>,
     root_excludes: Vec<ExclusionKey>,
+    /// The root's management, for what the backend reads ahead.
+    ahead_management: Arc<super::Management>,
 }
 
 impl<'s, 'a, B: Backend> Walk<'s, 'a, B> {
@@ -341,6 +355,7 @@ impl<'s, 'a, B: Backend> Walk<'s, 'a, B> {
                 optional: false,
                 repo_url: None,
                 build_repo: None,
+                snapshot: None,
                 repos: RepoContext::default(),
                 checksum: None,
                 local: false,
@@ -364,12 +379,16 @@ impl<'s, 'a, B: Backend> Walk<'s, 'a, B> {
             first_system: HashMap::new(),
             errors: Vec::new(),
             pool: HashMap::new(),
-            skipper: Skipper::default(),
+            skipper: Skipper {
+                expands_ranges: solver.backend.expands_range_candidates(),
+                ..Skipper::default()
+            },
             next_declared_at: 0,
             hinting: false,
             hinted_artifacts: HashSet::new(),
             root_declared: HashSet::new(),
             root_excludes: Vec::new(),
+            ahead_management: Arc::new(solver.management.clone()),
         };
         let parents: Arc<[usize]> = Arc::from([ROOT]);
         let exclusions: Arc<[ExclusionKey]> = Arc::from(Vec::new());
@@ -511,7 +530,15 @@ impl<'s, 'a, B: Backend> Walk<'s, 'a, B> {
             }
             Ok(requirement) => {
                 if let Some(coord) = fixed_coord(dependency, requirement, &self.types) {
-                    backend.prefetch_project(&coord, repos);
+                    let exclusions =
+                        extend_exclusions(&pending.item.exclusions, &dependency.exclusions, false);
+                    // Nothing below a type that carries its dependencies is read.
+                    if follows(dependency, &self.types) {
+                        let management = &self.ahead_management;
+                        backend.prefetch_project_ahead(&coord, repos, management, exclusions);
+                    } else {
+                        backend.prefetch_project(&coord, repos);
+                    }
                     let scope = self.derived_scope(&pending.parents, &pending.item);
                     if self.kept_artifact(pending)
                         && !names_property(&coord)
@@ -1113,6 +1140,8 @@ impl<'s, 'a, B: Backend> Walk<'s, 'a, B> {
         let artifact = dep.artifact();
         let parents = Arc::clone(&dep.parents);
         let with_node: Arc<[usize]> = parents.iter().copied().chain([node]).collect();
+        let ranged =
+            (self.tree.nodes[node].entry.as_ref()).is_some_and(|entry| entry.hard.is_some());
         let project = (dep.project.as_ref())
             .filter(|project| {
                 !dep.childless
@@ -1122,8 +1151,8 @@ impl<'s, 'a, B: Backend> Walk<'s, 'a, B> {
             .map(|project| Arc::clone(&project.project));
         let Some(project) = project else {
             if !self.depth_first
-                && !self.skipper.skip(node, &artifact, &parents)
-                && self.skipper.cache(&artifact, &with_node)
+                && !self.skipper.skip(node, &artifact, &parents, ranged)
+                && self.skipper.cache(&artifact, &with_node, ranged)
             {
                 self.hint_artifact(node, None);
             }
@@ -1149,7 +1178,7 @@ impl<'s, 'a, B: Backend> Walk<'s, 'a, B> {
             self.tree.nodes[node].children = list;
             return Ok(None);
         }
-        if !self.depth_first && self.skipper.skip(node, &artifact, &parents) {
+        if !self.depth_first && self.skipper.skip(node, &artifact, &parents, ranged) {
             return Ok(None);
         }
         let path = PathNode::extend(&item.path, &coord, &version, repos);
@@ -1185,7 +1214,7 @@ impl<'s, 'a, B: Backend> Walk<'s, 'a, B> {
         if self.depth_first {
             return Ok(Some(dependencies));
         }
-        if self.skipper.cache(&artifact, &with_node) {
+        if self.skipper.cache(&artifact, &with_node, ranged) {
             self.hint_artifact(node, None);
         }
         Ok(None)
@@ -1233,12 +1262,7 @@ impl<'s, 'a, B: Backend> Walk<'s, 'a, B> {
         }
         let build_repo = dep.resolved.repo.as_ref();
         let repos = &dep.item.path.repos;
-        (self.solver.backend).prefetch_artifact(
-            &coord,
-            build_repo,
-            project.repo_url.as_deref(),
-            repos,
-        );
+        (self.solver.backend).prefetch_artifact(&coord, build_repo, repos);
     }
 
     /// The reactor modules from the one `module` (`coord`) is declared in
@@ -1292,12 +1316,66 @@ impl<'s, 'a, B: Backend> Walk<'s, 'a, B> {
             && (self.mode == MavenMode::Maven39 || !classified)
     }
 
+    /// A cycle left in the tree after conflict resolution, which Maven 3.9's
+    /// JavaDependencyContextRefiner walks with no record of what it saw. A
+    /// cycle node shares its ancestor's children, so the cycle runs through
+    /// a list met again while open.
+    fn left_cycle(&self) -> Option<String> {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Mark {
+            New,
+            Open,
+            Done,
+        }
+        let mut marks = vec![Mark::New; self.tree.lists.len()];
+        marks[self.tree.nodes[ROOT].children] = Mark::Open;
+        let mut stack = vec![(ROOT, 0usize)];
+        while let Some((node, next)) = stack.last_mut() {
+            let list = self.tree.nodes[*node].children;
+            let Some(&child) = self.tree.lists[list].get(*next) else {
+                marks[list] = Mark::Done;
+                stack.pop();
+                continue;
+            };
+            *next += 1;
+            let shared = self.tree.nodes[child].children;
+            match marks[shared] {
+                Mark::Done => {}
+                Mark::New => {
+                    marks[shared] = Mark::Open;
+                    stack.push((child, 0));
+                }
+                Mark::Open => {
+                    let name = |node: usize| {
+                        let dep = self.deps[node].as_ref().expect("a dependency");
+                        let coord = &dep.coord;
+                        let version = &dep.resolved.version;
+                        format!("{}:{}:{version}", coord.group_id, coord.artifact_id)
+                    };
+                    let start = (stack.iter())
+                        .position(|&(node, _)| self.tree.nodes[node].children == shared)
+                        .expect("an open list is on the stack");
+                    let cycle: Vec<String> = (stack[start..].iter().map(|&(node, _)| name(node)))
+                        .chain(std::iter::once(name(child)))
+                        .collect();
+                    return Some(cycle.join(" -> "));
+                }
+            }
+        }
+        None
+    }
+
     fn finish(mut self) -> Result<Graph> {
         let declared = self.tree.lists.clone();
         let mut resolved = match conflict::resolve(&mut self.tree, self.root.scope, self.mode) {
             Ok(resolved) => resolved,
             Err(unsolvable) => return Err(self.conflict(unsolvable)),
         };
+        if self.mode == MavenMode::Maven39
+            && let Some(cycle) = self.left_cycle()
+        {
+            return Err(ResolveError::UnmediatedCycle(cycle));
+        }
         // The winners left in the tree, depth first from the root, each
         // below the winner whose children it is among. A node shares the
         // children of an equal one, which may have lost.
@@ -1312,8 +1390,13 @@ impl<'s, 'a, B: Backend> Walk<'s, 'a, B> {
                 continue;
             };
             *next += 1;
-            resolved.stand_in(child);
-            if resolved.winner_of(child) == Some(child)
+            let version = &self.tree.nodes[child]
+                .entry
+                .as_ref()
+                .expect("a dependency")
+                .version;
+            resolved.stand_in(child, version);
+            if resolved.winner_of(child, version) == Some(child)
                 && !std::mem::replace(&mut seen[child], true)
             {
                 via[child] = *node;
@@ -1421,11 +1504,15 @@ impl<'s, 'a, B: Backend> Walk<'s, 'a, B> {
                 .filter(|type_| !type_.is_empty())
                 .unwrap_or("jar");
             let extension = dep.coord.packaging.as_deref().unwrap_or("jar");
+            let version = dep.resolved.version.as_str();
+            let snapshot =
+                rv_maven_types::SnapshotStamp::of_file_version(dep.coord.version.as_str(), version);
             let node = graph.insert_node(Node {
                 coord: Coord {
                     version: dep.resolved.version.clone(),
                     ..dep.coord.clone()
                 },
+                snapshot,
                 type_: (type_ != extension).then(|| type_.to_string()),
                 scope: entry.scope,
                 optional: entry.optional,
@@ -1446,7 +1533,15 @@ impl<'s, 'a, B: Backend> Walk<'s, 'a, B> {
         for from in std::iter::once(ROOT).chain(winners.iter().copied()) {
             let source = at[from].expect("a winner");
             for &child in &declared[self.tree.nodes[from].children] {
-                let Some(target) = resolved.winner_of(child).and_then(|winner| at[winner]) else {
+                let version = &self.tree.nodes[child]
+                    .entry
+                    .as_ref()
+                    .expect("a dependency")
+                    .version;
+                let Some(target) = resolved
+                    .winner_of(child, version)
+                    .and_then(|winner| at[winner])
+                else {
                     continue;
                 };
                 let dep = self.deps[child].as_ref().expect("a dependency");

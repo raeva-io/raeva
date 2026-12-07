@@ -30,11 +30,6 @@ pub enum ResolutionDrift {
     Platforms,
     /// Configuration or resolution settings differ.
     Inputs,
-    /// The recorded active profiles differ.
-    Profiles {
-        /// The platform whose active profiles differ.
-        platform: Platform,
-    },
     /// Repository labels used by exports differ.
     RepositoryIds,
     /// A module's graph differs on `platform`, or the module set does.
@@ -72,9 +67,6 @@ impl fmt::Display for ResolutionDrift {
             Self::Invalid => f.write_str("a lockfile could not be put in canonical form"),
             Self::Platforms => f.write_str("the platforms differ"),
             Self::Inputs => f.write_str("the configuration or resolution settings differ"),
-            Self::Profiles { platform } => {
-                write!(f, "the active profiles changed on platform {platform}")
-            }
             Self::RepositoryIds => f.write_str("the repository ids differ"),
             Self::Module { platform, path } => {
                 write!(
@@ -198,15 +190,6 @@ impl Lockfile {
         for (lhs, rhs) in a.platforms.iter().zip(&b.platforms) {
             if lhs.platform != rhs.platform {
                 return Some(ResolutionDrift::Platforms);
-            }
-            if lhs.model_inputs.as_ref().is_some_and(|inputs| {
-                rhs.model_inputs
-                    .as_ref()
-                    .is_none_or(|fresh| inputs.profiles != fresh.profiles)
-            }) {
-                return Some(ResolutionDrift::Profiles {
-                    platform: lhs.platform.clone(),
-                });
             }
             let declared = |url: &str| declared(&lhs.platform, url);
             if let Some(drift) = module_drift(lhs, rhs, &declared) {
@@ -791,6 +774,10 @@ fn support_pom_drift(
         (Some(l), Some(r)) => {
             l.sha256 != r.sha256
                 || l.snapshot != r.snapshot
+                || other_origins_differ(
+                    (&l.repo_url, &l.other_repo_urls),
+                    (&r.repo_url, &r.other_repo_urls),
+                )
                 || (l.repo_url != r.repo_url
                     && (!declared(coord, &l.repo_url)
                         || pomless(coord, l)
@@ -815,16 +802,56 @@ fn support_pom_drift(
         })
 }
 
+/// Whether two records of a file's origins, its `repo_url` and its other
+/// origins, name other repositories beside the first: the same set, or the
+/// same others beside another first, is not.
+fn other_origins_differ(l: (&str, &[String]), r: (&str, &[String])) -> bool {
+    fn others(others: &[String]) -> BTreeSet<&str> {
+        others.iter().map(String::as_str).collect()
+    }
+    fn all<'a>(first: &'a str, rest: &'a [String]) -> BTreeSet<&'a str> {
+        let mut all = others(rest);
+        all.insert(first);
+        all
+    }
+    others(l.1) != others(r.1) && all(l.0, l.1) != all(r.0, r.1)
+}
+
+/// Whether two rows' companion POMs come from other repositories. A POM
+/// without `pom_repo_urls` comes from the file's origins, so a list that
+/// names those is no list, and one that names what the other row's file
+/// origins are is the same POM origin; two rows without a list leave the
+/// POM to the file's origins, which [`origin_drifted`] holds.
+fn pom_origins_differ(l: &LockArtifact, r: &LockArtifact) -> bool {
+    fn set<'a>(urls: impl Iterator<Item = &'a str>) -> BTreeSet<&'a str> {
+        urls.collect()
+    }
+    let listed = |row: &LockArtifact| {
+        !row.pom_repo_urls.is_empty()
+            && set(row.pom_repo_urls.iter().map(String::as_str)) != set(row.file_origins())
+    };
+    (listed(l) || listed(r)) && set(l.pom_origins()) != set(r.pom_origins())
+}
+
 /// True when two rows for one coordinate name different repositories and
 /// nothing proves they pin the same file from a repository `declared`
-/// accepts. A release whose pins use one algorithm and agree is the same
-/// file either way. A snapshot is identified by its build, not its bytes,
-/// and a mixed-algorithm pair proves nothing, so for those a different
-/// repository is drift. Changes to the other file origins or companion POM
-/// origins are drift too: export labels files with their repository ids,
-/// and frozen resolution routes POMs through their recorded origins.
+/// accepts. A release whose SHA-256 pins agree is the same file either way,
+/// and so is a release's companion POM whose pin both rows record, as its
+/// jar may come from an earlier repository than the one that serves the
+/// POM. A snapshot is identified by its build, not its bytes, so for one a
+/// different repository is drift. Changes to the other file origins are
+/// drift too: export labels files with their repository ids.
 fn origin_drifted(l: &LockArtifact, r: &LockArtifact, declared: &dyn Fn(&str) -> bool) -> bool {
-    if l.other_repo_urls != r.other_repo_urls || l.pom_repo_urls != r.pom_repo_urls {
+    let pinned_pom = |row: &LockArtifact| {
+        row.pom_sha256.is_some()
+            && !is_snapshot_version(row.coordinate.version())
+            && row.pom_origins().all(declared)
+    };
+    if other_origins_differ(
+        (&l.repo_url, &l.other_repo_urls),
+        (&r.repo_url, &r.other_repo_urls),
+    ) || (pom_origins_differ(l, r) && !(pinned_pom(l) && pinned_pom(r)))
+    {
         return true;
     }
     if l.repo_url == r.repo_url {
@@ -836,11 +863,11 @@ fn origin_drifted(l: &LockArtifact, r: &LockArtifact, declared: &dyn Fn(&str) ->
     if !declared(&l.repo_url) || mutable(l) || mutable(r) {
         return true;
     }
-    !matches!((l.pin(), r.pin()), (Some(lhs), Some(rhs)) if lhs == rhs)
+    !matches!((l.sha256(), r.sha256()), (Some(lhs), Some(rhs)) if lhs == rhs)
 }
 
-/// Whether a coordinate's recorded artifact checksums would change.
-/// This includes algorithm changes and checksums for the same SNAPSHOT build.
+/// Whether a coordinate's recorded artifact checksums would change, for the
+/// same SNAPSHOT build too.
 pub fn checksum_drifted(l: &LockArtifact, r: &LockArtifact) -> bool {
     l.checksums != r.checksums
 }

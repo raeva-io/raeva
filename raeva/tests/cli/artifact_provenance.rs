@@ -10,7 +10,7 @@ use tempfile::TempDir;
 
 use crate::common::{
     assert_status, assert_success, local_central, raeva_command, run_raeva, serve_sha256, sha1_hex,
-    with_sha1, write_repo_toml,
+    stderr, with_sha1, write_repo_toml,
 };
 
 const POM: &[u8] = b"<project><modelVersion>4.0.0</modelVersion><groupId>test</groupId>\
@@ -19,6 +19,9 @@ const JAR_PATH: &str = "/test/lib/1/lib-1.jar";
 const SNAPSHOT_POM: &[u8] = b"<project><modelVersion>4.0.0</modelVersion><groupId>test</groupId>\
 <artifactId>lib</artifactId><version>1-SNAPSHOT</version></project>";
 
+/// A repository serving `jar` and a POM. The jars here are zip archives
+/// without entries, their comment naming them: a jar raeva takes without a
+/// checksum file.
 fn repository(jar: &'static [u8], checksum: bool) -> (String, StubServer) {
     let server = StubServer::start(move |request| serve(&request.path, jar, checksum));
     (format!("http://{}/", server.addr()), server)
@@ -66,10 +69,7 @@ fn project(path: &Path, url: &str) {
 fn assert_jar(project: &Path, jar: &[u8], url: &str) {
     let lock = Lockfile::read(&project.join("raeva.lock")).unwrap();
     let row = &lock.platforms[0].artifacts[0];
-    assert_eq!(
-        row.pin().unwrap().as_sha256(),
-        Some(&BlobId::from_bytes(jar))
-    );
+    assert_eq!(row.sha256(), Some(&BlobId::from_bytes(jar)));
     assert_eq!(row.repo_url, url);
 }
 
@@ -116,7 +116,11 @@ fn alternate_repository_pom_pin(body: &str, pinned: &str) {
             BlobId::from_bytes(bytes).as_str(),
         )
         .unwrap();
-        fs::write(dir.join(format!("{artifact}-1.jar")), b"lib jar").unwrap();
+        fs::write(
+            dir.join(format!("{artifact}-1.jar")),
+            b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x07\0lib jar",
+        )
+        .unwrap();
     };
     let files: Vec<_> = ["lib", "parent", "bom", "target"]
         .into_iter()
@@ -197,7 +201,7 @@ fn alternate_repository_pom_pin(body: &str, pinned: &str) {
             .exists()
     );
     let conn = rusqlite::Connection::open(home.path().join("store/index.sqlite")).unwrap();
-    for table in ["artifacts", "served_files"] {
+    for table in ["artifacts", "served_files_v2"] {
         let count: i64 = conn
             .query_row(
                 &format!("SELECT COUNT(*) FROM {table} WHERE blob_id = ?1"),
@@ -279,7 +283,10 @@ fn mirror_evidence_is_reused_only_for_the_same_endpoint() {
 fn lock_only_acceptance_does_not_become_repository_checksum_evidence() {
     let base = TempDir::new().unwrap();
     let home = TempDir::new().unwrap();
-    let (url, server) = repository(b"jar without sidecar", false);
+    let (url, server) = repository(
+        b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x13\0jar without sidecar",
+        false,
+    );
     let a = base.path().join("a");
     let b = base.path().join("b");
     project(&a, &url);
@@ -310,8 +317,14 @@ fn lock_only_acceptance_does_not_become_repository_checksum_evidence() {
 fn shared_store_a_b_a_sync_and_export_follow_the_lock_pin() {
     let base = TempDir::new().unwrap();
     let home = TempDir::new().unwrap();
-    let (repo_a, _a_server) = repository(b"jar a", true);
-    let (repo_b, _b_server) = repository(b"jar b", true);
+    let (repo_a, _a_server) = repository(
+        b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x05\0jar a",
+        true,
+    );
+    let (repo_b, _b_server) = repository(
+        b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x05\0jar b",
+        true,
+    );
     let a = base.path().join("a");
     let b = base.path().join("b");
     project(&a, &repo_a);
@@ -329,7 +342,10 @@ fn shared_store_a_b_a_sync_and_export_follow_the_lock_pin() {
             ),
             "export a after b",
         );
-        assert_eq!(fs::read(m2.join("test/lib/1/lib-1.jar")).unwrap(), b"jar a");
+        assert_eq!(
+            fs::read(m2.join("test/lib/1/lib-1.jar")).unwrap(),
+            b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x05\0jar a"
+        );
     };
     export();
     assert_success(
@@ -337,7 +353,11 @@ fn shared_store_a_b_a_sync_and_export_follow_the_lock_pin() {
         "sync a again",
     );
     assert_eq!(fs::read(a.join("raeva.lock")).unwrap(), lock);
-    assert_jar(&a, b"jar a", &repo_a);
+    assert_jar(
+        &a,
+        b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x05\0jar a",
+        &repo_a,
+    );
     export();
 }
 
@@ -546,7 +566,10 @@ fn other_bytes_for_a_pinned_release_file_are_not_kept() {
     const OTHER_POM: &[u8] = b"<project><modelVersion>4.0.0</modelVersion><groupId>test</groupId>\
 <artifactId>lib</artifactId><version>1</version><!-- other --></project>";
     for (replaced, other) in [
-        (JAR_PATH, b"other jar".as_slice()),
+        (
+            JAR_PATH,
+            b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x0a\0 other jar".as_slice(),
+        ),
         ("/test/lib/1/lib-1.pom", OTHER_POM),
     ] {
         let tampered = Arc::new(AtomicBool::new(false));
@@ -561,7 +584,11 @@ fn other_bytes_for_a_pinned_release_file_are_not_kept() {
                     return Response::new(200, BlobId::from_bytes(other).to_string());
                 }
             }
-            serve(&request.path, b"lib jar", true)
+            serve(
+                &request.path,
+                b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x07\0lib jar",
+                true,
+            )
         });
         let url = format!("http://{}/", server.addr());
         let base = TempDir::new().unwrap();
@@ -577,6 +604,13 @@ fn other_bytes_for_a_pinned_release_file_are_not_kept() {
         tampered.store(true, Ordering::SeqCst);
         let frozen = run_raeva(&a, home.path(), &["sync", "--frozen"]);
         assert_status(&frozen, 7, "frozen sync of other bytes");
+        let stderr = String::from_utf8_lossy(&frozen.stderr);
+        assert!(
+            stderr.contains(&format!("repository 'repo' ({url})"))
+                && stderr.contains("'raeva sync --update'")
+                && !stderr.contains("login page"),
+            "{stderr}"
+        );
         let pom = fs::read_to_string(a.join("pom.xml")).unwrap();
         let edited = pom.replacen("</modelVersion>", "</modelVersion><name>e</name>", 1);
         fs::write(a.join("pom.xml"), edited).unwrap();
@@ -590,11 +624,399 @@ fn other_bytes_for_a_pinned_release_file_are_not_kept() {
         assert_success(&run_raeva(&b, home.path(), &["sync"]), "other project");
         assert_success(&run_raeva(&a, home.path(), &["sync", "--update"]), "update");
         for project in [&a, &b] {
-            assert_jar(project, b"lib jar", &url);
+            assert_jar(
+                project,
+                b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x07\0lib jar",
+                &url,
+            );
             let lock = Lockfile::read(&project.join("raeva.lock")).unwrap();
             let row = &lock.platforms[0].artifacts[0];
             assert_eq!(row.pom_sha256, Some(BlobId::from_bytes(POM)), "{replaced}");
         }
+    }
+}
+
+const PAGE: &[u8] = b"<!DOCTYPE html>\n<html><head><title>Just a moment...</title></head></html>";
+
+/// A repository that answers a pinned file with a page, as a login page or
+/// a bot wall does, a POM with a body that is no XML, or an empty body, is
+/// named as having done so, without the advice about changed bytes, by a
+/// restore, by a sync that resolves again and by `lock verify --download`,
+/// and the body is refused as other bytes are. Digests are given unless the
+/// body was empty.
+#[test]
+fn a_page_in_place_of_a_pinned_file_is_named_as_one() {
+    let not_xml: &[u8] = b"{\"error\": \"forbidden\"}";
+    for (replaced, body, says) in [
+        (JAR_PATH, PAGE, "an HTML page, not a jar"),
+        ("/test/lib/1/lib-1.pom", PAGE, "an HTML page, not a POM"),
+        (
+            "/test/lib/1/lib-1.pom",
+            not_xml,
+            "a body that is not XML, not a POM",
+        ),
+        ("/test/lib/1/lib-1.pom", b"", "an empty body, not a POM"),
+        (JAR_PATH, b"", "an empty body, not a jar"),
+    ] {
+        let walled = Arc::new(AtomicBool::new(false));
+        let serving = Arc::clone(&walled);
+        let server = StubServer::start(move |request| {
+            if serving.load(Ordering::SeqCst) && request.path == replaced {
+                return Response::new(200, body);
+            }
+            serve(
+                &request.path,
+                b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x07\0lib jar",
+                true,
+            )
+        });
+        let url = format!("http://{}/", server.addr());
+        let project_dir = TempDir::new().unwrap();
+        project(project_dir.path(), &url);
+        let sync = run_raeva(
+            project_dir.path(),
+            TempDir::new().unwrap().path(),
+            &["sync"],
+        );
+        assert_success(&sync, "sync");
+
+        walled.store(true, Ordering::SeqCst);
+        for args in [&["sync", "--frozen"][..], &["sync"]] {
+            if args == ["sync"] {
+                let pom = fs::read_to_string(project_dir.path().join("pom.xml")).unwrap();
+                let edited = pom.replacen("</modelVersion>", "</modelVersion><name>e</name>", 1);
+                fs::write(project_dir.path().join("pom.xml"), edited).unwrap();
+            }
+            let output = run_raeva(project_dir.path(), TempDir::new().unwrap().path(), args);
+            assert_status(&output, 7, &format!("{args:?} of {says}"));
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains(&format!("repository 'repo' ({url}) answered with {says}"))
+                    && stderr.contains("login page")
+                    && !stderr.contains("--update")
+                    && !stderr.contains("tampering")
+                    && stderr.contains("expected") != body.is_empty()
+                    && stderr.contains("checksum mismatch for") == (args == ["sync"]),
+                "{args:?}: {stderr}"
+            );
+        }
+        let verify = run_raeva(
+            project_dir.path(),
+            TempDir::new().unwrap().path(),
+            &["lock", "verify", "--download"],
+        );
+        assert_status(&verify, 7, "lock verify of a page");
+        let stderr = String::from_utf8_lossy(&verify.stderr);
+        assert!(
+            stderr.contains(&format!("repository 'repo' ({url}) answered test:lib:1:"))
+                && stderr.contains(&format!("with {says}"))
+                && stderr.contains("login page")
+                && !stderr.contains("--update")
+                && stderr.contains("(got") != body.is_empty(),
+            "{stderr}"
+        );
+    }
+}
+
+/// A repository that answers a dependency POM, a parent POM or a jar with a
+/// page or an empty body and no checksum file has it refused, flag or no
+/// flag that accepts a missing checksum file, and the run says what came
+/// back without pointing to that flag: the flag accepts only the file.
+#[test]
+fn a_page_without_a_checksum_file_is_refused_even_with_the_flag() {
+    const LIB_POM: &str = "<project><modelVersion>4.0.0</modelVersion><groupId>test</groupId>\
+        <artifactId>lib</artifactId><version>1</version>\
+        <parent><groupId>test</groupId><artifactId>parent</artifactId><version>1</version></parent>\
+        </project>";
+    const PARENT_POM: &str = "<project><modelVersion>4.0.0</modelVersion><groupId>test</groupId>\
+        <artifactId>parent</artifactId><version>1</version><packaging>pom</packaging></project>";
+    let jar = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+    for (page, answer, says) in [
+        ("/test/lib/1/lib-1.pom", PAGE, "an HTML page, not a POM"),
+        (
+            "/test/parent/1/parent-1.pom",
+            PAGE,
+            "an HTML page, not a POM",
+        ),
+        (JAR_PATH, PAGE, "an HTML page, not a jar"),
+        ("/test/lib/1/lib-1.pom", b"", "an empty body, not a POM"),
+        (
+            "/test/parent/1/parent-1.pom",
+            b"",
+            "an empty body, not a POM",
+        ),
+        (JAR_PATH, b"", "an empty body, not a jar"),
+    ] {
+        let server = StubServer::start(move |request| {
+            let path = request.path.as_str();
+            if path == page {
+                return Response::new(200, answer);
+            }
+            let body: &[u8] = match path.strip_suffix(".sha256").unwrap_or(path) {
+                "/test/lib/1/lib-1.pom" => LIB_POM.as_bytes(),
+                "/test/parent/1/parent-1.pom" => PARENT_POM.as_bytes(),
+                JAR_PATH => jar,
+                _ => return Response::new(404, ""),
+            };
+            match path.ends_with(".sha256") {
+                true if path.strip_suffix(".sha256") == Some(page) => Response::new(404, ""),
+                true => Response::new(200, BlobId::from_bytes(body).to_string()),
+                false => Response::new(200, body),
+            }
+        });
+        let url = format!("http://{}/", server.addr());
+        for args in [&["sync", "--allow-missing-checksums"][..], &["sync"]] {
+            let project_dir = TempDir::new().unwrap();
+            project(project_dir.path(), &url);
+            let output = run_raeva(project_dir.path(), TempDir::new().unwrap().path(), args);
+            let context = format!("{page} {args:?}");
+            assert_status(&output, 5, &context);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains(&format!(
+                    "the repository 'repo' ({url}) answered with {says}"
+                )) && stderr.contains("login page")
+                    && !stderr.contains("--allow-missing-checksums")
+                    && !stderr.contains("--update"),
+                "{context}: {stderr}"
+            );
+            assert!(!project_dir.path().join("raeva.lock").exists(), "{context}");
+        }
+    }
+}
+
+/// A sources jar the repository publishes no checksum file for is skipped
+/// by `export-m2`, but a page in its place stops the export and is named.
+#[test]
+fn a_page_in_place_of_a_sources_jar_stops_the_export() {
+    const SOURCES: &str = "/test/lib/1/lib-1-sources.jar";
+    for (body, refused) in [
+        (PAGE, true),
+        (
+            b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x07\0sources".as_slice(),
+            false,
+        ),
+    ] {
+        let server = StubServer::start(move |request| match request.path.as_str() {
+            SOURCES => Response::new(200, body),
+            path => serve(
+                path,
+                b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x07\0lib jar",
+                true,
+            ),
+        });
+        let url = format!("http://{}/", server.addr());
+        let project_dir = TempDir::new().unwrap();
+        project(project_dir.path(), &url);
+        let home = TempDir::new().unwrap();
+        assert_success(
+            &run_raeva(project_dir.path(), home.path(), &["sync"]),
+            "sync",
+        );
+        let m2 = TempDir::new().unwrap();
+        let export = [
+            "export-m2",
+            "--with-sources",
+            "--m2-path",
+            m2.path().to_str().unwrap(),
+        ];
+        let output = run_raeva(project_dir.path(), home.path(), &export);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let named = stderr.contains(&format!(
+            "the repository 'repo' ({url}) answered with an HTML page, not a jar"
+        ));
+        match refused {
+            true => assert_status(&output, 5, "export of a page"),
+            false => assert_success(&output, "export without a checksum file"),
+        }
+        assert_eq!(named, refused, "{stderr}");
+        assert!(
+            !m2.path().join("test/lib/1/lib-1-sources.jar").exists(),
+            "{stderr}"
+        );
+    }
+}
+
+/// An empty jar its checksum file vouches for is the file published: it is
+/// taken, flag or no flag, and so is an empty POM, which then reads as a
+/// POM with a problem.
+#[test]
+fn an_empty_file_with_its_checksum_file_is_taken() {
+    let (url, _server) = repository(b"", true);
+    let pom = StubServer::start(|request| match request.path.as_str() {
+        "/test/lib/1/lib-1.pom" => Response::new(200, ""),
+        "/test/lib/1/lib-1.pom.sha256" => Response::new(200, BlobId::from_bytes(b"").to_string()),
+        path => serve(
+            path,
+            b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x07\0lib jar",
+            true,
+        ),
+    });
+    let empty_pom = format!("http://{}/", pom.addr());
+    for url in [&url, &empty_pom] {
+        for args in [&["sync"][..], &["sync", "--allow-missing-checksums"]] {
+            let project_dir = TempDir::new().unwrap();
+            project(project_dir.path(), url);
+            let output = run_raeva(project_dir.path(), TempDir::new().unwrap().path(), args);
+            assert_success(&output, &format!("{url} {args:?}"));
+            let lock = Lockfile::read(&project_dir.path().join("raeva.lock")).unwrap();
+            let row = &lock.platforms[0].artifacts[0];
+            let empty = Some(BlobId::from_bytes(b""));
+            match *url == empty_pom {
+                true => assert_eq!(row.pom_sha256, empty, "{args:?}"),
+                false => assert_eq!(row.sha256(), empty.as_ref(), "{args:?}"),
+            }
+        }
+    }
+}
+
+/// A POM answer cut off before the name of its root element ends is
+/// refused without a checksum file, flag or no flag, and taken as a POM
+/// with a problem when its checksum file vouches for it. A POM whose root
+/// comes after a prolog longer than the part that is judged is taken whole.
+#[test]
+fn a_pom_cut_off_before_its_root_is_refused_without_a_checksum_file() {
+    let long: &'static [u8] = format!(
+        "<?xml version=\"1.0\"?><!--{}--><project><modelVersion>4.0.0</modelVersion>\
+         <groupId>test</groupId><artifactId>lib</artifactId><version>1</version></project>",
+        " ".repeat(70 * 1024)
+    )
+    .into_bytes()
+    .leak();
+    for (body, checksum) in [
+        (&b"<"[..], false),
+        (b"<?xml", false),
+        (b"<?xml version=\"1.0\"?>", false),
+        (b"<proj", false),
+        (b"<", true),
+        (b"<?xml", true),
+        (b"<?xml version=\"1.0\"?>", true),
+        (b"<proj", true),
+        (long, false),
+    ] {
+        let server = StubServer::start(move |request| match request.path.as_str() {
+            "/test/lib/1/lib-1.pom" => Response::new(200, body),
+            "/test/lib/1/lib-1.pom.sha256" if checksum => {
+                Response::new(200, BlobId::from_bytes(body).to_string())
+            }
+            path if path.starts_with("/test/lib/1/lib-1.pom.") => Response::new(404, ""),
+            path => serve(
+                path,
+                b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x07\0lib jar",
+                true,
+            ),
+        });
+        let url = format!("http://{}/", server.addr());
+        let shape = String::from_utf8_lossy(&body[..body.len().min(24)]).into_owned();
+        let flags: &[&[&str]] = match body == long {
+            true => &[&["sync", "--allow-missing-checksums"]],
+            false => &[&["sync", "--allow-missing-checksums"], &["sync"]],
+        };
+        for args in flags {
+            let project_dir = TempDir::new().unwrap();
+            project(project_dir.path(), &url);
+            let output = run_raeva(project_dir.path(), TempDir::new().unwrap().path(), args);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let context = format!("{shape:?} checksum={checksum} {args:?}: {stderr}");
+            if checksum || body == long {
+                assert_success(&output, &context);
+                let lock = Lockfile::read(&project_dir.path().join("raeva.lock")).unwrap();
+                let row = &lock.platforms[0].artifacts[0];
+                assert_eq!(row.pom_sha256, Some(BlobId::from_bytes(body)), "{context}");
+                assert_eq!(stderr.contains("POM_PROBLEM"), body != long, "{context}");
+                continue;
+            }
+            assert_status(&output, 5, &context);
+            assert!(
+                stderr.contains(&format!(
+                    "the repository 'repo' ({url}) answered with a body that ends before any \
+                     POM content"
+                )) && stderr.contains("login page")
+                    && !stderr.contains("--allow-missing-checksums")
+                    && !stderr.contains("--update"),
+                "{context}"
+            );
+        }
+    }
+}
+
+/// Without a checksum file the flag takes only a POM the POM reader takes
+/// and a jar Java opens as a zip archive: a two-byte `PK` jar, a POM cut
+/// off past its root and a page in UTF-16 are refused.
+#[test]
+fn a_body_that_reads_as_no_pom_or_zip_is_refused_without_a_checksum_file() {
+    const BODY: &[u8] = b"<project><modelVersion>4.0.0</modelVersion><groupId>test</groupId>\
+        <artifactId>lib</artifactId><version>1</version></project>";
+    const JAR: &[u8] = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x07\0lib jar";
+    let mut page = vec![0xff, 0xfe];
+    page.extend(
+        "<html><body>Sign in</body></html>"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes),
+    );
+    let page: &'static [u8] = page.leak();
+    for (pom, jar, refused) in [
+        (
+            BODY,
+            &b"PK"[..],
+            "a body that is not a zip archive, not a jar",
+        ),
+        (&BODY[..60], JAR, "a body the POM reader refuses, not a POM"),
+        (page, JAR, "a body the POM reader refuses, not a POM"),
+    ] {
+        let server = StubServer::start(move |request| match request.path.as_str() {
+            "/test/lib/1/lib-1.pom" => Response::new(200, pom),
+            JAR_PATH => Response::new(200, jar),
+            _ => Response::new(404, ""),
+        });
+        let url = format!("http://{}/", server.addr());
+        let project_dir = TempDir::new().unwrap();
+        project(project_dir.path(), &url);
+        let output = run_raeva(
+            project_dir.path(),
+            TempDir::new().unwrap().path(),
+            &["sync", "--allow-missing-checksums"],
+        );
+        assert_status(&output, 5, refused);
+        assert!(stderr(&output).contains(refused), "{}", stderr(&output));
+        assert!(!project_dir.path().join("raeva.lock").exists(), "{refused}");
+    }
+}
+
+/// A POM with a byte order mark, a comment, a doctype or a declared
+/// encoding other than UTF-8 before its root, and a jar behind a launcher
+/// script, are the files asked for: without a checksum file, the flag takes
+/// them.
+#[test]
+fn an_unusual_pom_or_jar_without_a_checksum_file_is_taken_with_the_flag() {
+    const BODY: &str = "<project><modelVersion>4.0.0</modelVersion><groupId>test</groupId>\
+        <artifactId>lib</artifactId><version>1</version></project>";
+    let mut jar = b"#!/bin/sh\nexec java -jar \"$0\" \"$@\"\n".to_vec();
+    jar.extend(b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0");
+    let jar: &'static [u8] = jar.leak();
+    for prolog in [
+        "\u{feff}<!-- licensed under the Apache License -->\n",
+        "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>\n<!DOCTYPE project>\n",
+    ] {
+        let pom: &'static [u8] = format!("{prolog}{BODY}").into_bytes().leak();
+        let server = StubServer::start(move |request| match request.path.as_str() {
+            "/test/lib/1/lib-1.pom" => Response::new(200, pom),
+            JAR_PATH => Response::new(200, jar),
+            _ => Response::new(404, ""),
+        });
+        let url = format!("http://{}/", server.addr());
+        let project_dir = TempDir::new().unwrap();
+        project(project_dir.path(), &url);
+        let output = run_raeva(
+            project_dir.path(),
+            TempDir::new().unwrap().path(),
+            &["sync", "--allow-missing-checksums"],
+        );
+        assert_success(&output, prolog);
+        let lock = Lockfile::read(&project_dir.path().join("raeva.lock")).unwrap();
+        let row = &lock.platforms[0].artifacts[0];
+        assert_eq!(row.sha256(), Some(&BlobId::from_bytes(jar)), "{prolog}");
+        assert_eq!(row.pom_sha256, Some(BlobId::from_bytes(pom)), "{prolog}");
     }
 }
 
@@ -642,7 +1064,11 @@ fn snapshot_pom_pin_is_not_kept(bom: bool) {
         if request.path == "/test/bom/1-SNAPSHOT/maven-metadata.xml.sha256" {
             return Response::new(200, BlobId::from_bytes(BOM_METADATA).to_string());
         }
-        serve(&request.path, b"lib jar", true)
+        serve(
+            &request.path,
+            b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x07\0lib jar",
+            true,
+        )
     });
     let url = format!("http://{}/", server.addr());
     let base = TempDir::new().unwrap();
@@ -719,18 +1145,14 @@ fn snapshot_pom_pin_is_not_kept(bom: bool) {
 /// file, under `--update` too: the resolution asks the repository again.
 #[test]
 fn a_stored_copy_other_than_the_pin_is_not_reused() {
-    for (sha1, args) in [
-        (false, &["sync"][..]),
-        (true, &["sync"]),
-        (false, &["sync", "--update"]),
-    ] {
+    for args in [&["sync"][..], &["sync", "--update"]] {
         let replaced = Arc::new(AtomicBool::new(false));
         let serving = Arc::clone(&replaced);
         let server = StubServer::start(move |request| {
             let jar: &'static [u8] = if serving.load(Ordering::SeqCst) {
                 b"other jar"
             } else {
-                b"lib jar"
+                b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x07\0lib jar"
             };
             serve(&request.path, jar, true)
         });
@@ -741,26 +1163,22 @@ fn a_stored_copy_other_than_the_pin_is_not_reused() {
         project(&a, &url);
         let elsewhere = TempDir::new().unwrap();
         assert_success(&run_raeva(&a, elsewhere.path(), &["sync"]), "sync");
-        let mut lock = fs::read_to_string(a.join("raeva.lock")).unwrap();
+        let lock = fs::read_to_string(a.join("raeva.lock")).unwrap();
         replaced.store(true, Ordering::SeqCst);
         fs::remove_file(a.join("raeva.lock")).unwrap();
         assert_success(&run_raeva(&a, home.path(), &["sync"]), "other bytes");
         assert_jar(&a, b"other jar", &url);
         replaced.store(false, Ordering::SeqCst);
-        if sha1 {
-            let row = |algorithm: &str, digest: String| {
-                format!("algorithm = \"{algorithm}\"\ndigest = \"{digest}\"")
-            };
-            let sha256_row = row("sha256", BlobId::from_bytes(b"lib jar").to_string());
-            assert!(lock.contains(&sha256_row), "{lock}");
-            lock = lock.replace(&sha256_row, &row("sha1", sha1_hex(b"lib jar")));
-        }
         fs::write(a.join("raeva.lock"), lock).unwrap();
         let pom = fs::read_to_string(a.join("pom.xml")).unwrap();
         let edited = pom.replacen("</modelVersion>", "</modelVersion><name>e</name>", 1);
         fs::write(a.join("pom.xml"), edited).unwrap();
         assert_success(&run_raeva(&a, home.path(), args), "sync");
-        assert_jar(&a, b"lib jar", &url);
+        assert_jar(
+            &a,
+            b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x07\0lib jar",
+            &url,
+        );
     }
 }
 
@@ -779,7 +1197,10 @@ fn warning_codes(output: &std::process::Output) -> Vec<String> {
 /// the message.
 #[test]
 fn a_missing_checksum_names_the_flag_in_the_json_hints() {
-    let (url, _server) = repository(b"jar bytes", false);
+    let (url, _server) = repository(
+        b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x09\0jar bytes",
+        false,
+    );
     let base = TempDir::new().unwrap();
     let app = base.path().join("app");
     project(&app, &url);
@@ -807,6 +1228,8 @@ fn a_missing_checksum_names_the_flag_in_the_json_hints() {
         1,
         "{stderr}"
     );
+    // A repository still publishing a release may serve the file soon.
+    assert!(stderr.contains("run the command again later"), "{stderr}");
 }
 
 /// A jar accepted without a checksum file is marked on its row. A sync that
@@ -824,10 +1247,20 @@ fn a_file_accepted_without_a_checksum_file_stays_marked_until_one_verifies_it() 
             return match published.load(Ordering::SeqCst) {
                 0 => Response::new(404, ""),
                 1 => Response::new(200, BlobId::from_bytes(b"other").to_string()),
-                _ => Response::new(200, BlobId::from_bytes(b"jar bytes").to_string()),
+                _ => Response::new(
+                    200,
+                    BlobId::from_bytes(
+                        b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x09\0jar bytes",
+                    )
+                    .to_string(),
+                ),
             };
         }
-        serve(&request.path, b"jar bytes", true)
+        serve(
+            &request.path,
+            b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x09\0jar bytes",
+            true,
+        )
     });
     let url = format!("http://{}/", server.addr());
     let base = TempDir::new().unwrap();
@@ -912,6 +1345,143 @@ fn a_file_accepted_without_a_checksum_file_stays_marked_until_one_verifies_it() 
     );
 }
 
+/// A stub where `x` and `m` serve the jar and POM of `test:lib:1` without
+/// checksum files and `y` the same bytes with them.
+fn unverified_and_verified() -> StubServer {
+    let jar: &'static [u8] = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x09\0jar bytes";
+    StubServer::start(move |request| {
+        let (repo, path) = request.path[1..].split_once('/').unwrap_or_default();
+        let sidecar = path.ends_with(".sha256") || path.ends_with(".sha1");
+        match repo {
+            "x" | "m" if sidecar => Response::new(404, ""),
+            "x" | "m" | "y" => serve(&format!("/{path}"), jar, true),
+            _ => Response::new(404, ""),
+        }
+    })
+}
+
+/// A reactor in `app` of the modules `order` names: `a` declares the
+/// repository `x` and `b` the repository `y`, each depending on
+/// `test:lib:1`.
+fn two_repository_project(app: &Path, url: &dyn Fn(&str) -> String, order: &[&str]) {
+    fs::create_dir_all(app).unwrap();
+    write_repo_toml(app, "central", &url("c"));
+    let modules: String = (order.iter())
+        .map(|m| format!("<module>{m}</module>"))
+        .collect();
+    fs::write(
+        app.join("pom.xml"),
+        format!(
+            "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>\
+             <artifactId>root</artifactId><version>1</version><packaging>pom</packaging>\
+             <modules>{modules}</modules></project>"
+        ),
+    )
+    .unwrap();
+    for (module, repo) in [("a", "x"), ("b", "y")] {
+        fs::create_dir_all(app.join(module)).unwrap();
+        fs::write(
+            app.join(module).join("pom.xml"),
+            format!(
+                "<project><modelVersion>4.0.0</modelVersion><parent><groupId>g</groupId>\
+                 <artifactId>root</artifactId><version>1</version></parent>\
+                 <artifactId>{module}</artifactId><repositories><repository>\
+                 <id>{repo}</id><url>{}</url></repository></repositories>\
+                 <dependencies><dependency><groupId>test</groupId>\
+                 <artifactId>lib</artifactId><version>1</version></dependency>\
+                 </dependencies></project>",
+                url(repo)
+            ),
+        )
+        .unwrap();
+    }
+}
+
+/// The markers of the row of `test:lib:1` in `app`'s lock, after it
+/// records `x` and `y`.
+fn lib_markers(app: &Path, url: &dyn Fn(&str) -> String) -> (bool, bool) {
+    let lock = Lockfile::read(&app.join("raeva.lock")).unwrap();
+    let row = (lock.platforms[0].artifacts.iter())
+        .find(|row| row.coordinate.artifact_id() == "lib")
+        .unwrap();
+    let origins: Vec<&str> = row.file_origins().collect();
+    assert_eq!(origins, [url("x"), url("y")]);
+    (row.missing_checksum, row.pom_missing_checksum)
+}
+
+/// Two modules take one file from two repositories: `x` serves it without
+/// checksum files, `y` the same bytes with them. The row records both, and
+/// the marker follows `x`, which supplied the file unverified: `y`
+/// verifying the same bytes does not clear it, in either module order, and
+/// `--frozen` warns about it.
+#[test]
+fn a_marker_follows_the_repository_that_supplied_the_file_unverified() {
+    let server = unverified_and_verified();
+    let url = |repo: &str| format!("http://{}/{repo}/", server.addr());
+    for order in [["a", "b"], ["b", "a"]] {
+        let base = TempDir::new().unwrap();
+        let app = base.path().join("app");
+        two_repository_project(&app, &url, &order);
+        let home = TempDir::new().unwrap();
+        let sync = |args: &[&str]| run_raeva(&app, home.path(), args);
+        assert_success(&sync(&["sync", "--allow-missing-checksums"]), "allowed");
+        assert_eq!(lib_markers(&app, &url), (true, true), "{order:?}");
+        let frozen = sync(&["--json", "sync", "--frozen"]);
+        assert_success(&frozen, "frozen");
+        assert!(
+            warning_codes(&frozen).contains(&"CHECKSUM_MISSING_LOCKED".to_string()),
+            "{order:?}"
+        );
+    }
+}
+
+/// The marker follows the repository the lock records, not the mirror the
+/// request went through: `m` mirrors `x` without checksum files.
+#[test]
+fn a_marker_follows_the_mirrored_repository() {
+    let server = unverified_and_verified();
+    let url = |repo: &str| format!("http://{}/{repo}/", server.addr());
+    let base = TempDir::new().unwrap();
+    let app = base.path().join("app");
+    two_repository_project(&app, &url, &["a", "b"]);
+    let home = TempDir::new().unwrap();
+    fs::create_dir_all(home.path().join(".m2")).unwrap();
+    fs::write(
+        home.path().join(".m2/settings.xml"),
+        format!(
+            "<settings><mirrors><mirror><id>m</id><mirrorOf>x</mirrorOf><url>{}</url>\
+             </mirror></mirrors></settings>",
+            url("m")
+        ),
+    )
+    .unwrap();
+    let synced = run_raeva(&app, home.path(), &["sync", "--allow-missing-checksums"]);
+    assert_success(&synced, "allowed");
+    assert!(
+        (server.requests().iter()).any(|request| request.path.starts_with("/m/test/lib/1/")),
+        "the mirror was not asked"
+    );
+    assert_eq!(lib_markers(&app, &url), (true, true));
+}
+
+/// A stored copy `y`'s checksum file verified does not vouch for `x`: a
+/// later sync that takes the file from `x` too marks it.
+#[test]
+fn a_stored_copy_another_repository_verified_does_not_vouch() {
+    let server = unverified_and_verified();
+    let url = |repo: &str| format!("http://{}/{repo}/", server.addr());
+    let base = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let first = base.path().join("first");
+    two_repository_project(&first, &url, &["b"]);
+    assert_success(&run_raeva(&first, home.path(), &["sync"]), "verified by y");
+    let app = base.path().join("app");
+    two_repository_project(&app, &url, &["b", "a"]);
+    let synced = run_raeva(&app, home.path(), &["sync", "--allow-missing-checksums"]);
+    assert_success(&synced, "allowed");
+    assert_eq!(lib_markers(&app, &url), (true, true));
+}
+
 /// A plain sync that keeps the lock as written and downloads a marked file
 /// again, into an empty store, drops the marker a checksum file published
 /// since then verifies, and says so.
@@ -923,7 +1493,11 @@ fn a_plain_sync_that_downloads_a_marked_file_a_checksum_file_verifies_clears_it(
         if request.path == format!("{JAR_PATH}.sha256") && !sidecar.load(Ordering::SeqCst) {
             return Response::new(404, "");
         }
-        serve(&request.path, b"jar bytes", true)
+        serve(
+            &request.path,
+            b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x09\0jar bytes",
+            true,
+        )
     });
     let url = format!("http://{}/", server.addr());
     let base = TempDir::new().unwrap();
@@ -941,7 +1515,10 @@ fn a_plain_sync_that_downloads_a_marked_file_a_checksum_file_verifies_clears_it(
     let downloaded = run_raeva(&app, fresh.path(), &["sync"]);
     assert_success(&downloaded, "downloaded again");
     let said = String::from_utf8_lossy(&downloaded.stderr);
-    assert!(said.contains("now verified by a checksum file"), "{said}");
+    assert!(
+        said.contains("no longer marked as accepted without a checksum file"),
+        "{said}"
+    );
     assert!(!marked());
     assert_success(&run_raeva(&app, fresh.path(), &["sync"]), "stored");
     assert!(!marked());
@@ -961,7 +1538,11 @@ fn a_pom_accepted_without_a_checksum_file_is_checked_by_one_published_later() {
                 _ => Response::new(200, BlobId::from_bytes(POM).to_string()),
             };
         }
-        serve(&request.path, b"jar bytes", true)
+        serve(
+            &request.path,
+            b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x09\0jar bytes",
+            true,
+        )
     });
     let url = format!("http://{}/", server.addr());
     let base = TempDir::new().unwrap();
@@ -1002,6 +1583,238 @@ fn a_pom_accepted_without_a_checksum_file_is_checked_by_one_published_later() {
     assert_success(&again, "from the cache");
     assert_eq!(marked(), (false, false));
 }
+
+/// Two repositories, `first` serving what `first` names and `second`
+/// what `second` names of `org.example:a:1`'s POM and jar, with their
+/// `.sha256` files, and a project in front of them declaring `first`
+/// before `second`.
+fn first_and_second(
+    first: &'static [(&'static str, &'static str)],
+    second: &'static [(&'static str, &'static str)],
+) -> (TempDir, [StubServer; 3]) {
+    let serve = |files: &'static [(&'static str, &'static str)]| {
+        StubServer::start(move |request| {
+            serve_sha256(&request.path, |path| {
+                (files.iter())
+                    .find(|(name, _)| *name == path)
+                    .map(|(_, body)| *body)
+            })
+        })
+    };
+    let (first, second) = (serve(first), serve(second));
+    let (central_server, central) = local_central();
+    let project = TempDir::new().unwrap();
+    fs::write(
+        project.path().join("raeva.toml"),
+        format!(
+            "[[repositories]]\nid = \"first\"\nurl = \"http://{}/\"\n\
+             [[repositories]]\nid = \"second\"\nurl = \"http://{}/\"\n{central}",
+            first.addr(),
+            second.addr()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        project.path().join("pom.xml"),
+        "<project><modelVersion>4.0.0</modelVersion><groupId>test</groupId>\
+         <artifactId>app</artifactId><version>1</version><dependencies><dependency>\
+         <groupId>org.example</groupId><artifactId>a</artifactId><version>1</version>\
+         </dependency></dependencies></project>",
+    )
+    .unwrap();
+    (project, [first, second, central_server])
+}
+
+const A_POM: &str = "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>\
+                     <artifactId>a</artifactId><version>1</version></project>";
+
+/// A jar is asked of the declared repositories in order, as Maven asks it,
+/// not of the one that served its POM first: `first` holds a jar and no
+/// POM, `second` both, with another jar. The lock records `first`'s jar
+/// and `second` as its POM's origin, and a fresh home restores and checks
+/// it as written.
+#[test]
+fn a_jar_is_asked_in_declared_repository_order() {
+    let (project, [first, second, _central]) = first_and_second(
+        &[("/org/example/a/1/a-1.jar", "first jar")],
+        &[
+            ("/org/example/a/1/a-1.pom", A_POM),
+            ("/org/example/a/1/a-1.jar", "second jar"),
+        ],
+    );
+    let home = TempDir::new().unwrap();
+    assert_success(&run_raeva(project.path(), home.path(), &["sync"]), "sync");
+    let lock = Lockfile::read(&project.path().join("raeva.lock")).unwrap();
+    let row = (lock.platforms[0].artifacts.iter())
+        .find(|row| row.coordinate.artifact_id() == "a")
+        .unwrap();
+    assert_eq!(row.sha256(), Some(&BlobId::from_bytes(b"first jar")));
+    assert_eq!(row.repo_url, format!("http://{}/", first.addr()));
+    assert_eq!(row.pom_repo_urls, [format!("http://{}/", second.addr())]);
+    let written = fs::read_to_string(project.path().join("raeva.lock")).unwrap();
+    for args in [&["sync", "--frozen"][..], &["sync"]] {
+        let home = TempDir::new().unwrap();
+        assert_success(&run_raeva(project.path(), home.path(), args), "fresh home");
+        let lock = fs::read_to_string(project.path().join("raeva.lock")).unwrap();
+        assert_eq!(lock, written, "{args:?}");
+    }
+}
+
+/// The lock records `a:1`'s jar from `first`, which has no POM, and its
+/// POM from `second`; then `second` drops the POM and `third`, declared
+/// after it, serves the same bytes. On a fresh home the frozen sync,
+/// `lock verify --download` and `export-m2` after the frozen sync each
+/// pass or each refuse.
+#[test]
+fn a_pinned_pom_another_declared_repository_now_serves_restores_alike() {
+    let dropped = Arc::new(AtomicBool::new(false));
+    let first = StubServer::start(|request| {
+        serve_sha256(&request.path, |path| {
+            (path == "/org/example/a/1/a-1.jar").then_some("first jar")
+        })
+    });
+    let second = StubServer::start({
+        let dropped = Arc::clone(&dropped);
+        move |request| {
+            serve_sha256(&request.path, |path| match path {
+                "/org/example/a/1/a-1.pom" if !dropped.load(Ordering::SeqCst) => Some(A_POM),
+                _ => None,
+            })
+        }
+    });
+    let third = StubServer::start(|request| {
+        serve_sha256(&request.path, |path| {
+            (path == "/org/example/a/1/a-1.pom").then_some(A_POM)
+        })
+    });
+    let (_central, central) = local_central();
+    let project = TempDir::new().unwrap();
+    let root = project.path();
+    let repositories = [("first", &first), ("second", &second), ("third", &third)]
+        .map(|(id, server)| {
+            format!(
+                "[[repositories]]\nid = \"{id}\"\nurl = \"http://{}/\"\n",
+                server.addr()
+            )
+        })
+        .concat();
+    fs::write(root.join("raeva.toml"), format!("{repositories}{central}")).unwrap();
+    fs::write(
+        root.join("pom.xml"),
+        "<project><modelVersion>4.0.0</modelVersion><groupId>test</groupId>\
+         <artifactId>app</artifactId><version>1</version><dependencies><dependency>\
+         <groupId>org.example</groupId><artifactId>a</artifactId><version>1</version>\
+         </dependency></dependencies></project>",
+    )
+    .unwrap();
+    let home = TempDir::new().unwrap();
+    assert_success(&run_raeva(root, home.path(), &["sync"]), "sync");
+    let written = fs::read_to_string(root.join("raeva.lock")).unwrap();
+    let lock = Lockfile::read(&root.join("raeva.lock")).unwrap();
+    let row = (lock.platforms[0].artifacts.iter())
+        .find(|row| row.coordinate.artifact_id() == "a")
+        .unwrap();
+    assert_eq!(row.repo_url, format!("http://{}/", first.addr()));
+    assert_eq!(row.pom_repo_urls, [format!("http://{}/", second.addr())]);
+    dropped.store(true, Ordering::SeqCst);
+    let fresh = TempDir::new().unwrap();
+    let frozen = run_raeva(root, fresh.path(), &["sync", "--frozen"]);
+    let m2 = TempDir::new().unwrap();
+    let export = ["export-m2", "--m2-path", m2.path().to_str().unwrap()];
+    let exported = run_raeva(root, fresh.path(), &export);
+    let verify = TempDir::new().unwrap();
+    let verified = run_raeva(root, verify.path(), &["lock", "verify", "--download"]);
+    let codes = [&frozen, &exported, &verified].map(|output| output.status.code());
+    assert!(
+        codes == [Some(0); 3],
+        "frozen, export-m2, lock verify --download: {codes:?}\n{}\n{}",
+        stderr(&frozen),
+        stderr(&verified)
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("raeva.lock")).unwrap(),
+        written
+    );
+}
+
+/// Where one repository holds both files, the lock is the same whether the
+/// jar is asked first of the repository that served the POM or of every
+/// repository in order: `first`'s miss leaves no trace in it.
+#[test]
+fn a_miss_of_an_earlier_repository_leaves_the_lock_as_it_was() {
+    let (project, [first, second, central]) = first_and_second(
+        &[],
+        &[
+            ("/org/example/a/1/a-1.pom", A_POM),
+            ("/org/example/a/1/a-1.jar", "second jar"),
+        ],
+    );
+    let home = TempDir::new().unwrap();
+    let synced = run_raeva(
+        project.path(),
+        home.path(),
+        &["sync", "--platforms", "linux-x86_64"],
+    );
+    assert_success(&synced, "sync");
+    let lock = fs::read_to_string(project.path().join("raeva.lock")).unwrap();
+    let lock = (lock.replace(&first.addr().to_string(), "FIRST"))
+        .replace(&second.addr().to_string(), "SECOND")
+        .replace(&central.addr().to_string(), "CENTRAL");
+    // The stubs' ports change the configuration's and the graph's hashes
+    // and the order the ids list in.
+    let lock = (lock.lines())
+        .filter(|line| !line.starts_with("config_hash = ") && !line.starts_with("graph = "))
+        .map(|line| format!("{line}\n"))
+        .collect::<String>();
+    let (lock, ids) = lock.split_once("repo_ids = \"\"\"\n").unwrap();
+    let mut ids: Vec<&str> = ids.trim_end().trim_end_matches("\"\"\"").lines().collect();
+    ids.sort_unstable();
+    let lock = format!("{lock}{}", ids.join("\n"));
+    assert_eq!(lock, ONE_REPOSITORY_HOLDS_BOTH, "{lock}");
+}
+
+/// The lock of [`a_miss_of_an_earlier_repository_leaves_the_lock_as_it_was`]
+/// as the sync that asks the POM's repository first writes it.
+const ONE_REPOSITORY_HOLDS_BOTH: &str = r#"# This file is automatically @generated by raeva.
+# It is not intended for manual editing.
+schema_version = 11
+
+[[platforms]]
+targets = ["linux-x86_64"]
+
+[[platforms.artifacts]]
+repo_url = "http://SECOND/"
+pom_sha256 = "5d2a126bcf83be2211c2f3a99ebaf434e34c6b1398bdd46cdbfc9728bc25fc72"
+
+[platforms.artifacts.coordinate]
+group = "org.example"
+artifact = "a"
+version = "1"
+packaging = "jar"
+
+[[platforms.artifacts.checksums]]
+algorithm = "sha256"
+digest = "1b8912aa2a9bd45b6391f1f8aee09171b0d254174b51ccc33e96bbd29e4ae735"
+
+[[platforms.modules]]
+path = "pom.xml"
+gav = "test:app:1"
+packaging = "jar"
+packages = "org.example:a:1\tjar\tcompile"
+edges = ""
+
+[[inputs]]
+target = "linux-x86_64"
+profiles = []
+
+[[inputs.poms]]
+path = "pom.xml"
+sha256 = "f2e36fae289affd3a224e0a3bcac3921fc79ee8f04d71d2b12f731df2bf4bc41"
+
+[metadata]
+http://CENTRAL/\tcentral
+http://FIRST/\tfirst
+http://SECOND/\tsecond"#;
 
 /// A jar only the second repository serves, restored on a fresh home by
 /// `sync --frozen` or `sync` with the lock, is found offline: the lock pin
@@ -1070,7 +1883,7 @@ fn a_restored_jar_of_a_later_repository_resolves_offline() {
 /// to get past it.
 #[test]
 fn a_wrong_sha256_file_is_named_with_what_to_do() {
-    let jar: &[u8] = b"jar bytes";
+    let jar: &[u8] = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x09\0jar bytes";
     let server = StubServer::start(move |request| match request.path.as_str() {
         "/test/lib/1/lib-1.pom" => Response::new(200, POM),
         "/test/lib/1/lib-1.pom.sha1" => Response::new(200, sha1_hex(POM)),
@@ -1111,7 +1924,7 @@ fn a_wrong_sha256_file_is_named_with_what_to_do() {
 /// run tells and what to do when the checksum file is wrong.
 #[test]
 fn a_stale_sha1_file_is_not_blamed_on_the_transfer() {
-    let jar: &[u8] = b"jar bytes";
+    let jar: &[u8] = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x09\0jar bytes";
     let server = StubServer::start(move |request| match request.path.as_str() {
         "/test/lib/1/lib-1.pom" => Response::new(200, POM),
         "/test/lib/1/lib-1.pom.sha1" => Response::new(200, sha1_hex(POM)),
@@ -1203,7 +2016,7 @@ fn a_wrong_sha256_file_of_a_mirror_names_the_mirrored_id() {
 /// checksum files say.
 #[test]
 fn a_wrong_sha256_file_with_a_matching_sha1_locks_with_a_warning() {
-    let jar: &[u8] = b"jar bytes";
+    let jar: &[u8] = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x09\0jar bytes";
     let server = StubServer::start(move |request| match request.path.as_str() {
         "/test/lib/1/lib-1.pom" => Response::new(200, POM),
         "/test/lib/1/lib-1.pom.sha1" => Response::new(200, sha1_hex(POM)),
@@ -1292,7 +2105,11 @@ fn snapshot_metadata_with_a_stale_sha256_and_a_matching_sha1_locks() {
     let server = StubServer::start(move |request| match request.path.strip_prefix(metadata) {
         Some(".sha256") => Response::new(200, "0".repeat(64)),
         Some(".sha1") => Response::new(200, sha1_hex(snapshot)),
-        _ => serve(&request.path, b"jar bytes", true),
+        _ => serve(
+            &request.path,
+            b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x09\0jar bytes",
+            true,
+        ),
     });
     let url = format!("http://{}/", server.addr());
     let project = TempDir::new().unwrap();
@@ -1337,69 +2154,204 @@ fn snapshot_metadata_with_a_stale_sha256_and_a_matching_sha1_locks() {
 /// a commit hash for a timestamp, and its `<version>` already names the
 /// build. Maven 3.9.16 appends `<timestamp>-<buildNumber>` to the version
 /// asked for, whatever its shape, and fetches `main-0d99b1a098-1`, a
-/// version it reads as a release, from its own directory. raeva locks that
-/// version, and a frozen sync, online or offline, keeps it.
+/// version maven-resolver reads as a release, from its own directory; it
+/// keeps the metadata under `main-SNAPSHOT/`, as `maven-metadata-<id>.xml`,
+/// and makes no `-SNAPSHOT` copy. raeva locks the `SNAPSHOT` at that build
+/// and exports it so. The same holds for a `-SNAPSHOT` with nothing before
+/// it and for `1.0SNAPSHOT`, whose build `1.020240101.010101-1` maven-resolver
+/// also reads as a release.
 #[test]
-fn a_jitpack_branch_snapshot_resolves_to_the_build_maven_takes() {
-    const BUILD: &str = "main-0d99b1a098-1";
-    let metadata = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
-         <metadata modelVersion=\"1.0.0\"><groupId>com.github.test</groupId>\
-         <artifactId>lib</artifactId><version>{BUILD}</version><versioning><snapshot>\
-         <timestamp>0d99b1a098</timestamp><buildNumber>1</buildNumber></snapshot>\
-         </versioning></metadata>"
-    );
-    let pom = format!(
-        "<project><modelVersion>4.0.0</modelVersion><groupId>com.github.test</groupId>\
-         <artifactId>lib</artifactId><version>{BUILD}</version></project>"
-    );
-    let files = [
-        (
-            "/com/github/test/lib/main-SNAPSHOT/maven-metadata.xml".to_string(),
-            metadata.into_bytes(),
-        ),
-        (
-            format!("/com/github/test/lib/{BUILD}/lib-{BUILD}.pom"),
-            pom.into_bytes(),
-        ),
-        (
-            format!("/com/github/test/lib/{BUILD}/lib-{BUILD}.jar"),
-            b"jar bytes".to_vec(),
-        ),
-    ];
-    let server = StubServer::start(move |request| with_sha1(&request.path, files.clone()));
-    let url = format!("http://{}/", server.addr());
-    let project = TempDir::new().unwrap();
-    fs::write(
-        project.path().join("pom.xml"),
-        "<project><modelVersion>4.0.0</modelVersion><groupId>test</groupId>\
-         <artifactId>app</artifactId><version>1</version><dependencies><dependency>\
-         <groupId>com.github.test</groupId><artifactId>lib</artifactId>\
-         <version>main-SNAPSHOT</version></dependency></dependencies></project>",
-    )
-    .unwrap();
-    fs::write(
-        project.path().join("raeva.toml"),
-        format!("[[repositories]]\nid = \"jitpack.io\"\nurl = \"{url}\"\nsnapshots = true\n"),
-    )
-    .unwrap();
-    let home = TempDir::new().unwrap();
-    assert_success(&run_raeva(project.path(), home.path(), &["sync"]), "sync");
-    let lock = Lockfile::read(&project.path().join("raeva.lock")).unwrap();
-    let packages: Vec<String> = (lock.platforms[0].modules[0].packages.iter())
-        .map(|package| package.coordinate.to_string())
-        .collect();
-    assert_eq!(packages, [format!("com.github.test:lib:{BUILD}:jar")]);
-    assert_jar(project.path(), b"jar bytes", &url);
-    for args in [
-        &["sync", "--frozen"][..],
-        &["sync", "--offline", "--frozen"],
+fn a_snapshot_whose_build_maven_reads_as_a_release_is_locked_and_exported_as_maven_keeps_it() {
+    for (requested, timestamp, next) in [
+        ("main-SNAPSHOT", "0d99b1a098", "1a2b3c4d5e"),
+        ("-SNAPSHOT", "0d99b1a098", "1a2b3c4d5e"),
+        ("1.0SNAPSHOT", "20240101.010101", "20240202.020202"),
     ] {
+        let base = requested.strip_suffix("SNAPSHOT").unwrap();
+        let build = format!("{base}{timestamp}-1");
+        let deployed = |timestamp: &str| {
+            let build = format!("{base}{timestamp}-1");
+            let metadata = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+                 <metadata modelVersion=\"1.0.0\"><groupId>com.github.test</groupId>\
+                 <artifactId>lib</artifactId><version>{build}</version><versioning><snapshot>\
+                 <timestamp>{timestamp}</timestamp><buildNumber>1</buildNumber></snapshot>\
+                 </versioning></metadata>"
+            );
+            let pom = format!(
+                "<project><modelVersion>4.0.0</modelVersion><groupId>com.github.test</groupId>\
+                 <artifactId>lib</artifactId><version>{build}</version></project>"
+            );
+            [
+                (
+                    format!("/com/github/test/lib/{requested}/maven-metadata.xml"),
+                    metadata.into_bytes(),
+                ),
+                (
+                    format!("/com/github/test/lib/{build}/lib-{build}.pom"),
+                    pom.into_bytes(),
+                ),
+                (
+                    format!("/com/github/test/lib/{build}/lib-{build}.jar"),
+                    format!("jar of {build}").into_bytes(),
+                ),
+            ]
+        };
+        let builds = [deployed(timestamp), deployed(next)];
+        let redeployed = Arc::new(AtomicBool::new(false));
+        let server = StubServer::start({
+            let redeployed = Arc::clone(&redeployed);
+            move |request| {
+                let files = &builds[usize::from(redeployed.load(Ordering::SeqCst))];
+                with_sha1(&request.path, files.clone())
+            }
+        });
+        let url = format!("http://{}/", server.addr());
+        let project = TempDir::new().unwrap();
+        fs::write(
+            project.path().join("pom.xml"),
+            format!(
+                "<project><modelVersion>4.0.0</modelVersion><groupId>test</groupId>\
+                 <artifactId>app</artifactId><version>1</version><dependencies><dependency>\
+                 <groupId>com.github.test</groupId><artifactId>lib</artifactId>\
+                 <version>{requested}</version></dependency></dependencies></project>"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            project.path().join("raeva.toml"),
+            format!("[[repositories]]\nid = \"jitpack.io\"\nurl = \"{url}\"\nsnapshots = true\n"),
+        )
+        .unwrap();
+        let home = TempDir::new().unwrap();
         assert_success(
-            &run_raeva(project.path(), home.path(), args),
-            &args.join(" "),
+            &run_raeva(project.path(), home.path(), &["sync"]),
+            requested,
+        );
+        let lock = Lockfile::read(&project.path().join("raeva.lock")).unwrap();
+        let packages: Vec<String> = (lock.platforms[0].modules[0].packages.iter())
+            .map(|package| package.coordinate.to_string())
+            .collect();
+        assert_eq!(packages, [format!("com.github.test:lib:{requested}:jar")]);
+        let row = &lock.platforms[0].artifacts[0];
+        assert_eq!(row.file_version(), build, "{requested}");
+        assert_jar(project.path(), format!("jar of {build}").as_bytes(), &url);
+        for args in [
+            &["sync", "--frozen"][..],
+            &["sync", "--offline", "--frozen"],
+        ] {
+            assert_success(
+                &run_raeva(project.path(), home.path(), args),
+                &format!("{requested}: {}", args.join(" ")),
+            );
+        }
+        let m2 = TempDir::new().unwrap();
+        let m2_path = m2.path().to_str().unwrap();
+        assert_success(
+            &run_raeva(
+                project.path(),
+                home.path(),
+                &["export-m2", "--m2-path", m2_path],
+            ),
+            requested,
+        );
+        let lib = m2.path().join("com/github/test/lib");
+        let files = fs::read_to_string(lib.join(&build).join("_remote.repositories")).unwrap();
+        assert!(
+            files.contains(&format!("lib-{build}.jar>jitpack.io=\n"))
+                && files.contains(&format!("lib-{build}.pom>jitpack.io=\n")),
+            "{requested}: {files}"
+        );
+        assert_eq!(
+            fs::read(lib.join(&build).join(format!("lib-{build}.jar"))).unwrap(),
+            format!("jar of {build}").as_bytes()
+        );
+        let metadata =
+            fs::read_to_string(lib.join(requested).join("maven-metadata-jitpack.io.xml"))
+                .unwrap_or_else(|err| panic!("{requested}: no snapshot metadata: {err}"));
+        assert!(
+            metadata.contains(&format!("<timestamp>{timestamp}</timestamp>"))
+                && metadata.contains("<buildNumber>1</buildNumber>")
+                && metadata.contains(&format!("<value>{build}</value>"))
+                && !metadata.contains("<lastUpdated></lastUpdated>"),
+            "{requested}: {metadata}"
+        );
+        let names: Vec<String> = files_below(m2.path())
+            .into_iter()
+            .filter(|name| name.contains("SNAPSHOT."))
+            .collect();
+        assert!(names.is_empty(), "{requested}: Maven makes no {names:?}");
+
+        // A new build is a SNAPSHOT renewal: kept by a frozen check, taken
+        // by --update, and shown by lock diff as another build of the same
+        // `SNAPSHOT`.
+        let sbom = run_raeva(project.path(), home.path(), &["sbom", "--offline"]);
+        assert_success(&sbom, requested);
+        let document: serde_json::Value = serde_json::from_slice(&sbom.stdout).unwrap();
+        let versions: Vec<&serde_json::Value> = (document["components"].as_array().unwrap())
+            .iter()
+            .map(|component| &component["version"])
+            .collect();
+        assert_eq!(versions, [requested], "{requested}");
+        fs::copy(
+            project.path().join("raeva.lock"),
+            project.path().join("old.lock"),
+        )
+        .unwrap();
+        redeployed.store(true, Ordering::SeqCst);
+        assert_success(
+            &run_raeva(project.path(), home.path(), &["sync", "--frozen"]),
+            requested,
+        );
+        assert_success(
+            &run_raeva(project.path(), home.path(), &["sync", "--update"]),
+            requested,
+        );
+        let lock = Lockfile::read(&project.path().join("raeva.lock")).unwrap();
+        assert_eq!(
+            lock.platforms[0].artifacts[0].file_version(),
+            format!("{base}{next}-1")
+        );
+        let (old, new) = (
+            project.path().join("old.lock"),
+            project.path().join("raeva.lock"),
+        );
+        let diff = run_raeva(
+            project.path(),
+            home.path(),
+            &["lock", "diff", old.to_str().unwrap(), new.to_str().unwrap()],
+        );
+        assert_success(&diff, requested);
+        let stdout = String::from_utf8(diff.stdout).unwrap();
+        assert!(
+            stdout.contains(&format!("  lib  {build} -> {base}{next}-1\n"))
+                && stdout.contains(&format!(
+                    "POM changed for com.github.test:lib:{requested}:jar"
+                )),
+            "{requested}: {stdout}"
         );
     }
+}
+
+/// Every file below `root`, by its `/`-separated path relative to it.
+fn files_below(root: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                let relative = path.strip_prefix(root).unwrap().components();
+                let names: Vec<_> = relative
+                    .map(|name| name.as_os_str().to_string_lossy())
+                    .collect();
+                files.push(names.join("/"));
+            }
+        }
+    }
+    files
 }
 
 /// com.anji-plus:captcha:1.4.0 on Central: its `.sha1` and `.md5` are
@@ -1416,7 +2368,7 @@ fn a_matching_checksum_header_outvotes_stale_checksum_files() {
             let replaced = Arc::clone(&replaced);
             move |request| {
                 let jar: &[u8] = match replaced.load(Ordering::SeqCst) {
-                    false => b"jar bytes",
+                    false => b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x09\0jar bytes",
                     true => b"other jar bytes",
                 };
                 match request.path.as_str() {
@@ -1431,7 +2383,7 @@ fn a_matching_checksum_header_outvotes_stale_checksum_files() {
                 }
             }
         });
-        let jar: &[u8] = b"jar bytes";
+        let jar: &[u8] = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x09\0jar bytes";
         let url = format!("http://{}/", server.addr());
         let project = TempDir::new().unwrap();
         fs::write(
@@ -1465,7 +2417,7 @@ fn a_matching_checksum_header_outvotes_stale_checksum_files() {
 /// raeva is never looser than Maven on integrity.
 #[test]
 fn a_checksum_header_that_does_not_match_fails_the_file() {
-    let jar: &'static [u8] = b"jar bytes";
+    let jar: &'static [u8] = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x09\0jar bytes";
     for header in ["X-Checksum-SHA1", "x-goog-meta-checksum-sha1"] {
         let server = StubServer::start(move |request| match request.path.as_str() {
             "/test/lib/1/lib-1.pom" => Response::new(200, POM),
@@ -1511,7 +2463,7 @@ fn a_checksum_header_that_does_not_match_fails_the_file() {
 /// an hour holds back no `.sha1`.
 #[test]
 fn a_busy_answer_for_a_sha256_file_is_no_sha256_file() {
-    let jar: &'static [u8] = b"jar bytes";
+    let jar: &'static [u8] = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x09\0jar bytes";
     for (sha1, args, retry_after) in [
         (true, &["sync"][..], None),
         (false, &["sync", "--allow-missing-checksums"], None),
@@ -1544,7 +2496,8 @@ fn a_busy_answer_for_a_sha256_file_is_no_sha256_file() {
         )
         .unwrap();
         write_repo_toml(project.path(), "central", &url);
-        let mut command = raeva_command(project.path(), TempDir::new().unwrap().path());
+        let home = TempDir::new().unwrap();
+        let mut command = raeva_command(project.path(), home.path());
         // An answer to come back after an hour refuses the server at once.
         if retry_after.is_none() {
             command.env("RAEVA_RETRIES", "0");
@@ -1565,7 +2518,9 @@ fn the_missing_checksum_hint_names_a_command_that_still_lists_them() {
         "/test/b/1/b-1.pom" => Response::new(200, pom_for("b")),
         "/test/a/1/a-1.pom.sha1" => Response::new(200, sha1_hex(pom_for("a").as_bytes())),
         "/test/b/1/b-1.pom.sha1" => Response::new(200, sha1_hex(pom_for("b").as_bytes())),
-        "/test/a/1/a-1.jar" | "/test/b/1/b-1.jar" => Response::new(200, "jar"),
+        "/test/a/1/a-1.jar" | "/test/b/1/b-1.jar" => {
+            Response::new(200, "PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x03\0jar")
+        }
         _ => Response::new(404, ""),
     });
     let project = TempDir::new().unwrap();
@@ -1721,8 +2676,8 @@ fn a_snapshot_without_version_metadata_resolves_to_its_plain_files() {
         }
     }
     // Plain files no metadata names may lose to a build the unchecked
-    // metadata names, so the sync fails, as 0.6.0 failed it; metadata that
-    // names no build keeps its plain files, as 0.6.0 kept them.
+    // metadata names, so the sync fails; metadata that names no build
+    // keeps its plain files.
     for repositories in [vec![&plain, &unchecked], vec![&plain, &broken, &unchecked]] {
         let project = TempDir::new().unwrap();
         fs::write(project.path().join("pom.xml"), dependent).unwrap();
@@ -1785,9 +2740,8 @@ fn a_snapshot_without_version_metadata_resolves_to_its_plain_files() {
         let case = format!("{repositories:?}");
         assert_success(&run_raeva(project.path(), home.path(), &["sync"]), &case);
         let lock = Lockfile::read(&project.path().join("raeva.lock")).unwrap();
-        let pin = lock.platforms[0].artifacts[0].pin().unwrap();
-        let local_jar = BlobId::from_bytes(b"local jar");
-        assert_eq!(pin.as_sha256(), Some(&local_jar), "{case}");
+        let pin = lock.platforms[0].artifacts[0].sha256();
+        assert_eq!(pin, Some(&BlobId::from_bytes(b"local jar")), "{case}");
     }
     for (repositories, jar, url) in [
         (vec![&plain], &b"plain jar"[..], &plain),
@@ -1889,4 +2843,707 @@ fn a_snapshot_bom_behind_unreadable_metadata_resolves_to_its_plain_files() {
             assert_success(&replay, &format!("{case} {}", args.join(" ")));
         }
     }
+}
+
+/// A lock synced through one mirror, read offline under settings that name
+/// another mirror, or the same mirror under another id, fails (exit 5), as
+/// `mvn -o` refuses a file another repository downloaded: one message says
+/// how many files raeva holds from which route, and to run once online or
+/// restore the earlier mirror. Under the same settings it passes.
+#[test]
+fn an_offline_run_under_other_mirror_settings_says_the_file_came_another_way() {
+    let (origin, _origin_server) = repository(b"jar", true);
+    let (first, _first_server) = repository(b"jar", true);
+    let (second, _second_server) = repository(b"jar", true);
+    let project_dir = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    project(project_dir.path(), &origin);
+    let settings = |id: &str, url: &str| {
+        fs::create_dir_all(home.path().join(".m2")).unwrap();
+        fs::write(
+            home.path().join(".m2/settings.xml"),
+            format!(
+                "<settings><mirrors><mirror><id>{id}</id><mirrorOf>*</mirrorOf>\
+                 <url>{url}</url></mirror></mirrors></settings>"
+            ),
+        )
+        .unwrap();
+    };
+    settings("m1", &first);
+    assert_success(
+        &run_raeva(project_dir.path(), home.path(), &["sync"]),
+        "sync",
+    );
+    let offline = ["--offline", "sync", "--frozen"];
+    assert_success(
+        &run_raeva(project_dir.path(), home.path(), &offline),
+        "same",
+    );
+    for (id, url, earlier) in [("m1", &second, "mirror"), ("m2", &first, "mirror id")] {
+        settings(id, url);
+        let output = run_raeva(project_dir.path(), home.path(), &offline);
+        assert_status(&output, 5, &format!("{id} {url}"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            stderr.trim_end(),
+            format!(
+                "Resolving dependencies...\nerror: 2 pinned files are in the store but were \
+                 fetched as m1 at {first}; these settings reach them as {id} at {url}. raeva \
+                 uses a stored file only through the route that fetched it. Run once without \
+                 --offline, or restore the earlier {earlier}."
+            ),
+            "{stderr}"
+        );
+    }
+}
+
+/// A repository URL spelled with another host case, without its trailing
+/// slash or with the scheme's default port names the same repository: the
+/// frozen check passes on the lock written before, and a plain sync writes
+/// the same lock.
+#[test]
+fn a_repository_url_in_another_spelling_keeps_the_lock() {
+    let (url, _server) = repository(b"jar", true);
+    let port = url
+        .trim_end_matches('/')
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .to_string();
+    let project_dir = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    project(project_dir.path(), &format!("http://localhost:{port}/"));
+    assert_success(
+        &run_raeva(project_dir.path(), home.path(), &["sync"]),
+        "sync",
+    );
+    let lock_path = project_dir.path().join("raeva.lock");
+    let lock = fs::read_to_string(&lock_path).unwrap();
+    for spelling in [
+        format!("HTTP://LocalHost:{port}"),
+        format!("http://LOCALHOST:{port}/"),
+    ] {
+        write_repo_toml(project_dir.path(), "repo", &spelling);
+        let frozen = run_raeva(project_dir.path(), home.path(), &["sync", "--frozen"]);
+        assert_success(&frozen, &spelling);
+        assert_success(
+            &run_raeva(project_dir.path(), home.path(), &["sync"]),
+            &spelling,
+        );
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), lock, "{spelling}");
+    }
+}
+
+/// The same, for a repository a POM declares and a mirror settings.xml
+/// declares: neither spelling of the scheme and host is a new input.
+#[test]
+fn a_pom_or_settings_url_in_another_spelling_keeps_the_lock() {
+    let (url, _server) = repository(b"jar", true);
+    let port = url
+        .trim_end_matches('/')
+        .rsplit(':')
+        .next()
+        .unwrap()
+        .to_string();
+    let project_dir = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    fs::create_dir_all(home.path().join(".m2")).unwrap();
+    let write = |pom_url: &str, mirror_url: &str| {
+        fs::write(
+            project_dir.path().join("pom.xml"),
+            format!(
+                "<project><modelVersion>4.0.0</modelVersion><groupId>test</groupId>\
+                 <artifactId>app</artifactId><version>1</version><repositories>\
+                 <repository><id>repo</id><url>{pom_url}</url></repository></repositories>\
+                 <dependencies><dependency><groupId>test</groupId><artifactId>lib</artifactId>\
+                 <version>1</version></dependency></dependencies></project>"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            home.path().join(".m2/settings.xml"),
+            format!(
+                "<settings><mirrors><mirror><id>m</id><mirrorOf>central</mirrorOf>\
+                 <url>{mirror_url}</url></mirror></mirrors></settings>"
+            ),
+        )
+        .unwrap();
+    };
+    write(
+        &format!("http://127.0.0.1:{port}/"),
+        &format!("http://127.0.0.1:{port}/central/"),
+    );
+    assert_success(
+        &run_raeva(project_dir.path(), home.path(), &["sync"]),
+        "sync",
+    );
+    let lock_path = project_dir.path().join("raeva.lock");
+    let lock = fs::read_to_string(&lock_path).unwrap();
+    write(
+        &format!("HTTP://127.0.0.1:{port}"),
+        &format!("Http://127.0.0.1:{port}/central/"),
+    );
+    let frozen = run_raeva(project_dir.path(), home.path(), &["sync", "--frozen"]);
+    assert_success(&frozen, "frozen under the other spelling");
+    assert_success(
+        &run_raeva(project_dir.path(), home.path(), &["sync"]),
+        "sync under the other spelling",
+    );
+    // The POM's own hash records its edit; nothing else changes.
+    let without_pom_inputs = |lock: &str| {
+        let mut table = "";
+        (lock.lines())
+            .filter(|line| {
+                if line.starts_with('[') {
+                    table = line;
+                }
+                table != "[[inputs.poms]]"
+                    || !line.starts_with("sha256 = ") && !line.starts_with("graph = ")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(
+        without_pom_inputs(&fs::read_to_string(&lock_path).unwrap()),
+        without_pom_inputs(&lock)
+    );
+}
+
+/// A version list the run's own route read under another update policy is
+/// not one another mirror or id fetched: the offline miss says only that
+/// it is not held.
+#[test]
+fn an_offline_version_list_under_another_update_policy_blames_no_mirror() {
+    let server = crate::common::sha256_repository([
+        (
+            "/t/lib/maven-metadata.xml",
+            "<metadata><versioning><versions><version>1</version></versions></versioning>\
+             </metadata>"
+                .as_bytes()
+                .to_vec(),
+        ),
+        (
+            "/t/lib/1/lib-1.pom",
+            crate::common::pom("lib", "").into_bytes(),
+        ),
+        ("/t/lib/1/lib-1.jar", b"jar".to_vec()),
+    ]);
+    let url = format!("http://{}/", server.addr());
+    let project = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let write = |policy: &str| {
+        let body = format!(
+            "<repositories><repository><id>repo</id><url>{url}</url><releases>\
+             <updatePolicy>{policy}</updatePolicy></releases></repository></repositories>\
+             <dependencies><dependency><groupId>t</groupId><artifactId>lib</artifactId>\
+             <version>[1,2)</version></dependency></dependencies>"
+        );
+        fs::write(
+            project.path().join("pom.xml"),
+            crate::common::pom("app", &body),
+        )
+        .unwrap();
+    };
+    write("daily");
+    assert_success(&run_raeva(project.path(), home.path(), &["sync"]), "sync");
+    fs::remove_file(project.path().join("raeva.lock")).unwrap();
+    write("always");
+    let output = run_raeva(project.path(), home.path(), &["--offline", "sync"]);
+    assert_status(&output, 5, "offline under another policy");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("maven-metadata.xml"), "{stderr}");
+    assert!(
+        !stderr.contains("another mirror or repository id"),
+        "{stderr}"
+    );
+}
+
+/// JitPack's `main-SNAPSHOT` at build `main-0d99b1a098-1`, which modules
+/// ask for by `versions`, exported. Returns the export's
+/// `com/github/test/lib` directory and the export.
+fn jitpack_export(versions: &[&str], listed: bool) -> (TempDir, std::path::PathBuf) {
+    let build = "main-0d99b1a098-1";
+    let mut files = vec![
+        (
+            "/com/github/test/lib/main-SNAPSHOT/maven-metadata.xml".to_string(),
+            format!(
+                "<metadata modelVersion=\"1.1.0\"><groupId>com.github.test</groupId>\
+                 <artifactId>lib</artifactId><version>{build}</version><versioning><snapshot>\
+                 <timestamp>0d99b1a098</timestamp><buildNumber>1</buildNumber></snapshot>\
+                 </versioning></metadata>"
+            ),
+        ),
+        (
+            format!("/com/github/test/lib/{build}/lib-{build}.pom"),
+            format!(
+                "<project><modelVersion>4.0.0</modelVersion><groupId>com.github.test</groupId>\
+                 <artifactId>lib</artifactId><version>{build}</version></project>"
+            ),
+        ),
+        (
+            format!("/com/github/test/lib/{build}/lib-{build}.jar"),
+            format!("jar of {build}"),
+        ),
+    ];
+    if listed {
+        files.push((
+            "/com/github/test/lib/maven-metadata.xml".to_string(),
+            "<metadata><groupId>com.github.test</groupId><artifactId>lib</artifactId>\
+             <versioning><latest>main-SNAPSHOT</latest><versions><version>main-SNAPSHOT\
+             </version></versions><lastUpdated>20260101010101</lastUpdated></versioning>\
+             </metadata>"
+                .to_string(),
+        ));
+    }
+    let server = StubServer::start(move |request| with_sha1(&request.path, files.clone()));
+    let url = format!("http://{}/", server.addr());
+    let project = TempDir::new().unwrap();
+    let root = project.path();
+    let modules: String = (0..versions.len())
+        .map(|index| format!("<module>m{index}</module>"))
+        .collect();
+    fs::write(
+        root.join("pom.xml"),
+        format!(
+            "<project><modelVersion>4.0.0</modelVersion><groupId>test</groupId>\
+             <artifactId>app</artifactId><version>1</version><packaging>pom</packaging>\
+             <modules>{modules}</modules></project>"
+        ),
+    )
+    .unwrap();
+    for (index, version) in versions.iter().enumerate() {
+        fs::create_dir_all(root.join(format!("m{index}"))).unwrap();
+        fs::write(
+            root.join(format!("m{index}/pom.xml")),
+            format!(
+                "<project><modelVersion>4.0.0</modelVersion><parent><groupId>test</groupId>\
+                 <artifactId>app</artifactId><version>1</version></parent>\
+                 <artifactId>m{index}</artifactId><dependencies><dependency>\
+                 <groupId>com.github.test</groupId><artifactId>lib</artifactId>\
+                 <version>{version}</version></dependency></dependencies></project>"
+            ),
+        )
+        .unwrap();
+    }
+    fs::write(
+        root.join("raeva.toml"),
+        format!("[[repositories]]\nid = \"jitpack.io\"\nurl = \"{url}\"\nsnapshots = true\n"),
+    )
+    .unwrap();
+    let home = TempDir::new().unwrap();
+    assert_success(&run_raeva(root, home.path(), &["sync"]), "sync");
+    let m2 = TempDir::new().unwrap();
+    let export = ["export-m2", "--m2-path", m2.path().to_str().unwrap()];
+    assert_success(&run_raeva(root, home.path(), &export), "export-m2");
+    let dir = m2.path().join("com/github/test/lib");
+    (m2, dir)
+}
+
+/// One module asks for JitPack's build by its own version and another for
+/// the `main-SNAPSHOT` that resolves to it, in either order: Maven 3.9.16
+/// builds both, and `mvn -o` reads the SNAPSHOT's metadata for the second,
+/// so the export writes it beside the one file.
+#[test]
+fn a_build_asked_for_by_its_version_and_as_its_snapshot_exports_the_snapshot_s_metadata() {
+    for versions in [
+        ["main-0d99b1a098-1", "main-SNAPSHOT"],
+        ["main-SNAPSHOT", "main-0d99b1a098-1"],
+    ] {
+        let (_m2, dir) = jitpack_export(&versions, false);
+        assert!(
+            dir.join("main-SNAPSHOT/maven-metadata-jitpack.io.xml")
+                .is_file(),
+            "{versions:?}: {:?}",
+            files_below(&dir)
+        );
+        assert!(
+            dir.join("main-0d99b1a098-1/lib-main-0d99b1a098-1.jar")
+                .is_file()
+        );
+    }
+}
+
+/// `LATEST` takes `main-SNAPSHOT` from the artifact's metadata, then its
+/// build: `mvn -o` reads the artifact's metadata first, which the export
+/// writes under the repository's id.
+#[test]
+fn a_latest_that_takes_a_jitpack_snapshot_exports_the_artifact_s_metadata() {
+    let (_m2, dir) = jitpack_export(&["LATEST"], true);
+    let listed = fs::read_to_string(dir.join("maven-metadata-jitpack.io.xml"));
+    let listed = listed.unwrap_or_else(|_| panic!("{:?}", files_below(&dir)));
+    assert!(
+        listed.contains("<latest>main-SNAPSHOT</latest>"),
+        "{listed}"
+    );
+    assert!(
+        dir.join("main-SNAPSHOT/maven-metadata-jitpack.io.xml")
+            .is_file()
+    );
+}
+
+/// A `1-SNAPSHOT` whose metadata names `1-20260101.010101-1` for the jar
+/// and `1-abc-2` for the POM: Maven 3.9.16 reads the POM at `1-abc-2`, a
+/// version maven-resolver reads as a release, from its own directory and
+/// with no `-SNAPSHOT` copy. raeva locks that POM build and exports it so.
+/// One whose number is padded, `1-abc-02`, which raeva.lock cannot record,
+/// is refused (exit 5) and not taken for the plain `-SNAPSHOT` POM.
+#[test]
+fn a_pom_build_maven_reads_as_a_release_is_locked_at_that_build() {
+    for pom_build in ["1-abc-2", "1-abc-02"] {
+        let jar = "1-20260101.010101-1";
+        let files = vec![
+            (
+                "/com/github/test/lib/1-SNAPSHOT/maven-metadata.xml".to_string(),
+                format!(
+                    "<metadata modelVersion=\"1.1.0\"><groupId>com.github.test</groupId>\
+                 <artifactId>lib</artifactId><version>1-SNAPSHOT</version><versioning>\
+                 <snapshot><timestamp>20260101.010101</timestamp><buildNumber>1</buildNumber>\
+                 </snapshot><snapshotVersions><snapshotVersion><extension>jar</extension>\
+                 <value>{jar}</value></snapshotVersion><snapshotVersion><extension>pom\
+                 </extension><value>{pom_build}</value></snapshotVersion></snapshotVersions>\
+                 </versioning></metadata>"
+                ),
+            ),
+            (
+                format!("/com/github/test/lib/{pom_build}/lib-{pom_build}.pom"),
+                "<project><modelVersion>4.0.0</modelVersion><groupId>com.github.test</groupId>\
+             <artifactId>lib</artifactId><version>1-SNAPSHOT</version></project>"
+                    .to_string(),
+            ),
+            (
+                format!("/com/github/test/lib/1-SNAPSHOT/lib-{jar}.jar"),
+                format!("jar of {jar}"),
+            ),
+        ];
+        let server = StubServer::start(move |request| with_sha1(&request.path, files.clone()));
+        let url = format!("http://{}/", server.addr());
+        let project = TempDir::new().unwrap();
+        let root = project.path();
+        fs::write(
+            root.join("pom.xml"),
+            "<project><modelVersion>4.0.0</modelVersion><groupId>test</groupId>\
+         <artifactId>app</artifactId><version>1</version><dependencies><dependency>\
+         <groupId>com.github.test</groupId><artifactId>lib</artifactId>\
+         <version>1-SNAPSHOT</version></dependency></dependencies></project>",
+        )
+        .unwrap();
+        fs::write(
+            root.join("raeva.toml"),
+            format!("[[repositories]]\nid = \"jitpack.io\"\nurl = \"{url}\"\nsnapshots = true\n"),
+        )
+        .unwrap();
+        let home = TempDir::new().unwrap();
+        let sync = run_raeva(root, home.path(), &["sync"]);
+        if pom_build == "1-abc-02" {
+            assert_eq!(sync.status.code(), Some(5), "{}", stderr(&sync));
+            assert!(
+                stderr(&sync).contains("names the POM build 1-abc-02"),
+                "{}",
+                stderr(&sync)
+            );
+            continue;
+        }
+        assert_success(&sync, "sync");
+        let lock = fs::read_to_string(root.join("raeva.lock")).unwrap();
+        let pom = "[platforms.artifacts.pom_snapshot]\ntimestamp = \"abc\"\nbuild_number = 2\n";
+        assert!(lock.contains(pom), "{lock}");
+        let offline = ["sync", "--offline", "--frozen"];
+        assert_success(&run_raeva(root, home.path(), &offline), "offline frozen");
+        let m2 = TempDir::new().unwrap();
+        let export = ["export-m2", "--m2-path", m2.path().to_str().unwrap()];
+        assert_success(&run_raeva(root, home.path(), &export), "export-m2");
+        let dir = m2.path().join("com/github/test/lib");
+        let poms: Vec<String> = (files_below(&dir).into_iter())
+            .filter(|file| file.ends_with(".pom"))
+            .collect();
+        assert_eq!(poms, ["1-abc-2/lib-1-abc-2.pom"]);
+    }
+}
+
+/// A dependency's parent `main-SNAPSHOT` that JitPack's metadata resolves
+/// to `main-abc-1`, a version maven-resolver reads as a release: Maven
+/// 3.9.16 keeps the POM in that build's directory and makes no
+/// `parent-main-SNAPSHOT.pom` copy, and neither does the export.
+#[test]
+fn a_parent_build_maven_reads_as_a_release_gets_no_snapshot_copy() {
+    let files = vec![
+        (
+            "/com/github/test/parent/main-SNAPSHOT/maven-metadata.xml".to_string(),
+            "<metadata modelVersion=\"1.1.0\"><groupId>com.github.test</groupId>\
+             <artifactId>parent</artifactId><version>main-abc-1</version><versioning>\
+             <snapshot><timestamp>abc</timestamp><buildNumber>1</buildNumber></snapshot>\
+             </versioning></metadata>"
+                .to_string(),
+        ),
+        (
+            "/com/github/test/parent/main-abc-1/parent-main-abc-1.pom".to_string(),
+            "<project><modelVersion>4.0.0</modelVersion><groupId>com.github.test</groupId>\
+             <artifactId>parent</artifactId><version>main-SNAPSHOT</version>\
+             <packaging>pom</packaging></project>"
+                .to_string(),
+        ),
+        (
+            "/com/github/test/lib/1/lib-1.pom".to_string(),
+            "<project><modelVersion>4.0.0</modelVersion><parent><groupId>com.github.test\
+             </groupId><artifactId>parent</artifactId><version>main-SNAPSHOT</version>\
+             </parent><artifactId>lib</artifactId><version>1</version></project>"
+                .to_string(),
+        ),
+        (
+            "/com/github/test/lib/1/lib-1.jar".to_string(),
+            "jar".to_string(),
+        ),
+    ];
+    let server = StubServer::start(move |request| with_sha1(&request.path, files.clone()));
+    let url = format!("http://{}/", server.addr());
+    let project = TempDir::new().unwrap();
+    let root = project.path();
+    fs::write(
+        root.join("pom.xml"),
+        "<project><modelVersion>4.0.0</modelVersion><groupId>test</groupId>\
+         <artifactId>app</artifactId><version>1</version><dependencies><dependency>\
+         <groupId>com.github.test</groupId><artifactId>lib</artifactId>\
+         <version>1</version></dependency></dependencies></project>",
+    )
+    .unwrap();
+    fs::write(
+        root.join("raeva.toml"),
+        format!("[[repositories]]\nid = \"jitpack.io\"\nurl = \"{url}\"\nsnapshots = true\n"),
+    )
+    .unwrap();
+    let home = TempDir::new().unwrap();
+    assert_success(&run_raeva(root, home.path(), &["sync"]), "sync");
+    let m2 = TempDir::new().unwrap();
+    let export = ["export-m2", "--m2-path", m2.path().to_str().unwrap()];
+    assert_success(&run_raeva(root, home.path(), &export), "export-m2");
+    let dir = m2.path().join("com/github/test/parent");
+    let poms: Vec<String> = (files_below(&dir).into_iter())
+        .filter(|file| file.ends_with(".pom"))
+        .collect();
+    assert_eq!(poms, ["main-abc-1/parent-main-abc-1.pom"]);
+    assert!(
+        dir.join("main-SNAPSHOT/maven-metadata-jitpack.io.xml")
+            .is_file()
+    );
+}
+
+/// export-m2 under settings that name another mirror than the sync took, or
+/// the same mirror under another id, refuses the stored POMs and jars as
+/// the offline check does, and says the store holds them as fetched another
+/// way, not that it lacks them. A sync with these settings lets it export.
+#[test]
+fn an_export_under_other_mirror_settings_says_the_files_came_another_way() {
+    const PARENT: &[u8] = b"<project><modelVersion>4.0.0</modelVersion><groupId>test</groupId>\
+        <artifactId>parent</artifactId><version>1</version><packaging>pom</packaging></project>";
+    let repository = || {
+        let server = StubServer::start(|request| match request.path.as_str() {
+            "/test/parent/1/parent-1.pom" => Response::new(200, PARENT),
+            "/test/parent/1/parent-1.pom.sha256" => {
+                Response::new(200, BlobId::from_bytes(PARENT).to_string())
+            }
+            path => serve(path, b"jar", true),
+        });
+        (format!("http://{}/", server.addr()), server)
+    };
+    let (origin, _origin_server) = repository();
+    let (first, _first_server) = repository();
+    let (second, _second_server) = repository();
+    for (case, parent) in [("parent", true), ("lib", false)] {
+        let project_dir = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        project(project_dir.path(), &origin);
+        if parent {
+            fs::write(
+                project_dir.path().join("pom.xml"),
+                "<project><modelVersion>4.0.0</modelVersion><parent><groupId>test</groupId>\
+                 <artifactId>parent</artifactId><version>1</version><relativePath/></parent>\
+                 <artifactId>app</artifactId><dependencies><dependency>\
+                 <groupId>test</groupId><artifactId>lib</artifactId><version>1</version>\
+                 </dependency></dependencies></project>",
+            )
+            .unwrap();
+        }
+        let settings = |id: &str, url: &str| {
+            fs::create_dir_all(home.path().join(".m2")).unwrap();
+            fs::write(
+                home.path().join(".m2/settings.xml"),
+                format!(
+                    "<settings><mirrors><mirror><id>{id}</id><mirrorOf>*</mirrorOf>\
+                     <url>{url}</url></mirror></mirrors></settings>"
+                ),
+            )
+            .unwrap();
+        };
+        let export = |name: &str| {
+            let m2 = home.path().join(name);
+            let m2 = m2.to_str().unwrap().to_string();
+            run_raeva(
+                project_dir.path(),
+                home.path(),
+                &["export-m2", "--m2-path", &m2],
+            )
+        };
+        settings("m1", &first);
+        assert_success(&run_raeva(project_dir.path(), home.path(), &["sync"]), case);
+        assert_success(&export("same"), case);
+        for (id, url) in [("m1", &second), ("m2", &first)] {
+            settings(id, url);
+            let output = export(&format!("{id}-{}", url.len()));
+            let case = format!("{case} {id} {url}");
+            assert_status(&output, 7, &case);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains(
+                    "only as fetched through a repository, mirror or repository id that neither \
+                     raeva.lock nor these settings name for it"
+                ) && stderr.contains("once with these settings")
+                    && !stderr.contains("holds no copy"),
+                "{case}: {stderr}"
+            );
+            assert!(
+                !parent || stderr.contains("test:parent:1"),
+                "{case}: {stderr}"
+            );
+        }
+        assert_success(&run_raeva(project_dir.path(), home.path(), &["sync"]), case);
+        assert_success(&export("synced"), case);
+    }
+}
+
+/// A mirror that serves a repository without checksum files marks the row
+/// under the origin raeva.lock records for that repository: `./repo/` for
+/// one beside the project, no origin for one whose URL does not parse.
+#[test]
+fn a_marker_follows_a_mirrored_repository_under_the_origin_the_lock_records() {
+    let server = unverified_and_verified();
+    let url = |repo: &str| format!("http://{}/{repo}/", server.addr());
+    for (declared, recorded) in [
+        ("file://${project.basedir}/repo/", "./repo/"),
+        ("http://[::1", ""),
+    ] {
+        let base = TempDir::new().unwrap();
+        let app = base.path().join("app");
+        fs::create_dir_all(app.join("repo")).unwrap();
+        write_repo_toml(&app, "central", &url("c"));
+        fs::write(
+            app.join("pom.xml"),
+            format!(
+                "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>\
+                 <artifactId>app</artifactId><version>1</version><repositories><repository>\
+                 <id>r</id><url>{declared}</url></repository></repositories>\
+                 <dependencies><dependency><groupId>test</groupId>\
+                 <artifactId>lib</artifactId><version>1</version></dependency>\
+                 </dependencies></project>"
+            ),
+        )
+        .unwrap();
+        let home = TempDir::new().unwrap();
+        fs::create_dir_all(home.path().join(".m2")).unwrap();
+        fs::write(
+            home.path().join(".m2/settings.xml"),
+            format!(
+                "<settings><mirrors><mirror><id>m</id><mirrorOf>r</mirrorOf><url>{}</url>\
+                 </mirror></mirrors></settings>",
+                url("m")
+            ),
+        )
+        .unwrap();
+        let synced = run_raeva(&app, home.path(), &["sync", "--allow-missing-checksums"]);
+        assert_success(&synced, declared);
+        let lock = Lockfile::read(&app.join("raeva.lock")).unwrap();
+        let row = (lock.platforms[0].artifacts.iter())
+            .find(|row| row.coordinate.artifact_id() == "lib")
+            .unwrap();
+        assert_eq!(row.repo_url, recorded);
+        assert_eq!(
+            (row.missing_checksum, row.pom_missing_checksum),
+            (true, true),
+            "{declared}"
+        );
+    }
+}
+
+/// `sync --update` clears the markers of a jar and POM whose bytes a
+/// checksum file of the same repository verified since, for another
+/// project in the same home, whether it downloads them again or takes the
+/// verified copies.
+#[test]
+fn an_update_clears_a_marker_a_stored_verification_of_the_same_repository_answers() {
+    let published = Arc::new(AtomicBool::new(false));
+    let sidecar = published.clone();
+    let server = StubServer::start(move |request| {
+        let unpublished = [
+            format!("{JAR_PATH}.sha256"),
+            "/test/lib/1/lib-1.pom.sha256".to_string(),
+        ];
+        if unpublished.contains(&request.path) && !sidecar.load(Ordering::SeqCst) {
+            return Response::new(404, "");
+        }
+        serve(
+            &request.path,
+            b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x09\0jar bytes",
+            true,
+        )
+    });
+    let url = format!("http://{}/", server.addr());
+    let base = TempDir::new().unwrap();
+    let (app, other) = (base.path().join("app"), base.path().join("other"));
+    project(&app, &url);
+    project(&other, &url);
+    let marked = || {
+        let lock = Lockfile::read(&app.join("raeva.lock")).unwrap();
+        let row = &lock.platforms[0].artifacts[0];
+        (row.missing_checksum, row.pom_missing_checksum)
+    };
+    let allowed = run_raeva(
+        &app,
+        TempDir::new().unwrap().path(),
+        &["sync", "--allow-missing-checksums"],
+    );
+    assert_success(&allowed, "allowed");
+    assert_eq!(marked(), (true, true));
+
+    // A home whose store and cache hold only the copies the checksum files
+    // verified for `other`.
+    published.store(true, Ordering::SeqCst);
+    let home = TempDir::new().unwrap();
+    assert_success(
+        &run_raeva(&other, home.path(), &["sync"]),
+        "verified for another project",
+    );
+    assert_success(
+        &run_raeva(&app, home.path(), &["sync", "--update"]),
+        "update",
+    );
+    assert_eq!(marked(), (false, false));
+}
+
+/// The frozen warning about a marked row says a repository the lock
+/// records had no checksum file, not that none verified the file: `y`
+/// verified the same bytes.
+#[test]
+fn the_frozen_warning_says_a_recorded_repository_lacked_the_checksum_file() {
+    let server = unverified_and_verified();
+    let url = |repo: &str| format!("http://{}/{repo}/", server.addr());
+    let base = TempDir::new().unwrap();
+    let app = base.path().join("app");
+    two_repository_project(&app, &url, &["a", "b"]);
+    let home = TempDir::new().unwrap();
+    let sync = |args: &[&str]| run_raeva(&app, home.path(), args);
+    assert_success(&sync(&["sync", "--allow-missing-checksums"]), "allowed");
+    let frozen = sync(&["--json", "sync", "--frozen"]);
+    assert_success(&frozen, "frozen");
+    let envelope: serde_json::Value = serde_json::from_slice(&frozen.stdout).unwrap();
+    let message = (envelope["data"]["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten())
+    .find(|warning| warning["code"] == "CHECKSUM_MISSING_LOCKED")
+    .and_then(|warning| warning["message"].as_str())
+    .unwrap()
+    .to_string();
+    assert!(
+        message.contains("as missing a checksum file at a repository it records"),
+        "{message}"
+    );
 }

@@ -321,9 +321,10 @@ pub enum ResolveError {
     /// Maven 3.9 reuses one reading for all, depending on the build's order.
     /// Returned by [`crate::lock::assemble`] for two modules.
     #[error(
-        "{coord} has a different POM, or none, for {first} than for {second}; Maven 3.9 \
-         reuses the reading of whichever resolves it first, so the order of the build, -T \
-         and -pl decide what both get"
+        "{}; Maven 3.9 reuses the reading of whichever resolves it first, so the order of \
+         the build, -T and -pl decide what both get{}",
+        descriptor_reads(coord, first, poms.0.as_deref(), second, poms.1.as_deref()),
+        idle.as_deref().map(idle_reader).unwrap_or_default()
     )]
     SharedDescriptorDiffers {
         /// The artifact read both ways.
@@ -332,6 +333,12 @@ pub enum ResolveError {
         first: String,
         /// The other one.
         second: String,
+        /// The POM each read, as its digest and where known the repository
+        /// that served it, `None` for none.
+        poms: Box<(Option<String>, Option<String>)>,
+        /// The one of them that is a plugin a module declares with no
+        /// execution, no `<extensions>` and no binding from its packaging.
+        idle: Option<Box<str>>,
     },
     /// One module read a POM as a support POM, a parent, an imported BOM
     /// or a losing version's, and another resolved the same file as an
@@ -473,6 +480,17 @@ pub enum ResolveError {
         /// `group:artifact` of the declaration past the bound.
         coord: String,
     },
+    /// In the 3.9 mode, conflict resolution left a cycle of dependencies in
+    /// the graph, through a node of a group it had not gathered, which
+    /// Maven 3.9's resolver walks without end. Holds the cycle,
+    /// coordinates joined by ` -> `.
+    #[error(
+        "Maven 3.9 fails on this graph with a StackOverflowError: conflict resolution leaves \
+         the cycle {} in it, which its resolver walks without end; Maven 3.10 resolves it, \
+         under [lock] maven = \"3.10\"",
+        bounded(.0)
+    )]
+    UnmediatedCycle(String),
     /// Declarations kept overturning the winner of one artifact, so its
     /// mediation has no version to settle on.
     #[error(
@@ -511,6 +529,21 @@ pub enum ResolveError {
     UnrecordableSnapshotBuild {
         /// The resolved snapshot coordinate.
         coord: String,
+    },
+    /// A SNAPSHOT's metadata names a POM build raeva.lock cannot record as
+    /// a timestamp and a build number, such as `1-abc-02`, whose padded
+    /// number names another file when written back.
+    #[error(
+        "the metadata of {} names the POM build {}, which raeva.lock cannot record as a \
+         timestamp and a build number",
+        bounded(coord),
+        bounded(build)
+    )]
+    UnrecordablePomBuild {
+        /// The SNAPSHOT coordinate.
+        coord: String,
+        /// The POM version the metadata names.
+        build: String,
     },
     /// A dependency has a scope Maven keeps as written and raeva.lock
     /// cannot record, such as one with a control character.
@@ -629,6 +662,15 @@ pub enum ResolveError {
         /// The coordinate of the build.
         coord: String,
     },
+    /// A recorded build downloaded a SNAPSHOT build, which the plugin
+    /// tables do not pin.
+    #[error(
+        "the recorded build downloaded {coord}, a SNAPSHOT build, which plugin locking does not pin: have the plugin that downloads it use a release, or leave its goal or phase out of [plugins] record and run it online"
+    )]
+    RecordedSnapshot {
+        /// The local repository path of the build.
+        coord: String,
+    },
     /// The test class path holds versions of an artifact whose order,
     /// which decides Surefire's test framework provider, the order of a POM
     /// below a direct dependency gives, which raeva.lock does not keep.
@@ -707,11 +749,13 @@ pub enum ResolveError {
         /// The mirror's id, bounded.
         mirror: String,
     },
-    /// A POM of a build redeclares a repository id the build searches, at
-    /// another URL, and imports a BOM after it: Maven reads that import
-    /// through the redeclared repository, which raeva does not read.
+    /// A POM of a build, or the super POM that declares `central`,
+    /// redeclares a repository id the build searches, at another URL, and
+    /// imports a BOM after it: Maven reads that import through the
+    /// redeclared repository, which raeva does not read.
     #[error(
-        "a POM redeclares repository '{id}' at a URL raeva does not read, and {maven} reads \
+        "a POM, or the super POM every POM inherits, redeclares repository '{id}' at a URL \
+         raeva does not read, and {maven} reads \
          the BOMs imported after it from that URL in place of the one raeva searches"
     )]
     RedeclaredRepository {
@@ -746,6 +790,19 @@ pub enum ResolveError {
         declared_by: String,
         /// Why, from [`rv_repo::expression_id_refusal`].
         refusal: String,
+    },
+    /// The Maven a command runs, by its home directory, is no Maven raeva
+    /// can read the data of.
+    #[error(transparent)]
+    MavenHome(#[from] rv_config::LauncherMavenError),
+    /// The Maven release the project selects is in no repository, or its
+    /// jars give raeva no data.
+    #[error("raeva cannot read the data of Maven {version}: {reason}")]
+    MavenData {
+        /// The release.
+        version: String,
+        /// Why.
+        reason: String,
     },
     /// A jar whose descriptors raeva reads, an extension's or a plugin's,
     /// does not read, or one of its entries does not.
@@ -979,6 +1036,51 @@ pub(crate) fn undefined_property(text: &str) -> Option<&str> {
     })
 }
 
+/// Which POM each of two readers read of `coord`, whether a different one
+/// or one and none. Both `None` where the readings differ otherwise, as
+/// along a relocation or in a POM that gives Maven nothing to keep.
+fn descriptor_reads(
+    coord: &str,
+    first: &str,
+    first_pom: Option<&str>,
+    second: &str,
+    second_pom: Option<&str>,
+) -> String {
+    match (first_pom, second_pom) {
+        (Some(one), Some(other)) => {
+            format!("{coord} has a different POM for {first} ({one}) than for {second} ({other})")
+        }
+        (Some(one), None) => format!("{coord} has a POM for {first} ({one}) and none for {second}"),
+        (None, Some(other)) => {
+            format!("{coord} has a POM for {second} ({other}) and none for {first}")
+        }
+        (None, None) => {
+            format!("{coord} has a different POM, or none, for {first} than for {second}")
+        }
+    }
+}
+
+/// What Maven reads `reader`, a plugin declared with no execution, for.
+fn idle_reader(reader: &str) -> String {
+    format!(
+        ", though Maven reads {reader} only when a goal names it or a goal's prefix lookup \
+         reaches it, as no execution, <extensions> or packaging binds it"
+    )
+}
+
+/// A POM a reader read, as [`ResolveError::SharedDescriptorDiffers`] names
+/// it: its SHA-256 and the repository that served it, redacted.
+pub fn pom_read(sha256: &str, origin: Option<&str>) -> String {
+    let short = sha256.get(..12).unwrap_or(sha256);
+    match origin {
+        Some(origin) => format!(
+            "sha256 {short} from {}",
+            rv_config::redact_repository_url(origin)
+        ),
+        None => format!("sha256 {short}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::ResolveError;
@@ -1007,6 +1109,7 @@ mod tests {
                 url: url.to_string(),
                 redirected_to: None,
                 sent: Some(Box::new(sent.clone())),
+                kept: false,
             };
             let status = super::RepoSearchStatus::from_fetch_error(&repo, &err, Clone::clone);
             let target = status.refused_by.expect("refused");

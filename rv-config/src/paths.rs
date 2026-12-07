@@ -37,6 +37,22 @@ pub fn is_unknown_user_home(home: &Path) -> bool {
 #[cfg(any(test, feature = "testing"))]
 pub const REAL_HOME_GUARD_TEST_ENV: &str = "RAEVA_TEST_FORBID_REAL_HOME";
 
+/// Test hook: when set, a command raeva prints for the user to run next
+/// leaves out the run's `-C`, which a test harness gives every run in place
+/// of starting it in the project directory. Only builds with the `testing`
+/// feature read it.
+#[cfg(any(test, feature = "testing"))]
+pub const PROJECT_DIR_UNSHOWN_TEST_ENV: &str = "RAEVA_TEST_PROJECT_DIR_UNSHOWN";
+
+/// Whether `PROJECT_DIR_UNSHOWN_TEST_ENV` is set in a build that reads it.
+pub fn project_dir_unshown() -> bool {
+    #[cfg(any(test, feature = "testing"))]
+    if env::var_os(PROJECT_DIR_UNSHOWN_TEST_ENV).is_some() {
+        return true;
+    }
+    false
+}
+
 /// The JDK Maven's launcher runs, as far as raeva knows it: its feature
 /// release, and whether its JVM is OpenJ9 rather than HotSpot.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -414,12 +430,51 @@ pub struct ResolvedPaths {
 /// clone of the paths exists, and removes it with the last one.
 #[cfg(any(test, feature = "testing"))]
 #[derive(Debug, Clone)]
-struct TestHome(std::sync::Arc<tempfile::TempDir>);
+struct TestHome(std::sync::Arc<HomeDir>);
+
+/// The directory of a [`TestHome`]. On Linux, removing it while this process
+/// still has a file in it open, such as a store's or a client's database,
+/// fails the test: Windows could not remove it, and would leave it behind.
+#[cfg(any(test, feature = "testing"))]
+#[derive(Debug)]
+struct HomeDir(tempfile::TempDir);
+
+#[cfg(any(test, feature = "testing"))]
+impl Drop for HomeDir {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if !std::thread::panicking() {
+            let open = open_under(self.0.path());
+            assert!(
+                open.is_empty(),
+                "the test home {} is removed with files still open in it: {open:?}",
+                self.0.path().display()
+            );
+        }
+    }
+}
+
+/// The files below `dir` that this process has open, but for the blob
+/// directory of the store in it: on Linux the store keeps that directory
+/// open for `syncfs` as long as the process lives, which it does not on
+/// Windows.
+#[cfg(all(any(test, feature = "testing"), target_os = "linux"))]
+fn open_under(dir: &Path) -> Vec<PathBuf> {
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let blobs = dir.join("store").join("blobs");
+    let Ok(fds) = std::fs::read_dir("/proc/self/fd") else {
+        return Vec::new();
+    };
+    (fds.flatten())
+        .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+        .filter(|target| target.starts_with(&dir) && *target != dir && *target != blobs)
+        .collect()
+}
 
 #[cfg(any(test, feature = "testing"))]
 impl PartialEq for TestHome {
     fn eq(&self, other: &Self) -> bool {
-        self.0.path() == other.0.path()
+        self.0.0.path() == other.0.0.path()
     }
 }
 
@@ -472,7 +527,7 @@ impl ResolvedPaths {
             .tempdir()
             .map_err(|_| ConfigError::DataDirUnavailable)?;
         let mut paths = Self::from_raeva_home(home.path());
-        paths.test_home = Some(TestHome(std::sync::Arc::new(home)));
+        paths.test_home = Some(TestHome(std::sync::Arc::new(HomeDir(home))));
         Ok(paths)
     }
 
@@ -650,6 +705,42 @@ mod tests {
     use std::env;
     use std::ffi::OsString;
     use std::path::{Path, PathBuf};
+
+    /// A test home goes with the last clone of its paths, which must come
+    /// after every file opened in it is closed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[should_panic(expected = "files still open in it")]
+    fn a_test_home_removed_with_a_file_open_in_it_fails_the_test() {
+        let paths = ResolvedPaths::for_testing().unwrap();
+        std::fs::create_dir_all(&paths.store_dir).unwrap();
+        let _open = std::fs::File::create(paths.store_dir.join("index.db")).unwrap();
+        drop(paths);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[should_panic(expected = "files still open in it")]
+    fn a_test_home_removed_with_a_blob_open_fails_the_test() {
+        let paths = ResolvedPaths::for_testing().unwrap();
+        let blobs = paths.store_dir.join("blobs");
+        std::fs::create_dir_all(&blobs).unwrap();
+        let _root = std::fs::File::open(&blobs).unwrap();
+        let _open = std::fs::File::create(blobs.join("blob")).unwrap();
+        drop(paths);
+    }
+
+    /// The store's blob directory itself, which a store keeps open on
+    /// Linux, does not hold up its test home.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_test_home_goes_with_its_blob_directory_open() {
+        let paths = ResolvedPaths::for_testing().unwrap();
+        let blobs = paths.store_dir.join("blobs");
+        std::fs::create_dir_all(&blobs).unwrap();
+        let _root = std::fs::File::open(&blobs).unwrap();
+        drop(paths);
+    }
 
     #[test]
     fn raeva_home_roots_every_directory() {

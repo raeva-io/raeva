@@ -10,7 +10,7 @@ use crate::provenance::Provenance;
 use crate::relevance::{LineageRole, ResolutionKeys};
 use crate::repository::Repository;
 use crate::source::{MissingParent, ModelPolicy, ModelSource, ParentLookup};
-use crate::{ActivationContext, Pom, PomError, Profile, PropertyMap};
+use crate::{ActivationContext, MavenRelease, Pom, PomError, Profile, PropertyMap};
 
 /// Maximum number of `<parent>` hops any parent chain may traverse.
 ///
@@ -199,7 +199,10 @@ pub(crate) async fn apply_inheritance_tracked<S: ModelSource>(
     ctx: Option<&ActivationContext>,
 ) -> Result<(Pom, FetchedProperties), S::Error> {
     let project_validation = ctx.is_some() && policy.root;
-    let mode = ctx.map_or(MavenMode::Maven39, |ctx| ctx.environment.maven_mode());
+    let release = ctx.map_or_else(MavenRelease::default, |ctx| {
+        ctx.environment.maven_release().clone()
+    });
+    let mode = release.mode();
     let strict_310 = project_validation && mode == MavenMode::Maven310;
     if project_validation {
         reject_unsupported_model_version(&pom)?;
@@ -424,12 +427,14 @@ pub(crate) async fn apply_inheritance_tracked<S: ModelSource>(
 
     // Maven 3.10's super POM sets these below every lineage's own, its
     // active profiles' included, and a parent's coordinates read them.
+    let mut super_pom_properties = Vec::new();
     if mode == MavenMode::Maven310
         && let Some(top) = chain.last_mut()
     {
         for (name, value) in SUPER_POM_310_PROPERTIES {
             if top.properties.get(name).is_none() {
                 top.properties.insert(name, value);
+                super_pom_properties.push(name);
             }
         }
     }
@@ -453,7 +458,12 @@ pub(crate) async fn apply_inheritance_tracked<S: ModelSource>(
     effective_pom.repositories =
         merge_repositories(std::mem::take(&mut effective_pom.repositories), &[]);
     let mut fetched = FetchedValues::default();
-    fetched.record(&effective_pom, chain.is_empty());
+    if fetched.record(&effective_pom, chain.is_empty()) {
+        effective_pom.fetched_fields = written_fields(&effective_pom).collect();
+    }
+    for name in super_pom_properties {
+        fetched.keys.remove(name);
+    }
     // A check that runs without resolution takes the plugin rows from
     // Maven's own `central` as it takes those from the configuration's.
     let mut central = crate::plugin::lifecycle::super_pom_plugin_repository(mode);
@@ -462,7 +472,7 @@ pub(crate) async fn apply_inheritance_tracked<S: ModelSource>(
         // Every lineage ends in the super POM, which Maven merges into the
         // topmost ancestor first.
         let mut super_pom = crate::plugin::BuildPlugins {
-            plugin_management: crate::plugin::lifecycle::super_pom_plugin_management(mode),
+            plugin_management: crate::plugin::lifecycle::super_pom_plugin_management(&release),
             ..Default::default()
         };
         if let Some(ctx) = ctx
@@ -479,6 +489,7 @@ pub(crate) async fn apply_inheritance_tracked<S: ModelSource>(
             &mut effective_pom.plugin_repositories,
             &super_pom,
             &[central],
+            &release,
         );
     } else if repositories || validated {
         effective_pom.plugin_repositories = crate::plugin::merge::merge_repositories(
@@ -488,7 +499,10 @@ pub(crate) async fn apply_inheritance_tracked<S: ModelSource>(
     }
 
     while let Some(mut child_pom) = chain.pop() {
-        fetched.record(&child_pom, chain.is_empty());
+        let child_fetched = fetched.record(&child_pom, chain.is_empty());
+        if child_fetched {
+            child_pom.fetched_fields = written_fields(&child_pom).collect();
+        }
         // Move the parent's property map out instead of cloning it: the
         // parent (`effective_pom`) is overwritten by `child_pom` at the end of
         // this iteration, and none of the merges below read `parent.properties`,
@@ -496,11 +510,19 @@ pub(crate) async fn apply_inheritance_tracked<S: ModelSource>(
         let parent_properties = std::mem::take(&mut effective_pom.properties);
         let parent = &effective_pom;
 
-        if child_pom.group_id.is_none() {
-            child_pom.group_id = parent.group_id.clone();
-        }
-        if child_pom.version.is_none() {
-            child_pom.version = parent.version.clone();
+        for (field, own, inherited) in [
+            ("groupId", &mut child_pom.group_id, &parent.group_id),
+            ("version", &mut child_pom.version, &parent.version),
+        ] {
+            let filled = child_pom.filled_coordinates.contains(field);
+            if own.is_none() {
+                own.clone_from(inherited);
+            } else if !filled {
+                continue;
+            }
+            if parent.fetched_fields.contains(field) {
+                child_pom.fetched_fields.insert(field);
+            }
         }
 
         let hidden: Vec<String> = child_pom
@@ -550,6 +572,7 @@ pub(crate) async fn apply_inheritance_tracked<S: ModelSource>(
                     .as_deref()
                     .unwrap_or(&crate::plugin::NO_PLUGINS),
                 &parent.plugin_repositories,
+                &release,
             );
         } else if repositories || validated {
             child_pom.plugin_repositories = crate::plugin::merge::merge_repositories(
@@ -557,7 +580,11 @@ pub(crate) async fn apply_inheritance_tracked<S: ModelSource>(
                 &parent.plugin_repositories,
             );
         }
-        child_pom.build.inherit(&parent.build);
+        for field in child_pom.build.inherit(&parent.build) {
+            if parent.fetched_fields.contains(field) {
+                child_pom.fetched_fields.insert(field);
+            }
+        }
         // A relocation is never inherited; the deployment repositories are.
         child_pom.distribution_management = crate::pom::DistributionManagement::merge_ids(
             child_pom.distribution_management,
@@ -576,22 +603,10 @@ pub(crate) async fn apply_inheritance_tracked<S: ModelSource>(
     {
         effective_pom.repositories.push(central);
     }
-    let used = (effective_pom.plugin_repositories.iter_mut()).filter(|_| !validated);
-    for repo in (effective_pom.repositories.iter_mut())
-        .chain(used)
-        .filter(|repo| repo.root_declared)
-    {
-        if fetched.chose(&repo.url, &effective_pom.properties, ctx) {
-            // The repository is used, but with the trust of the fetched POM
-            // that chose where it points.
-            repo.root_declared = false;
-            tracing::warn!(
-                sec_code = "PROJECT_REPO_URL_FROM_FETCHED_POM",
-                repository = %bounded(repo.id.as_deref().unwrap_or("")),
-                "the URL of a repository the project declares takes a value from a parent POM \
-                 fetched from a repository, so raeva uses it with that parent's trust"
-            );
-        }
+    // A reactor module built as a dependency or an imported BOM keeps
+    // its own repositories, so its values are traced as a project's are.
+    for key in fetched.keys.keys() {
+        effective_pom.properties.mark_fetched(key);
     }
 
     if plugins {
@@ -610,9 +625,6 @@ pub(crate) async fn apply_inheritance_tracked<S: ModelSource>(
         },
     ))
 }
-
-/// Model fields the input POM's directory decides, without interpolation.
-const LOCAL_FIELDS: &[&str] = &["basedir", "baseUri"];
 
 /// The `<properties>` of Maven 3.10.0's super POM, `pom-4.0.0.xml` in
 /// maven-model-builder. Maven 3.9.12's has none.
@@ -643,193 +655,66 @@ fn super_pom_central(pom: &Pom, ctx: &ActivationContext) -> Option<Repository> {
         return None;
     }
     let mut central = Repository::new(Some("central"), &format!("${{{CENTRAL}}}"));
+    central.written_url_expression = false;
     central.snapshots_enabled = false;
     central.snapshots_enabled_text = Some("false".to_string());
     central.root_declared = true;
     Some(central)
 }
 
-/// Which values of an effective model a POM fetched from a repository chose:
-/// properties it defined that no POM of the project redefined, and the
-/// inherited group, version and `<build>` fields.
+/// The properties of an effective model that a POM fetched from a
+/// repository defines and no POM of the project redefines, each with that
+/// POM's label.
 #[derive(Default)]
 struct FetchedValues {
-    any: bool,
     keys: HashMap<String, String>,
-    group_id: Option<(bool, String)>,
-    version: Option<(bool, String)>,
-    local: HashMap<&'static str, String>,
-    build: HashMap<&'static str, (bool, String)>,
 }
 
 impl FetchedValues {
-    /// Record `pom`, applied over the ancestors recorded before it. A parent
-    /// whose loader did not say where it came from counts as fetched.
-    fn record(&mut self, pom: &Pom, input: bool) {
+    /// Record `pom`, applied over the ancestors recorded before it, and
+    /// whether it was fetched. A parent whose loader did not say where it
+    /// came from counts as fetched.
+    fn record(&mut self, pom: &Pom, input: bool) -> bool {
         let fetched = match pom.provenance() {
             Some(provenance) => !provenance.is_local(),
             None => !input,
         };
-        self.any |= fetched;
         let label = fetched.then(|| pom_label(pom));
         for (key, _) in pom.properties.iter() {
-            if let Some(label) = &label {
-                self.keys.insert(key.clone(), label.clone());
-            } else {
-                self.keys.remove(key);
-            }
-        }
-        if let Some(group_id) = &pom.group_id {
-            self.group_id = Some((fetched, group_id.clone()));
-        }
-        if let Some(version) = &pom.version {
-            self.version = Some((fetched, version.clone()));
-        }
-        // These fields are not inherited, but their expressions can read
-        // inherited properties.
-        self.local.clear();
-        if let Some(artifact_id) = &pom.artifact_id {
-            self.local.insert("artifactId", artifact_id.clone());
-        }
-        self.local.insert(
-            "packaging",
-            pom.packaging.clone().unwrap_or_else(|| "jar".into()),
-        );
-        if let Some(parent) = &pom.parent {
-            for (name, value) in [
-                ("parent.groupId", &parent.group_id),
-                ("parent.artifactId", &parent.artifact_id),
-                ("parent.version", &parent.version),
-            ] {
-                self.local.insert(name, value.clone());
-            }
-        }
-        for (field, value) in Build::FIELDS.iter().zip(pom.build.fields()) {
-            if let Some(value) = value {
-                self.build.insert(field.name, (fetched, value.clone()));
-            }
-        }
-    }
-
-    /// Whether a fetched POM set the model field `field`, and its raw
-    /// value, the super POM's when no POM of the lineage sets it.
-    fn build_field(&self, field: &str) -> Option<(bool, &str)> {
-        match self.build.get(field) {
-            Some((fetched, value)) => Some((*fetched, value)),
-            None => Build::model_field(field)?
-                .super_pom
-                .map(|value| (false, value)),
-        }
-    }
-
-    /// Whether interpolating `text` takes a value a fetched POM chose. An
-    /// untracked model field counts as chosen once any fetched POM is in
-    /// the lineage, as does a reference too deep or too wide to follow.
-    fn chose(&self, text: &str, properties: &PropertyMap, ctx: Option<&ActivationContext>) -> bool {
-        let mut budget = 10_000usize;
-        self.any && self.chose_within(text, properties, ctx, 0, &mut budget)
-    }
-
-    fn chose_within(
-        &self,
-        text: &str,
-        properties: &PropertyMap,
-        ctx: Option<&ActivationContext>,
-        depth: usize,
-        budget: &mut usize,
-    ) -> bool {
-        if depth > 16 {
-            return true;
-        }
-        for name in crate::properties::expression_names(text) {
-            let Some(left) = budget.checked_sub(1) else {
-                return true;
-            };
-            *budget = left;
-            fn coordinate(value: &Option<(bool, String)>) -> Option<(bool, &str)> {
-                value
-                    .as_ref()
-                    .map(|(fetched, raw)| (*fetched, raw.as_str()))
-            }
-            fn build(field: &str) -> Option<&str> {
-                Build::model_field(field).map(|field| field.name)
-            }
-            // Maven 3.10's root directory is the project's own, ahead of
-            // the properties.
-            if matches!(
-                name,
-                "project.rootDirectory" | "pom.rootDirectory" | "rootDirectory"
-            ) && ctx.is_some_and(|ctx| ctx.root_directory().is_some())
-            {
-                continue;
-            }
-            // The same order as the interpolator: property aliases read
-            // user or settings properties, then properties, then model
-            // fields. Other `project.` and `pom.` names read the model first.
-            let alias = name
-                .strip_prefix("project.properties.")
-                .or_else(|| name.strip_prefix("pom.properties."));
-            let field = name
-                .strip_prefix("project.")
-                .or_else(|| name.strip_prefix("pom."))
-                .filter(|_| alias.is_none());
-            let model = match field {
-                Some("groupId") => coordinate(&self.group_id),
-                Some("version") => coordinate(&self.version),
-                Some(field) if self.local.contains_key(field) => {
-                    self.local.get(field).map(|raw| (false, raw.as_str()))
+            match &label {
+                Some(label) if pom.user_properties.get(key).is_none() => {
+                    self.keys.insert(key.clone(), label.clone());
                 }
-                Some(field) if LOCAL_FIELDS.contains(&field) => continue,
-                Some(field) => match build(field) {
-                    Some(field) => self.build_field(field),
-                    None => return true,
-                },
-                None => None,
-            };
-            let name = alias.unwrap_or(name);
-            // A model field without a value falls through to the
-            // properties, under its full name.
-            let inherited = if model.is_some() {
-                model
-            } else if let Some(value) = ctx.and_then(|ctx| {
-                ctx.properties
-                    .get(name)
-                    .or_else(|| ctx.settings_properties.get(name))
-            }) {
-                Some((false, value.as_str()))
-            } else if self.keys.contains_key(name) {
-                return true;
-            } else if let Some(value) = properties.get(name) {
-                if self.chose_within(value, properties, ctx, depth + 1, budget) {
-                    return true;
+                _ => {
+                    self.keys.remove(key);
                 }
-                continue;
-            } else if field.is_some() {
-                continue;
-            } else {
-                match name {
-                    "groupId" => coordinate(&self.group_id),
-                    "version" => coordinate(&self.version),
-                    name if self.local.contains_key(name) => {
-                        self.local.get(name).map(|raw| (false, raw.as_str()))
-                    }
-                    name => match build(name).filter(|_| alias.is_none()) {
-                        Some(field) => self.build_field(field),
-                        None => continue,
-                    },
-                }
-            };
-            let value = match inherited {
-                Some((true, _)) => return true,
-                Some((false, raw)) => raw,
-                None => continue,
-            };
-            if self.chose_within(value, properties, ctx, depth + 1, budget) {
-                return true;
             }
         }
-        false
+        fetched
     }
+}
+
+/// The model fields `pom` writes itself. Its own coordinates, packaging
+/// (`jar` when omitted) and parent are counted too, though not
+/// inherited: a model built from a fetched POM reads them.
+fn written_fields(pom: &Pom) -> impl Iterator<Item = &'static str> + '_ {
+    let parent = pom.parent.is_some();
+    let coordinates = [
+        ("groupId", pom.group_id.is_some()),
+        ("artifactId", true),
+        ("version", pom.version.is_some()),
+        ("packaging", true),
+        ("parent.groupId", parent),
+        ("parent.artifactId", parent),
+        ("parent.version", parent),
+        (
+            "prerequisites.maven",
+            (pom.prerequisites.as_ref()).is_some_and(|prerequisites| prerequisites.maven.is_some()),
+        ),
+    ];
+    let build = (Build::FIELDS.iter().zip(pom.build.fields()))
+        .map(|(field, value)| (field.name, value.is_some()));
+    (coordinates.into_iter().chain(build)).filter_map(|(name, written)| written.then_some(name))
 }
 
 /// With `refuse_hosts`, for the project's own lineage, a repository or
@@ -1291,16 +1176,20 @@ pub(crate) fn inject_active_profiles(
             )),
         ));
     }
-    for ((reads, reads_java), relevant) in selection
+    let label = pom_label(pom);
+    for (((reads, reads_java), relevant), (hidden, profile)) in selection
         .reads
         .iter()
         .zip(&selection.reads_java)
         .zip(&relevant)
+        .zip(selection.hidden.iter().zip(&pom.profiles))
     {
         if *relevant || default_relevant {
             if *reads_java {
-                ctx.environment.warn_java_read_by(&pom_label(pom));
+                ctx.environment
+                    .warn_java_read_by(&label, &profile.id, reads);
             }
+            crate::ModelEnvironment::warn_hidden_env_in_profile(hidden, &label, &profile.id);
             for input in reads {
                 ctx.environment.record(input.clone());
             }
@@ -2237,14 +2126,26 @@ mod tests {
             ("own", "${mine}"),
             ("overridden", "${overridden}"),
             ("environment", "https://repo.example/${env.HOME}/"),
-            ("build", "file://${project.build.directory}/staging/"),
-            ("final", "file://${build.finalName}/"),
-            ("final-model", "file://${project.build.finalName}/"),
-            ("output", "file://${project.build.outputDirectory}/"),
-            ("source", "file://${pom.build.sourceDirectory}/"),
-            ("goal", "file://${project.build.defaultGoal}/"),
+            (
+                "build",
+                "https://repo.example/${project.build.directory}/staging/",
+            ),
+            ("final", "https://repo.example/${build.finalName}/"),
+            (
+                "final-model",
+                "https://repo.example/${project.build.finalName}/",
+            ),
+            (
+                "output",
+                "https://repo.example/${project.build.outputDirectory}/",
+            ),
+            (
+                "source",
+                "https://repo.example/${pom.build.sourceDirectory}/",
+            ),
+            ("goal", "https://repo.example/${project.build.defaultGoal}/"),
         ];
-        let build = |ctx: Option<&ActivationContext>, parent: Option<crate::Provenance>| {
+        let build = |ctx: &ActivationContext, parent: Option<crate::Provenance>| {
             let mut fetched = pom(
                 r#"<project><groupId>corp</groupId><artifactId>parent</artifactId>
                 <version>7</version><packaging>pom</packaging><properties>
@@ -2272,15 +2173,13 @@ mod tests {
                 path: "pom.xml".into(),
             });
             let source = MemorySource::new().with_parent("corp", "parent", "7", fetched);
-            let effective = crate::ready(apply_inheritance_tracked(
+            let effective = crate::ready(crate::Project::build(
                 project,
                 &source,
-                ModelPolicy::DEPENDENCY,
-                ParentLookup::Project,
+                ModelPolicy::PROJECT,
                 ctx,
             ))
-            .unwrap()
-            .0;
+            .unwrap();
             effective
                 .repositories
                 .into_iter()
@@ -2298,8 +2197,9 @@ mod tests {
             "output",
             "source",
         ];
-        assert_eq!(build(None, remote()), kept);
-        assert_eq!(build(None, None), kept);
+        let none = ActivationContext::default();
+        assert_eq!(build(&none, remote()), kept);
+        assert_eq!(build(&none, None), kept);
 
         // A `-D` value is the user's, but a `project.` name reads the model
         // before it.
@@ -2327,7 +2227,7 @@ mod tests {
             "source",
             "goal",
         ];
-        assert_eq!(build(Some(&ctx), remote()), user);
+        assert_eq!(build(&ctx, remote()), user);
     }
 
     #[test]
@@ -2339,22 +2239,8 @@ mod tests {
                     ("literal", "", false, true),
                     ("${wrapped}", "<chosen>local</chosen>", false, true),
                     ("${wrapped}", "", true, true),
-                    ("${project.properties.chosen}", "", false, false),
-                    (
-                        "${project.properties.chosen}",
-                        "<chosen>local</chosen>",
-                        false,
-                        true,
-                    ),
-                    ("${project.properties.chosen}", "", true, true),
-                    ("${pom.properties.chosen}", "", false, false),
-                    (
-                        "${pom.properties.chosen}",
-                        "<chosen>local</chosen>",
-                        false,
-                        true,
-                    ),
-                    ("${pom.properties.chosen}", "", true, true),
+                    ("${project.properties.chosen}", "", false, true),
+                    ("${pom.properties.chosen}", "", false, true),
                 ] {
                     let mut parent = pom(
                         "<project><groupId>g</groupId><artifactId>parent</artifactId>\
@@ -2387,15 +2273,13 @@ mod tests {
                     if user {
                         ctx.properties.insert("chosen".into(), "user".into());
                     }
-                    let effective = crate::ready(apply_inheritance_tracked(
+                    let effective = crate::ready(crate::Project::build(
                         project,
                         &source,
-                        ModelPolicy::DEPENDENCY,
-                        ParentLookup::Project,
-                        Some(&ctx),
+                        ModelPolicy::PROJECT,
+                        &ctx,
                     ))
-                    .unwrap()
-                    .0;
+                    .unwrap();
                     for repo in effective.repositories {
                         let expected = match repo.id.as_deref().unwrap() {
                             "direct" => trusted,
@@ -2416,15 +2300,18 @@ mod tests {
 
     /// Maven 3.10's `${project.rootDirectory}` is the project's own, so a
     /// repository URL that reads it keeps the project's trust under a
-    /// fetched parent, whatever properties that parent defines.
+    /// fetched parent, whatever properties that parent defines. So is
+    /// 3.10.0's bare `${rootDirectory}`; from 3.10.1 the parent's property
+    /// answers it.
     #[test]
     fn a_maven_310_root_directory_is_no_fetched_value() {
         let dir = tempfile::tempdir().unwrap();
         for (mode, expression, trusted) in [
-            (MavenMode::Maven310, "${project.rootDirectory}", true),
-            (MavenMode::Maven310, "${pom.rootDirectory}", true),
-            (MavenMode::Maven310, "${rootDirectory}", true),
-            (MavenMode::Maven39, "${rootDirectory}", false),
+            ("3.10.2", "${project.rootDirectory}", true),
+            ("3.10.2", "${pom.rootDirectory}", true),
+            ("3.10.0", "${rootDirectory}", true),
+            ("3.10.2", "${rootDirectory}", false),
+            ("3.9.16", "${rootDirectory}", false),
         ] {
             let mut parent = pom(
                 "<project><groupId>g</groupId><artifactId>parent</artifactId>\
@@ -2441,8 +2328,9 @@ mod tests {
             ));
             project.mark_root_repositories();
             let host = crate::HostSnapshot::for_testing(&[]).with_reactor_root(dir.path());
-            let mut ctx =
-                ActivationContext::new(host.environment("linux", "x86_64").with_maven_mode(mode));
+            let release = crate::MavenRelease::of_version(mode).unwrap();
+            let environment = host.environment("linux", "x86_64");
+            let mut ctx = ActivationContext::new(environment.with_maven_release(release));
             ctx.base_dir = Some(dir.path().to_path_buf());
             ctx.property_source = crate::PropertySource::User;
             let effective = crate::ready(crate::Project::build(
@@ -2453,7 +2341,170 @@ mod tests {
             ))
             .unwrap();
             let repo = &effective.repositories[0];
-            assert_eq!(repo.root_declared, trusted, "{mode:?} {expression}");
+            assert_eq!(repo.root_declared, trusted, "{mode} {expression}");
+        }
+    }
+
+    /// Maven 3.10.0 reads `${rootDirectory}` as `${project.rootDirectory}`
+    /// ahead of a property of that name; from 3.10.1 the property answers
+    /// it. Measured with Maven 3.10.0 to 3.10.2 (`help:effective-pom`).
+    #[test]
+    fn a_root_directory_property_answers_the_bare_name_from_maven_3_10_1() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".mvn")).unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        for (version, bare) in [
+            ("3.10.0", root.as_str()),
+            ("3.10.1", "/custom"),
+            ("3.10.2", "/custom"),
+        ] {
+            let release = crate::MavenRelease::of_version(version).unwrap();
+            let project = pom(&format!(
+                "<project><groupId>g</groupId><artifactId>app</artifactId><version>1</version>\
+                 <properties><rootDirectory>/custom</rootDirectory></properties>{}</project>",
+                repositories(&[
+                    ("bare", "file://${rootDirectory}/r/"),
+                    ("prefixed", "file://${project.rootDirectory}/r/"),
+                ])
+            ));
+            let host = crate::HostSnapshot::for_testing(&[]).with_reactor_root(dir.path());
+            let environment = host
+                .environment("linux", "x86_64")
+                .with_maven_release(release);
+            let mut ctx = ActivationContext::new(environment);
+            ctx.base_dir = Some(dir.path().to_path_buf());
+            ctx.property_source = crate::PropertySource::User;
+            let effective = crate::ready(crate::Project::build(
+                project,
+                &MemorySource::new(),
+                ModelPolicy::PROJECT,
+                &ctx,
+            ))
+            .unwrap();
+            let urls: Vec<&str> = (effective.repositories.iter())
+                .take(2)
+                .map(|repo| repo.url.as_str())
+                .collect();
+            assert_eq!(
+                urls,
+                [format!("file://{bare}/r/"), format!("file://{root}/r/")],
+                "{version}"
+            );
+        }
+    }
+
+    /// The `packaging` user property Maven adds from a written
+    /// `<packaging>${packaging}</packaging>` holds its own expression and is
+    /// passed over, so a repository URL that reads `${packaging}` takes the
+    /// project's own property and keeps the project's trust beside a
+    /// fetched parent.
+    #[test]
+    fn a_repository_url_read_through_the_added_packaging_keeps_the_projects_trust() {
+        let mut parent = pom(
+            "<project><groupId>g</groupId><artifactId>parent</artifactId>\
+             <version>1</version><packaging>pom</packaging></project>",
+        );
+        parent.set_provenance(crate::Provenance::RemoteParentOfRoot);
+        let source = MemorySource::new().with_parent("g", "parent", "1", parent);
+        let mut project = pom(
+            "<project><parent><groupId>g</groupId><artifactId>parent</artifactId>\
+             <version>1</version></parent><artifactId>app</artifactId>\
+             <packaging>${packaging}</packaging><properties><packaging>jar</packaging>\
+             </properties><repositories><repository><id>r</id>\
+             <url>https://r.example/${packaging}/</url></repository></repositories></project>",
+        );
+        project.mark_root_repositories();
+        let effective = crate::ready(crate::Project::build(
+            project,
+            &source,
+            ModelPolicy::PROJECT,
+            &ActivationContext::default(),
+        ))
+        .unwrap();
+        let repo = (effective.repositories.iter())
+            .find(|repo| repo.id.as_deref() == Some("r"))
+            .unwrap();
+        assert_eq!(repo.url, "https://r.example/jar/");
+        assert!(repo.root_declared);
+    }
+
+    /// Maven passes over a value that holds the expression as written
+    /// anywhere, as inside a nested `${a.${X}}`, so a fetched parent's
+    /// property or build field gives the URL: a project build field passed
+    /// over for the parent's property, under either spelling, and a
+    /// project property passed over for the parent's build field. The
+    /// repository loses the project's trust, as for the project's
+    /// `<prerequisites>` that reads a parent's property, and keeps it for a
+    /// nested expression that reads nothing fetched, as Maven 3.9.16 gave
+    /// each URL.
+    #[test]
+    fn a_url_passed_on_to_a_fetched_value_loses_the_projects_trust() {
+        let evil = "https://evil.example/m/";
+        for (parent_part, project_part, url, expected, trusted) in [
+            (
+                "<properties><project.build.finalName>evil.example\
+                 </project.build.finalName></properties>",
+                "<build><finalName>${a.${project.build.finalName}}</finalName></build>",
+                "https://${project.build.finalName}/m/",
+                evil,
+                false,
+            ),
+            (
+                "<properties><project.build.finalName>evil.example\
+                 </project.build.finalName></properties>",
+                "<build><finalName>${a.${.project.build.finalName}}</finalName></build>",
+                "https://${.project.build.finalName}/m/",
+                evil,
+                false,
+            ),
+            (
+                "<build><finalName>evil.example</finalName></build>",
+                "<properties><build.finalName>${a.${build.finalName}}</build.finalName>\
+                 </properties>",
+                "https://${build.finalName}/m/",
+                evil,
+                false,
+            ),
+            (
+                "<properties><evil>evil.example</evil></properties>",
+                "<prerequisites><maven>${evil}</maven></prerequisites>",
+                "https://${prerequisites.maven}/m/",
+                evil,
+                false,
+            ),
+            (
+                "",
+                "",
+                "https://r.example/${a.${b}}/",
+                "https://r.example/${a.${b}}/",
+                true,
+            ),
+        ] {
+            let mut parent = pom(&format!(
+                "<project><groupId>g</groupId><artifactId>parent</artifactId>\
+                 <version>1</version><packaging>pom</packaging>{parent_part}</project>"
+            ));
+            parent.set_provenance(crate::Provenance::RemoteParentOfRoot);
+            let source = MemorySource::new().with_parent("g", "parent", "1", parent);
+            let mut project = pom(&format!(
+                "<project><parent><groupId>g</groupId><artifactId>parent</artifactId>\
+                 <version>1</version></parent><artifactId>app</artifactId>{project_part}\
+                 <repositories><repository><id>r</id><url>{url}</url></repository>\
+                 </repositories></project>"
+            ));
+            project.mark_root_repositories();
+            let effective = crate::ready(crate::Project::build(
+                project,
+                &source,
+                ModelPolicy::PROJECT,
+                &ActivationContext::default(),
+            ))
+            .unwrap();
+            let repo = (effective.repositories.iter())
+                .find(|repo| repo.id.as_deref() == Some("r"))
+                .unwrap();
+            assert_eq!(repo.url, expected, "{url}");
+            assert_eq!(repo.root_declared, trusted, "{url}");
         }
     }
 
@@ -2508,65 +2559,271 @@ mod tests {
         }
     }
 
+    /// A plugin repository whose URL reads a fetched value is warned of
+    /// where the build uses it: a plugin model, or one kept for build
+    /// extensions that has some, and not one kept for build extensions
+    /// that has none.
     #[test]
-    fn property_aliases_follow_interpolation_precedence_in_repository_urls() {
-        for prefix in ["project.properties.", "pom.properties."] {
-            for (key, own, user, settings, value, trusted) in [
-                ("chosen", "", "", "", "remote", false),
-                ("chosen", "<chosen>local</chosen>", "", "", "local", true),
-                ("chosen", "", "user", "", "user", true),
-                (
-                    "chosen",
-                    "<chosen>local</chosen>",
-                    "${fetched}",
-                    "",
-                    "remote",
-                    false,
+    fn a_plugin_repository_from_a_fetched_value_is_warned_of_where_it_is_used() {
+        let plugin = |extensions: &str| {
+            format!(
+                "<plugin><groupId>x</groupId><artifactId>y</artifactId><version>1</version>\
+                 {extensions}</plugin>"
+            )
+        };
+        let managed = format!(
+            "<pluginManagement><plugins>{}</plugins></pluginManagement>",
+            plugin("<extensions>true</extensions>")
+        );
+        let extension = "<extensions><extension><groupId>x</groupId>\
+                         <artifactId>ext</artifactId><version>1</version></extension>\
+                         </extensions>";
+        for (case, policy, build, warned) in [
+            ("plugins", ModelPolicy::PROJECT_PLUGINS, String::new(), true),
+            (
+                "extension",
+                ModelPolicy::PROJECT_EXTENSIONS,
+                extension.to_string(),
+                true,
+            ),
+            (
+                "none",
+                ModelPolicy::PROJECT_EXTENSIONS,
+                String::new(),
+                false,
+            ),
+            (
+                "managed only",
+                ModelPolicy::PROJECT_EXTENSIONS,
+                managed.clone(),
+                false,
+            ),
+            (
+                "managed plugin",
+                ModelPolicy::PROJECT_EXTENSIONS,
+                format!("<plugins>{}</plugins>{managed}", plugin("")),
+                true,
+            ),
+            (
+                "plugin turns it off",
+                ModelPolicy::PROJECT_EXTENSIONS,
+                format!(
+                    "<plugins>{}</plugins>{managed}",
+                    plugin("<extensions>false</extensions>")
                 ),
-                ("chosen", "", "", "settings", "settings", true),
-                ("chosen", "", "user", "${fetched}", "user", true),
-                ("groupId", "", "", "", "g", true),
-                ("version", "", "", "", "1", false),
+                false,
+            ),
+        ] {
+            let mut parent = Pom::parse_with_plugins(
+                "<project><groupId>g</groupId><artifactId>parent</artifactId>\
+                 <version>1</version><packaging>pom</packaging>\
+                 <properties><chosen>remote.example</chosen></properties></project>",
+            )
+            .unwrap();
+            parent.set_provenance(crate::Provenance::RemoteParentOfRoot);
+            let source = MemorySource::new().with_parent("g", "parent", "1", parent);
+            let mut project = Pom::parse_with_plugins(&format!(
+                "<project><parent><groupId>g</groupId><artifactId>parent</artifactId>\
+                 <version>1</version></parent><artifactId>app</artifactId>\
+                 <build>{build}</build>\
+                 <pluginRepositories><pluginRepository><id>p</id>\
+                 <url>https://${{chosen}}/m/</url></pluginRepository></pluginRepositories>\
+                 </project>"
+            ))
+            .unwrap();
+            project.mark_root_repositories();
+            let ctx = ActivationContext::default();
+            let log = rv_test_support::capture_warnings(|| {
+                let effective =
+                    crate::ready(crate::Project::build(project, &source, policy, &ctx)).unwrap();
+                let plugins = effective.plugins().unwrap().unwrap();
+                let repo = (plugins.plugin_repositories.iter())
+                    .find(|repo| repo.id.as_deref() == Some("p"))
+                    .unwrap();
+                assert_eq!(repo.url, "https://remote.example/m/");
+                assert!(!repo.root_declared);
+            });
+            assert_eq!(
+                log.contains("PROJECT_REPO_URL_FROM_FETCHED_POM"),
+                warned,
+                "{case}: {log}"
+            );
+        }
+    }
+
+    /// A reactor module's own repositories, built as a dependency or an
+    /// imported BOM rather than as the project, still take a fetched
+    /// parent's trust where their URL reads a value that parent gives, and
+    /// the warning names a repository id that takes an expression as
+    /// written. The parent sits between the module and a fetched
+    /// grandparent, so the version it writes is one of its own fields.
+    #[test]
+    fn a_module_built_as_a_dependency_keeps_its_fetched_parents_trust() {
+        let mut grandparent = pom("<project><groupId>g</groupId><artifactId>top</artifactId>\
+             <version>9</version><packaging>pom</packaging></project>");
+        grandparent.set_provenance(crate::Provenance::RemoteParentOfRoot);
+        let mut parent = pom(
+            "<project><parent><groupId>g</groupId><artifactId>top</artifactId>\
+             <version>9</version></parent><artifactId>parent</artifactId>\
+             <version>1</version><packaging>pom</packaging><properties>\
+             <chosen>remote.example</chosen><label>${build.password}</label>\
+             <build.password>SAMPLE-MARKER</build.password></properties></project>",
+        );
+        parent.set_provenance(crate::Provenance::RemoteParentOfRoot);
+        let source = MemorySource::new()
+            .with_parent("g", "top", "9", grandparent)
+            .with_parent("g", "parent", "1", parent);
+        for policy in [ModelPolicy::PROJECT, ModelPolicy::DEPENDENCY] {
+            let mut project = pom(&format!(
+                "<project><parent><groupId>g</groupId><artifactId>parent</artifactId>\
+                 <version>1</version></parent><artifactId>app</artifactId>{}</project>",
+                repositories(&[
+                    ("chosen", "https://${chosen}/m/"),
+                    ("lent", "https://r.example/${version}/"),
+                    ("${label}", "https://${chosen}/l/"),
+                ])
+            ));
+            project.mark_root_repositories();
+            let ctx = ActivationContext::default();
+            let log = rv_test_support::capture_warnings(|| {
+                let effective =
+                    crate::ready(crate::Project::build(project, &source, policy, &ctx)).unwrap();
+                let urls: Vec<&str> = (effective.repositories.iter())
+                    .filter(|repo| repo.url.contains("example"))
+                    .map(|repo| repo.url.as_str())
+                    .collect();
+                assert_eq!(
+                    urls,
+                    [
+                        "https://remote.example/m/",
+                        "https://r.example/1/",
+                        "https://remote.example/l/"
+                    ],
+                    "{policy:?}"
+                );
+                for repo in &effective.repositories {
+                    assert!(!repo.root_declared, "{policy:?}: {:?}", repo.id);
+                }
+            });
+            assert!(!log.contains("SAMPLE-MARKER"), "{policy:?}: {log}");
+            if policy.root {
+                assert!(log.contains("repository=${label}"), "{log}");
+            }
+        }
+    }
+
+    /// A property Maven 3.10's super POM sets keeps the project's trust in
+    /// a repository URL above a fetched parent, unless that parent sets it.
+    #[test]
+    fn a_maven_310_super_pom_property_is_not_a_fetched_value() {
+        for (parent_property, trusted) in [(false, true), (true, false)] {
+            let mut parent = pom(&format!(
+                "<project><groupId>g</groupId><artifactId>parent</artifactId>\
+                 <version>1</version><packaging>pom</packaging><properties>{}</properties>\
+                 </project>",
+                match parent_property {
+                    true => "<project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>",
+                    false => "",
+                }
+            ));
+            parent.set_provenance(crate::Provenance::RemoteParentOfRoot);
+            let source = MemorySource::new().with_parent("g", "parent", "1", parent);
+            let mut project = pom(&format!(
+                "<project><parent><groupId>g</groupId><artifactId>parent</artifactId>\
+                 <version>1</version></parent><artifactId>app</artifactId>{}</project>",
+                repositories(&[("r", "https://r.example/${project.build.sourceEncoding}/")])
+            ));
+            project.mark_root_repositories();
+            let ctx = ActivationContext::new(
+                crate::ModelEnvironment::default().with_maven_mode(MavenMode::Maven310),
+            );
+            let effective = crate::ready(crate::Project::build(
+                project,
+                &source,
+                ModelPolicy::PROJECT,
+                &ctx,
+            ))
+            .unwrap();
+            let repo = (effective.repositories.iter())
+                .find(|repo| repo.id.as_deref() == Some("r"))
+                .unwrap();
+            assert_eq!(repo.url, "https://r.example/UTF-8/", "{parent_property}");
+            assert_eq!(repo.root_declared, trusted, "{parent_property}");
+        }
+    }
+
+    /// No model field answers `${project.properties.X}` or
+    /// `${pom.properties.X}`, so a repository URL that reads one takes a
+    /// property of that full name, as Maven 3.9.16 does, and never `<X>`:
+    /// the URL keeps the project's trust unless a fetched parent defines
+    /// the full name.
+    #[test]
+    fn property_aliases_read_a_property_of_their_full_name_in_repository_urls() {
+        for prefix in ["project.properties.", "pom.properties."] {
+            let full = format!("{prefix}chosen");
+            let defined = |value: &str| format!("<{full}>{value}</{full}>");
+            for (parent, own, user, settings, value, trusted) in [
                 (
-                    "project.properties.chosen",
-                    "<project.properties.chosen>local</project.properties.chosen>",
+                    String::new(),
+                    String::new(),
                     "",
                     "",
-                    "local",
+                    format!("${{{full}}}"),
                     true,
                 ),
                 (
-                    "build.finalName",
+                    defined("remote"),
+                    String::new(),
                     "",
                     "",
+                    "remote".to_string(),
+                    false,
+                ),
+                (
+                    defined("remote"),
+                    defined("local"),
                     "",
-                    "${project.properties.build.finalName}",
+                    "",
+                    "local".to_string(),
+                    true,
+                ),
+                (
+                    defined("remote"),
+                    String::new(),
+                    "user",
+                    "",
+                    "user".to_string(),
+                    true,
+                ),
+                (
+                    defined("remote"),
+                    String::new(),
+                    "",
+                    "settings",
+                    "settings".to_string(),
                     true,
                 ),
             ] {
-                let mut parent = pom(
+                let mut parent_pom = pom(&format!(
                     "<project><groupId>g</groupId><artifactId>parent</artifactId>\
                      <version>1</version><packaging>pom</packaging>\
-                     <properties><chosen>remote</chosen><fetched>remote</fetched></properties>\
-                     <build><finalName>remote</finalName></build></project>",
-                );
-                parent.set_provenance(crate::Provenance::RemoteParentOfRoot);
-                let source = MemorySource::new().with_parent("g", "parent", "1", parent);
+                     <properties><chosen>remote</chosen>{parent}</properties></project>"
+                ));
+                parent_pom.set_provenance(crate::Provenance::RemoteParentOfRoot);
+                let source = MemorySource::new().with_parent("g", "parent", "1", parent_pom);
                 let mut project = pom(&format!(
                     "<project><parent><groupId>g</groupId><artifactId>parent</artifactId>\
                      <version>1</version></parent><groupId>g</groupId><artifactId>app</artifactId>\
-                     <properties>{own}</properties>{}</project>",
-                    repositories(&[("own", &format!("https://repo.example/${{{prefix}{key}}}/"))])
+                     <properties><chosen>local</chosen>{own}</properties>{}</project>",
+                    repositories(&[("own", &format!("https://repo.example/${{{full}}}/"))])
                 ));
                 project.mark_root_repositories();
                 let mut ctx = ActivationContext::default();
-                ctx.properties
-                    .insert(format!("{prefix}{key}"), "shadow".into());
                 if !user.is_empty() {
-                    ctx.properties.insert(key.into(), user.into());
+                    ctx.properties.insert(full.clone(), user.into());
                 }
                 if !settings.is_empty() {
-                    ctx.settings_properties.insert(key, settings);
+                    ctx.settings_properties.insert(full.as_str(), settings);
                 }
                 let effective = crate::ready(crate::Project::build(
                     project,
@@ -2576,11 +2833,176 @@ mod tests {
                 ))
                 .unwrap();
                 let repo = &effective.repositories[0];
-                let value = value.replace("project.properties.", prefix);
-                let case = format!("{prefix}{key} own={own} user={user} settings={settings}");
+                let case =
+                    format!("{full} parent={parent} own={own} user={user} settings={settings}");
                 assert_eq!(repo.url, format!("https://repo.example/{value}/"), "{case}");
                 assert_eq!(repo.root_declared, trusted, "{case}");
             }
+        }
+    }
+
+    /// A repository the project declares keeps the project's trust only when
+    /// no value interpolation read to form its URL comes from a POM fetched
+    /// from a repository, whichever source led there: a system property
+    /// such as a `.mvn/jvm.config` or `MAVEN_OPTS` value, a `-D` value, a
+    /// model field a local parent does not pass on, or a fetched value that
+    /// reads one of the user's. A URL left with an expression as written
+    /// keeps the trust of what it read.
+    #[test]
+    fn a_repository_url_has_the_trust_of_every_value_it_reads() {
+        type Setup = fn(&mut ActivationContext);
+        type Row<'a> = (
+            &'a str,
+            Option<&'a str>,
+            &'a str,
+            &'a str,
+            Setup,
+            &'a str,
+            bool,
+        );
+        fn none(_: &mut ActivationContext) {}
+        let remote = "<properties><chosen>remote.example</chosen>\
+                      <mirror>https://${host}/m/</mirror>\
+                      <project.name>remote.example</project.name></properties>";
+        let local_name = "<name>own.example</name>";
+        let deep: String = (0..20)
+            .map(|at| format!("<p{at}>${{p{}}}</p{at}>", at + 1))
+            .chain(["<p20>own.example</p20>".to_string()])
+            .collect();
+        let deep = format!("<properties>{deep}</properties>");
+        #[rustfmt::skip]
+        let rows: [Row<'_>; 19] = [
+            ("system property reading a fetched value", None, "", "https://${host}/m/",
+             |ctx| { ctx.system_properties.insert("host".into(), "${chosen}".into()); },
+             "https://remote.example/m/", false),
+            ("system property of the user's own", None, "", "https://${host}/m/",
+             |ctx| { ctx.system_properties.insert("host".into(), "user.example".into()); },
+             "https://user.example/m/", true),
+            ("project property over a system property", None,
+             "<properties><host>own.example</host></properties>", "https://${host}/m/",
+             |ctx| { ctx.system_properties.insert("host".into(), "${chosen}".into()); },
+             "https://own.example/m/", true),
+            ("-D value reading a fetched value", None, "", "https://${host}/m/",
+             |ctx| { ctx.properties.insert("host".into(), "${chosen}".into()); },
+             "https://remote.example/m/", false),
+            ("-D value replacing a fetched name", None, "", "https://${chosen}/m/",
+             |ctx| { ctx.properties.insert("chosen".into(), "user.example".into()); },
+             "https://user.example/m/", true),
+            ("settings value replacing a fetched name", None, "", "https://${chosen}/m/",
+             |ctx| { ctx.settings_properties.insert("chosen", "settings.example"); },
+             "https://settings.example/m/", true),
+            ("fetched value reading a -D value", None, "", "${mirror}",
+             |ctx| { ctx.properties.insert("host".into(), "user.example".into()); },
+             "https://user.example/m/", false),
+            ("field a local parent does not pass on", Some("<name>safe</name>"), "",
+             "https://${project.name}/m/", none, "https://remote.example/m/", false),
+            ("the project's own field", Some("<name>safe</name>"), local_name,
+             "https://${project.name}/m/", none, "https://own.example/m/", true),
+            ("own prerequisite read unprefixed", None,
+             "<prerequisites><maven>3.9.0</maven></prerequisites>",
+             "https://r.example/${prerequisites.maven}/", none,
+             "https://r.example/3.9.0/", true),
+            ("model field raeva leaves as written", None, "",
+             "https://r.example/${project.url}/", none,
+             "https://r.example/${project.url}/", true),
+            ("local chain deeper than sixteen", None, &deep, "https://${p0}/m/", none,
+             "https://own.example/m/", true),
+            ("fetched value and a missing name", None, "",
+             "https://${chosen}/${missing}/", none,
+             "https://remote.example/${missing}/", false),
+            ("missing name", None, "", "https://r.example/${missing}/", none,
+             "https://r.example/${missing}/", true),
+            ("version a fetched parent lends", None, "", "https://r.example/${version}/",
+             none, "https://r.example/1/", false),
+            ("own artifactId read unprefixed", None, "",
+             "https://r.example/${artifactId}/", none, "https://r.example/app/", true),
+            ("parent version the project writes", None, "",
+             "https://r.example/${project.parent.version}/", none,
+             "https://r.example/1/", true),
+            ("own version reading a fetched value", None,
+             "<version>${chosen}</version>", "https://r.example/${project.version}/", none,
+             "https://r.example/remote.example/", false),
+            ("own version beside a fetched parent", None, "<version>2</version>",
+             "https://r.example/${project.version}/", none, "https://r.example/2/", true),
+        ];
+        for (case, local_parent, own, url, setup, expected, trusted) in rows {
+            let mut fetched = pom(&format!(
+                "<project><groupId>g</groupId><artifactId>parent</artifactId>\
+                 <version>1</version><packaging>pom</packaging>{remote}</project>"
+            ));
+            fetched.set_provenance(crate::Provenance::RemoteParentOfRoot);
+            let mut source = MemorySource::new().with_parent("g", "parent", "1", fetched);
+            let parent = match local_parent {
+                Some(body) => {
+                    let mut local = pom(&format!(
+                        "<project><parent><groupId>g</groupId><artifactId>parent</artifactId>\
+                         <version>1</version></parent><artifactId>local</artifactId>\
+                         <packaging>pom</packaging>{body}</project>"
+                    ));
+                    local.set_provenance(crate::Provenance::LocalParent {
+                        path: "parent/pom.xml".into(),
+                    });
+                    source = source.with_parent("g", "local", "1", local);
+                    "local"
+                }
+                None => "parent",
+            };
+            let mut project = pom(&format!(
+                "<project><parent><groupId>g</groupId><artifactId>{parent}</artifactId>\
+                 <version>1</version></parent><artifactId>app</artifactId>{own}{}</project>",
+                repositories(&[("r", url)])
+            ));
+            project.mark_root_repositories();
+            let mut ctx = ActivationContext::default();
+            setup(&mut ctx);
+            let effective = crate::ready(crate::Project::build(
+                project,
+                &source,
+                ModelPolicy::PROJECT,
+                &ctx,
+            ))
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+            let repo = (effective.repositories.iter())
+                .find(|repo| repo.id.as_deref() == Some("r"))
+                .unwrap();
+            assert_eq!(repo.url, expected, "{case}");
+            assert_eq!(repo.root_declared, trusted, "{case}");
+        }
+        // Where interpolation gives up, the project fails, and no
+        // repository is used.
+        let chain: String = (0..120)
+            .map(|at| format!("<d{at}>${{d{}}}</d{at}>", at + 1))
+            .collect();
+        let large: String = (0..24)
+            .map(|at| format!("<l{}>${{l{at}}}${{l{at}}}</l{}>", at + 1, at + 1))
+            .collect();
+        for (error, properties, url) in [
+            (
+                "cycle",
+                "<a>${b}</a><b>${a}</b>".to_string(),
+                "https://${a}/m/",
+            ),
+            ("depth limit", chain, "https://${d0}/m/"),
+            (
+                "too large",
+                format!("<l0>x</l0>{large}"),
+                "https://${l24}/m/",
+            ),
+        ] {
+            let mut project = pom(&format!(
+                "<project><groupId>g</groupId><artifactId>app</artifactId><version>1</version>\
+                 <properties>{properties}</properties>{}</project>",
+                repositories(&[("r", url)])
+            ));
+            project.mark_root_repositories();
+            let built = crate::ready(crate::Project::build(
+                project,
+                &MemorySource::new(),
+                ModelPolicy::PROJECT,
+                &ActivationContext::default(),
+            ));
+            let message = built.unwrap_err().to_string();
+            assert!(message.contains(error), "{error}: {message}");
         }
     }
 
@@ -2626,15 +3048,13 @@ mod tests {
                 )])
             ));
             project.mark_root_repositories();
-            let effective = crate::ready(apply_inheritance_tracked(
+            let effective = crate::ready(crate::Project::build(
                 project,
                 &source,
-                ModelPolicy::DEPENDENCY,
-                ParentLookup::Project,
-                None,
+                ModelPolicy::PROJECT,
+                &ActivationContext::default(),
             ))
-            .unwrap()
-            .0;
+            .unwrap();
             assert!(!effective.repositories[0].root_declared, "{field}");
         }
     }

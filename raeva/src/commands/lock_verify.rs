@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use rv_config::Config;
 use rv_lock::{LOCKFILE_SCHEMA_VERSION, LockArtifact, Lockfile, Platform, SupportPom};
-use rv_maven_types::{ArtifactCoord, Digest};
+use rv_maven_types::{ArtifactCoord, Digest, Sha256};
 use rv_repo::{IntegritySource, RepoError};
 use rv_store::{PinCheck, Store};
 
@@ -46,6 +46,8 @@ pub(crate) enum LockCommand {
     Info,
     /// Compare two lockfiles without resolving or downloading
     Diff(super::lock_diff::LockDiffArgs),
+    /// Send the lock's packages to raeva Cloud's dependency inventory (optional)
+    Push(super::lock_push::LockPushArgs),
 }
 
 #[derive(Debug, Args)]
@@ -76,6 +78,7 @@ pub(crate) async fn run(args: &LockArgs, session: &Session) -> Result<Report> {
         }
         LockCommand::Verify(verify_args) => verify(verify_args, session).await,
         LockCommand::Info => session.blocking("lock info", lock_info).await,
+        LockCommand::Push(args) => super::lock_push::run(args, session).await,
     }
 }
 
@@ -213,7 +216,11 @@ async fn verify(args: &LockVerifyArgs, session: &Session) -> Result<Report> {
             first.make_ascii_uppercase();
         }
         let hint = Some(hint);
-        Ok(Report::data(report).failed(CliError::LockfileMismatch { details, hint }))
+        Ok(Report::data(report).failed(CliError::LockfileMismatch {
+            details,
+            hint,
+            unlocked_build: false,
+        }))
     } else {
         Ok(Report::data(report))
     }
@@ -251,14 +258,7 @@ async fn verify_inner(
 
     // Pre-compute the per-package verification inputs so the parallel stage
     // is pure work, with no Config / Lockfile access needed.
-    //
-    // The lockfile parser accepts both `sha256` and `sha1` pins. By default
-    // `raeva sync` verifies against the sha256 sidecar when the repository
-    // publishes one and otherwise falls back to the sha1 sidecar (emitting
-    // the WEAK_HASH_FALLBACK warning), so a lockfile produced against a
-    // SHA-1-only repository legitimately carries SHA-1 pins. Verify must
-    // accept the same set or it falsely rejects those lockfiles.
-    let (targets, no_checksum, workspace_skipped) =
+    let (targets, workspace_skipped) =
         prepare_targets(held.as_ref().unwrap_or(&lock), &args.module)?;
 
     let mut verified = 0usize;
@@ -319,7 +319,8 @@ async fn verify_inner(
             }
             Err(err) => {
                 let reason = err.to_string();
-                let reason = (reason.lines().next().unwrap_or_default()).trim_end_matches(':');
+                let reason =
+                    (reason.lines().next().unwrap_or_default()).trim_end_matches([':', '.']);
                 output.warn(crate::output::Warning::new(
                     crate::output::WarningCode::FrozenResolutionFailed,
                     format!(
@@ -452,9 +453,10 @@ async fn verify_inner(
                     }
                 }
                 Downloaded::Untrusted => untrusted_origin.push(target),
-                Downloaded::Mismatch(actual) => pin_mismatch.push(VerifyTarget {
+                Downloaded::Mismatch(actual, served) => pin_mismatch.push(VerifyTarget {
                     target: target.target,
                     actual,
+                    served,
                 }),
             }
         }
@@ -473,13 +475,13 @@ async fn verify_inner(
         findings.sort_by_cached_key(|finding| finding.target.key.to_string());
     }
     crate::commands::util::not_written(written)?;
+    crate::commands::util::record_use(config, &store, held.as_ref().unwrap_or(&lock), []).await?;
 
     Ok(LockVerifyReport {
         verified,
         downloaded,
         missing,
         corrupt,
-        no_checksum,
         untrusted_origin,
         pin_mismatch,
         workspace_skipped,
@@ -501,18 +503,7 @@ async fn check_pins(
                 let store = Arc::clone(store);
                 async move {
                     let result = async {
-                        // The store is SHA-256 keyed, so another pin names its blob
-                        // through the artifact-key index; none means this package was
-                        // never synced into this store.
-                        let blob = match &target.expected {
-                            Digest::Sha256(id) => Some(id.clone()),
-                            Digest::Sha1(_) | Digest::Md5(_) => {
-                                store.lookup_artifact(&target.key).await?
-                            }
-                        };
-                        let Some(blob) = blob else {
-                            return Ok((target, PinCheck::Missing));
-                        };
+                        let blob = target.expected.clone();
                         let digests = target.digests();
                         let status = tokio::task::spawn_blocking(move || {
                             for digest in &digests {
@@ -550,10 +541,12 @@ fn sort_checks(
             PinCheck::Missing => missing.push(VerifyTarget {
                 target,
                 actual: None,
+                served: None,
             }),
             PinCheck::Mismatch { actual } => corrupt.push(VerifyTarget {
                 target,
                 actual: Some(actual),
+                served: None,
             }),
         }
     }
@@ -573,9 +566,11 @@ async fn resolve_frozen(
     let platforms: Vec<Platform> = (lock.platforms.iter())
         .map(|entry| entry.platform.clone())
         .collect();
-    let config = config.for_platforms(
+    let mut config = config.for_platforms(
         (platforms.iter()).map(|platform| (platform.os(), platform.arch(), platform.jdk())),
     );
+    let mode = crate::commands::sync::Mode::check(false);
+    crate::commands::sync::select_release(&mut config, true, mode, None).await?;
     config.settings_activation()?;
     let models = discover_reactor_models(&config, &platforms)?;
     let models_match = frozen_models_match(lock, &models);
@@ -591,28 +586,45 @@ async fn resolve_frozen(
         .await?
         .with_progress(output.progress())
         .with_lock_pins(lock);
-    output.step("Resolving dependencies...");
-    crate::commands::sync::validate_frozen_resolution(
-        &config,
-        Arc::clone(&store),
-        client.clone(),
-        lock,
-        &models,
-        models_match,
-        output,
-    )
-    .await?;
-    crate::commands::sync::check_frozen_plugins(
-        &config,
-        store,
-        client.clone(),
-        held,
-        &models,
-        &platforms,
-    )
-    .await?;
+    let begun = crate::commands::sync::FullCheck::begin(&config, &client);
     let checked = held.unwrap_or(lock);
-    crate::commands::sync::record_checked(&config, &client, &platforms, Some(checked));
+    use crate::commands::sync::rerouted;
+    // The count the note gives is the one a failure gives.
+    let announced = rerouted::scan(&config, &store, &client, checked, &models, &platforms).await;
+    rerouted::announce(output, &announced);
+    output.step("Resolving dependencies...");
+    let resolved = async {
+        crate::commands::sync::validate_frozen_resolution(
+            &config,
+            Arc::clone(&store),
+            client.clone(),
+            lock,
+            &models,
+            models_match,
+            output,
+        )
+        .await?;
+        crate::commands::sync::check_frozen_plugins(
+            &config,
+            Arc::clone(&store),
+            client.clone(),
+            held,
+            &models,
+            &platforms,
+        )
+        .await
+    };
+    if let Err(err) = resolved.await {
+        let env = crate::error::HintEnv::for_config(&config);
+        return Err(rerouted::explain(err, async { announced }, &env).await);
+    }
+    crate::commands::sync::record_checked(
+        &config,
+        &client,
+        &platforms,
+        crate::commands::sync::Checked::Read(checked),
+        begun,
+    );
     Ok(())
 }
 
@@ -623,7 +635,6 @@ struct LockVerifyReport {
     downloaded: usize,
     missing: Vec<VerifyTarget>,
     corrupt: Vec<VerifyTarget>,
-    no_checksum: Vec<UnpinnedTarget>,
     untrusted_origin: Vec<VerifyTarget>,
     pin_mismatch: Vec<VerifyTarget>,
     workspace_skipped: Vec<WorkspaceSkip>,
@@ -635,7 +646,6 @@ impl LockVerifyReport {
     fn has_findings(&self) -> bool {
         !(self.missing.is_empty()
             && self.corrupt.is_empty()
-            && self.no_checksum.is_empty()
             && self.untrusted_origin.is_empty()
             && self.pin_mismatch.is_empty())
     }
@@ -649,7 +659,6 @@ impl LockVerifyReport {
             self.corrupt.len()
         );
         for (count, what) in [
-            (self.no_checksum.len(), "with no checksum recorded"),
             (self.untrusted_origin.len(), "from an untrusted origin"),
             (
                 self.pin_mismatch.len(),
@@ -664,8 +673,8 @@ impl LockVerifyReport {
     }
 
     /// What to do about the findings. Missing and corrupt files are a store
-    /// problem that a download repairs; an untrusted origin or an unpinned
-    /// row is a stale lock; a pin mismatch is the repository's.
+    /// problem that a download repairs; an untrusted origin is a stale lock;
+    /// a pin mismatch is the repository's.
     fn hint(&self) -> String {
         let mut hints = Vec::new();
         if !(self.missing.is_empty() && self.corrupt.is_empty()) {
@@ -675,24 +684,31 @@ impl LockVerifyReport {
                 crate::output::command_line("sync")
             ));
         }
-        if !(self.untrusted_origin.is_empty() && self.no_checksum.is_empty()) {
+        if !self.untrusted_origin.is_empty() {
             hints.push(format!(
                 "run '{}' to update raeva.lock",
                 crate::output::command_line("sync")
             ));
         }
-        if !self.pin_mismatch.is_empty() {
-            hints.push(
+        let page = |target: &VerifyTarget| {
+            (target.served.as_ref()).is_some_and(|served| served.unlike.is_some())
+        };
+        if self.pin_mismatch.iter().any(|target| !page(target)) {
+            hints.push(format!(
                 "a repository served other bytes than raeva.lock pins; the store is unchanged. \
-                 Ask the publisher or the mirror's operator why before running 'raeva sync --update'"
-                    .to_string(),
-            );
+                 Ask the publisher or the mirror's operator why before running '{}'",
+                crate::output::command_line("sync --update")
+            ));
+        } else if !self.pin_mismatch.is_empty() {
+            let mut hint = crate::error::report::NOT_THE_FILE.to_string();
+            hint[..1].make_ascii_lowercase();
+            hints.push(hint);
         }
         hints.join("; ")
     }
 
     fn render_findings(&self, human: &mut Human<'_>) -> io::Result<()> {
-        human.heading("Lock verification failed")?;
+        human.warning("Lock verification failed")?;
         for target in &self.missing {
             human.warning(format!(
                 "  missing {} ({})",
@@ -712,13 +728,6 @@ impl LockVerifyReport {
                 module_attribution(&target.target.modules)
             ))?;
         }
-        for target in &self.no_checksum {
-            human.warning(format!(
-                "  no checksum recorded for {} ({})",
-                target.key,
-                module_attribution(&target.modules)
-            ))?;
-        }
         for target in &self.untrusted_origin {
             human.warning(format!(
                 "  untrusted origin {} recorded for {}; not downloaded, since neither the \
@@ -729,15 +738,35 @@ impl LockVerifyReport {
             ))?;
         }
         for target in &self.pin_mismatch {
+            let empty = (target.served.as_deref())
+                .and_then(|served| served.unlike)
+                .is_some_and(rv_repo::Unlike::is_empty);
+            let got = (target.actual.as_ref().filter(|_| !empty))
+                .map(|actual| format!(" (got {actual})"))
+                .unwrap_or_default();
+            let key = &target.target.key;
+            let found = match target.served.as_deref() {
+                Some(
+                    served @ rv_repo::Served {
+                        unlike: Some(unlike),
+                        ..
+                    },
+                ) => format!(
+                    "the {} answered {key} with {}{got}",
+                    served.server(),
+                    unlike.describe()
+                ),
+                Some(served) => format!(
+                    "downloaded bytes for {key} from the {} do not match the recorded \
+                     checksum{got}",
+                    served.server()
+                ),
+                None => {
+                    format!("downloaded bytes for {key} do not match the recorded checksum{got}")
+                }
+            };
             human.warning(format!(
-                "  downloaded bytes for {} do not match the recorded checksum{}; \
-                 discarded, store left unchanged ({})",
-                target.target.key,
-                target
-                    .actual
-                    .as_ref()
-                    .map(|actual| format!(" (got {actual})"))
-                    .unwrap_or_default(),
+                "  {found}; discarded, store left unchanged ({})",
                 module_attribution(&target.target.modules)
             ))?;
         }
@@ -777,7 +806,6 @@ impl CommandOutput for LockVerifyReport {
             "verified": self.verified,
             "missing": self.missing.len(),
             "corrupt": self.corrupt.len(),
-            "no_checksum": self.no_checksum.len(),
             "untrusted_origin": self.untrusted_origin.len(),
             "pin_mismatch": self.pin_mismatch.len(),
             "downloaded": self.downloaded,
@@ -785,7 +813,6 @@ impl CommandOutput for LockVerifyReport {
             "workspace_entries": workspace_json(&self.workspace_skipped),
             "missing_artifacts": verify_targets_json(&self.missing),
             "corrupt_artifacts": verify_targets_json(&self.corrupt),
-            "no_checksum_artifacts": unpinned_targets_json(&self.no_checksum),
             "untrusted_origin_artifacts": untrusted_origin_json(&self.untrusted_origin),
             "pin_mismatch_artifacts": verify_targets_json(&self.pin_mismatch),
         }))
@@ -811,7 +838,7 @@ impl CommandOutput for LockVerifyReport {
 fn prepare_targets(
     lock: &Lockfile,
     selector: &ModuleSelector,
-) -> Result<(Vec<PreparedTarget>, Vec<UnpinnedTarget>, Vec<WorkspaceSkip>)> {
+) -> Result<(Vec<PreparedTarget>, Vec<WorkspaceSkip>)> {
     let mut artifacts = BTreeMap::<ArtifactCoord, (Vec<Origin>, BTreeSet<String>)>::new();
     let mut workspace_skipped = BTreeSet::new();
 
@@ -908,18 +935,51 @@ fn prepare_targets(
         }
     }
 
+    // The jars of a Maven release whose data raeva does not carry, which
+    // the plugin tables need offline. Like an extension's, only the
+    // resolution fetches them again.
+    let carried = |record: &&rv_maven_types::MavenFingerprint| {
+        rv_maven_model::MavenRelease::of_version(&record.version)
+            .is_some_and(|release| release.fingerprint() == Some(*record))
+    };
+    let tabled = lock
+        .platforms
+        .iter()
+        .find(|platform| platform.plugins.is_some());
+    if let Some(record) = lock
+        .maven_release
+        .as_ref()
+        .filter(|record| !carried(record))
+        && let Some(platform) = tabled
+    {
+        for (artifact_id, sha256) in [
+            ("maven-core", &record.maven_core_sha256),
+            ("maven-model-builder", &record.maven_model_builder_sha256),
+        ] {
+            let Ok(sha256) = sha256.parse() else {
+                continue;
+            };
+            let key = ArtifactCoord::new(
+                "org.apache.maven",
+                artifact_id,
+                &record.version,
+                "jar",
+                None,
+            );
+            (artifacts.entry(key).or_default().0)
+                .push(Origin::Extension(sha256, platform.platform.clone()));
+        }
+    }
+
     let mut targets = Vec::new();
-    let mut no_checksum = Vec::new();
     for (key, (origins, modules)) in artifacts {
         let modules = modules.into_iter().collect();
         let expected = match &origins[0] {
-            Origin::Row(artifact, _) => artifact.pin().cloned(),
-            Origin::Support(_, pin, _) => Some(Digest::Sha256(pin.sha256.clone())),
-            Origin::Extension(sha256, _) => Some(Digest::Sha256(sha256.clone())),
-        };
-        let Some(expected) = expected else {
-            no_checksum.push(UnpinnedTarget { key, modules });
-            continue;
+            Origin::Row(artifact, _) => artifact.sha256().cloned().ok_or_else(|| {
+                CliError::Internal(format!("raeva.lock row {key} has no SHA-256"))
+            })?,
+            Origin::Support(_, pin, _) => pin.sha256.clone(),
+            Origin::Extension(sha256, _) => sha256.clone(),
         };
         targets.push(PreparedTarget {
             origins,
@@ -928,17 +988,13 @@ fn prepare_targets(
             modules,
         });
     }
-    Ok((
-        targets,
-        no_checksum,
-        workspace_skipped.into_iter().collect(),
-    ))
+    Ok((targets, workspace_skipped.into_iter().collect()))
 }
 
 /// What [`download_and_verify`] did with one file.
 enum Downloaded {
     Verified,
-    Mismatch(Option<String>),
+    Mismatch(Option<String>, Option<Box<rv_repo::Served>>),
     Untrusted,
 }
 
@@ -1017,7 +1073,7 @@ async fn download_from_owners(
         }
     }
     let rank = |outcome: &Result<Downloaded>| match outcome {
-        Ok(Downloaded::Mismatch(_)) => 0,
+        Ok(Downloaded::Mismatch(..)) => 0,
         Err(_) => 1,
         _ => 2,
     };
@@ -1055,17 +1111,12 @@ async fn download_and_verify(
     };
     match fetched {
         Ok(()) => {
-            let blob = match &target.expected {
-                Digest::Sha256(blob) => Some(blob.clone()),
-                _ => store.lookup_artifact(&target.key).await?,
-            };
-            let Some(blob) = blob else {
-                return Err(RepoError::NotFound(target.key.to_string().into()).into());
-            };
             for digest in target.digests() {
-                match store.check_pin_async(&blob, &digest).await? {
+                match store.check_pin_async(&target.expected, &digest).await? {
                     PinCheck::Match => {}
-                    PinCheck::Mismatch { actual } => return Ok(Downloaded::Mismatch(Some(actual))),
+                    PinCheck::Mismatch { actual } => {
+                        return Ok(Downloaded::Mismatch(Some(actual), None));
+                    }
                     PinCheck::Missing => {
                         return Err(RepoError::NotFound(target.key.to_string().into()).into());
                     }
@@ -1076,8 +1127,9 @@ async fn download_and_verify(
         Err(RepoError::ChecksumMismatch {
             check: IntegritySource::LockPin,
             actual,
+            served,
             ..
-        }) => Ok(Downloaded::Mismatch(Some(actual.hex().to_string()))),
+        }) => Ok(Downloaded::Mismatch(Some(actual.hex().to_string()), served)),
         Err(RepoError::UntrustedRepoUrl(_)) => Ok(Downloaded::Untrusted),
         Err(err) => Err(err.into()),
     }
@@ -1089,7 +1141,7 @@ struct PreparedTarget {
     /// agree; the recorded repositories need not.
     origins: Vec<Origin>,
     key: ArtifactCoord,
-    expected: Digest,
+    expected: Sha256,
     modules: Vec<String>,
 }
 
@@ -1097,7 +1149,7 @@ impl PreparedTarget {
     /// The pin, then each other digest a row records, which must name the
     /// file too.
     fn digests(&self) -> Vec<Digest> {
-        let mut digests = vec![self.expected.clone()];
+        let mut digests = vec![Digest::Sha256(self.expected.clone())];
         for origin in &self.origins {
             let Origin::Row(artifact, _) = origin else {
                 continue;
@@ -1146,12 +1198,6 @@ impl Origin {
             | Self::Extension(_, platform) => platform,
         }
     }
-}
-
-#[derive(Debug)]
-struct UnpinnedTarget {
-    key: ArtifactCoord,
-    modules: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1211,22 +1257,12 @@ fn untrusted_origin_json(targets: &[VerifyTarget]) -> Vec<serde_json::Value> {
         .collect()
 }
 
-fn unpinned_targets_json(targets: &[UnpinnedTarget]) -> Vec<serde_json::Value> {
-    targets
-        .iter()
-        .map(|target| {
-            serde_json::json!({
-                "coordinate": target.key.to_string(),
-                "affected_modules": target.modules,
-            })
-        })
-        .collect()
-}
-
 #[derive(Debug)]
 struct VerifyTarget {
     target: PreparedTarget,
     actual: Option<String>,
+    /// For bytes other than the pin's, the repository that served them.
+    served: Option<Box<rv_repo::Served>>,
 }
 
 #[cfg(test)]
@@ -1242,7 +1278,6 @@ mod tests {
             downloaded: 0,
             missing: Vec::new(),
             corrupt: Vec::new(),
-            no_checksum: Vec::new(),
             untrusted_origin: Vec::new(),
             pin_mismatch: Vec::new(),
             workspace_skipped: vec![WorkspaceSkip {
@@ -1409,70 +1444,51 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn download_repairs_rows_and_support_poms_with_unchanged_stamps() {
-        use std::os::unix::fs::MetadataExt;
-
         let repo = TempDir::new().unwrap();
         let url = url::Url::from_directory_path(repo.path()).unwrap();
-        for sha1 in [false, true] {
-            let (_temp, config) = config_with_repo(url.as_str());
-            let mut lock = repair_lock(url.as_str());
-            if sha1 {
-                lock.platforms[0].artifacts[0].checksums = vec![Digest::of_bytes(
-                    rv_maven_types::HashAlgorithm::Sha1,
-                    b"jar",
-                )];
-            }
-            let lock = write_lock(lock, &config);
-            let store = Store::open(&config.paths.store_dir).unwrap();
-            let (targets, _, _) = prepare_targets(&lock, &ModuleSelector::default()).unwrap();
-            for (target, bytes) in targets.iter().zip([b"jar".as_slice(), b"pom", b"parent"]) {
-                publish(repo.path(), &target.key, bytes);
-                let blob = store.put_bytes(bytes).await.unwrap();
-                store.add_artifact(&target.key, &blob).await.unwrap();
-                let path = store.get_path(&blob);
-                fs::remove_file(&path).unwrap();
-                fs::write(&path, vec![b'x'; bytes.len()]).unwrap();
-                let meta = fs::metadata(&path).unwrap();
-                // Model bit rot by retaining a checked stamp for the corrupt bytes.
-                let stamp = format!(
-                    "{} {} {} {}.{} {}.{}",
-                    meta.dev(),
-                    meta.ino(),
-                    meta.size(),
-                    meta.mtime(),
-                    meta.mtime_nsec(),
-                    meta.ctime(),
-                    meta.ctime_nsec()
-                );
-                rusqlite::Connection::open(config.paths.store_dir.join("index.sqlite"))
-                    .unwrap()
-                    .execute(
-                        "INSERT OR REPLACE INTO checked_blobs (blob_id, stamp) VALUES (?1, ?2)",
-                        rusqlite::params![blob.as_str(), stamp],
-                    )
-                    .unwrap();
-                if !sha1 || target.key.extension() == "pom" {
-                    assert_eq!(
-                        store
-                            .check_pin_unless_unchanged(&blob, &target.expected)
-                            .unwrap(),
-                        PinCheck::Match
-                    );
-                }
-            }
-            let report = repair(&config).await;
-            assert!(!report.has_findings(), "{}", report.summary());
-            assert_eq!((report.downloaded, report.verified), (3, 3));
-            for target in targets {
-                let blob = store.lookup_artifact(&target.key).await.unwrap().unwrap();
-                assert_eq!(
-                    store.check_pin(&blob, &target.expected).unwrap(),
-                    PinCheck::Match
-                );
-            }
+        let (_temp, config) = config_with_repo(url.as_str());
+        let lock = write_lock(repair_lock(url.as_str()), &config);
+        let store = Store::open(&config.paths.store_dir).unwrap();
+        let (targets, _) = prepare_targets(&lock, &ModuleSelector::default()).unwrap();
+        for (target, bytes) in targets.iter().zip([b"jar".as_slice(), b"pom", b"parent"]) {
+            publish(repo.path(), &target.key, bytes);
+            let blob = store.put_bytes(bytes).await.unwrap();
+            store.add_artifact(&target.key, &blob).await.unwrap();
+            let path = store.get_path(&blob);
+            fs::remove_file(&path).unwrap();
+            fs::write(&path, vec![b'x'; bytes.len()]).unwrap();
+            // Model bit rot by retaining a checked stamp for the corrupt bytes.
+            let file = fs::File::open(&path).unwrap();
+            let stamp = rv_store::file_stamp(&file, &file.metadata().unwrap())
+                .expect("the file system keeps a change time and file id");
+            drop(file);
+            rusqlite::Connection::open(config.paths.store_dir.join("index.sqlite"))
+                .unwrap()
+                .execute(
+                    "INSERT OR REPLACE INTO checked_blobs (blob_id, stamp) VALUES (?1, ?2)",
+                    rusqlite::params![blob.as_str(), stamp],
+                )
+                .unwrap();
+            assert_eq!(
+                store
+                    .check_pin_unless_unchanged(&blob, &target.expected)
+                    .unwrap(),
+                PinCheck::Match
+            );
+        }
+        let report = repair(&config).await;
+        assert!(!report.has_findings(), "{}", report.summary());
+        assert_eq!((report.downloaded, report.verified), (3, 3));
+        for target in targets {
+            let blob = store.lookup_artifact(&target.key).await.unwrap().unwrap();
+            assert_eq!(
+                store
+                    .check_pin(&blob, &Digest::Sha256(target.expected.clone()))
+                    .unwrap(),
+                PinCheck::Match
+            );
         }
     }
 
@@ -1487,7 +1503,7 @@ mod tests {
         let sha1 = Digest::of_bytes(rv_maven_types::HashAlgorithm::Sha1, b"other");
         lock.platforms[0].artifacts[0].checksums.push(sha1);
         let lock = write_lock(lock, &config);
-        let (targets, _, _) = prepare_targets(&lock, &ModuleSelector::default()).unwrap();
+        let (targets, _) = prepare_targets(&lock, &ModuleSelector::default()).unwrap();
         for (target, bytes) in targets.iter().zip([b"jar".as_slice(), b"pom", b"parent"]) {
             publish(repo.path(), &target.key, bytes);
         }
@@ -1535,7 +1551,7 @@ mod tests {
             Vec::new(),
         ));
         let lock = write_lock(lock, &config);
-        let (targets, _, _) = prepare_targets(&lock, &ModuleSelector::default()).unwrap();
+        let (targets, _) = prepare_targets(&lock, &ModuleSelector::default()).unwrap();
         for (target, bytes) in targets.iter().zip([b"jar".as_slice(), b"pom", b"parent"]) {
             publish(repo.path(), &target.key, bytes);
         }
@@ -1578,7 +1594,7 @@ mod tests {
             let sha1 = Digest::of_bytes(rv_maven_types::HashAlgorithm::Sha1, bytes);
             row.checksums.push(sha1);
             let lock = lock_with_packages(vec![row]);
-            let (targets, _, _) = prepare_targets(&lock, &ModuleSelector::default()).unwrap();
+            let (targets, _) = prepare_targets(&lock, &ModuleSelector::default()).unwrap();
             let checked = check_pins(&store, targets, 1).await.unwrap();
             assert_eq!(
                 checked[0].1 == PinCheck::Match,
@@ -1602,8 +1618,7 @@ mod tests {
         row.pom_snapshot = rv_maven_types::SnapshotStamp::new("20261012.010101", 1);
         row.pom_sha256 = Some(SHA256_A.parse().unwrap());
         let lock = lock_with_packages(vec![row]);
-        let (targets, no_checksum, _) = prepare_targets(&lock, &ModuleSelector::default()).unwrap();
-        assert!(no_checksum.is_empty());
+        let (targets, _) = prepare_targets(&lock, &ModuleSelector::default()).unwrap();
         assert_eq!(targets.len(), 2);
         let pom = targets
             .iter()
@@ -1630,7 +1645,6 @@ mod tests {
                 "pom",
                 Some(rv_maven_types::Digest::parse("sha256", SHA256_A).unwrap()),
             ),
-            lock_package("pom-no-pin", "pom", None),
             lock_package(
                 "real",
                 "jar",
@@ -1643,23 +1657,13 @@ mod tests {
         );
         local.system_path = Some("/opt/local.jar".to_string());
         lock.platforms[0].modules[0].packages.push(local);
-        let (targets, no_checksum, _) =
+        let (targets, _) =
             prepare_targets(&lock, &ModuleSelector::default()).expect("prepare targets");
         let verified: Vec<&str> = targets
             .iter()
             .map(|target| target.key.artifact_id())
             .collect();
         assert_eq!(verified, vec!["pom-dep", "real"]);
-        let unpinned: Vec<String> = no_checksum
-            .iter()
-            .map(|target| target.key.to_string())
-            .collect();
-        assert_eq!(
-            unpinned.len(),
-            1,
-            "the unpinned POM row is a finding, the system-path package is not: {unpinned:?}"
-        );
-        assert!(unpinned[0].contains("pom-no-pin"));
     }
 
     /// Write `lock` with its origins as a sync of `config`'s project records

@@ -275,7 +275,7 @@ pub(crate) fn register_argument_secrets(args: &[String]) {
 }
 
 /// Register the `-D` values of `text`, a TOML file such as `raeva.toml`
-/// whose `[plugins] trace` holds a build's arguments: its strings, in
+/// whose `[plugins] record` holds a build's arguments: its strings, in
 /// order, read as arguments, or, when it does not parse, the text between
 /// each pair of quotes.
 fn register_toml_secrets(text: &str) {

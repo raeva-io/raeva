@@ -12,11 +12,6 @@
         "-Daether.trustedChecksumsSource.summaryFile.originAware=false"
       ],
       "path": "<tmp>/project/.mvn/checksums/checksums.sha256",
-      "paths": [
-        "<tmp>/project/.mvn/checksums/checksums.sha256"
-      ],
-      "sha1_count": 0,
-      "sha256_count": 14,
       "warnings": []
     },
     "success": true

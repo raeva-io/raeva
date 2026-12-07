@@ -46,7 +46,7 @@ fn jar(entries: &[(&str, &[u8])]) -> Vec<u8> {
 
 /// An extension jar whose `components.xml` defines `executable-war` as
 /// maven-hpi-plugin 3.38 does, and `note` as other bytes of the same jar.
-fn extension_jar(note: &[u8]) -> Vec<u8> {
+pub(crate) fn extension_jar(note: &[u8]) -> Vec<u8> {
     jar(&[
         (
             "META-INF/plexus/components.xml",
@@ -1586,25 +1586,221 @@ fn a_snapshot_jar_of_an_extension_realm_holds_its_locked_build() {
     assert_eq!(server.requests().len(), before);
 }
 
-/// With `[plugins] lock`, a SNAPSHOT jar of a build extension's realm,
-/// which the dependencies read at its build, is refused by the plugin
-/// tables, which pin no SNAPSHOT build (exit 5), and no lock is written.
+/// A project whose build plugin `t:plug:1` depends on `t:other:1-SNAPSHOT`
+/// from a snapshot-enabled plugin repository, with `[plugins] lock`.
+fn snapshot_plugin_dependency(
+    root: &std::path::Path,
+    url: &str,
+    builds: &[&Served],
+    metadata: &str,
+) -> Served {
+    let repository = snapshot_repository("pluginRepository", "snapshots", url, "daily");
+    fs::write(root.join("raeva.toml"), "[plugins]\nlock = true\n").unwrap();
+    fs::write(
+        root.join("pom.xml"),
+        pom(
+            "demo",
+            &format!(
+                "<build><plugins><plugin><groupId>t</groupId><artifactId>plug</artifactId>\
+                 <version>1</version><dependencies><dependency><groupId>t</groupId>\
+                 <artifactId>other</artifactId><version>1-SNAPSHOT</version></dependency>\
+                 </dependencies></plugin></plugins></build>\
+                 <pluginRepositories>{repository}</pluginRepositories>"
+            ),
+        ),
+    )
+    .unwrap();
+    with_other(builds, metadata)
+}
+
+/// A SNAPSHOT dependency of a build plugin is pinned in the plugin tables
+/// at its build, as a project dependency's is: `lock verify` checks it,
+/// `export-checksums` lists it, `export-m2` writes that build and the
+/// metadata naming it, a seed carries it, and `--frozen` or
+/// `lock verify --download` on a fresh home keeps that build after a newer
+/// one is deployed, which `sync --update` takes.
 #[test]
-fn plugin_locking_refuses_a_snapshot_jar_of_an_extension_realm() {
-    let (_, files, metadata) = other_build("20240101.010101", 1);
+fn a_snapshot_dependency_of_a_plugin_holds_its_locked_build() {
+    let (first, first_files, first_metadata) = other_build("20240101.010101", 1);
+    let (second, second_files, second_metadata) = other_build("20240202.020202", 2);
     let project = TempDir::new().unwrap();
     let root = project.path();
-    fs::write(root.join("raeva.toml"), "[plugins]\nlock = true\n").unwrap();
     let (server, served) = served_repository(Vec::new());
     let url = format!("http://{}/", server.addr());
-    *served.lock().unwrap() = snapshot_realm(root, &url, &[&files], &metadata);
-    let output = run_raeva(root, home(&url).path(), &["sync"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(5), "{stderr}");
-    let reason = "While resolving the build-extension t:carrier:1:\n\n\
-                  t:other:1-SNAPSHOT:jar is a SNAPSHOT build, which plugin locking does not pin";
-    assert!(stderr.contains(reason), "{stderr}");
-    assert!(!root.join("raeva.lock").exists());
+    *served.lock().unwrap() =
+        snapshot_plugin_dependency(root, &url, &[&first_files], &first_metadata);
+    let run = |home: &TempDir, args: &[&str]| run_raeva(root, home.path(), args);
+    let synced = home(&url);
+    assert_success(&run(&synced, &["sync"]), "sync");
+    let lock_path = root.join("raeva.lock");
+    let locked = fs::read_to_string(&lock_path).unwrap();
+    let pin = |bytes: &[u8], stamp: &str| {
+        format!(
+            "digest = \"{}\"\n\n[platforms.artifacts.snapshot]\ntimestamp = \"{stamp}\"",
+            sha256_hex(bytes)
+        )
+    };
+    assert!(locked.contains(&pin(&first, "20240101.010101")), "{locked}");
+    assert_success(&run(&synced, &["lock", "verify"]), "lock verify");
+    assert_success(&run(&synced, &["export-checksums"]), "export-checksums");
+    let summary = fs::read_to_string(root.join(".mvn/checksums/checksums.sha256")).unwrap();
+    let line = format!(
+        "{}  t/other/1-SNAPSHOT/other-1-20240101.010101-1.jar\n",
+        sha256_hex(&first)
+    );
+    assert!(summary.contains(&line), "{summary}");
+    let m2 = TempDir::new().unwrap();
+    let export = ["export-m2", "--m2-path", m2.path().to_str().unwrap()];
+    assert_success(&run(&synced, &export), "export-m2");
+    let dir = m2.path().join("t/other/1-SNAPSHOT");
+    let exported = fs::read(dir.join("other-1-20240101.010101-1.jar")).unwrap();
+    assert_eq!(exported, first);
+    let listed = fs::read_to_string(dir.join("maven-metadata-stub.xml")).unwrap();
+    assert!(
+        listed.contains("<value>1-20240101.010101-1</value>"),
+        "{listed}"
+    );
+    let markers = fs::read_to_string(dir.join("_remote.repositories")).unwrap();
+    assert!(
+        markers.contains("other-1-20240101.010101-1.jar>stub="),
+        "{markers}"
+    );
+    let seed = synced.path().join("seed");
+    let seed = seed.to_str().unwrap();
+    assert_success(&run(&synced, &["seed", "save", seed]), "seed save");
+
+    *served.lock().unwrap() =
+        snapshot_plugin_dependency(root, &url, &[&first_files, &second_files], &second_metadata);
+    let frozen = run(&home(&url), &["sync", "--frozen"]);
+    assert_success(&frozen, "--frozen after a redeploy");
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), locked);
+    let verified = home(&url);
+    let download = run(&verified, &["lock", "verify", "--download"]);
+    assert_success(&download, "lock verify --download after a redeploy");
+    let restored = home(&url);
+    assert_success(&run(&restored, &["seed", "restore", seed]), "seed restore");
+    let before = server.requests().len();
+    let offline = run(&restored, &["--offline", "sync", "--frozen"]);
+    assert_success(&offline, "offline --frozen after a restore");
+    assert_eq!(server.requests().len(), before);
+    assert_success(&run(&home(&url), &["sync", "--update"]), "sync --update");
+    let updated = fs::read_to_string(&lock_path).unwrap();
+    assert!(
+        updated.contains(&pin(&second, "20240202.020202")),
+        "{updated}"
+    );
+}
+
+/// A range of one version records the repository's list naming it, which
+/// a frozen check holds offline from a restored seed, with no request.
+/// Online it reads the list again, as for any range, so a list that no
+/// longer names the version is a lock mismatch (exit 7): Maven's legacy
+/// resolver would find no version there.
+#[test]
+fn a_frozen_sync_holds_a_one_version_range_s_list() {
+    let lib = "<project><modelVersion>4.0.0</modelVersion><groupId>u</groupId>\
+               <artifactId>lib</artifactId><version>1</version><dependencies><dependency>\
+               <groupId>u</groupId><artifactId>core</artifactId><version>[1]</version>\
+               </dependency></dependencies></project>";
+    let listing = "<metadata><groupId>u</groupId><artifactId>core</artifactId><versioning>\
+                   <versions><version>1</version><version>2</version></versions></versioning>\
+                   </metadata>";
+    let served: Served = vec![
+        ("u/lib/1/lib-1.pom".to_string(), lib.as_bytes().to_vec()),
+        (
+            "u/core/maven-metadata.xml".to_string(),
+            listing.as_bytes().to_vec(),
+        ),
+    ];
+    let (server, state) = served_repository(served);
+    let url = format!("http://{}/", server.addr());
+    let project = TempDir::new().unwrap();
+    let root = project.path();
+    let dependency = "<dependencies><dependency><groupId>u</groupId><artifactId>lib</artifactId>\
+                      <version>1</version></dependency></dependencies>";
+    fs::write(root.join("pom.xml"), pom("app", dependency)).unwrap();
+    let run = |home: &TempDir, args: &[&str]| run_raeva(root, home.path(), args);
+    let synced = home(&url);
+    assert_success(&run(&synced, &["sync"]), "sync");
+    let lock_path = root.join("raeva.lock");
+    let locked = fs::read_to_string(&lock_path).unwrap();
+    assert!(locked.contains("u:core\\t1\\t"), "{locked}");
+    let seed = synced.path().join("seed");
+    let seed = seed.to_str().unwrap();
+    assert_success(&run(&synced, &["seed", "save", seed]), "seed save");
+    let restored = home(&url);
+    assert_success(&run(&restored, &["seed", "restore", seed]), "seed restore");
+    let before = server.requests().len();
+    let offline = run(&restored, &["--offline", "sync", "--frozen"]);
+    assert_success(&offline, "offline --frozen after a restore");
+    assert_eq!(server.requests().len(), before);
+    state
+        .lock()
+        .unwrap()
+        .retain(|(path, _)| !path.ends_with("maven-metadata.xml"));
+    let frozen = run(&home(&url), &["sync", "--frozen"]);
+    assert_eq!(frozen.status.code(), Some(7), "{frozen:?}");
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), locked);
+}
+
+/// The list a range of one version reads decides a lock row, so it is read
+/// as any range's: a repository without it adds no row, and one that fails
+/// with an error that may pass fails the sync as a network failure (exit 4),
+/// whichever time the sync runs.
+#[test]
+fn a_one_version_range_s_list_is_absent_or_fails_the_sync() {
+    let lib = "<project><modelVersion>4.0.0</modelVersion><groupId>u</groupId>\
+               <artifactId>lib</artifactId><version>1</version><dependencies><dependency>\
+               <groupId>u</groupId><artifactId>core</artifactId><version>[1]</version>\
+               </dependency></dependencies></project>";
+    for (status, code) in [(404, 0), (503, 4)] {
+        let server = StubServer::start(move |request| {
+            let path = request.path.trim_start_matches('/');
+            if path.starts_with("u/core/maven-metadata.xml") {
+                return Response::new(status, "").header("Retry-After", "0");
+            }
+            serve_sha256(path, |path| match path {
+                "u/lib/1/lib-1.pom" => Some(lib.as_bytes().to_vec()),
+                _ => stand_in(path),
+            })
+        });
+        let url = format!("http://{}/", server.addr());
+        let project = TempDir::new().unwrap();
+        let root = project.path();
+        let dependency = "<dependencies><dependency><groupId>u</groupId>\
+                          <artifactId>lib</artifactId><version>1</version></dependency>\
+                          </dependencies>";
+        fs::write(root.join("pom.xml"), pom("app", dependency)).unwrap();
+        let output = run_raeva(root, home(&url).path(), &["sync"]);
+        assert_eq!(output.status.code(), Some(code), "{status}: {output:?}");
+        let lock = fs::read_to_string(root.join("raeva.lock")).unwrap_or_default();
+        assert!(!lock.contains("u:core\\t1\\t"), "{lock}");
+        assert_eq!(lock.is_empty(), code != 0, "{status}");
+    }
+}
+
+/// With `[plugins] lock`, the plugin tables pin a SNAPSHOT jar of a build
+/// extension's realm at the build the dependencies read, and `--frozen`
+/// keeps it after a newer one is deployed.
+#[test]
+fn plugin_locking_pins_a_snapshot_jar_of_an_extension_realm() {
+    let (_, first_files, first_metadata) = other_build("20240101.010101", 1);
+    let (_, second_files, second_metadata) = other_build("20240202.020202", 2);
+    let project = TempDir::new().unwrap();
+    let root = project.path();
+    let (server, served) = served_repository(Vec::new());
+    let url = format!("http://{}/", server.addr());
+    *served.lock().unwrap() = snapshot_realm(root, &url, &[&first_files], &first_metadata);
+    fs::write(root.join("raeva.toml"), "[plugins]\nlock = true\n").unwrap();
+    assert_success(&run_raeva(root, home(&url).path(), &["sync"]), "sync");
+    let lock_path = root.join("raeva.lock");
+    let locked = fs::read_to_string(&lock_path).unwrap();
+    assert!(locked.contains("[platforms.plugins]"), "{locked}");
+    *served.lock().unwrap() =
+        snapshot_realm(root, &url, &[&first_files, &second_files], &second_metadata);
+    let frozen = run_raeva(root, home(&url).path(), &["sync", "--frozen"]);
+    assert_success(&frozen, "--frozen after a redeploy");
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), locked);
 }
 
 /// A SNAPSHOT jar of an extension's realm whose metadata names another
@@ -3002,11 +3198,12 @@ fn a_package_is_named_by_its_declared_type() {
     fs::write(root.join("raeva.lock"), &old).unwrap();
     let output = run_raeva(root, home.path(), &["sync", "--frozen"]);
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
-    assert!(
-        stderr(&output).contains("without --frozen to regenerate"),
-        "{}",
-        stderr(&output)
-    );
+    for said in [
+        "without --frozen to regenerate",
+        "schema version 9, written by raeva 0.6.0 or older",
+    ] {
+        assert!(stderr(&output).contains(said), "{}", stderr(&output));
+    }
     assert_success(&run_raeva(root, home.path(), &["sync"]), "sync");
     assert_eq!(fs::read_to_string(root.join("raeva.lock")).unwrap(), locked);
 }
@@ -3157,4 +3354,505 @@ fn a_test_jar_is_named_by_its_type() {
         let tests = fs::read(m2.path().join("t/lib/1/lib-1-tests.jar")).unwrap();
         assert_eq!(tests, b"lib tests");
     }
+}
+
+/// A build extension whose lifecycle mapping gives packaging `foo` its own
+/// `site` lifecycle, without maven-site-plugin: Maven 3.9.11 and 3.10.0
+/// then resolve maven-site-plugin's newest version in every build, so the
+/// sync is refused (exit 3) naming the packaging, unless the project
+/// manages that plugin's version, as Maven then builds offline.
+#[test]
+fn a_mapping_that_drops_maven_site_plugin_is_refused_unless_managed() {
+    let mapping = jar(&[(
+        "META-INF/plexus/components.xml",
+        b"<component-set><components><component>\
+          <role>org.apache.maven.lifecycle.mapping.LifecycleMapping</role>\
+          <role-hint>foo</role-hint><configuration><lifecycles>\
+          <lifecycle><id>default</id><phases></phases></lifecycle>\
+          <lifecycle><id>site</id><phases><pre-site>t:plug:1:go</pre-site></phases>\
+          </lifecycle></lifecycles></configuration></component></components>\
+          </component-set>",
+    )]);
+    let files = files(mapping);
+    let server = StubServer::start(move |request| {
+        let path = request.path.trim_start_matches('/');
+        serve_sha256(path, |path| {
+            let known = files.iter().find(|(name, _)| *name == path);
+            known
+                .map(|(_, body)| body.clone())
+                .or_else(|| stand_in(path))
+        })
+    });
+    let url = format!("http://{}/", server.addr());
+    let project = TempDir::new().unwrap();
+    let root = project.path();
+    let home = home(&url);
+    fs::write(root.join("raeva.toml"), "[plugins]\nlock = true\n").unwrap();
+    let write = |management: &str| {
+        let body = format!(
+            "<packaging>foo</packaging><build><pluginManagement><plugins>{management}\
+             </plugins></pluginManagement><extensions><extension><groupId>t</groupId>\
+             <artifactId>ext</artifactId><version>2</version></extension></extensions>\
+             </build>"
+        );
+        fs::write(root.join("pom.xml"), pom("demo", &body)).unwrap();
+    };
+    write("");
+    let refused = run_raeva(root, home.path(), &["sync"]);
+    crate::common::assert_status(&refused, 3, "a mapping without maven-site-plugin");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("the lifecycle mapping of packaging 'foo' binds no maven-site-plugin")
+            && stderr.contains("<pluginManagement>"),
+        "{stderr}"
+    );
+    write("<plugin><artifactId>maven-site-plugin</artifactId><version>3.12.1</version></plugin>");
+    assert_success(
+        &run_raeva(root, home.path(), &["sync"]),
+        "managed site plugin",
+    );
+}
+
+/// A build extension's lifecycle mapping for `jar` replaces core's, so its
+/// plugin is locked, but in Maven 3.10.1, where core's wins; measured with
+/// Maven 3.9.16 and 3.10.0 to 3.10.2 on an extension whose
+/// `components.xml` maps `jar` (`help:effective-pom`).
+#[test]
+fn an_extension_maps_a_core_packaging_but_in_maven_3_10_1() {
+    let mapping = jar(&[(
+        "META-INF/plexus/components.xml",
+        b"<component-set><components><component>\
+          <role>org.apache.maven.lifecycle.mapping.LifecycleMapping</role>\
+          <role-hint>jar</role-hint><configuration><lifecycles>\
+          <lifecycle><id>default</id><phases><compile>t:plug:1:go</compile></phases>\
+          </lifecycle></lifecycles></configuration></component></components>\
+          </component-set>",
+    )]);
+    let files = files(mapping);
+    let server = StubServer::start(move |request| {
+        let path = request.path.trim_start_matches('/');
+        serve_sha256(path, |path| {
+            let known = files.iter().find(|(name, _)| *name == path);
+            known
+                .map(|(_, body)| body.clone())
+                .or_else(|| crate::maven_releases::maven_release_jar(path))
+                .or_else(|| stand_in(path))
+        })
+    });
+    let url = format!("http://{}/", server.addr());
+    let home = home(&url);
+    let body = "<build><pluginManagement><plugins><plugin>\
+                <artifactId>maven-site-plugin</artifactId><version>3.12.1</version></plugin>\
+                </plugins></pluginManagement><extensions><extension><groupId>t</groupId>\
+                <artifactId>ext</artifactId><version>2</version></extension></extensions>\
+                </build>";
+    for (maven, mapped) in [
+        ("3.9", true),
+        ("3.10", true),
+        ("3.10.1", false),
+        ("3.10.2", true),
+    ] {
+        let project = TempDir::new().unwrap();
+        let root = project.path();
+        fs::write(
+            root.join("raeva.toml"),
+            format!("[lock]\nmaven = \"{maven}\"\n[plugins]\nlock = true\n"),
+        )
+        .unwrap();
+        fs::write(root.join("pom.xml"), pom("demo", body)).unwrap();
+        assert_success(&run_raeva(root, home.path(), &["sync"]), maven);
+        let locked = fs::read_to_string(root.join("raeva.lock")).unwrap();
+        assert_eq!(locked.contains("\"t:plug:1\""), mapped, "{maven}: {locked}");
+        assert_eq!(
+            locked.contains("maven-compiler-plugin"),
+            !mapped,
+            "{maven}: {locked}"
+        );
+    }
+}
+
+/// A lifecycle mapping in a jar Maven's core provides, such as the old
+/// maven-core a plugin with extensions depends on, is not in the
+/// extension's realm, so Maven 3.9.16's own bindings stay, as
+/// nexus-staging-maven-plugin 1.7.0 with maven-core 3.0.4 shows.
+#[test]
+fn a_mapping_in_a_core_jar_of_an_extension_realm_maps_nothing() {
+    let core = jar(&[(
+        "META-INF/plexus/components.xml",
+        b"<component-set><components><component>\
+          <role>org.apache.maven.lifecycle.mapping.LifecycleMapping</role>\
+          <role-hint>jar</role-hint><configuration><lifecycles>\
+          <lifecycle><id>default</id><phases><compile>t:plug:1:go</compile></phases>\
+          </lifecycle></lifecycles></configuration></component></components>\
+          </component-set>",
+    )]);
+    let mut files = files(jar(&[]));
+    files.retain(|(name, _)| *name != "t/ext/2/ext-2.pom");
+    files.push((
+        "t/ext/2/ext-2.pom",
+        b"<project><modelVersion>4.0.0</modelVersion><groupId>t</groupId>\
+          <artifactId>ext</artifactId><version>2</version><packaging>maven-plugin</packaging>\
+          <dependencies><dependency><groupId>org.apache.maven</groupId>\
+          <artifactId>maven-core</artifactId><version>3.0.4</version></dependency>\
+          </dependencies></project>"
+            .to_vec(),
+    ));
+    files.push((
+        "org/apache/maven/maven-core/3.0.4/maven-core-3.0.4.jar",
+        core,
+    ));
+    let server = StubServer::start(move |request| {
+        let path = request.path.trim_start_matches('/');
+        serve_sha256(path, |path| {
+            let known = files.iter().find(|(name, _)| *name == path);
+            known
+                .map(|(_, body)| body.clone())
+                .or_else(|| crate::maven_releases::maven_release_jar(path))
+                .or_else(|| stand_in(path))
+        })
+    });
+    let url = format!("http://{}/", server.addr());
+    let home = home(&url);
+    let project = TempDir::new().unwrap();
+    let root = project.path();
+    fs::write(root.join("raeva.toml"), "[plugins]\nlock = true\n").unwrap();
+    let body = "<build><pluginManagement><plugins><plugin>\
+                <artifactId>maven-site-plugin</artifactId><version>3.12.1</version></plugin>\
+                </plugins></pluginManagement><plugins><plugin><groupId>t</groupId>\
+                <artifactId>ext</artifactId><version>2</version><extensions>true</extensions>\
+                </plugin></plugins></build>";
+    fs::write(root.join("pom.xml"), pom("demo", body)).unwrap();
+    assert_success(&run_raeva(root, home.path(), &["sync"]), "sync");
+    let locked = fs::read_to_string(root.join("raeva.lock")).unwrap();
+    assert!(
+        locked.contains("org.apache.maven:maven-core:3.0.4"),
+        "{locked}"
+    );
+    assert!(!locked.contains("\"t:plug:1\""), "{locked}");
+    assert!(
+        locked.contains("org.apache.maven.plugins:maven-compiler-plugin:3.15.0"),
+        "{locked}"
+    );
+}
+
+/// A plugin without a version that names a locked dependency makes
+/// `export-m2` without plugin tables refuse, as `mvn -o` would take its
+/// version from the metadata the export writes: one the POM declares,
+/// also where the build extension's realm is not in the store, and one the
+/// extension's lifecycle mapping binds, once a type it defines made the
+/// sync read its realm.
+#[test]
+fn export_m2_refuses_a_versionless_plugin_the_pom_or_an_extension_mapping_binds() {
+    let components = b"<component-set><components><component>\
+          <role>org.apache.maven.artifact.handler.ArtifactHandler</role>\
+          <role-hint>executable-war</role-hint>\
+          <implementation>org.apache.maven.artifact.handler.DefaultArtifactHandler\
+          </implementation><configuration><type>executable-war</type>\
+          <extension>war</extension><language>java</language>\
+          <addedToClasspath>true</addedToClasspath></configuration></component>\
+          <component><role>org.apache.maven.lifecycle.mapping.LifecycleMapping</role>\
+          <role-hint>jar</role-hint><configuration><lifecycles>\
+          <lifecycle><id>default</id><phases><compile>t:lib:go</compile></phases>\
+          </lifecycle></lifecycles></configuration></component></components>\
+          </component-set>";
+    let files = files(jar(&[("META-INF/plexus/components.xml", components)]));
+    let server = StubServer::start(move |request| {
+        let path = request.path.trim_start_matches('/');
+        serve_sha256(path, |path| {
+            let known = files.iter().find(|(name, _)| *name == path);
+            known
+                .map(|(_, body)| body.clone())
+                .or_else(|| stand_in(path))
+        })
+    });
+    let url = format!("http://{}/", server.addr());
+    let home = home(&url);
+    let extension = "<extensions><extension><groupId>t</groupId><artifactId>ext</artifactId>\
+                     <version>2</version></extension></extensions>";
+    let lib = "<dependency><groupId>t</groupId><artifactId>lib</artifactId>\
+               <version>1</version></dependency>";
+    let app = "<dependency><groupId>t</groupId><artifactId>app</artifactId><version>1</version>\
+               <type>executable-war</type></dependency>";
+    let declared = "<plugins><plugin><groupId>t</groupId><artifactId>lib</artifactId></plugin>\
+                    </plugins>";
+    for (case, dependencies, plugins) in [("declared", lib, declared), ("mapped", app, "")] {
+        let project = TempDir::new().unwrap();
+        let root = project.path();
+        let body = format!(
+            "<dependencies>{dependencies}</dependencies><build>{extension}{plugins}</build>"
+        );
+        fs::write(root.join("pom.xml"), pom("demo", &body)).unwrap();
+        assert_success(&run_raeva(root, home.path(), &["sync"]), case);
+        let locked = fs::read_to_string(root.join("raeva.lock")).unwrap();
+        assert!(locked.contains("t:lib:1"), "{case}: {locked}");
+        let m2 = TempDir::new().unwrap();
+        let export = ["export-m2", "--m2-path", m2.path().to_str().unwrap()];
+        let refused = run_raeva(root, home.path(), &export);
+        let text = stderr(&refused);
+        assert!(
+            !refused.status.success()
+                && text.contains("t:lib is a build plugin or extension without a version"),
+            "{case}: {text}"
+        );
+    }
+}
+
+/// A processor path whose type a build extension defines with `%`, a space
+/// or `:` in it, as `50%`, `a b` and `a:b` here, each handled as a jar, as
+/// Maven 3.9.11 builds with them: raeva.lock records the type in the set's
+/// coordinate percent-encoded, and reads it back, so a frozen sync passes.
+#[test]
+fn a_processor_path_type_with_a_percent_a_space_or_a_colon_reads_back() {
+    let handlers = format!(
+        "<component-set><components>{}{}{}</components></component-set>",
+        handler_component("50%", "<extension>jar</extension>"),
+        handler_component("a b", "<extension>jar</extension>"),
+        handler_component("a:b", "<extension>jar</extension>")
+    );
+    let files = files(jar(&[(
+        "META-INF/plexus/components.xml",
+        handlers.as_bytes(),
+    )]));
+    let mut files = files;
+    files.push(("t/lib/1/lib-1-c.jar", jar(&[])));
+    let server = StubServer::start(move |request| {
+        let path = request.path.trim_start_matches('/');
+        serve_sha256(path, |path| {
+            let known = files.iter().find(|(name, _)| *name == path);
+            known
+                .map(|(_, body)| body.clone())
+                .or_else(|| stand_in(path))
+        })
+    });
+    let url = format!("http://{}/", server.addr());
+    let project = TempDir::new().unwrap();
+    let root = project.path();
+    let home = home(&url);
+    fs::write(root.join("raeva.toml"), "[plugins]\nlock = true\n").unwrap();
+    let path = |type_: &str, classifier: &str| {
+        format!(
+            "<path><groupId>t</groupId><artifactId>lib</artifactId><version>1</version>\
+             <type>{type_}</type>{classifier}</path>"
+        )
+    };
+    fs::write(
+        root.join("pom.xml"),
+        pom(
+            "demo",
+            &format!(
+                "<build><extensions><extension><groupId>t</groupId><artifactId>ext</artifactId>\
+                 <version>2</version></extension></extensions><plugins><plugin>\
+                 <artifactId>maven-compiler-plugin</artifactId><version>3.13.0</version>\
+                 <configuration><annotationProcessorPaths>{}{}{}{}</annotationProcessorPaths>\
+                 </configuration></plugin></plugins></build>",
+                path("50%", ""),
+                path("a b", ""),
+                path("a:b", ""),
+                path("a:b", "<classifier>c</classifier>")
+            ),
+        ),
+    )
+    .unwrap();
+    assert_success(&run_raeva(root, home.path(), &["sync"]), "sync");
+    let locked = fs::read_to_string(root.join("raeva.lock")).unwrap();
+    assert!(
+        locked.contains(
+            "\"t:lib:50%25:1\",\n    \"t:lib:a%20b:1\",\n    \"t:lib:a%3Ab:1\",\n    \
+             \"t:lib:a%3Ab:c:1\",\n"
+        ),
+        "{locked}"
+    );
+    let document: toml::Value = toml::from_str(&locked).unwrap();
+    crate::schemas::assert_schema_valid(
+        &crate::schemas::validator(crate::schemas::RAEVA_LOCK_SCHEMA),
+        &serde_json::to_value(document).unwrap(),
+    );
+    assert_success(
+        &run_raeva(root, home.path(), &["sync", "--frozen"]),
+        "frozen sync",
+    );
+}
+
+/// A processor path without a version takes the one the module's
+/// dependency management gives it, and reads back; without one, the sync
+/// is refused (exit 5), as maven-compiler-plugin 3.13.0 fails the build
+/// ("Cannot find version for annotation processor path").
+#[test]
+fn a_processor_path_without_a_version_takes_the_managed_one_or_is_refused() {
+    let files = files(jar(&[]));
+    let server = StubServer::start(move |request| {
+        let path = request.path.trim_start_matches('/');
+        serve_sha256(path, |path| {
+            let known = files.iter().find(|(name, _)| *name == path);
+            known
+                .map(|(_, body)| body.clone())
+                .or_else(|| stand_in(path))
+        })
+    });
+    let url = format!("http://{}/", server.addr());
+    let project = TempDir::new().unwrap();
+    let root = project.path();
+    let home = home(&url);
+    fs::write(root.join("raeva.toml"), "[plugins]\nlock = true\n").unwrap();
+    let write = |management: &str| {
+        let body = format!(
+            "{management}<build><plugins><plugin><artifactId>maven-compiler-plugin\
+             </artifactId><version>3.13.0</version><configuration><annotationProcessorPaths>\
+             <path><groupId>t</groupId><artifactId>lib</artifactId></path>\
+             </annotationProcessorPaths></configuration></plugin></plugins></build>"
+        );
+        fs::write(root.join("pom.xml"), pom("demo", &body)).unwrap();
+    };
+    write("");
+    let refused = run_raeva(root, home.path(), &["sync"]);
+    crate::common::assert_status(&refused, 5, "an unmanaged path without a version");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("missing version for dependency t:lib"),
+        "{stderr}"
+    );
+    assert!(!root.join("raeva.lock").exists());
+    write(
+        "<dependencyManagement><dependencies><dependency><groupId>t</groupId>\
+         <artifactId>lib</artifactId><version>1</version></dependency></dependencies>\
+         </dependencyManagement>",
+    );
+    assert_success(&run_raeva(root, home.path(), &["sync"]), "managed path");
+    let locked = fs::read_to_string(root.join("raeva.lock")).unwrap();
+    assert!(
+        locked.contains("coordinates = [\"t:lib:jar:1\"]"),
+        "{locked}"
+    );
+    assert_success(
+        &run_raeva(root, home.path(), &["sync", "--frozen"]),
+        "frozen sync",
+    );
+}
+
+/// Module `a` takes `t:ext:2` as a dependency from `private`, which it
+/// declares as a plugin repository too; module `b` loads it as a build
+/// extension from its own plugin repository `public`. A store that holds
+/// the jar only as `private` served it, to another project, does not hold
+/// `b`'s extension: Maven reads `b`'s from `public` alone, so a sync asks
+/// `public` for it.
+#[test]
+fn a_siblings_plugin_repository_does_not_hold_a_modules_extension_jar() {
+    let serving = || {
+        let served = files(extension_jar(b"one"));
+        StubServer::start(move |request| {
+            with_sha256(request.path.trim_start_matches('/'), served.clone())
+        })
+    };
+    let (private, public) = (serving(), serving());
+    let central = StubServer::start(|_| Response::new(404, ""));
+    let (private_url, public_url, central_url) = (
+        format!("http://{}/", private.addr()),
+        format!("http://{}/", public.addr()),
+        format!("http://{}/", central.addr()),
+    );
+    let repositories = |id: &str, url: &str| {
+        format!(
+            "<repositories><repository><id>{id}</id><url>{url}</url></repository>\
+             </repositories><pluginRepositories><pluginRepository><id>{id}</id>\
+             <url>{url}</url></pluginRepository></pluginRepositories>"
+        )
+    };
+    let ext = "<groupId>t</groupId><artifactId>ext</artifactId><version>2</version>";
+    let a = format!(
+        "{}<dependencies><dependency>{ext}</dependency></dependencies>",
+        repositories("private", &private_url)
+    );
+    let project = TempDir::new().unwrap();
+    let root = project.path();
+    fs::write(
+        root.join("pom.xml"),
+        pom(
+            "root",
+            "<packaging>pom</packaging><modules><module>a</module><module>b</module></modules>",
+        ),
+    )
+    .unwrap();
+    let b = format!(
+        "{}<dependencies><dependency><groupId>t</groupId><artifactId>app</artifactId>\
+         <version>1</version><type>executable-war</type></dependency></dependencies>\
+         <build><extensions><extension>{ext}</extension></extensions></build>",
+        repositories("public", &public_url)
+    );
+    for (module, body) in [("a", &a), ("b", &b)] {
+        fs::create_dir_all(root.join(module)).unwrap();
+        fs::write(root.join(module).join("pom.xml"), pom(module, body)).unwrap();
+    }
+    let neighbour = TempDir::new().unwrap();
+    fs::write(neighbour.path().join("pom.xml"), pom("neighbour", &a)).unwrap();
+    let home = || home_mirroring(&central_url, "central");
+    assert_success(&run_raeva(root, home().path(), &["sync"]), "sync");
+    let lock = fs::read_to_string(root.join("raeva.lock")).unwrap();
+    assert!(lock.contains("extensions"), "{lock}");
+    let shared = home();
+    let neighbour = run_raeva(neighbour.path(), shared.path(), &["sync"]);
+    assert_success(&neighbour, "sync of another project");
+    let asked = || {
+        (public.requests().iter())
+            .filter(|request| request.path == "/t/ext/2/ext-2.jar")
+            .count()
+    };
+    let before = asked();
+    let sync = run_raeva(root, shared.path(), &["sync"]);
+    assert_success(&sync, "sync on the shared home");
+    assert!(asked() > before, "public was not asked: {}", stderr(&sync));
+}
+
+/// With the plugin tables off, a release build extension whose jar a
+/// `file:` plugin repository searched first holds, and whose POM, with the
+/// dependency it types, an HTTP repository serves. Once the repository's
+/// directory is gone, as an unmounted share's is, the jar raeva.lock pins
+/// for the module, intact in the store, satisfies a frozen check, offline
+/// or not, as a dependency's jar does.
+#[test]
+fn a_gone_file_plugin_repository_leaves_the_pinned_extension_jar_to_the_store() {
+    let served: Served = (files(extension_jar(b"one")).into_iter())
+        .filter(|(path, _)| *path != "t/ext/2/ext-2.jar")
+        .map(|(path, bytes)| (path.to_string(), bytes))
+        .collect();
+    let (server, _) = served_repository(served);
+    let url = format!("http://{}/", server.addr());
+    let (project, mount) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let root = project.path();
+    let share = mount.path().join("share");
+    crate::common::write_with_sha256(&share.join("t/ext/2/ext-2.jar"), &extension_jar(b"one"));
+    let directory = url::Url::from_directory_path(&share).unwrap();
+    fs::write(root.join("raeva.toml"), "[plugins]\nlock = false\n").unwrap();
+    fs::write(
+        root.join("pom.xml"),
+        pom(
+            "demo",
+            &format!(
+                "<dependencies><dependency><groupId>t</groupId><artifactId>app</artifactId>\
+                 <version>1</version><type>executable-war</type></dependency></dependencies>\
+                 <build><extensions><extension><groupId>t</groupId><artifactId>ext\
+                 </artifactId><version>2</version></extension></extensions></build>\
+                 <pluginRepositories><pluginRepository><id>share</id><url>{directory}</url>\
+                 </pluginRepository></pluginRepositories>"
+            ),
+        ),
+    )
+    .unwrap();
+    let home = home_mirroring(&url, "central");
+    assert_success(&run_raeva(root, home.path(), &["sync"]), "sync");
+    let locked = fs::read_to_string(root.join("raeva.lock")).unwrap();
+    let pin = format!(
+        "extensions = \"t:ext:2\\t{}\"",
+        sha256_hex(&extension_jar(b"one"))
+    );
+    assert!(locked.contains(&pin), "{locked}");
+
+    fs::remove_dir_all(&share).unwrap();
+    for args in [
+        &["sync", "--offline", "--frozen"][..],
+        &["sync", "--frozen"],
+    ] {
+        let output = run_raeva(root, home.path(), args);
+        assert_success(&output, &format!("{args:?} without the share"));
+    }
+    assert_eq!(fs::read_to_string(root.join("raeva.lock")).unwrap(), locked);
 }

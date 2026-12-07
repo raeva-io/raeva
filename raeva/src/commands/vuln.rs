@@ -31,8 +31,9 @@ Exit codes:
   1  Scan completed with findings at or above the threshold
   2  Scan did not complete, for a cause with no more specific code
   3  Invalid configuration, a missing or invalid raeva.lock, --baseline, or --vex file,
-     or an untrusted OSV certificate
-  4  The OSV API could not be reached, or answered 429, 502, 503 or 504
+     an untrusted certificate, or a JDK version the lock check needs that nothing names
+  4  OSV or a Maven repository could not be reached, or OSV answered 429, 502, 503 or 504
+  5  The project's POMs, changed since raeva.lock, do not resolve
   7  raeva.lock is out of date for the project or its configuration
 
 A scan that could not fetch every record OSV named is incomplete: it
@@ -51,7 +52,8 @@ With --baseline, only new findings count toward --fail-on. A finding is
 existing when its exact dependency purl occurs anywhere in the baseline, in
 any of its targets and modules. Only the current inventory is queried, so a
 new advisory on an unchanged dependency is existing. Every current finding is shown as New or Existing. A record
-fetch failure fails the scan. The baseline does not need to match the
+fetch failure fails the scan. A failing scan prints, for each new finding,
+the vuln triage command that records it as reviewed in the --vex file. The baseline does not need to match the
 current project POMs or targets.
 
 By default, scan every recorded platform and JDK, deduplicated by exact
@@ -287,6 +289,73 @@ struct ScanData {
     module_purls: BTreeSet<String>,
     products: BTreeMap<String, Vec<(String, String)>>,
     test_only: usize,
+    /// How each vulnerable purl is reached, by purl.
+    reach: BTreeMap<String, Reach>,
+    /// The proxy's 407 to the `CONNECT` for a record the scan could not
+    /// fetch, which fails the scan in place of the missing records.
+    refusal: Option<rv_repo::RepoError>,
+}
+
+/// How the selected modules reach a dependency, in the scopes the scan
+/// counts.
+#[derive(Default)]
+struct Reach {
+    /// Whether some module declares it.
+    direct: bool,
+    scopes: BTreeSet<rv_lock::Scope>,
+    /// One shortest path from a dependency a module declares down to it,
+    /// by module path.
+    via: BTreeMap<String, Vec<String>>,
+}
+
+/// The [`Reach`] of each of `purls` in `modules`, with the test scope where
+/// `include_test`.
+fn reach(
+    modules: &[rv_lock::LockModule],
+    purls: &BTreeSet<&str>,
+    include_test: bool,
+) -> Result<BTreeMap<String, Reach>> {
+    let mut found: BTreeMap<String, Reach> = BTreeMap::new();
+    for module in modules {
+        let mut targets: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (index, package) in module.packages.iter().enumerate() {
+            if package.workspace_module.is_some()
+                || (!include_test && package.scope == rv_lock::Scope::Test)
+            {
+                continue;
+            }
+            let Some(purl) = crate::commands::lock_adapter::vulnerability_purl(package)
+                .filter(|purl| purls.contains(purl.as_str()))
+            else {
+                continue;
+            };
+            let entry = found.entry(purl.clone()).or_default();
+            entry.direct |= package.direct_scope.is_some();
+            entry.scopes.insert(package.scope);
+            targets.entry(purl).or_default().push(index);
+        }
+        if targets.is_empty() {
+            continue;
+        }
+        let (graph, mut roots) = super::why::build_graph(module)?;
+        roots.retain(|&root| module.packages[root].direct_scope.is_some());
+        for (purl, targets) in targets {
+            let via = &mut found.get_mut(&purl).expect("entered above").via;
+            if via.contains_key(&module.path) {
+                continue;
+            }
+            let (paths, _) = super::why::collect_paths(&graph, &roots, &targets, 1);
+            if let Some(path) = paths.into_iter().next() {
+                let path = (path.iter())
+                    .map(|&index| {
+                        crate::commands::util::package_coordinate(&module.packages[index])
+                    })
+                    .collect();
+                via.insert(module.path.clone(), path);
+            }
+        }
+    }
+    Ok(found)
 }
 
 async fn scan(
@@ -299,7 +368,7 @@ async fn scan(
     let selector = selector.clone();
     let target_selector = target_selector.clone();
     let baseline_path = baseline_path.cloned();
-    let (adapted, baseline, targets, osv) = session
+    let (adapted, baseline, targets, osv, selected) = session
         .blocking("vulnerability scan", move |session| {
             let baseline_lock = baseline_path
                 .as_ref()
@@ -326,6 +395,8 @@ async fn scan(
                 .collect::<Vec<_>>();
             let adapted =
                 crate::commands::lock_adapter::adapt_vulnerability_modules(&modules, include_test)?;
+            let selected: Vec<rv_lock::LockModule> =
+                modules.iter().map(|module| (*module).clone()).collect();
             let baseline = baseline_path
                 .as_ref()
                 .zip(baseline_lock.as_ref())
@@ -358,7 +429,7 @@ async fn scan(
                     std::sync::Arc::new(move |line: String| output.note(&line))
                 }),
             };
-            Ok((adapted, baseline, targets, osv))
+            Ok((adapted, baseline, targets, osv, selected))
         })
         .await?;
 
@@ -378,10 +449,44 @@ async fn scan(
             "{OSV_BASE_URL_ENV} is not an http or https URL"
         )));
     }
-    let scanner = VulnScanner::from_client(OsvClient::with_settings(base_url, osv)?);
+    let timeout = osv.timeout;
+    let scanner = VulnScanner::from_client(OsvClient::with_settings(base_url.clone(), osv)?);
+    // hyper-util tells a 407 to the tunnel apart only in an HTTP/1.1
+    // answer, so a refused tunnel, for the batch or a record, asks again.
+    let ask_proxy = async |error: &reqwest::Error| {
+        let url = url::Url::parse(&base_url).ok()?;
+        let config = session.config().ok()?;
+        rv_repo::proxy_credentials_refusal(&config, error, &url, timeout).await
+    };
     // A baseline counts only by its purls, so only the current inventory
     // is queried.
-    let report = scanner.scan(&adapted.dependencies).await?;
+    let report = match scanner.scan(&adapted.dependencies).await {
+        Ok(report) => report,
+        Err(rv_vuln::VulnError::Http(error)) => {
+            return Err(match ask_proxy(&error).await {
+                Some(refusal) => refusal.into(),
+                None => rv_vuln::VulnError::Http(error).into(),
+            });
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let refused = (report.failed_fetches.iter()).find_map(|failed| match &*failed.error {
+        rv_vuln::VulnError::Http(error)
+            if rv_http::transient::tunnel_refusal(error)
+                == Some(rv_http::transient::TunnelRefusal::Refused) =>
+        {
+            Some(error)
+        }
+        _ => None,
+    });
+    let refusal = match refused {
+        Some(error) => ask_proxy(error).await,
+        None => None,
+    };
+    let vulnerable: BTreeSet<&str> = (report.vulnerabilities.iter())
+        .map(|result| result.purl.as_str())
+        .collect();
+    let reach = reach(&selected, &vulnerable, include_test)?;
     Ok(ScanData {
         baseline,
         report,
@@ -390,6 +495,8 @@ async fn scan(
         module_purls: adapted.module_purls,
         products: adapted.products,
         test_only: adapted.test_only,
+        reach,
+        refusal,
     })
 }
 
@@ -471,12 +578,13 @@ fn assess(scan: &ScanData, vex: &VexSet) -> Result<Vec<Finding>> {
 
 fn scan_report(
     args: &VulnArgs,
-    scan: ScanData,
+    mut scan: ScanData,
     vex: &VexSet,
     metadata: serde_json::Value,
     output: &Output,
 ) -> Result<Report> {
     let failed_fetches = scan.report.failed_fetches.clone();
+    let refusal = scan.refusal.take();
     let findings = assess(&scan, vex)?;
     // A record the scan could not fetch may be the one a statement is for.
     if failed_fetches.is_empty() {
@@ -500,9 +608,14 @@ fn scan_report(
             metadata,
             threshold: args.fail_on,
             matching_findings,
+            vex: args.vex.clone(),
+            include_test: args.include_test,
+            targets: args.targets.options(),
         }),
     };
-    if !failed_fetches.is_empty() {
+    if let Some(refusal) = refusal {
+        Ok(report.failed(CliError::VulnerabilityScan(Box::new(refusal.into()))))
+    } else if !failed_fetches.is_empty() {
         Ok(report.failed(CliError::VulnerabilityScan(Box::new(
             CliError::VulnRecordsUnfetched {
                 failures: failed_fetches,
@@ -512,6 +625,11 @@ fn scan_report(
         Ok(report.failed(CliError::VulnerabilitiesFound {
             findings: matching_findings,
             threshold: args.fail_on.as_str(),
+            vex: (args.baseline.is_some()).then(|| {
+                (args.vex.iter())
+                    .map(|path| path.display().to_string())
+                    .collect()
+            }),
         }))
     } else {
         Ok(report)
@@ -538,18 +656,128 @@ struct VulnReport {
     metadata: serde_json::Value,
     threshold: SeverityThreshold,
     matching_findings: usize,
+    /// The `--vex` files the scan read.
+    vex: Vec<PathBuf>,
+    include_test: bool,
+    /// The scan's `--platform` and `--jdk`, which triage selects alike.
+    targets: Vec<(&'static str, String)>,
+}
+
+/// The modules `finding` is active in that no statement assesses: vuln
+/// triage refuses to change an assessment.
+fn unassessed(finding: &Finding) -> impl Iterator<Item = &String> {
+    (finding.active.iter())
+        .filter(|module| finding.vex.iter().all(|(assessed, _)| assessed != *module))
+}
+
+impl VulnReport {
+    /// For a new finding that fails the check, the `vuln triage` command
+    /// that records it as reviewed in each module it is active in and no
+    /// statement assesses, into the first `--vex` file, else `vex.json`. A
+    /// statement names the module without its version and the dependency
+    /// with it.
+    fn triage_commands(&self, finding: &Finding) -> Vec<String> {
+        let report = &self.scan.report;
+        let vulnerability = vulnerability(report, finding);
+        if finding.new != Some(true)
+            || finding.suppressed()
+            || !self.threshold.matches(vulnerability)
+        {
+            return Vec::new();
+        }
+        let word = |word: &str| crate::commands::util::quote_word(word, false);
+        let purl = &report.vulnerabilities[finding.result].purl;
+        let (vex, author) = match self.vex.first() {
+            Some(path) => (crate::commands::util::path_word(path, false), ""),
+            None => ("vex.json".to_string(), " --author NAME"),
+        };
+        let mut test = String::new();
+        for (option, value) in &self.targets {
+            test.push_str(&format!(" {option} {}", word(value)));
+        }
+        if self.include_test {
+            test.push_str(" --include-test");
+        }
+        (unassessed(finding))
+            .map(|module| {
+                crate::output::command_line_quoted(
+                    &format!(
+                        "vuln triage {} --component {} --module {} --justification \
+                         JUSTIFICATION --vex {vex}{author}{test}",
+                        word(&vulnerability.id),
+                        word(purl),
+                        word(module),
+                    ),
+                    false,
+                )
+            })
+            .collect()
+    }
+
+    fn render_triage(&self, human: &mut Human<'_>) -> io::Result<()> {
+        let commands: Vec<String> = (self.findings.iter())
+            .flat_map(|finding| self.triage_commands(finding))
+            .collect();
+        if commands.is_empty() {
+            return Ok(());
+        }
+        human.line(
+            "To accept a new finding once reviewed, record why it does not affect the module \
+             in the VEX file the check reads:",
+        )?;
+        for command in commands {
+            human.line(format!("  {command}"))?;
+        }
+        let justifications: Vec<&str> = (Justification::value_variants().iter())
+            .map(|justification| justification.into())
+            .collect();
+        human.line(format!(
+            "  JUSTIFICATION is one of {}. A statement holds for every version of the module \
+             and for that version of the dependency only.",
+            justifications.join(", ")
+        ))?;
+        match self.vex.first() {
+            Some(path) => human.line(format!(
+                "  Run them where {} names the file this check read, with -C naming the project \
+                 it scanned.",
+                path.display()
+            )),
+            None => Ok(()),
+        }
+    }
 }
 
 impl CommandOutput for VulnReport {
     fn to_json(&self) -> serde_json::Result<serde_json::Value> {
         let report = &self.scan.report;
-        let mut bands = BTreeMap::<SeverityBand, usize>::new();
-        for finding in self.findings.iter().filter(|finding| !finding.suppressed()) {
-            *bands
-                .entry(vulnerability(report, finding).severity_band())
-                .or_default() += 1;
-        }
-        let band = |band| bands.get(&band).copied().unwrap_or_default();
+        // The findings `pick` chooses: how many, suppressed, counted toward
+        // --fail-on, and by severity those not suppressed.
+        let counts = |pick: &dyn Fn(&Finding) -> bool| {
+            let picked: Vec<&Finding> = self.findings.iter().filter(|f| pick(f)).collect();
+            let mut bands = BTreeMap::<SeverityBand, usize>::new();
+            for finding in picked.iter().filter(|finding| !finding.suppressed()) {
+                *bands
+                    .entry(vulnerability(report, finding).severity_band())
+                    .or_default() += 1;
+            }
+            let band = |band| bands.get(&band).copied().unwrap_or_default();
+            serde_json::json!({
+                "total": picked.len(),
+                "suppressed": picked.iter().filter(|f| f.suppressed()).count(),
+                "at_or_above_threshold": (picked.iter())
+                    .filter(|f| !f.suppressed())
+                    .filter(|f| self.threshold.matches(vulnerability(report, f)))
+                    .count(),
+                "critical": band(SeverityBand::Critical),
+                "high": band(SeverityBand::High),
+                "medium": band(SeverityBand::Medium),
+                "low": band(SeverityBand::Low),
+                "none": band(SeverityBand::None),
+                "unknown": band(SeverityBand::Unknown),
+            })
+        };
+        let new_findings = (self.scan.baseline.is_some())
+            .then(|| counts(&|finding: &Finding| finding.new == Some(true)));
         let results = report
             .vulnerabilities
             .iter()
@@ -578,9 +806,27 @@ impl CommandOutput for VulnReport {
                         if let Some(new) = finding.new {
                             json["new"] = new.into();
                         }
+                        let commands = self.triage_commands(finding);
+                        if !commands.is_empty() {
+                            json["hint"] = serde_json::json!({
+                                "commands": commands,
+                                "text": format!(
+                                    "a not_affected statement for {} on {} in {}, which holds \
+                                     for every version of the module and for this version of \
+                                     the dependency only",
+                                    vulnerability.id,
+                                    result.purl,
+                                    unassessed(finding)
+                                        .map(String::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ),
+                            });
+                        }
                         json
                     })
                     .collect::<Vec<_>>();
+                let reach = self.scan.reach.get(&result.purl);
                 serde_json::json!({
                     "purl": result.purl,
                     "findings": severities,
@@ -590,6 +836,14 @@ impl CommandOutput for VulnReport {
                         .get(&result.purl)
                         .cloned()
                         .unwrap_or_default(),
+                    "direct": reach.is_some_and(|reach| reach.direct),
+                    "scopes": (reach.into_iter())
+                        .flat_map(|reach| reach.scopes.iter().map(ToString::to_string))
+                        .collect::<Vec<_>>(),
+                    "via": (reach.into_iter())
+                        .flat_map(|reach| &reach.via)
+                        .map(|(module, path)| serde_json::json!({"module": module, "path": path}))
+                        .collect::<Vec<_>>(),
                     "vulnerabilities": result.vulnerabilities,
                     "suppressed": suppressed,
                     "vex": vex,
@@ -617,15 +871,8 @@ impl CommandOutput for VulnReport {
                 "total_dependencies": report.total_dependencies,
                 "test_only_dependencies": self.scan.test_only,
                 "vulnerable_dependencies": report.vulnerabilities.len(),
-                "total_vulnerabilities": self.findings.len(),
-                "suppressed": self.findings.iter().filter(|f| f.suppressed()).count(),
-                "findings_at_or_above_threshold": self.matching_findings,
-                "critical": band(SeverityBand::Critical),
-                "high": band(SeverityBand::High),
-                "medium": band(SeverityBand::Medium),
-                "low": band(SeverityBand::Low),
-                "none": band(SeverityBand::None),
-                "unknown": band(SeverityBand::Unknown),
+                "all_findings": counts(&|_: &Finding| true),
+                "new_findings": new_findings,
             },
             "results": results,
         });
@@ -642,7 +889,7 @@ impl CommandOutput for VulnReport {
     }
 
     fn render_human(&self, human: &mut Human<'_>) -> io::Result<()> {
-        human.note(format!(
+        human.line(format!(
             "Scanned raeva.lock for {}",
             self.scan
                 .targets
@@ -652,7 +899,7 @@ impl CommandOutput for VulnReport {
                 .join(", ")
         ))?;
         if let Some(baseline) = &self.scan.baseline {
-            human.note(format!(
+            human.line(format!(
                 "Compared with baseline {}; only new findings count toward --fail-on.",
                 baseline.path.display()
             ))?;
@@ -663,7 +910,8 @@ impl CommandOutput for VulnReport {
             &self.findings,
             self.matching_findings,
             self.threshold,
-        )
+        )?;
+        self.render_triage(human)
     }
 }
 
@@ -943,8 +1191,8 @@ fn render_table(
         human.painted_table(&table, paint_severity)?;
         if let Some(why) = why {
             human.note(format!(
-                "Fixed is the nearest fixed version. 'raeva why {why}' shows what brings a \
-                 dependency in."
+                "Fixed is the nearest fixed version. '{}' shows what brings a dependency in.",
+                crate::output::command_line(&format!("why {why}"))
             ))?;
         }
     }
@@ -1094,7 +1342,7 @@ async fn triage(args: &TriageArgs, session: &Session) -> Result<Report> {
         crate::commands::vex::new_file_author(&args.vex, args.author.as_deref())?;
     }
     let id = args.id.trim();
-    let scan = (scan(
+    let mut scan = (scan(
         session,
         &args.module,
         &args.targets,
@@ -1103,6 +1351,9 @@ async fn triage(args: &TriageArgs, session: &Session) -> Result<Report> {
     )
     .await)
         .map_err(|cause| CliError::VulnerabilityScan(Box::new(cause)))?;
+    if let Some(refusal) = scan.refusal.take() {
+        return Err(CliError::VulnerabilityScan(Box::new(refusal.into())));
+    }
     if !scan.report.is_complete() {
         return Err(CliError::VulnerabilityScan(Box::new(
             CliError::VulnRecordsUnfetched {
@@ -1367,6 +1618,8 @@ mod tests {
                 ],
             )]),
             test_only: 0,
+            reach: BTreeMap::new(),
+            refusal: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vex.json");

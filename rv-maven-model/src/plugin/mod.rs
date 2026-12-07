@@ -15,7 +15,7 @@
 //! artifacts a mojo resolves while it runs are not part of any model.
 
 mod config;
-mod descriptor;
+pub(crate) mod descriptor;
 mod effective;
 mod extensions;
 pub(crate) mod lifecycle;
@@ -32,8 +32,8 @@ use crate::{HostInput, PomError, Repository};
 pub use config::ConfigNode;
 pub(crate) use descriptor::root as descriptor_root;
 pub use descriptor::{
-    MappedMojo, PluginDescriptor, parse_exported_artifacts, parse_lifecycle_mappings,
-    parse_plugin_descriptor,
+    LifecycleMapping, MappedMojo, PluginDescriptor, parse_exported_artifacts,
+    parse_lifecycle_mappings, parse_plugin_descriptor,
 };
 pub(crate) use effective::PluginInputs;
 pub use extensions::{CoreExtension, parse_core_extensions};
@@ -409,9 +409,10 @@ fn trim_plugin(plugin: &mut Plugin) {
 pub struct EffectivePlugins {
     /// The packaging the default lifecycle bindings were taken from.
     pub packaging: String,
-    /// Whether Maven 3.9.12 maps `packaging` itself. A packaging only a
-    /// build extension defines, such as `bundle`, gets its bindings from
-    /// that extension, which this model does not read, so none are added.
+    /// Whether the Maven release maps `packaging` itself. A build
+    /// extension's mapping, which this model does not read, replaces its
+    /// bindings, as for a packaging only an extension defines, such as
+    /// `bundle`, which gets none here.
     pub lifecycle_mapped: bool,
     /// `<build><plugins>` in the order Maven keeps them, the default
     /// lifecycle plugins it adds after the declared ones.

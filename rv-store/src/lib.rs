@@ -16,12 +16,14 @@
 //!
 //! The crate does not download anything or decide which checksum is right:
 //! callers fetch the bytes, pass in the digests they expect and name the
-//! repository that served them. It has no garbage collection, so a blob stays on disk until
-//! the store directory is deleted.
+//! repository that served them. [`gc`] removes the blobs that no recorded
+//! project's lock, recent lock use ([`Store::record_use`]), recent write or
+//! other hard link keeps.
 
 pub mod daily;
 mod durability;
 mod error;
+pub mod gc;
 mod index;
 pub mod metadata_cache;
 mod paths;
@@ -30,9 +32,9 @@ mod sqlite;
 mod store;
 mod verified;
 
-pub use error::{DbFailure, StoreError};
-pub use pin::{PinCheck, QueuedCheck, StoredFor};
+pub use error::{DbFailure, LockHolder, StoreError};
+pub use pin::{PinCheck, QueuedCheck, StoredFor, file_stamp};
 pub use rv_maven_types::BlobId;
 pub use sqlite::recreated_mid_run;
-pub use store::{Origin, Store, open_unfollowed_regular};
+pub use store::{Origin, ServedRoute, Store, StoreHold, on_gc_wait, open_unfollowed_regular};
 pub use verified::{Expect, Expectation, PutError, Staged, Verified};

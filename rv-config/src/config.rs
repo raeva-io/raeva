@@ -24,9 +24,7 @@ use rv_maven_types::MavenMode;
 /// In a loaded [`Config`] this is the merged policy: the user `config.toml`
 /// sets it, and a project `raeva.toml` can only narrow it.
 ///
-/// Designed to be additive and forward-compatible: every field has a safe-by-default
-/// value, and missing fields deserialize to that default. New entries should also be
-/// purely additive so older `raeva.toml` files keep parsing.
+/// Every field has a safe-by-default value, which a missing field takes.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct SecurityConfig {
@@ -392,6 +390,36 @@ pub(crate) struct ConfigFile {
     pub active_profiles: Option<Vec<String>>,
     pub inactive_profiles: Option<Vec<String>>,
     pub security: Option<SecurityConfigToml>,
+    pub policy: Option<crate::policy::PolicyToml>,
+    pub cloud: Option<CloudConfigToml>,
+}
+
+/// The `[cloud]` table: where `raeva lock push` sends the lock's inventory.
+/// Resolution never reads it.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct CloudConfigToml {
+    pub url: Option<String>,
+    pub org: Option<String>,
+}
+
+/// The `[cloud]` settings: each key from the project `raeva.toml`, else the
+/// user `config.toml`. Their values are checked where they are used.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CloudConfig {
+    /// The raeva Cloud API base URL.
+    pub url: Option<String>,
+    /// The org's id or slug.
+    pub org: Option<String>,
+}
+
+fn merge_cloud(project: Option<CloudConfigToml>, user: Option<CloudConfigToml>) -> CloudConfig {
+    let (project, user) = (project.unwrap_or_default(), user.unwrap_or_default());
+    CloudConfig {
+        url: project.url.or(user.url),
+        org: project.org.or(user.org),
+    }
 }
 
 /// The `[lock]` settings in effect.
@@ -537,46 +565,75 @@ impl ConfigFile {
         let Some(contents) = crate::read_optional_project_input_string(path)? else {
             return Ok(Self::default());
         };
-        toml::from_str(&contents).map_err(|err| {
-            // serde ends most messages with its list of expected keys or
-            // types, which can run past `bounded`'s cut. Any other text may
-            // quote the file, so it is escaped and cut.
-            let (found, expected) = match err.message().rsplit_once(", expected ") {
-                Some((found, expected))
-                    if expected.len() <= 400 && rv_maven_types::is_terminal_safe(expected) =>
-                {
-                    (found, Some(expected))
-                }
-                _ => (err.message(), None),
-            };
-            // A value in the wrong place may be a secret, such as a numeric
-            // `password`, so only its type is named.
-            let found = match found.split_once(['`', '"']) {
-                Some((kind, _))
-                    if ["invalid type: ", "invalid value: ", "unknown variant "]
-                        .iter()
-                        .any(|start| found.starts_with(start)) =>
-                {
-                    kind.trim_end()
-                }
-                _ => found,
-            };
-            let found = rv_maven_types::bounded(found);
-            let message = match expected {
-                Some(expected) => format!("{found}, expected {expected}"),
-                None => found.to_string(),
-            };
-            let message = match err.span() {
-                Some(span) => {
-                    let before = contents.as_bytes().get(..span.start).unwrap_or_default();
-                    let line = 1 + before.iter().filter(|&&b| b == b'\n').count();
-                    format!("line {line}: {message}")
-                }
-                None => message,
-            };
-            ConfigError::Invalid { origin, message }
-        })
+        parse_toml(&contents, origin)
     }
+}
+
+/// The words of a serde message about a key, `unknown field` or
+/// `duplicate field`, and the key it quotes.
+fn unknown_key(found: &str) -> Option<(&str, &str)> {
+    ["unknown field", "duplicate field"]
+        .into_iter()
+        .find_map(|what| {
+            let key = found
+                .strip_prefix(what)?
+                .strip_prefix(" `")?
+                .strip_suffix('`')?;
+            Some((what, key))
+        })
+}
+
+/// Whether `key` is a plain name: 1 to 64 ASCII letters, digits, `_`, `-`
+/// and `.`.
+fn plain_key(key: &str) -> bool {
+    (1..=64).contains(&key.len())
+        && (key.bytes()).all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// `contents` as `T`, with a message that names the line and quotes no
+/// value.
+pub(crate) fn parse_toml<T: serde::de::DeserializeOwned>(
+    contents: &str,
+    origin: ConfigOrigin,
+) -> Result<T, ConfigError> {
+    toml::from_str(contents).map_err(|err| {
+        // serde ends most messages with its list of expected keys or
+        // types, which can run past `bounded`'s cut. Any other text may
+        // quote the file, so it is escaped and cut.
+        let (found, expected) = match err.message().rsplit_once(", expected ") {
+            Some((found, expected))
+                if expected.len() <= 400 && rv_maven_types::is_terminal_safe(expected) =>
+            {
+                (found, Some(expected))
+            }
+            _ => (err.message(), None),
+        };
+        // Before the cut, which may fall inside a URL's userinfo. A key is
+        // quoted only when it is a plain name, as every key raeva knows is:
+        // any other text may hold a credential in any shape.
+        let found = crate::serde_found_type(found);
+        let found = match unknown_key(found) {
+            Some((what, key)) if !plain_key(key) => std::borrow::Cow::Owned(format!(
+                "{what}: a key that is not a plain name, {} characters",
+                key.chars().count()
+            )),
+            _ => crate::redact_urls_in(found),
+        };
+        let found = rv_maven_types::bounded(&found);
+        let message = match expected {
+            Some(expected) => format!("{found}, expected {expected}"),
+            None => found.to_string(),
+        };
+        let message = match err.span() {
+            Some(span) => {
+                let before = contents.as_bytes().get(..span.start).unwrap_or_default();
+                let line = 1 + before.iter().filter(|&&b| b == b'\n').count();
+                format!("line {line}: {message}")
+            }
+            None => message,
+        };
+        ConfigError::Invalid { origin, message }
+    })
 }
 
 /// The `[network]` settings in effect.
@@ -938,7 +995,6 @@ struct MavenSettingsData {
     proxy_error: Option<String>,
     active_profiles: Vec<String>,
     active_settings_profiles: Vec<String>,
-    user_urls: Vec<String>,
     /// The first `<activation>` error of a settings.xml profile, which
     /// fails the build in Maven.
     activation_error: Option<String>,
@@ -1128,43 +1184,19 @@ impl MavenSettingsData {
             .chain(settings.mirrors.unwrap_or_default())
             .filter(|mirror| (mirror.id.as_ref()).is_none_or(|id| mirror_ids.insert(id.clone())))
             .collect();
-        // A settings file the project chose names no endpoint of the user's.
-        let user_settings = !inputs.project_settings;
-        let mut user_urls: Vec<String> = (user.repositories.iter().flatten())
-            .chain((settings_endpoints.iter().chain(&named)).filter(|_| user_settings))
-            .map(|repo| repo.url.clone())
-            .chain(
-                (mirrors.iter())
-                    .filter(|mirror| {
-                        !mirror.mirrors_nothing()
-                            && (user_settings
-                                || (user.mirrors.iter().flatten()).any(|own| own == *mirror))
-                    })
-                    .map(|mirror| mirror.url.clone()),
-            )
-            .collect();
         // As Maven keeps the super POM's central after the POM and settings
         // profile repositories, the defaults follow the configured ones,
         // each unless a configured repository takes its id. A mirror of
         // central replaces it at resolution.
         let configured = repositories.len();
-        // A Central URL from `.mvn/` is the project's choice, so it gets no
-        // credential the user keeps for their own endpoints.
-        let project_central = (inputs.central.as_ref()).is_some_and(|(_, origin)| {
-            !matches!(origin, ConfigOrigin::CommandLine | ConfigOrigin::Env(_))
-        });
         for default in default_repositories(central) {
             if !repositories.iter().any(|repo| repo.id == default.id) {
-                if !(project_central && default.id.as_deref() == Some("central")) {
-                    user_urls.push(default.url.clone());
-                }
                 repositories.push(default);
             }
         }
         let before_requested = repositories.len();
         for repo in requested {
             if !repositories.iter().any(|known| known.id == repo.id) {
-                user_urls.push(repo.url.clone());
                 repositories.push(repo);
             }
         }
@@ -1192,7 +1224,12 @@ impl MavenSettingsData {
         // proxy that fits a URL carries it. A project raeva.toml has none.
         // The environment's apply only when neither file names one.
         let mut proxies = user.proxies.clone().unwrap_or_default();
-        proxies.extend(settings.proxies.unwrap_or_default());
+        proxies.extend(
+            (settings.proxies.unwrap_or_default().into_iter()).map(|proxy| ProxyConfig {
+                checkout: inputs.checkout_settings,
+                ..proxy
+            }),
+        );
         let mut proxy_error = None;
         if proxies.is_empty() {
             match &inputs.environment_proxies {
@@ -1233,7 +1270,6 @@ impl MavenSettingsData {
                 .filter(|id| !deactivated(id))
                 .collect(),
             active_settings_profiles,
-            user_urls,
             activation_error,
             plugin_repository_error,
         }
@@ -1277,16 +1313,9 @@ struct ConfigInputs {
     maven_config: Option<String>,
     /// `.mvn/jvm.config` as read, whose `-D` options set system properties.
     jvm_config: Option<String>,
-    /// The system properties `mvn`'s JVM takes from `.mvn/jvm.config` and
-    /// the option files it names.
-    jvm_config_properties: BTreeMap<String, String>,
     /// The JVM option channel that sets each system property, such as
     /// `MAVEN_OPTS`.
     jvm_channels: HashMap<String, &'static str>,
-    /// The names of [`Config::jvm_option_properties`] the project's files
-    /// hold, found once, and why it took them all when it could
-    /// not read the project's files.
-    pom_reads: Arc<std::sync::OnceLock<(BTreeSet<String>, Option<String>)>>,
     command_line: CommandLine,
     /// A reactor selection option of `MAVEN_ARGS`, a `MAVEN_CONFIG` a
     /// wrapper script passes or `.mvn/maven.config`, with where it was given.
@@ -1301,9 +1330,13 @@ struct ConfigInputs {
     /// Maven's user home ([`crate::paths::maven_user_home`]).
     user_home: Option<PathBuf>,
     /// Whether the settings file is one `.mvn/maven.config` names with `-s`:
-    /// the project's choice, so its endpoints get no credential the user
-    /// keeps for their own and it does not choose where `export-m2` writes.
+    /// the project's choice, so it does not choose where `export-m2` writes.
     project_settings: bool,
+    /// Whether the checkout selected the settings file, with
+    /// [`Self::project_settings`] or a `user.home` it sets.
+    checkout_settings: bool,
+    /// Whether `MAVEN_ARGS` holds `-o` (`--offline`).
+    maven_args_offline: bool,
 }
 
 impl Default for ConfigInputs {
@@ -1314,9 +1347,7 @@ impl Default for ConfigInputs {
             inactive_profiles: Vec::new(),
             maven_config: None,
             jvm_config: None,
-            jvm_config_properties: BTreeMap::new(),
             jvm_channels: HashMap::new(),
-            pom_reads: Arc::default(),
             command_line: CommandLine::default(),
             reactor_selection: None,
             project_root: PathBuf::new(),
@@ -1326,6 +1357,8 @@ impl Default for ConfigInputs {
                 .ok()
                 .flatten(),
             project_settings: false,
+            checkout_settings: false,
+            maven_args_offline: false,
         }
     }
 }
@@ -1639,6 +1672,8 @@ pub struct Config {
     /// transitive `<repositories>` policy, …). Default is safe-by-default: env
     /// substitution disabled, transitive repos disabled.
     pub security: SecurityConfig,
+    /// The `[cloud]` settings, which only `raeva lock push` reads.
+    pub cloud: CloudConfig,
     /// raeva's own directories.
     pub paths: ResolvedPaths,
     /// The project directory the configuration was loaded for.
@@ -1905,29 +1940,13 @@ fn resolve_active_profiles(
 /// A property value the lock hash covers. A POM property ranks below a `-D`
 /// and above `.mvn/jvm.config`, so the same text from each can resolve
 /// differently and hashes differently.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub enum PropertyInput {
     /// Set by anything but `.mvn/jvm.config`: a `-D` on the command line or
     /// in `.mvn/maven.config`, settings.xml, the environment or the platform.
     Value(String),
     /// Set only by `.mvn/jvm.config`.
     JvmConfig(String),
-}
-
-impl serde::Serialize for PropertyInput {
-    // A value encodes as a plain string, as before jvm.config was read, so
-    // the hashes of locks without one are unchanged.
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        match self {
-            Self::Value(value) => serializer.serialize_str(value),
-            Self::JvmConfig(value) => {
-                let mut map = serializer.serialize_map(Some(1))?;
-                map.serialize_entry(".mvn/jvm.config", value)?;
-                map.end()
-            }
-        }
-    }
 }
 
 /// One user property's [`PropertyInput`] on each target a lock covers.
@@ -1962,6 +1981,22 @@ fn encode_target_values(values: Vec<Option<String>>) -> Option<String> {
 
 /// Inputs, each with how a message names it.
 type Labelled = Vec<(String, String)>;
+
+/// Whether `a` and `b` name one file: the same canonical path, or on Unix
+/// the same device and inode, as a hard link to it has.
+fn same_file(a: &Path, b: &Path) -> bool {
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(a), std::fs::canonicalize(b))
+        && a == b
+    {
+        return true;
+    }
+    #[cfg(unix)]
+    if let (Ok(a), Ok(b)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+        use std::os::unix::fs::MetadataExt;
+        return (a.dev(), a.ino()) == (b.dev(), b.ino());
+    }
+    false
+}
 
 impl Config {
     /// Loads the configuration for the project at `project_root`.
@@ -2045,8 +2080,31 @@ impl Config {
             ConfigOrigin::ProjectConfig(project_config_path.clone()),
             ConfigOrigin::UserConfig(user_config_path.clone()),
         );
+        // The user's entries would come in again as the project's, which
+        // the rules that bind the user's file do not reach.
+        if same_file(&project_config_path, &user_config_path) {
+            return Err(ConfigError::Invalid {
+                origin: origins.0,
+                message: format!(
+                    "it is the same file as the {}; a project's raeva.toml cannot be the \
+                     user's configuration",
+                    origins.1
+                ),
+            });
+        }
         let mut project = ConfigFile::load(&project_config_path, origins.0.clone())?;
         let mut user = ConfigFile::load(&user_config_path, origins.1.clone())?;
+        if let Some(policy) = project.policy.take() {
+            policy.resolve(&origins.0)?;
+        }
+        if user.policy.is_some() {
+            return Err(ConfigError::Invalid {
+                origin: origins.1.clone(),
+                message: "[policy] belongs in a project's raeva.toml, where 'raeva lock diff \
+                          --check --policy' reads it from the base revision"
+                    .to_string(),
+            });
+        }
         let network = merge_network(project.network.take(), user.network.take(), &origins)?;
         let mvn_dir = launcher_mvn_dir(project_root, &shell)?;
         let lock = merge_lock(
@@ -2066,7 +2124,10 @@ impl Config {
 
         let (security, widened) =
             merge_security(project.security.take(), user.security.take(), &origins)?;
+        let cloud = merge_cloud(project.cloud.take(), user.cloud.take());
         refuse_project_endpoints(&project, &origins)?;
+        check_auth_entries(project.auth.as_deref(), &origins.0)?;
+        check_auth_entries(user.auth.as_deref(), &origins.1)?;
         if let Some(proxies) = &user.proxies {
             check_proxy_protocols(proxies, &origins.1)?;
         }
@@ -2089,9 +2150,9 @@ impl Config {
         let host = HostSnapshot::capture_after(&shell, &security.allow_env_substitution)
             .with_reactor_root(&reactor_root)
             .with_project_directory(project_root)
-            .with_maven_mode(lock.maven.mode)
+            .with_maven_release(lock.maven.release.clone())
             .with_locked_jdks(&lock.jdks);
-        let maven_310 = lock.maven.mode == MavenMode::Maven310;
+        let maven_310 = lock.maven.mode() == MavenMode::Maven310;
         let jvm_config_path = mvn_dir.join("jvm.config");
         let launcher = host.host_environment();
         let jvm_config = crate::read_optional_project_input_string(&jvm_config_path)?;
@@ -2103,7 +2164,7 @@ impl Config {
         let jvm_config = jvm_config
             .map(|text| {
                 let root = launcher.launcher_root();
-                crate::maven_config::launcher_jvm_config(&text, root, lock.maven.mode).map_err(
+                crate::maven_config::launcher_jvm_config(&text, root, lock.maven.mode()).map_err(
                     |why| {
                         ConfigError::UnreadHostProperty(format!(
                             "{} {why}, so raeva cannot tell what mvn's JVM takes from it",
@@ -2143,12 +2204,8 @@ impl Config {
         let jvm_channels: HashMap<String, &'static str> = (jvm_options.properties())
             .map(|(name, _, channel)| (name.to_string(), channel))
             .collect();
-        let jvm_config_properties = (jvm_options.jvm_config().iter())
-            .filter(|(name, _)| !rv_maven_model::fixed_over_jvm_config(name, lock.maven.mode))
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect();
         let mut system_properties: HashMap<String, String> = (jvm_values.iter())
-            .filter(|(name, _)| !rv_maven_model::fixed_over_jvm_config(name, lock.maven.mode))
+            .filter(|(name, _)| !rv_maven_model::fixed_over_jvm_config(name, lock.maven.mode()))
             .map(|(name, value)| (name.clone(), value.clone()))
             .chain(jvm_config_home.map(|home| (USER_HOME.to_string(), home)))
             .collect();
@@ -2198,16 +2255,15 @@ impl Config {
         }
         let maven_args = (maven_args.as_deref())
             .map(|args| {
-                (std::str::from_utf8(args).map_err(|_| "is not UTF-8 text".to_string()))
-                    .and_then(crate::maven_config::maven_args)
+                (std::str::from_utf8(args).map_err(|_| {
+                    "it is not UTF-8 text, which raeva cannot read as mvn does".to_string()
+                }))
+                .and_then(crate::maven_config::maven_args)
             })
             .transpose()
             .map_err(|refusal| ConfigError::Invalid {
                 origin: ConfigOrigin::Env("MAVEN_ARGS"),
-                message: format!(
-                    "it {refusal}, which raeva cannot read as mvn does; pass the option to both \
-                     raeva and mvn, or put it in .mvn/maven.config"
-                ),
+                message: refusal,
             })?
             .unwrap_or_default();
         for option in &maven_args.selection {
@@ -2219,9 +2275,10 @@ impl Config {
         }
         let mut reactor_selection =
             (maven_args.selection.first()).map(|option| (ConfigOrigin::Env("MAVEN_ARGS"), *option));
+        let maven_args_offline = maven_args.offline;
         let maven_args = maven_args.line;
-        let traced = (plugins.as_ref().and_then(|plugins| plugins.trace.as_ref()))
-            .and_then(|trace| trace.launcher(project_root).ok())
+        let traced = (plugins.as_ref().and_then(|plugins| plugins.mvn.as_deref()))
+            .and_then(|mvn| crate::project_launcher(project_root, Some(mvn)).ok())
             .filter(|launcher| launcher.is_absolute());
         let scripts = ([
             Some(project_root),
@@ -2250,6 +2307,7 @@ impl Config {
             settings: (maven_args.settings.into_iter())
                 .chain(command_line.settings.iter().cloned())
                 .collect(),
+            maven_dir: command_line.maven_dir.clone(),
         };
         let file_error = |message: String| ConfigError::Invalid {
             origin: ConfigOrigin::MavenConfig(maven_config_path.clone()),
@@ -2362,6 +2420,13 @@ impl Config {
         // A `-s` neither the command line nor `MAVEN_ARGS` gave is
         // `.mvn/maven.config`'s.
         let project_settings = settings.is_some() && command_line.settings.is_empty();
+        let checkout_settings = project_settings
+            || (settings.is_none()
+                && crate::user_home::checkout_sets_user_home(
+                    &jvm_options,
+                    &crate::maven_config::with_maven_config(maven_config.as_deref(), command_line),
+                    command_line,
+                ));
         let settings_path = settings
             .or_else(|| (user_home.as_ref()).map(|home| home.join(".m2").join("settings.xml")));
         // Maven reads the settings.xml of a `user.home` with an expression
@@ -2390,9 +2455,7 @@ impl Config {
             inactive_profiles: inactive_profiles.clone(),
             maven_config,
             jvm_config,
-            jvm_config_properties,
             jvm_channels,
-            pom_reads: Arc::default(),
             command_line: command_line.clone(),
             reactor_selection,
             project_root: project_root.to_path_buf(),
@@ -2400,6 +2463,8 @@ impl Config {
             central: None,
             user_home,
             project_settings,
+            checkout_settings,
+            maven_args_offline,
         };
         if maven_310 {
             inputs.central =
@@ -2429,7 +2494,7 @@ impl Config {
         let mut properties = defines.properties;
         properties.extend(defines.platform_values);
         let mut settings_inputs =
-            crate::maven_settings::SettingsInputs::new(lock.maven.mode, properties);
+            crate::maven_settings::SettingsInputs::new(lock.maven.mode(), properties);
         settings_inputs.user_home = (inputs.user_home.as_deref())
             .and_then(Path::to_str)
             .map(str::to_string);
@@ -2500,7 +2565,7 @@ impl Config {
                 &ConfigOrigin::MavenSettings(path),
             )?;
         }
-        crate::file_transport::read_directories(&mut settings, lock.maven.mode, &reactor_root);
+        crate::file_transport::read_directories(&mut settings, lock.maven.mode(), &reactor_root);
         let initial_environment = host.host_environment().detached();
         let maven_data = MavenSettingsData::merge(
             &inputs,
@@ -2521,16 +2586,16 @@ impl Config {
                 &inputs,
                 &settings,
                 &inputs.maven_options(&session_environment),
-                lock.maven.mode,
+                lock.maven.mode(),
             ),
             jvm_config_path: &jvm_config_path,
             maven_config_path: &maven_config_path,
             settings_path: settings_path.as_ref(),
         };
-        refuse_unread_session_properties(&session, lock.maven.mode, |name| {
+        refuse_unread_session_properties(&session, lock.maven.mode(), |name| {
             jvm_options.unread(name)
         })?;
-        let credential_scope = match lock.maven.mode {
+        let credential_scope = match lock.maven.mode() {
             MavenMode::Maven310 => {
                 Some(Arc::new(credential_scope(&session, &settings, &origins.1)?))
             }
@@ -2543,7 +2608,7 @@ impl Config {
             &inputs,
             &settings,
             &environment.detached(),
-            lock.maven.mode,
+            lock.maven.mode(),
         )?);
 
         let mut config = Self {
@@ -2552,6 +2617,7 @@ impl Config {
             plugins,
             inactive_profiles,
             security,
+            cloud,
             paths,
             project_root: project_root.to_path_buf(),
             project_config_path,
@@ -2690,6 +2756,23 @@ impl Config {
         &self.maven_data.settings_endpoints
     }
 
+    /// The URLs, by id, at which the user's `config.toml` declares a
+    /// repository or mirror in `[[repositories]]` and `[[mirrors]]`, as
+    /// written there. No settings.xml declares anything here, and a
+    /// project's declaration of the id does not change them.
+    pub fn user_declared_urls(&self) -> BTreeMap<&str, Vec<&str>> {
+        let user = &self.inputs.user;
+        let repositories = (user.repositories.iter().flatten())
+            .filter_map(|repo| Some((repo.id.as_deref()?, repo.url.as_str())));
+        let mirrors = (user.mirrors.iter().flatten())
+            .filter_map(|mirror| Some((mirror.id.as_deref()?, mirror.url.as_str())));
+        let mut declared: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (id, url) in repositories.chain(mirrors) {
+            declared.entry(id).or_default().push(url);
+        }
+        declared
+    }
+
     /// The repositories `raeva.toml` and `config.toml` name, which Maven
     /// does not read, so its default HTTP blocker, which blocks a
     /// settings.xml one, does not apply to them.
@@ -2772,13 +2855,6 @@ impl Config {
         self.maven_data.proxy_error.as_deref()
     }
 
-    /// The URLs of the repositories and mirrors that the user `config.toml`
-    /// and `settings.xml` name, and of the built-in default repositories
-    /// that are searched. A project's files cannot add to it.
-    pub fn user_endpoint_urls(&self) -> &[String] {
-        &self.maven_data.user_urls
-    }
-
     /// The local repository from the user's config.toml or settings.xml,
     /// leaving out the project's raeva.toml. A cloned project must not choose
     /// where `export-m2` writes.
@@ -2821,12 +2897,19 @@ impl Config {
         self.inputs.project_settings && self.maven_data.maven_local_repository.is_some()
     }
 
-    /// Whether settings.xml sets `<offline>true</offline>` or
-    /// `.mvn/maven.config` holds `-o`, either of which makes a run offline
-    /// as `--offline` does.
+    /// Whether settings.xml sets `<offline>true</offline>`, or
+    /// `.mvn/maven.config` or `MAVEN_ARGS` holds `-o`, any of which makes a
+    /// run offline as `--offline` does.
     pub fn offline(&self) -> bool {
         (self.settings.as_ref()).is_some_and(|settings| settings.offline)
             || crate::maven_config::sets_offline(self.inputs.maven_config.as_deref())
+            || self.inputs.maven_args_offline
+    }
+
+    /// Whether `.mvn/maven.config` holds `-q` (`--quiet`), with which
+    /// `mvn --version` prints only the version.
+    pub fn maven_config_quiet(&self) -> bool {
+        crate::maven_config::sets_quiet(self.inputs.maven_config.as_deref())
     }
 
     /// Whether `.mvn/maven.config` holds `-itr`, with which Maven reads no
@@ -3007,7 +3090,7 @@ impl Config {
         let Some(settings) = &self.settings else {
             return Ok((self.host_session.clone()).unwrap_or_else(|| self.session()));
         };
-        let mode = self.lock.maven.mode;
+        let mode = self.lock.maven.mode();
         let maven_config_path = self.maven_config_path();
         let jvm_config_path = self.mvn_dir().join("jvm.config");
         let mut inputs = self.inputs.clone();
@@ -3083,6 +3166,23 @@ impl Config {
     pub fn settings_profile_properties_for(&self, environment: &ModelEnvironment) -> PropertyMap {
         self.settings_profile_properties_on(environment, &self.host.host_environment())
             .0
+    }
+
+    /// The properties of the settings.xml profiles active on this host
+    /// whose value took a `-D` user property when settings.xml was read, each
+    /// with the name and value of those it took.
+    pub fn settings_properties_reading_defines(&self) -> BTreeMap<String, Vec<(String, String)>> {
+        let host = self.host.host_environment();
+        let defines = self.inputs.maven_options(&host).properties;
+        let (_, inputs) = self.settings_profile_properties_on(&host, &host);
+        (inputs.into_iter())
+            .filter_map(|(name, taken)| {
+                let taken: Vec<(String, String)> = (taken.into_iter())
+                    .filter_map(|taken| Some((taken.clone(), defines.get(&taken)?.clone())))
+                    .collect();
+                (!taken.is_empty()).then_some((name, taken))
+            })
+            .collect()
     }
 
     /// [`Self::settings_profile_properties_for`], with `host` as the
@@ -3838,29 +3938,6 @@ impl Config {
         Some(serde_json::to_string(&values).expect("property lookup values serialize"))
     }
 
-    /// Effective `-P` selections across supported targets, from both option sources.
-    pub fn maven_profile_selections(&self) -> Vec<String> {
-        let options = self.target_maven_options();
-        if options.iter().all(|options| {
-            options.active_profiles.is_empty() && options.inactive_profiles.is_empty()
-        }) {
-            return Vec::new();
-        }
-        options
-            .into_iter()
-            .map(|options| {
-                let portable = |ids: Vec<String>| -> Vec<String> {
-                    ids.iter().map(|id| self.portable(id)).collect()
-                };
-                let selections = (
-                    portable(options.active_profiles),
-                    portable(options.inactive_profiles),
-                );
-                serde_json::to_string(&selections).expect("profile selections serialize")
-            })
-            .collect()
-    }
-
     /// The settings.xml profiles with an `<activation>`, in file order, as
     /// an id and a canonical text of the activation, as written before
     /// `${...}` expansion, and the repositories and plugin repositories:
@@ -3966,7 +4043,8 @@ impl Config {
     #[cfg(any(test, feature = "testing"))]
     #[must_use]
     pub fn with_host(mut self, host: HostSnapshot) -> Self {
-        self.host = (host.with_maven_mode(self.lock.maven.mode)).with_locked_jdks(&self.lock.jdks);
+        self.host = (host.with_maven_release(self.lock.maven.release.clone()))
+            .with_locked_jdks(&self.lock.jdks);
         self
     }
 
@@ -4003,221 +4081,60 @@ impl Config {
         self.inputs.jvm_config.as_deref()
     }
 
-    /// The system properties `mvn`'s JVM takes from the JVM option
-    /// variables and the argument files they name, as it takes the last of a
-    /// name, and the channel of each. Left out: `user.home`, the resolver's
-    /// lock factory, a name like a secret's, which may change each run, one
-    /// an option sets in a way raeva does not read, and the JDK's own names
-    /// and those in the namespaces that tune the JVM, the transport or the
-    /// console that the project does not read: such as `os.name`,
-    /// `https.protocols`, `maven.wagon.http.pool` or
-    /// `org.slf4j.simpleLogger.showDateTime`. Other names in `os.`, `user.`,
-    /// `file.`, `java.`, `javax.` and `http.`, such as os-maven-plugin's
-    /// `os.detected.classifier` or a POM's `java.source.version`, are left
-    /// in, as is a POM's `jdk.javadoc.doclet.version`.
-    ///
-    /// The project reads a name that a POM of `project_poms` defines as a
-    /// property, or that a value of such a POM or `.mvn/extensions.xml`,
-    /// `.mvn/maven.config`, `.mvn/jvm.config`, a `-D` value or the trace's
-    /// arguments holds other than as the name a `-D` option sets, as Maven
-    /// may read it through an expression raeva does not evaluate. When
-    /// `project_poms` fails or such a file cannot be read, every name stays
-    /// in.
-    pub fn jvm_option_properties(
-        &self,
-        project_poms: impl FnOnce() -> Result<Vec<PathBuf>, String>,
-    ) -> BTreeMap<String, (String, &'static str)> {
-        const HOST_OWNED: [&str; 65] = [
-            "java.awt.",
-            "java.class.",
-            "java.content.",
-            "java.io.",
-            "java.lang.",
-            "java.locale.",
-            "java.naming.",
-            "java.net.",
-            "java.nio.",
-            "java.protocol.",
-            "java.rmi.",
-            "java.runtime.",
-            "java.security.",
-            "java.specification.",
-            "java.system.",
-            "java.text.",
-            "java.time.",
-            "java.util.",
-            "java.vendor",
-            "java.vm.",
-            "javax.accessibility.",
-            "javax.imageio.",
-            "javax.management.",
-            "javax.naming.",
-            "javax.net.",
-            "javax.print.",
-            "javax.rmi.",
-            "javax.security.",
-            "javax.smartcardio.",
-            "javax.sound.",
-            "javax.xml.accessExternal",
-            "javax.xml.catalog.",
-            "javax.xml.datatype.",
-            "javax.xml.parsers.",
-            "javax.xml.stream.",
-            "javax.xml.transform.",
-            "javax.xml.validation.",
-            "javax.xml.xpath.",
-            "jdk.",
-            "sun.",
-            "com.sun.",
-            "http.agent",
-            "http.auth.",
-            "http.keepAlive",
-            "http.maxConnections",
-            "http.maxRedirects",
-            "http.nonProxyHosts",
-            "http.proxy",
-            "https.",
-            "ftp.",
-            "socks",
-            "org.slf4j.",
-            "maven.wagon.",
-            "aether.connector.",
-            "aether.transport.",
-            "maven.resolver.transport",
-            "maven.artifact.threads",
-            "style.",
-            "jansi.",
-            "file.encoding",
-            "user.language",
-            "user.country",
-            "user.script",
-            "user.variant",
-            "user.extensions",
-        ];
-        const JDK_NAMES: [&str; 22] = [
-            "java.compiler",
-            "java.endorsed.dirs",
-            "java.ext.dirs",
-            "java.home",
-            "java.library.path",
-            "java.version",
-            "java.version.date",
-            "javax.xml.useCatalog",
-            "os.name",
-            "os.arch",
-            "os.version",
-            "file.separator",
-            "path.separator",
-            "line.separator",
-            "native.encoding",
-            "stdin.encoding",
-            "stdout.encoding",
-            "stderr.encoding",
-            "user.name",
-            "user.dir",
-            "user.region",
-            "user.timezone",
-        ];
-        const LEFT_OUT: [&str; 2] = [
-            "user.home",
-            // Picks how the resolver locks the local repository, not what it reads.
-            "aether.syncContext.named.factory",
-        ];
-        let environment = self.host.host_environment();
-        let host_owned = |name: &str| {
-            HOST_OWNED.iter().any(|prefix| name.starts_with(prefix)) || JDK_NAMES.contains(&name)
-        };
-        let read = self.inputs.pom_reads.get_or_init(|| {
-            let names: Vec<&str> = (environment.system_properties().keys())
-                .map(String::as_str)
-                .filter(|name| host_owned(name))
-                .collect();
-            if names.is_empty() {
-                return (BTreeSet::new(), None);
-            }
-            let read = project_poms().and_then(|poms| {
-                crate::pom_mentions::mentioned(
-                    &self.project_root,
-                    &poms,
-                    &self.texts_maven_reads(&environment),
-                    &names,
-                )
-            });
-            match read {
-                Ok(read) => (read, None),
-                Err(reason) => {
-                    tracing::debug!(
-                        reason = %rv_maven_types::bounded(&reason),
-                        "the trace key holds every host-owned -D option, as raeva cannot read \
-                         the project's files"
-                    );
-                    let all = names.iter().map(ToString::to_string).collect();
-                    (all, Some(self.within_project(&reason)))
-                }
-            }
-        });
-        let read = &read.0;
-        (environment.system_properties().iter())
-            .filter(|(name, _)| {
-                (!host_owned(name) || read.contains(name.as_str()))
-                    && !LEFT_OUT.contains(&name.as_str())
-                    && !crate::secret_named(name)
-                    && !environment.unread_system_property(name)
-            })
-            .filter_map(|(name, value)| {
-                let channel = *self.inputs.jvm_channels.get(name)?;
-                (channel != crate::jvm_options::JVM_CONFIG)
-                    .then(|| (name.clone(), (value.clone(), channel)))
-            })
-            .collect()
-    }
-
-    /// Why [`Self::jvm_option_properties`] took every host-owned name into
-    /// the trace key, when it could not read the project's files, with the
-    /// paths in the project relative to it.
-    pub fn trace_key_unread(&self) -> Option<&str> {
-        self.inputs.pom_reads.get()?.1.as_deref()
-    }
-
-    /// `text` with the project directory's prefix taken off the paths in it.
-    fn within_project(&self, text: &str) -> String {
-        let mut text = text.to_string();
-        let canonical = std::fs::canonicalize(&self.project_root).ok();
-        for root in std::iter::once(&self.project_root).chain(canonical.as_ref()) {
-            let prefix = format!("{}{}", root.display(), std::path::MAIN_SEPARATOR);
-            text = text.replace(&prefix, "");
-        }
-        text
-    }
-
-    /// The text Maven reads besides the POMs, where a value may read a
-    /// system property: `.mvn/maven.config`, `.mvn/jvm.config`,
-    /// the `-D` values of the JVM in `environment`, of raeva's command line
-    /// and of `MAVEN_ARGS`, and the trace's arguments.
-    fn texts_maven_reads<'a>(&'a self, environment: &'a ModelEnvironment) -> Vec<&'a str> {
-        let jvm = (self.inputs.jvm_config_properties.values())
-            .chain(environment.system_properties().values());
-        (self.inputs.maven_config.iter())
-            .chain(self.inputs.jvm_config.iter())
-            .chain(jvm)
-            .chain(&self.inputs.command_line.defines)
-            .chain((self.plugin_trace().into_iter()).flat_map(|trace| &trace.args))
-            .map(String::as_str)
-            .collect()
-    }
-
-    /// The system properties `mvn`'s JVM takes from `.mvn/jvm.config` and
-    /// the argument and VM options files it names, as that channel sets
-    /// them, without the names the JVM, the `mvn` launcher or `MavenCli`
-    /// set over them ([`rv_maven_model::fixed_over_jvm_config`]).
-    pub fn jvm_config_properties(&self) -> &BTreeMap<String, String> {
-        &self.inputs.jvm_config_properties
-    }
-
     /// The environment of a model build for the platform `os`/`arch` and
     /// optional target `jdk`, in the selected Maven mode.
     pub fn model_environment(&self, os: &str, arch: &str, jdk: Option<&str>) -> ModelEnvironment {
-        (self.host.environment_for(os, arch, jdk)).with_maven_mode(self.lock.maven.mode)
+        (self.host.environment_for(os, arch, jdk))
+            .with_maven_release(self.lock.maven.release.clone())
+    }
+
+    /// Resolve for `release`, of the line the project selects, which raeva
+    /// has the data of: the selected release once raeva has read it, or
+    /// the one an existing lock records where the project names only the
+    /// line. Another line is refused, since the configuration was read as
+    /// the selected one.
+    pub fn set_maven_release(
+        &mut self,
+        release: rv_maven_model::MavenRelease,
+        source: crate::MavenModeSource,
+    ) -> Result<(), ConfigError> {
+        let selected = &self.lock.maven;
+        if release.mode() != selected.mode() {
+            return Err(ConfigError::Invalid {
+                origin: ConfigOrigin::ProjectConfig(self.project_config_path.clone()),
+                message: format!(
+                    "{source} is Maven {}, but raeva resolves this project as Maven {} ({}); \
+                     set maven = {} under [lock] in raeva.toml to resolve for the Maven that runs",
+                    release.version(),
+                    selected.mode(),
+                    selected.source,
+                    rv_maven_types::quoted(release.version()),
+                ),
+            });
+        }
+        let exact = selected.exact || !matches!(source, crate::MavenModeSource::Lock);
+        self.lock.maven = crate::MavenSelection {
+            release: release.clone(),
+            source,
+            exact,
+        };
+        self.host = self.host.clone().with_maven_release(release);
+        Ok(())
+    }
+
+    /// Resolve for the Maven a command runs, `release` as read from its
+    /// home `home`, over what raeva.toml or the wrapper selects: plugin
+    /// tables then follow the Maven that builds. Fails, naming both, where
+    /// it is of another line than the project selects.
+    pub fn select_launcher_maven(
+        &mut self,
+        release: rv_maven_model::MavenRelease,
+        home: &Path,
+    ) -> Result<(), ConfigError> {
+        self.set_maven_release(
+            release,
+            crate::MavenModeSource::Launcher(home.to_path_buf()),
+        )
     }
 
     /// This test configuration with `mirrors` as its mirrors, in
@@ -4271,7 +4188,6 @@ impl Config {
         let maven_data = MavenSettingsData {
             user_local_repository: None,
             maven_local_repository: None,
-            user_urls: repositories.iter().map(|repo| repo.url.clone()).collect(),
             repositories,
             defaults,
             requested: 0,
@@ -4303,6 +4219,7 @@ impl Config {
             plugins: None,
             inactive_profiles: Vec::new(),
             security,
+            cloud: CloudConfig::default(),
             paths,
             project_config_path: project_root.join("raeva.toml"),
             user_config_path: project_root.join("config.toml"),
@@ -4723,6 +4640,139 @@ fn parse_url_origin(raw: &str) -> Option<url::Url> {
     (matches!(url.scheme(), "http" | "https") && url.host_str().is_some()).then_some(url)
 }
 
+/// Whether `url` falls under one of `prefixes`, as
+/// [`SecurityConfig::allows_transitive_repo_url`] matches its allowlist,
+/// with a path that has no percent-encoded slash, backslash or dot.
+pub fn url_under(prefixes: &[String], url: &str) -> bool {
+    let Some(candidate) = parse_url_origin(url) else {
+        return false;
+    };
+    if encodes_a_separator(candidate.path()) {
+        return false;
+    }
+    (prefixes
+        .iter()
+        .filter_map(|prefix| parse_url_origin(prefix)))
+    .any(|allowed| url_origin_matches(&allowed, &candidate))
+}
+
+/// Whether the path of `url`, as parsed, has a percent-encoded slash,
+/// backslash or dot, which a server that decodes before it normalises
+/// would read as another path than the one matched.
+pub fn path_encodes_a_separator(url: &str) -> bool {
+    parse_url_origin(url).is_some_and(|url| encodes_a_separator(url.path()))
+}
+
+/// How deep [`encodes_a_separator`] decodes an encoding nested in itself.
+const MAX_ENCODING_LEVELS: usize = 4;
+
+/// Whether decoding `text` once or more, as a server or proxy might,
+/// yields a slash, backslash or dot it did not hold: `%2f`, `%5c` or `%2e`
+/// in either case, or such a code encoded again, as `%252f` or `%25%32f`,
+/// which the URL parser keeps as they are. A `%` without two hex digits
+/// after it, and bytes that are not UTF-8, count too at any level, since
+/// decoders differ on what they read there (`%u002f`, `%c0%af`). So does
+/// an encoding nested more than [`MAX_ENCODING_LEVELS`] deep, which no
+/// real URL holds: each level costs a pass over the whole text.
+fn encodes_a_separator(text: &str) -> bool {
+    let separators = |bytes: &[u8]| {
+        (bytes.iter())
+            .filter(|byte| matches!(byte, b'/' | b'\\' | b'.'))
+            .count()
+    };
+    let plain = separators(text.as_bytes());
+    let mut bytes = text.as_bytes().to_vec();
+    for _ in 0..=MAX_ENCODING_LEVELS {
+        let Some(decoded) = percent_decode(&bytes) else {
+            return true;
+        };
+        if separators(&decoded) > plain || std::str::from_utf8(&decoded).is_err() {
+            return true;
+        }
+        if decoded.len() == bytes.len() {
+            return false;
+        }
+        bytes = decoded;
+    }
+    true
+}
+
+/// `bytes` with each `%` and two hex digits replaced by the byte they
+/// name, or `None` when a `%` has no two hex digits after it.
+fn percent_decode(bytes: &[u8]) -> Option<Vec<u8>> {
+    let hex = |byte: u8| char::from(byte).to_digit(16);
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'%'
+            && let (Some(high), Some(low)) = (
+                bytes.get(at + 1).and_then(|byte| hex(*byte)),
+                bytes.get(at + 2).and_then(|byte| hex(*byte)),
+            )
+        {
+            decoded.push((high * 16 + low) as u8);
+            at += 3;
+        } else if bytes[at] == b'%' {
+            return None;
+        } else {
+            decoded.push(bytes[at]);
+            at += 1;
+        }
+    }
+    Some(decoded)
+}
+
+/// Refuse an `[[auth]]` entry that names neither the repository it is for
+/// nor where it may be sent, and a `urls` value that is not a plain HTTP(S)
+/// URL.
+fn check_auth_entries(
+    entries: Option<&[AuthConfig]>,
+    origin: &ConfigOrigin,
+) -> Result<(), ConfigError> {
+    for (index, entry) in entries.into_iter().flatten().enumerate() {
+        let invalid = |message: String| ConfigError::Invalid {
+            origin: origin.clone(),
+            message: format!("[[auth]] entry {}: {message}", index + 1),
+        };
+        if entry.id.is_none() && entry.urls.is_empty() {
+            return Err(invalid(
+                "it has neither an id nor urls; give it the id of the repository or mirror it \
+                 is for, or list where it may be sent, as urls = [\"https://repo.example/maven/\"]"
+                    .to_string(),
+            ));
+        }
+        for url in &entry.urls {
+            // The URL parser drops tabs and newlines, so `$\t{` would pass
+            // as `${`.
+            let plain =
+                !url.contains("${") && !(url.chars()).any(|c| c.is_whitespace() || c.is_control());
+            let rule = match plain.then(|| parse_url_origin(url)).flatten() {
+                None => "is not an http or https URL with a host",
+                // Any `@`: the parser drops an empty username and reads
+                // `user:1234/x@host` as a host and port.
+                Some(_) if url.contains('@') => {
+                    "has an @, as a username or password would; those belong in the entry's \
+                     fields"
+                }
+                Some(parsed) if parsed.query().is_some() || parsed.fragment().is_some() => {
+                    "has a query or fragment"
+                }
+                Some(_) if encodes_a_separator(url) => {
+                    "has a percent-encoded slash, backslash or dot, or an encoding a server may \
+                     read another way (a % that starts none, bytes that are not UTF-8, a code \
+                     encoded more than four times over), which could decode into another path"
+                }
+                Some(_) => continue,
+            };
+            return Err(invalid(format!(
+                "urls value {} {rule}",
+                rv_maven_types::bounded(&crate::redact_url(url))
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Match the parsed origin and a path prefix aligned to a segment boundary.
 fn url_origin_matches(allowed: &url::Url, candidate: &url::Url) -> bool {
     if allowed.origin() != candidate.origin() {
@@ -5101,8 +5151,7 @@ mod tests {
     }
 
     /// A mirror of no repository only names an origin a proxied redirect
-    /// may reach: no repository goes to it, and the credentials that the
-    /// user's own endpoints unlock stay off it.
+    /// may reach: no repository goes to it.
     #[test]
     fn a_mirror_of_no_repository_only_names_a_redirect_origin() {
         with_homes(|home, project| {
@@ -5121,8 +5170,6 @@ mod tests {
             );
             let config = Config::load(project).unwrap();
             assert!(config.mirrors().is_empty());
-            let endpoints = config.user_endpoint_urls();
-            assert!(!endpoints.iter().any(|url| url == storage || url == blank));
             assert_eq!(config.redirect_origins(), [storage, blank]);
         });
     }
@@ -5169,20 +5216,230 @@ mod tests {
                 config.redirect_origins(),
                 ["https://storage-a.example/", "https://storage-b.example/"]
             );
-            assert!(!(config.user_endpoint_urls().iter()).any(|url| {
-                url.starts_with("https://settings.example/m")
-                    || url.starts_with("https://settings.example/d2")
-                    || url.starts_with("https://user.example/m2")
-            }));
         });
     }
 
+    /// An `[[auth]]` entry names its repository's id or the URLs it may go
+    /// to, and each URL is a plain HTTP(S) URL: no expression, userinfo,
+    /// query or fragment, and no other scheme. An entry with an id may list
+    /// URLs too.
+    #[test]
+    fn an_auth_entry_names_where_it_goes() {
+        with_homes(|home, project| {
+            for (entry, refused) in [
+                ("id = 'corp'\ntoken = 't'\n", None),
+                (
+                    "id = 'corp'\ntoken = 't'\nurls = ['https://h/maven']\n",
+                    None,
+                ),
+                ("token = 't'\nurls = ['https://H:443/maven/']\n", None),
+                ("token = 't'\n", Some("neither an id nor urls")),
+                ("token = 't'\nurls = []\n", Some("urls lists no URL")),
+                (
+                    "id = 'corp'\ntoken = 't'\nurls = []\n",
+                    Some("urls lists no URL"),
+                ),
+                (
+                    "token = 't'\nurls = [\"https://h/a\\u00A0b/\"]\n",
+                    Some("not an http or https URL"),
+                ),
+                (
+                    "token = 't'\nurls = [\"https://h/a\\u2003b/\"]\n",
+                    Some("not an http or https URL"),
+                ),
+                (
+                    "token = 't'\nurls = ['https://h/${p}/']\n",
+                    Some("not an http or https URL"),
+                ),
+                (
+                    "token = 't'\nurls = ['ftp://h/maven/']\n",
+                    Some("not an http or https URL"),
+                ),
+                (
+                    "token = 't'\nurls = ['/maven/']\n",
+                    Some("not an http or https URL"),
+                ),
+                (
+                    "token = 't'\nurls = ['https://u@h/maven/']\n",
+                    Some("username or password"),
+                ),
+                (
+                    "token = 't'\nurls = ['https://@h/maven/']\n",
+                    Some("username or password"),
+                ),
+                (
+                    "token = 't'\nurls = ['https://:@h/maven/']\n",
+                    Some("username or password"),
+                ),
+                (
+                    "token = 't'\nurls = ['https://user:1234/x@h/maven/']\n",
+                    Some("username or password"),
+                ),
+                (
+                    "token = 't'\nurls = [\"https://h/$\\t{p}/\"]\n",
+                    Some("not an http or https URL"),
+                ),
+                (
+                    "token = 't'\nurls = ['https://h/maven/#f']\n",
+                    Some("query or fragment"),
+                ),
+                (
+                    "token = 't'\nurls = ['https://h/maven%2f/']\n",
+                    Some("percent-encoded"),
+                ),
+                (
+                    "token = 't'\nurls = ['https://h/maven%5C/']\n",
+                    Some("percent-encoded"),
+                ),
+                (
+                    "id = 'corp'\ntoken = 't'\nurls = ['https://h/a%2Eb/']\n",
+                    Some("percent-encoded"),
+                ),
+                (
+                    "token = 't'\nurls = ['https://h/maven%252f/']\n",
+                    Some("percent-encoded"),
+                ),
+                (
+                    "token = 't'\nurls = ['https://h/maven%25%32F/']\n",
+                    Some("percent-encoded"),
+                ),
+                (
+                    "token = 't'\nurls = ['https://h/maven%u002f/']\n",
+                    Some("percent-encoded"),
+                ),
+                ("token = 't'\nurls = ['https://h/a%20b/']\n", None),
+                // A space encoded four times over is read; once more is not.
+                ("token = 't'\nurls = ['https://h/a%25252520b/']\n", None),
+                (
+                    "token = 't'\nurls = ['https://h/a%2525252520b/']\n",
+                    Some("encoded more than four times"),
+                ),
+                (
+                    "id = 'corp'\ntoken = 't'\nurls = ['https://h/?q']\n",
+                    Some("query or fragment"),
+                ),
+            ] {
+                fs::write(home.join("config.toml"), format!("[[auth]]\n{entry}")).unwrap();
+                match (Config::load(project), refused) {
+                    (Ok(_), None) => {}
+                    (Err(err), Some(says)) => {
+                        let message = err.to_string();
+                        assert!(message.contains(says), "{entry}: {message}");
+                        // The file's parser names the line of an empty list.
+                        let place = match says {
+                            "urls lists no URL" => "config.toml: line ",
+                            _ => "[[auth]] entry 1",
+                        };
+                        assert!(message.contains(place), "{entry}: {message}");
+                    }
+                    (result, _) => panic!("{entry}: {:?}", result.err()),
+                }
+            }
+        });
+    }
+
+    /// A refused `urls` value is quoted cut short: it may be a megabyte.
+    #[test]
+    fn a_long_refused_auth_url_is_quoted_cut_short() {
+        with_homes(|home, project| {
+            let url = format!("https://h/maven/%{}20b/", "25".repeat(512 * 1024));
+            fs::write(
+                home.join("config.toml"),
+                format!("[[auth]]\ntoken = 't'\nurls = ['{url}']\n"),
+            )
+            .unwrap();
+            let message = Config::load(project).unwrap_err().to_string();
+            assert!(
+                message.contains("encoded more than four times"),
+                "{}",
+                &message[..200]
+            );
+            assert!(message.len() < 4096, "{} bytes", message.len());
+        });
+    }
+
+    /// Each level of an encoding nested in itself is a pass over the whole
+    /// URL; a megabyte of `%25` took hours to read before the depth was
+    /// bounded.
+    #[test]
+    fn an_encoding_nested_without_end_is_refused_after_a_few_passes() {
+        let url = format!("https://h/maven/%{}20b", "25".repeat(512 * 1024));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let listed = vec!["https://h/maven/".to_string()];
+            let _ = sender.send(super::url_under(&listed, &url));
+        });
+        let taken = receiver.recv_timeout(std::time::Duration::from_secs(60));
+        assert_eq!(taken, Ok(false));
+    }
+
+    #[test]
+    fn a_listed_url_takes_itself_and_what_continues_it_at_a_slash() {
+        let listed = |prefix: &str| vec![prefix.to_string()];
+        for (prefix, url, takes) in [
+            ("https://h/maven", "https://h/maven", true),
+            ("https://h/maven", "https://h/maven/x", true),
+            ("https://h/maven", "https://h/maven-x", false),
+            ("https://h/maven/", "https://h/maven", false),
+            ("https://h/maven/", "https://H:443/maven/x?q", true),
+            ("https://h/maven/", "http://h/maven/x", false),
+            ("https://h/maven/", "https://h.other/maven/x", false),
+            ("https://h/maven/", "https://h/maven/../x", false),
+            // The parser resolves a segment that is only an encoded dot.
+            ("https://h/maven/", "https://h/maven/%2e%2e/x", false),
+            ("https://h/", "https://h/maven/%2e%2e/x", true),
+            ("https://h/maven/", "https://h/maven/..%2fx", false),
+            ("https://h/maven/", "https://h/maven/a%2Fb", false),
+            ("https://h/maven/", "https://h/maven/a%5cb", false),
+            ("https://h/maven/", "https://h/maven/a%5Cb", false),
+            ("https://h/maven/", "https://h/maven/a%2eb", false),
+            ("https://h/maven/", "https://h/maven/a%2Eb", false),
+            ("https://h/maven/", "https://h/maven/a%252fb", false),
+            ("https://h/maven/", "https://h/maven/a%25252Fb", false),
+            ("https://h/maven/", "https://h/maven/a%25%32fb", false),
+            ("https://h/maven/", "https://h/maven/a%252%66b", false),
+            ("https://h/maven/", "https://h/maven/a%25%3252fb", false),
+            ("https://h/maven/", "https://h/maven/a%25%35%43b", false),
+            ("https://h/maven/", "https://h/maven/a%25%32%45b", false),
+            // A stray `%` before what decodes to a code: a lenient decoder
+            // reads `%2f`.
+            ("https://h/maven/", "https://h/maven/a%2%66b", false),
+            // An encoded percent sign before `2f` is refused too.
+            ("https://h/maven/", "https://h/maven/50%252foo", false),
+            ("https://h/maven/", "https://h/maven/a%20b", true),
+            ("https://h/maven/", "https://h/maven/a%41%2b%C3%A9b", true),
+            // A `%` that starts no encoding, at any level, and bytes that
+            // are not UTF-8.
+            ("https://h/maven/", "https://h/maven/a%25b", false),
+            ("https://h/maven/", "https://h/maven/a%u002fb", false),
+            ("https://h/maven/", "https://h/maven/a%252%fb", false),
+            ("https://h/maven/", "https://h/maven/a%c0%afb", false),
+            ("https://h/maven/", "https://h/maven/a.b/c", true),
+        ] {
+            assert_eq!(
+                super::url_under(&listed(prefix), url),
+                takes,
+                "{prefix} {url}"
+            );
+        }
+        // What the parser sends: it decodes no percent sign and resolves
+        // only a segment that is wholly an encoded dot.
+        for (url, path) in [
+            ("https://h/maven/a%252fb", "/maven/a%252fb"),
+            ("https://h/maven/..%2fx", "/maven/..%2fx"),
+            ("https://h/maven/%2e%2E/x", "/x"),
+            ("https://h/maven/a%u002fb", "/maven/a%u002fb"),
+        ] {
+            assert_eq!(url::Url::parse(url).unwrap().path(), path, "{url}");
+        }
+    }
+
     /// A settings file `.mvn/maven.config` names is the project's choice: its
-    /// repositories and mirrors get no `[[auth]]` entry without an id, and
-    /// its `<localRepository>` is not where export-m2 writes.
+    /// repositories are searched, and its `<localRepository>` is not where
+    /// export-m2 writes.
     #[test]
     fn a_settings_file_the_project_names_is_not_the_users() {
-        with_homes(|home, project| {
+        with_homes(|_, project| {
             fs::create_dir_all(project.join(".mvn")).unwrap();
             fs::write(
                 project.join(".mvn/maven.config"),
@@ -5200,21 +5457,7 @@ mod tests {
                  </settings>",
             )
             .unwrap();
-            fs::write(
-                home.join("config.toml"),
-                "[[mirrors]]\nid = 'own'\nurl = 'https://user.example/m/'\nmirror_of = ['third']\n",
-            )
-            .unwrap();
             let config = Config::load(project).unwrap();
-            let urls = config.user_endpoint_urls();
-            assert!(
-                urls.iter().any(|url| url == "https://user.example/m/"),
-                "{urls:?}"
-            );
-            assert!(
-                !urls.iter().any(|url| url.contains("team.example")),
-                "{urls:?}"
-            );
             assert!(
                 config
                     .repositories()
@@ -5324,17 +5567,6 @@ mod tests {
                 (1, 1, 1)
             );
             assert_eq!(
-                config.user_endpoint_urls(),
-                [
-                    "https://user.example/r/",
-                    "https://settings.example/r/",
-                    "https://settings.example/shared/",
-                    "https://user.example/m/",
-                    "https://settings.example/m/",
-                    crate::RepoConfig::maven_central().url.as_str(),
-                ]
-            );
-            assert_eq!(
                 config.user_local_repository(),
                 Some(Path::new("/settings/m2"))
             );
@@ -5439,10 +5671,6 @@ mod tests {
             assert_eq!(ids(repositories, |r| &r.id), ["corp", "central"]);
             assert_eq!(repositories[1].url, "https://central.example/m2/");
             assert!(config.default_repositories().is_empty());
-            assert_eq!(
-                config.user_endpoint_urls(),
-                ["https://corp.example/m2/", "https://central.example/m2/"]
-            );
 
             fs::write(
                 project.join("raeva.toml"),
@@ -5704,14 +5932,6 @@ mod tests {
                 let config = load("3.10", cli, file, env, jvm_value).unwrap();
                 let expected = expected.map(|(url, origin)| (url.to_string(), origin.to_string()));
                 assert_eq!(central(&config), expected, "{cli:?} {file:?} {env:?}");
-                // Only a Central the user chose gets the user's credentials.
-                let user_chose = cli.is_some() || (file.is_none() && env.is_some());
-                let url = &config.default_repositories()[0].url;
-                assert_eq!(
-                    config.user_endpoint_urls().contains(url),
-                    expected.is_none() || user_chose,
-                    "{cli:?} {file:?} {env:?}"
-                );
                 if expected.is_none() {
                     assert_eq!(
                         config.default_repositories()[0].url,
@@ -5815,6 +6035,31 @@ mod tests {
                 assert!(error.to_string().contains("not UTF-8"), "{error}");
             }
         });
+    }
+
+    /// A key that is no plain name shows none of its text, in any table.
+    #[test]
+    fn a_key_that_is_no_plain_name_shows_none_of_its_text() {
+        for key in [
+            "https://ci:pw spaced@[bad/",
+            "https:ci:pw spaced@host/",
+            "mailto:ci@example.org?subject=pw spaced",
+            "file:/r?token=pw spaced",
+        ] {
+            for table in ["", "[network]\n", "[lock]\n"] {
+                let error = |key: &str| {
+                    let text = format!("{table}\"{key}\" = 1\n");
+                    let origin = ConfigOrigin::ProjectConfig(Path::new("raeva.toml").to_path_buf());
+                    super::parse_toml::<ConfigFile>(&text, origin)
+                        .unwrap_err()
+                        .to_string()
+                };
+                let shown = error(key);
+                assert!(shown.contains("not a plain name"), "{key}: {shown}");
+                // A key of other text and the same length reads the same.
+                assert_eq!(shown, error(&"~".repeat(key.chars().count())), "{key}");
+            }
+        }
     }
 
     #[test]
@@ -5929,6 +6174,46 @@ mod tests {
                     ),
                 ),
                 (
+                    "[network]\n\"https://ci:pw spaced@[bad/\" = 1\n",
+                    none,
+                    format!(
+                        "invalid project config {}: line 2: unknown field: a key that is not a \
+                         plain name, 26 characters, expected one of `timeout`, `retries`, \
+                         `concurrency`, `low_speed_limit`, `low_speed_time`",
+                        raeva_toml.display()
+                    ),
+                ),
+                (
+                    "[network]\n\"https:ci:pw spaced@host/\" = 1\n",
+                    none,
+                    format!(
+                        "invalid project config {}: line 2: unknown field: a key that is not a \
+                         plain name, 24 characters, expected one of `timeout`, `retries`, \
+                         `concurrency`, `low_speed_limit`, `low_speed_time`",
+                        raeva_toml.display()
+                    ),
+                ),
+                (
+                    "[network]\n\"mailto:ci@example.org?subject=pw spaced\" = 1\n",
+                    none,
+                    format!(
+                        "invalid project config {}: line 2: unknown field: a key that is not a \
+                         plain name, 39 characters, expected one of `timeout`, `retries`, \
+                         `concurrency`, `low_speed_limit`, `low_speed_time`",
+                        raeva_toml.display()
+                    ),
+                ),
+                (
+                    "[network]\n\"file:/r?token=pw spaced\" = 1\n",
+                    none,
+                    format!(
+                        "invalid project config {}: line 2: unknown field: a key that is not a \
+                         plain name, 23 characters, expected one of `timeout`, `retries`, \
+                         `concurrency`, `low_speed_limit`, `low_speed_time`",
+                        raeva_toml.display()
+                    ),
+                ),
+                (
                     "# comment\n[network\ntimeout = 3\n",
                     none,
                     format!(
@@ -5940,7 +6225,8 @@ mod tests {
                     "[network]\n\"\\u001b[2J\" = 1\n",
                     none,
                     format!(
-                        "invalid project config {}: line 2: unknown field `\\u{{1b}}[2J`",
+                        "invalid project config {}: line 2: unknown field: a key that is not a \
+                         plain name, 4 characters",
                         raeva_toml.display()
                     ),
                 ),
@@ -7924,24 +8210,6 @@ mod tests {
         });
     }
 
-    /// A value encodes as the JSON array of plain strings it hashed as
-    /// before `.mvn/jvm.config` was read; a jvm.config value encodes apart.
-    #[test]
-    fn property_inputs_keep_the_old_encoding_without_jvm_config() {
-        use super::{PropertyInput, PropertyInputs};
-        let value = |text: &str| Some(PropertyInput::Value(text.to_string()));
-        let inputs = PropertyInputs(vec![value("2.0"), None]);
-        assert_eq!(inputs.hash_value().as_deref(), Some(r#"["2.0",null]"#));
-        assert!(inputs.defined());
-        let jvm = PropertyInputs(vec![Some(PropertyInput::JvmConfig("2.0".to_string()))]);
-        assert_eq!(
-            jvm.hash_value().as_deref(),
-            Some(r#"[{".mvn/jvm.config":"2.0"}]"#)
-        );
-        assert!(jvm.is_set() && !jvm.defined());
-        assert_eq!(PropertyInputs(vec![None, None]).hash_value(), None);
-    }
-
     #[test]
     fn target_property_encodings_do_not_alias_literal_vector_or_joined_text() {
         with_homes(|home, project| {
@@ -7954,8 +8222,9 @@ mod tests {
             let varying = config.user_property_inputs(&names)["flag"]
                 .hash_value()
                 .unwrap();
-            let values: Vec<Option<String>> = (0..6)
-                .flat_map(|_| [Some("17".to_string()), Some("21".to_string())])
+            let values: Vec<Option<super::PropertyInput>> = (0..6)
+                .flat_map(|_| ["17", "21"])
+                .map(|value| Some(super::PropertyInput::Value(value.to_string())))
                 .collect();
             let literal = serde_json::to_string(&values).unwrap();
             fs::write(&path, format!("-Dflag={literal}\n")).unwrap();
@@ -8176,6 +8445,7 @@ mod tests {
 
     /// Maven takes a relative local repository from the directory it runs
     /// in, not the project's, and reads the rule files below it there.
+    // Climbs to `/` and down to the home; on Windows the two may lie on other drives.
     #[cfg(unix)]
     #[test]
     fn a_relative_local_repository_holds_rule_files_below_the_working_directory() {

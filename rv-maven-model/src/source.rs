@@ -143,7 +143,7 @@ pub trait ModelSource: Sync {
         std::future::ready(None)
     }
 
-    /// What Maven 3.9's session model cache holds for `bom`: the
+    /// What Maven's session model cache holds for `bom`: the
     /// contribution of the first build of its coordinates, whatever the
     /// importer and its context, if `fits` accepts it. The builder takes it
     /// before [`ModelSource::reuse_import`], as that would; `fits` refuses

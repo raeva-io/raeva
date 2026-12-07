@@ -60,6 +60,138 @@ fn a_maven_310_wrapper_is_recorded_and_frozen_refuses_the_other_line() {
     assert_eq!(fs::read(&lock_path).expect("lock"), maven39);
 }
 
+/// A patch release that builds models or graphs otherwise than the one raeva
+/// carries for its line, such as 3.9.6, changes the configuration hash, so
+/// `--frozen` refuses the lock and a plain sync resolves again; one that
+/// differs only in picking plugins, such as 3.9.16, keeps the lock.
+#[test]
+fn a_release_that_builds_otherwise_resolves_again() {
+    let project = Project::synced();
+    let lock_path = project.root().join("raeva.lock");
+    let maven39 = fs::read(&lock_path).expect("lock");
+    write_wrapper(&project, "3.9.16");
+    assert_success(
+        &project.raeva(&["sync", "--frozen", "--offline"]),
+        "frozen lock under 3.9.16",
+    );
+    write_wrapper(&project, "3.9.6");
+    let frozen = project.raeva(&["sync", "--frozen", "--offline"]);
+    assert_status(&frozen, 7, "frozen lock under 3.9.6");
+    assert_success(&project.raeva(&["sync", "--offline"]), "sync under 3.9.6");
+    assert_success(
+        &project.raeva(&["sync", "--frozen", "--offline"]),
+        "frozen lock resolved under 3.9.6",
+    );
+    assert_ne!(fs::read(&lock_path).expect("lock"), maven39);
+
+    write_wrapper(&project, "3.10.0");
+    assert_success(&project.raeva(&["sync", "--offline"]), "sync under 3.10.0");
+    write_wrapper(&project, "3.10.1");
+    let frozen = project.raeva(&["sync", "--frozen", "--offline"]);
+    assert_status(&frozen, 7, "frozen 3.10.0 lock under 3.10.1");
+}
+
+/// A dependency POM that reads `${maven.version}`, in a version or in a
+/// profile condition, ties the lock to the exact release, even between
+/// releases that otherwise share it, such as 3.9.12 and 3.9.16.
+#[test]
+fn a_dependency_reading_the_maven_version_ties_the_lock_to_the_release() {
+    let reads = "<dependencies><dependency><groupId>org.test</groupId><artifactId>tool</artifactId>\
+                 <version>${maven.version}</version></dependency></dependencies>";
+    let activates = "<profiles><profile><id>new</id><activation><property>\
+                     <name>maven.version</name><value>3.9.16</value></property></activation>\
+                     <dependencies><dependency><groupId>org.test</groupId><artifactId>tool\
+                     </artifactId><version>3.9.16</version></dependency></dependencies>\
+                     </profile></profiles>";
+    for (case, body) in [("version", reads), ("condition", activates)] {
+        let project = Project::with(&[(
+            "pom.xml",
+            r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.test</groupId><artifactId>root</artifactId><version>1</version>
+  <repositories>
+    <repository><id>project-local</id><url>file://${project.basedir}/repository/</url></repository>
+  </repositories>
+  <dependencies>
+    <dependency><groupId>org.test</groupId><artifactId>dep</artifactId><version>1</version></dependency>
+  </dependencies>
+</project>
+"#,
+        )]);
+        for version in ["3.9.12", "3.9.16"] {
+            project.publish(&format!("org.test:tool:{version}"), "");
+        }
+        project.publish("org.test:dep:1", body);
+        let lock_path = project.root().join("raeva.lock");
+        write_wrapper(&project, "3.9.16");
+        assert_success(&project.raeva(&["sync", "--offline"]), case);
+        let lock = fs::read_to_string(&lock_path).expect("lock");
+        assert!(lock.contains("org.test:tool:3.9.16"), "{case}: {lock}");
+        write_wrapper(&project, "3.9.12");
+        let frozen = project.raeva(&["sync", "--frozen", "--offline"]);
+        assert_status(
+            &frozen,
+            7,
+            &format!("{case}: frozen 3.9.16 lock under 3.9.12"),
+        );
+        assert_success(&project.raeva(&["sync", "--offline"]), case);
+        let lock = fs::read_to_string(&lock_path).expect("lock");
+        assert_eq!(
+            lock.contains("org.test:tool:3.9.12"),
+            case == "version",
+            "{case}: {lock}"
+        );
+        assert!(!lock.contains("org.test:tool:3.9.16"), "{case}: {lock}");
+    }
+}
+
+/// Under Maven 3.9.0 raeva locks the dependencies, but refuses to lock the
+/// plugins of the build, naming 3.9.1.
+#[test]
+fn maven_3_9_0_locks_dependencies_but_no_build() {
+    let project = Project::synced();
+    write_wrapper(&project, "3.9.0");
+    assert_success(&project.raeva(&["sync", "--offline"]), "dependency sync");
+    fs::write(
+        project.root().join("raeva.toml"),
+        "[plugins]\nlock = true\n",
+    )
+    .expect("toml");
+    let refused = project.raeva(&["sync", "--offline"]);
+    assert_status(&refused, 3, "plugin locking under 3.9.0");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("selects Maven 3.9.0: Maven 3.9.0 orders some versions")
+            && stderr.contains("Maven 3.9.1 is the first release whose build raeva locks"),
+        "{stderr}"
+    );
+}
+
+/// In the 3.10 mode `maven.model.dependencyInterpolation.full` decides how
+/// every dependency's POM is read, so a lock records its value and
+/// `--frozen` refuses the lock once it changes.
+#[test]
+fn a_changed_full_interpolation_switch_resolves_again() {
+    let project = Project::synced();
+    fs::write(
+        project.root().join("raeva.toml"),
+        "[lock]\nmaven = \"3.10\"\n",
+    )
+    .expect("toml");
+    let config = project.root().join(".mvn/maven.config");
+    fs::create_dir_all(config.parent().unwrap()).expect("mvn dir");
+    fs::write(
+        &config,
+        "-Dmaven.model.dependencyInterpolation.full=false\n",
+    )
+    .expect("config");
+    assert_success(&project.raeva(&["sync", "--offline"]), "sync");
+    assert_success(&project.raeva(&["sync", "--frozen", "--offline"]), "frozen");
+    fs::write(&config, "-Dmaven.model.dependencyInterpolation.full=true\n").expect("config");
+    let frozen = project.raeva(&["sync", "--frozen", "--offline"]);
+    assert_status(&frozen, 7, "frozen lock with the switch changed");
+}
+
 /// A lock whose `maven` line names another line than the configuration's
 /// is refused, though its `config_hash` matches, and a plain sync rewrites
 /// it.
@@ -236,8 +368,16 @@ fn the_maven_line_decides_the_locked_graph() {
         )
     );
     assert_eq!(
-        locked("3.10"),
+        locked("3.10.0"),
         ("3.10".to_string(), with(&["a:1", "b:1", "lib:1.0", "x:2"]))
+    );
+    // From 3.10.1, which the line follows, the range's subtree is read.
+    assert_eq!(
+        locked("3.10"),
+        (
+            "3.10".to_string(),
+            with(&["a:1", "b:1", "lib:1.0", "new:1", "x:2"])
+        )
     );
 }
 

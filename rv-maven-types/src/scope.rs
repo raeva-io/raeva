@@ -130,6 +130,13 @@ pub fn encode_lock_text<'a>(text: &'a str) -> std::borrow::Cow<'a, str> {
     encoded.into()
 }
 
+/// How a plugin set's coordinate in raeva.lock spells a processor path's
+/// type: as [`encode_lock_text`] does, with `:`, which separates the
+/// coordinate's parts, percent-encoded too.
+pub fn encode_coordinate_text(text: &str) -> String {
+    encode_lock_text(text).replace(':', "%3A")
+}
+
 /// [`encode_lock_text`] undone, or `None` for a `%` that is not followed by
 /// two hex digits or bytes that are not UTF-8. Another spelling of the same
 /// text decodes too; a reader compares the text encoded again.

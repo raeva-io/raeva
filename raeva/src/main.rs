@@ -10,11 +10,20 @@ mod commands;
 mod dispatch;
 mod error;
 mod output;
+mod restore;
 mod session;
 
 use std::process::ExitCode;
 
 use clap_complete::CompleteEnv;
+
+/// The docs of this release, which messages link to: a binary install has
+/// no copy.
+const DOCS: &str = concat!(
+    "https://github.com/raeva-io/raeva/blob/v",
+    env!("CARGO_PKG_VERSION"),
+    "/docs/"
+);
 
 /// The stack of the thread that runs the CLI and of each runtime thread. A
 /// main thread has 1 MiB on Windows and `ulimit -s` elsewhere, and tokio's
@@ -90,6 +99,9 @@ fn run() -> ExitCode {
         return error::ExitStatus::Startup.into();
     }
 
+    // One command is one run: what its lines say of a host holds for all
+    // of its clients.
+    rv_repo::Heard::share();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .thread_stack_size(STACK_SIZE)
         .enable_all()
@@ -102,29 +114,51 @@ fn run() -> ExitCode {
         }
     };
 
+    // The select below sees a signal only when the command awaits, and
+    // building a costly model does not, so a watcher on a worker thread
+    // ends the process when the command has not stopped a second after it,
+    // putting back the project files the command owes first, or exits 0
+    // once the command has kept what it wrote.
+    runtime.spawn(async {
+        let (code, said) = stopped().await;
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let Some(notes) = restore::stop() else {
+            std::process::exit(0);
+        };
+        say(&format!("\n{said}"));
+        for note in notes {
+            say(note);
+        }
+        std::process::exit(code.into());
+    });
+
     let outcome = runtime.block_on(async {
         // On Ctrl-C or SIGTERM, drop the in-flight main future so tokio
         // cancels its tasks and RAII guards (file locks, temp files, SQLite
         // WAL) get a chance to run. A brief grace window after the runtime
-        // stops lets those drops complete before we exit.
+        // stops lets those drops complete before we exit. A command that
+        // has kept what it wrote finishes instead.
+        let command = dispatch::raeva();
+        tokio::pin!(command);
         tokio::select! {
             biased;
-            result = dispatch::raeva() => Ok(result),
-            _ = tokio::signal::ctrl_c() => {
-                eprintln!("\nInterrupted.");
-                Err(130)
-            }
-            () = terminated() => {
-                eprintln!("\nTerminated.");
-                Err(143)
-            }
+            result = &mut command => Ok(result),
+            (code, said) = stopped() => match restore::kept() {
+                true => Ok(command.await),
+                false => {
+                    say(&format!("\n{said}"));
+                    Err(code)
+                }
+            },
         }
     });
+    restore::settle();
 
     let (result, output, session) = match outcome {
         Ok(finished) => finished,
         Err(code) => {
             runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+            restore::settle();
             return ExitCode::from(code);
         }
     };
@@ -134,7 +168,36 @@ fn run() -> ExitCode {
     output.finish(result, &hints)
 }
 
-/// Resolves on SIGTERM, which CI runners and `timeout` send to cancel a job.
+/// Print `line` on stderr. eprintln! panics when stderr is closed, and a
+/// watcher that panics would not end the process.
+fn say(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
+/// The status and the line of the first Ctrl-C or SIGTERM.
+async fn stopped() -> (u8, &'static str) {
+    tokio::select! {
+        () = interrupted() => (130, "Interrupted."),
+        () = terminated() => (143, "Terminated."),
+    }
+}
+
+/// Resolves on Ctrl-C, except while a Maven `raeva mvn` runs, which gets it
+/// too and which raeva waits for.
+async fn interrupted() {
+    loop {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+        if !commands::mvn::maven_in_foreground() {
+            return;
+        }
+    }
+}
+
+/// Resolves on SIGTERM, which CI runners and `timeout` send to cancel a job,
+/// except while a Maven `raeva mvn` runs, which raeva passes it on to.
 /// Never resolves where SIGTERM cannot be caught.
 async fn terminated() {
     #[cfg(unix)]
@@ -142,8 +205,10 @@ async fn terminated() {
         use tokio::signal::unix::{SignalKind, signal};
         match signal(SignalKind::terminate()) {
             Ok(mut term) => {
-                if term.recv().await.is_some() {
-                    return;
+                while term.recv().await.is_some() {
+                    if !commands::mvn::maven_in_foreground() {
+                        return;
+                    }
                 }
             }
             Err(err) => eprintln!(

@@ -24,16 +24,57 @@ Known differences:
   (`test-fixtures/maven-modes`), and applies when `[lock] maven` or the
   Maven wrapper selects 3.10. The tested projects resolve the same either
   way, but a constructed graph with evictions and relocations can differ. Maven 3.10 with
-  `-Daether.dependencyCollector.impl=df` gives the 3.9 result.
+  `-Daether.dependencyCollector.impl=df` collects depth-first as 3.9 does,
+  though a range whose versions relocate can still resolve otherwise.
+- Raeva models Maven 3.9.16 and 3.10.2, the newest release of each line,
+  and of another release of their line it reads the lifecycle bindings and the super POM from its jars and
+  follows the changes
+  [Configuration](configuration.md#maven-line-and-release) lists, checked
+  against Maven 3.9.0 to 3.10.2 with `test-fixtures/maven-releases`. It
+  refuses what a release reads in a way it does not follow, listed there
+  too. Other patch releases still differ where Maven fails and raeva does
+  not: `#` comments in `.mvn/maven.config` before 3.9.3, a `<jdk>` range
+  Maven cannot parse before 3.9.8, and in Maven 3.10.0, or 3.10.1 and
+  later, some `LATEST` and `RELEASE` dependencies in a repository that
+  serves only snapshots, which raeva resolves as Maven 3.9 does. Before
+  3.9.10 a project version with an undefined `${...}` builds, which raeva
+  refuses. Maven 3.9.0 alone orders some versions and reads some `-D`
+  values otherwise than 3.9.1 and later: raeva locks its dependencies as
+  3.9.1 resolves them, and refuses to lock its build.
+- Rare inputs where an older patch release reads otherwise than raeva:
+  - Before 3.9.7 a `-Dos.name`, `-Dos.arch` or `-Dos.version` reaches the
+    `<os>` conditions of dependency POMs in raeva, but not in Maven, which
+    reads the JVM's own values there too.
+  - Before 3.9.7 a `-Dpath.separator` decides the `dos` family of an `<os>`
+    condition in raeva, but not in Maven.
+  - Before 3.9.7 a `-Dos.name` on Windows skips the check that the
+    Windows edition is one raeva knows, though Maven reads the JVM's name.
+  - From 3.10.1, `-Dmaven.model.dependencyInterpolation.full` set to
+    different values in `.mvn/maven.config` and `.mvn/jvm.config` counts as
+    `true` in raeva when either says `true`; Maven reads one of the two.
+  - Before 3.9.2, which expands no `-D`, a `-D` whose `${...}` reads a
+    property `.mvn/jvm.config` sets is refused (exit 3) also where a later
+    `-D` of the same name overrides it, though Maven builds.
+- Where several repository ids name one URL, the export marks a file with
+  every one of them, where Maven marks it only with the id that read it
+  ([Repository ids](offline-builds.md#repository-ids)).
+- Raeva locks every build plugin a module declares, also one with no
+  execution, which Maven reads only for a goal that names it or a goal's
+  prefix lookup, so a lock can pin and download more plugins than a given
+  build reads. A Maven 3.9 refusal over two readings of a POM says when
+  one of the readers is such a plugin.
 - The 3.10 mode looks for `${project.rootDirectory}` no higher than the
-  reactor root ([Configuration](configuration.md#maven-line)).
+  reactor root ([Configuration](configuration.md#maven-line-and-release)).
 - A version that starts with text, such as `alpha`, `final` or `foo`, equals
   `0` in Maven 3.9 and in raeva's 3.9 mode, and sorts below `0` in Maven
   3.10 (Resolver 2.0.24) and raeva's 3.10 mode. That order is not
   transitive: `alpha` and `beta` both equal `0` but not each other. Raeva
   lists a range's equal spellings in the order of Maven 3.9's hash map, but
   sorts them with another algorithm, so a 3.9 pick among such versions can
-  differ.
+  differ. So can the version of a plugin the POMs do not pin, taken from
+  its metadata: with `beta`, `0` and `alpha` listed in that order and no
+  `<release>` or `<latest>`, Maven 3.9 tries `beta` first and raeva
+  `alpha`.
 - When a path that excludes a dependency and another path that declares it
   meet, and the dependency's own subtree has a range or relocation that
   constrains one of its ancestors, Maven 3.9's result depends on how its
@@ -132,8 +173,8 @@ Known differences:
 - During resolution, Maven moves on to the next repository after any failed
   download of an artifact or POM, and so does raeva, except when the file
   fails its checksum, when the repository publishes no checksum for it, when
-  the repository redirects to plain `http:`, or when it keeps failing in a
-  way raeva retries, such as a 429, a 503 or a timeout. Raeva then stops and
+  the repository redirects to plain `http:`, or when it keeps answering in a
+  way raeva retries, such as a 429, a 503 or a read timeout. Raeva then stops and
   names the repository rather than hide it behind another, so the lock does
   not depend on which repository answered that day. Maven's default checksum policy uses
   the file with a warning in the first two cases, and it follows the
@@ -143,7 +184,9 @@ Known differences:
   stops the restoration, whatever its checksum files say, so an edited pin
   cannot pick its bytes from another repository while the recorded one
   serves the file. When a later repository serves a file after an earlier
-  one was unreachable or returned a non-retried 5xx response,
+  one failed in a way the search passes over, such as an unreachable host,
+  a connection that timed out, or a status other than 401, 403 and 404
+  that raeva does not retry,
   `REPOSITORY_FALLBACK` names the skipped repository, the reason, an example
   coordinate and the serving repository, once per repository pair. Check
   the connection (VPN) or repository before committing `raeva.lock`.
@@ -173,11 +216,5 @@ Known differences:
   (`REPOSITORY_IGNORED`) unless a mirror whose `<mirrorOfLayouts>` includes
   that layout serves it, as Maven reaches it only through one.
 - Build plugins are locked and exported only with `[plugins] lock = true`,
-  and what they fetch while they run only from a traced build; see
+  and what they fetch while they run only from a recorded build; see
   [Locked plugins](offline-builds.md#locked-plugins).
-- A SNAPSHOT version without a hyphen before `SNAPSHOT`, such as
-  `1.0SNAPSHOT`, resolves to a build such as `1.020240101.010101-1`, as in
-  Maven. The lock records that build as a release version, so
-  `raeva export-m2` writes no `1.0SNAPSHOT` metadata for it, and `mvn -o`
-  on the exported repository cannot resolve the declaration. Use a
-  hyphenated version, such as `1.0-SNAPSHOT`, for offline builds.

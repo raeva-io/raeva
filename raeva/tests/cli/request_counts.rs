@@ -912,7 +912,9 @@ fn a_cold_frozen_check_asks_once_for_a_pom_typed_dependency() {
 /// written: waiting out a busy answer, at least 5 s, is progress.
 #[test]
 fn a_late_sha256_retried_after_a_busy_answer_is_not_a_stall() {
-    const BUSY: usize = 1;
+    // Twice, so a retry waits whether the walk reads b first or a read
+    // ahead does, which asks once and leaves the rest to the walk.
+    const BUSY: usize = 2;
     let a = pom(
         "a",
         "<dependencies><dependency><groupId>t</groupId><artifactId>b</artifactId>\
@@ -962,4 +964,191 @@ fn a_late_sha256_retried_after_a_busy_answer_is_not_a_stall() {
         .unwrap();
     assert_success(&synced, "sync");
     assert_eq!(*busy.lock().unwrap(), BUSY + 1);
+}
+
+/// A warm `sync --frozen` asks no repository for anything. Module `a`
+/// reads `x` first from the repository it declares; `x`'s parent imports
+/// the BOM at a version `x` overrides, so the version the parent's own text
+/// names is a guess that model building never reads there. Module `b`
+/// imports that version itself, from the root's repository, so the lock
+/// pins it and the store holds it.
+#[test]
+fn a_warm_frozen_sync_asks_no_repository_for_a_guessed_bom_the_lock_pins() {
+    let jar = |name: &str| (format!("/t/{name}/1/{name}-1.jar"), format!("{name} jar"));
+    let bom = |version: &str| {
+        (
+            format!("/t/bom/{version}/bom-{version}.pom"),
+            "<project><modelVersion>4.0.0</modelVersion><groupId>t</groupId>\
+             <artifactId>bom</artifactId><version>VERSION</version><packaging>pom</packaging>\
+             </project>"
+                .replace("VERSION", version),
+        )
+    };
+    let import = |version: &str| {
+        format!(
+            "<dependencyManagement><dependencies><dependency><groupId>t</groupId>\
+             <artifactId>bom</artifactId><version>{version}</version><type>pom</type>\
+             <scope>import</scope></dependency></dependencies></dependencyManagement>"
+        )
+    };
+    let files = [
+        (
+            "/t/p/1/p-1.pom".to_string(),
+            pom(
+                "p",
+                &format!(
+                    "<packaging>pom</packaging><properties><bom.version>1</bom.version>\
+                     </properties>{}",
+                    import("${bom.version}")
+                ),
+            ),
+        ),
+        (
+            "/t/x/1/x-1.pom".to_string(),
+            "<project><modelVersion>4.0.0</modelVersion><parent><groupId>t</groupId>\
+             <artifactId>p</artifactId><version>1</version></parent><artifactId>x</artifactId>\
+             <properties><bom.version>2</bom.version></properties></project>"
+                .to_string(),
+        ),
+        ("/t/y/1/y-1.pom".to_string(), pom("y", &import("1"))),
+        bom("1"),
+        bom("2"),
+        jar("x"),
+        jar("y"),
+    ];
+    let first = sha256_repository(files.clone());
+    let declared = sha256_repository(files);
+    let project = TempDir::new().unwrap();
+    let repository = |id: &str, server: &StubServer| {
+        format!(
+            "<repositories><repository><id>{id}</id><url>http://{}/</url></repository>\
+             </repositories>",
+            server.addr()
+        )
+    };
+    let dependency = |name: &str| {
+        format!(
+            "<dependencies><dependency><groupId>t</groupId><artifactId>{name}</artifactId>\
+             <version>1</version></dependency></dependencies>"
+        )
+    };
+    let module = |name: &str, body: &str| {
+        fs::create_dir(project.path().join(name)).unwrap();
+        fs::write(
+            project.path().join(name).join("pom.xml"),
+            format!(
+                "<project><modelVersion>4.0.0</modelVersion><parent><groupId>test</groupId>\
+                 <artifactId>root</artifactId><version>1</version></parent>\
+                 <artifactId>{name}</artifactId>{body}</project>"
+            ),
+        )
+        .unwrap();
+    };
+    fs::write(
+        project.path().join("pom.xml"),
+        format!(
+            "<project><modelVersion>4.0.0</modelVersion><groupId>test</groupId>\
+             <artifactId>root</artifactId><version>1</version><packaging>pom</packaging>\
+             <modules><module>a</module><module>b</module></modules>{}</project>",
+            repository("central", &first)
+        ),
+    )
+    .unwrap();
+    module(
+        "a",
+        &format!("{}{}", repository("declared", &declared), dependency("x")),
+    );
+    module("b", &dependency("y"));
+    let home = TempDir::new().unwrap();
+    assert_success(&run_raeva(project.path(), home.path(), &["sync"]), "sync");
+    let lock = fs::read_to_string(project.path().join("raeva.lock")).unwrap();
+    let pinned = |coordinate: &str, server: &StubServer| {
+        format!(
+            "coordinate = \"{coordinate}\"\nrepo_url = \"http://{}/\"\n",
+            server.addr()
+        )
+    };
+    assert!(lock.contains(&pinned("t:bom:1", &first)), "{lock}");
+    assert!(lock.contains(&pinned("t:p:1", &declared)), "{lock}");
+
+    let before = (first.requests().len(), declared.requests().len());
+    let frozen = run_raeva(project.path(), home.path(), &["sync", "--frozen"]);
+    assert_success(&frozen, "frozen sync");
+    let asked = |server: &StubServer, from: usize| {
+        (server.requests().into_iter().skip(from))
+            .map(|request| request.path)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(asked(&first, before.0), Vec::<String>::new(), "first");
+    assert_eq!(asked(&declared, before.1), Vec::<String>::new(), "declared");
+}
+
+/// A jar the project took from Central under raeva's default name, which a
+/// plugin later reads under the super POM's, is the file raeva.lock pins:
+/// the stored copy serves the plugin, and raeva.lock is the one a sync
+/// with an empty store writes.
+#[test]
+fn a_plugin_takes_the_pinned_jar_stored_under_central_s_other_name() {
+    let central = StubServer::start(|request| {
+        let Some(path) = request.path.strip_prefix("/maven2") else {
+            return Response::new(404, "");
+        };
+        let request = rv_test_support::http::Request {
+            path: path.to_string(),
+            ..request.clone()
+        };
+        crate::plugin_lock::serve(
+            &request,
+            None,
+            |_| (crate::plugin_lock::JAR, true),
+            |_| false,
+        )
+    });
+    let project = TempDir::new().unwrap();
+    fs::write(
+        project.path().join("pom.xml"),
+        pom(
+            "app",
+            "<packaging>pom</packaging><dependencies><dependency><groupId>t</groupId>\
+             <artifactId>lib</artifactId><version>1</version></dependency></dependencies>\
+             <build><plugins><plugin><groupId>t</groupId>\
+             <artifactId>demo-maven-plugin</artifactId><version>1</version><dependencies>\
+             <dependency><groupId>t</groupId><artifactId>lib</artifactId><version>1</version>\
+             </dependency></dependencies><executions><execution><phase>validate</phase>\
+             <goals><goal>run</goal></goals></execution></executions></plugin></plugins>\
+             </build>",
+        ),
+    )
+    .unwrap();
+    let sync = |home: &TempDir| {
+        let output = (raeva_command(project.path(), home.path()))
+            .env(rv_repo::CENTRAL_TEST_ENV, central.addr().to_string())
+            .arg("sync")
+            .output()
+            .unwrap();
+        assert_success(&output, "sync");
+    };
+    let jar = "/maven2/t/lib/1/lib-1.jar";
+    let asked = || counts(&central).get(jar).copied().unwrap_or(0);
+    let home = TempDir::new().unwrap();
+    sync(&home);
+    assert_eq!(asked(), 1, "{:?}", counts(&central));
+    fs::write(
+        project.path().join("raeva.toml"),
+        "[plugins]\nlock = true\n",
+    )
+    .unwrap();
+    sync(&home);
+    assert_eq!(asked(), 1, "{:?}", counts(&central));
+    let lock = fs::read_to_string(project.path().join("raeva.lock")).unwrap();
+    assert!(
+        lock.contains("https://repo.maven.apache.org/maven2/"),
+        "the plugin reads Central under the super POM's name: {lock}"
+    );
+    fs::remove_file(project.path().join("raeva.lock")).unwrap();
+    sync(&TempDir::new().unwrap());
+    assert_eq!(
+        fs::read_to_string(project.path().join("raeva.lock")).unwrap(),
+        lock
+    );
 }

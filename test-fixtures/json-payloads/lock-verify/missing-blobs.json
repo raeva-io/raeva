@@ -107,8 +107,6 @@
           "coordinate": "org.golden:util:1.0:pom"
         }
       ],
-      "no_checksum": 0,
-      "no_checksum_artifacts": [],
       "pin_mismatch": 0,
       "pin_mismatch_artifacts": [],
       "untrusted_origin": 0,

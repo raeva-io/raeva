@@ -28,15 +28,6 @@ pub enum ExportError {
     /// Every strategy in the fallback chain failed to put a blob in place.
     #[error("link error: {0}")]
     LinkError(#[from] LinkError),
-    /// A row is pinned only by a checksum algorithm the content store is not
-    /// keyed by (SHA-1), and the store's coordinate index has no blob for it.
-    #[error("unsupported checksum algorithm {algorithm} for {key}")]
-    UnsupportedChecksum {
-        /// The row's coordinate.
-        key: String,
-        /// The pin's algorithm.
-        algorithm: String,
-    },
     /// The content store has no file for an artifact the plan writes, or the
     /// file vanished before it could be linked.
     #[error("missing blob for {key}")]
@@ -59,16 +50,14 @@ pub enum ExportError {
     /// the row's checksum pin, as when another project sharing the store
     /// synced other bytes for the coordinate.
     #[error(
-        "lockfile pin for {key} ({algorithm}={expected}) does not match the blob in the global store ({actual})"
+        "lockfile pin for {key} (sha256={expected}) does not match the blob in the global store ({actual})"
     )]
     PinMismatch {
         /// The row's coordinate.
         key: String,
-        /// The pin's algorithm, such as `sha256`.
-        algorithm: String,
-        /// The pinned digest, as hex.
+        /// The pinned SHA-256, as hex.
         expected: String,
-        /// The indexed blob's digest with the pin's algorithm.
+        /// The indexed blob's id.
         actual: String,
     },
     /// The walk over parents and imported BOMs reached more unique POMs than
@@ -91,6 +80,18 @@ pub enum ExportError {
     MissingPinnedPom {
         /// The POM's `g:a:v`.
         coordinate: String,
+        /// The pinned SHA-256, as hex.
+        digest: String,
+    },
+    /// The content store holds the pinned bytes of `file`, but only as a
+    /// route raeva.lock and the settings do not name for it fetched them:
+    /// another repository, another mirror, or one under another id.
+    #[error(
+        "raeva.lock pins {file} to sha256 {digest}, and the content store holds those bytes only as fetched through a repository, mirror or repository id that neither raeva.lock nor these settings name for it"
+    )]
+    FetchedElsewhere {
+        /// `the POM for g:a:v`, or the artifact's coordinate.
+        file: String,
         /// The pinned SHA-256, as hex.
         digest: String,
     },
@@ -279,8 +280,8 @@ pub enum ExportError {
         actual: String,
     },
     /// [`Exporter::layout`](crate::Exporter::layout) found a file missing
-    /// from the store, or damaged, or only a SHA-1 pin for one the store
-    /// does not hold: the plan takes every file's digests from the store.
+    /// from the store, or damaged: the plan takes every file's digests from
+    /// the store.
     #[error(
         "a repository plan takes the digests of every file from raeva's store, which must hold them all intact: {0}"
     )]

@@ -47,9 +47,16 @@ impl ExclusionKey {
 
 /// Whether Maven's WagonExcluder drops wagon providers below `coord`.
 pub(crate) fn is_legacy_core(coord: &Coord) -> bool {
-    coord.group_id.as_str() == "org.apache.maven"
-        && coord.artifact_id.as_str().starts_with("maven-")
-        && coord.version.as_str().starts_with("2.")
+    is_legacy_core_of(
+        coord.group_id.as_str(),
+        coord.artifact_id.as_str(),
+        coord.version.as_str(),
+    )
+}
+
+/// [`is_legacy_core`] of `group:artifact:version`.
+pub(crate) fn is_legacy_core_of(group: &str, artifact: &str, version: &str) -> bool {
+    group == "org.apache.maven" && artifact.starts_with("maven-") && version.starts_with("2.")
 }
 
 /// Ancestor chain from root down to the current item. The linked list of

@@ -80,6 +80,7 @@ fn json_sync_frozen_mismatch_emits_clean_streams() {
 
 /// The path `export-checksums` prints comes from the project directory, which
 /// can carry a terminal control sequence in its name.
+// Windows file names cannot hold control characters.
 #[cfg(unix)]
 #[test]
 fn export_checksums_escapes_controls_in_the_printed_path() {
@@ -105,6 +106,7 @@ fn export_checksums_escapes_controls_in_the_printed_path() {
 /// A path, coordinate or repository id with terminal controls in it is
 /// printed escaped, so it cannot rewrite the screen or reorder what a reader
 /// sees. JSON keeps the value and writes the controls as `\u` escapes.
+// Windows file names cannot hold control characters.
 #[cfg(unix)]
 #[test]
 fn control_characters_in_printed_values_are_escaped() {

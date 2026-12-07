@@ -224,3 +224,241 @@ fn an_update_at_once_after_a_seed_restore_finds_a_new_snapshot_build() {
         );
     }
 }
+
+/// A project of `home` that depends on `t:lib:1` through the repositories
+/// first and second, where first answered 404 for the jar (and for the POM
+/// too unless `pom_first`) until `serving` flips, then serves `jar`.
+fn served_since(
+    home: &std::path::Path,
+    pom_first: bool,
+    jar: &'static [u8],
+) -> (TempDir, Arc<AtomicBool>, [StubServer; 2]) {
+    use crate::plugin_lock::{repository, serve};
+    use rv_test_support::http::Response;
+    let serving = Arc::new(AtomicBool::new(false));
+    let first = StubServer::start({
+        let serving = Arc::clone(&serving);
+        move |request| {
+            let pom = pom_first && request.path.contains(".pom");
+            match serving.load(Ordering::SeqCst) || pom {
+                true => serve(request, None, |_| (jar, true), |_| false),
+                false => Response::new(404, ""),
+            }
+        }
+    });
+    let project = TempDir::new().unwrap();
+    let servers = [first, repository()];
+    let declared: String = (servers.iter())
+        .map(|server| {
+            let addr = server.addr();
+            format!(
+                "<repository><id>r{}</id><url>http://{addr}/</url></repository>",
+                addr.port()
+            )
+        })
+        .collect();
+    fs::write(
+        project.path().join("pom.xml"),
+        pom(
+            "app",
+            &format!(
+                "<repositories>{declared}</repositories><dependencies><dependency>\
+                 <groupId>t</groupId><artifactId>lib</artifactId><version>1</version>\
+                 </dependency></dependencies>"
+            ),
+        ),
+    )
+    .unwrap();
+    assert_success(&run_raeva(project.path(), home, &["sync"]), "sync");
+    crate::reactor_sync::age_snapshot_checks(
+        home,
+        &project.path().join("raeva.lock"),
+        crate::reactor_sync::TWO_DAYS,
+    );
+    serving.store(true, Ordering::SeqCst);
+    (project, serving, servers)
+}
+
+/// The jar row of `t:lib` in the lock at `root`: its origin, and its POM's
+/// where that differs.
+fn lib_origin(root: &std::path::Path) -> (String, Vec<String>, String) {
+    let lock = fs::read_to_string(root.join("raeva.lock")).unwrap();
+    let lock = rv_lock::Lockfile::from_toml(&lock).unwrap();
+    let row = (lock.platforms[0].artifacts.iter())
+        .find(|row| row.coordinate.artifact_id() == "lib")
+        .expect("the dependency's row");
+    let pin = row.sha256().map(ToString::to_string).unwrap_or_default();
+    (row.repo_url.clone(), row.pom_repo_urls.clone(), pin)
+}
+
+/// The first repository answered 404 for a dependency's jar and POM when
+/// this home synced, so the lock records the second; the first serves the
+/// same bytes since. A fresh home resolves them from the first and passes
+/// too: a release recorded under another declared repository with the
+/// pinned SHA-256 is no drift.
+#[test]
+fn a_dependency_a_repository_serves_since_with_the_same_bytes_passes_anywhere() {
+    let home = TempDir::new().unwrap();
+    let (project, _serving, servers) = served_since(home.path(), false, crate::plugin_lock::JAR);
+    let root = project.path();
+    let second = format!("http://{}/", servers[1].addr());
+    assert_eq!(lib_origin(root).0, second);
+    for home in [home.path(), TempDir::new().unwrap().path()] {
+        assert_success(&run_raeva(root, home, &["sync", "--frozen"]), "frozen");
+    }
+}
+
+/// The first repository answered 404 for a dependency's jar, not its POM,
+/// when this home synced, so the lock records the second for the jar and
+/// the first for the POM apart; the first serves the same jar since. A
+/// fresh home resolves both from the first, with no list for the POM, and
+/// passes: the POM comes from the first either way.
+#[test]
+fn a_dependency_whose_pom_the_lock_lists_apart_passes_anywhere() {
+    let home = TempDir::new().unwrap();
+    let (project, _serving, servers) = served_since(home.path(), true, crate::plugin_lock::JAR);
+    let root = project.path();
+    let urls = servers
+        .each_ref()
+        .map(|server| format!("http://{}/", server.addr()));
+    let held = lib_origin(root);
+    assert_eq!((&held.0, &held.1), (&urls[1], &vec![urls[0].clone()]));
+    let written = fs::read_to_string(root.join("raeva.lock")).unwrap();
+    for home in [home.path(), TempDir::new().unwrap().path()] {
+        assert_success(&run_raeva(root, home, &["sync", "--frozen"]), "frozen");
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("raeva.lock")).unwrap(),
+        written
+    );
+}
+
+/// The first repository answered 404 for a dependency's jar, not its POM,
+/// when this home synced, so the lock pins the second's jar; the first
+/// serves other bytes for it since. This home's kept 404, two days old,
+/// passes the frozen check. A fresh home downloads the first's jar, which
+/// does not match the pin (exit 7), and names `raeva sync --update`, which
+/// moves the lock here: a plain sync keeps it, in this home or a new one,
+/// since its inputs match.
+#[test]
+fn a_dependency_a_repository_serves_since_with_other_bytes_names_the_command_that_moves_it() {
+    let home = TempDir::new().unwrap();
+    let (project, _serving, servers) = served_since(home.path(), true, b"PK another jar");
+    let root = project.path();
+    let urls = servers
+        .each_ref()
+        .map(|server| format!("http://{}/", server.addr()));
+    let held = lib_origin(root);
+    assert_eq!((&held.0, &held.1), (&urls[1], &vec![urls[0].clone()]));
+    assert_success(
+        &run_raeva(root, home.path(), &["sync", "--frozen"]),
+        "frozen",
+    );
+    let fresh = TempDir::new().unwrap();
+    let cold = run_raeva(root, fresh.path(), &["sync", "--frozen"]);
+    assert_eq!(cold.status.code(), Some(7));
+    let told = String::from_utf8_lossy(&cold.stderr);
+    assert!(told.contains("(the raeva.lock pin)"), "{told}");
+    assert!(told.contains("run 'raeva sync --update'"), "{told}");
+    for home in [home.path(), fresh.path()] {
+        assert_success(&run_raeva(root, home, &["sync"]), "sync");
+        assert_eq!(lib_origin(root), held, "a plain sync keeps the lock");
+    }
+    assert_success(
+        &run_raeva(root, home.path(), &["sync", "--update"]),
+        "sync --update",
+    );
+    let moved = lib_origin(root);
+    assert_eq!((&moved.0, &moved.1), (&urls[0], &Vec::new()));
+    assert_ne!(moved.2, held.2);
+}
+
+/// A range locked at 2, which the repository's listing then drops. This
+/// home's listing, two days old, passes the frozen check; a fresh home
+/// reads the new one, resolves 1 and names `raeva sync --update`, the
+/// command that moves the lock here: a plain sync keeps it, in this home
+/// or a new one, since its inputs match.
+#[test]
+fn a_range_version_the_listing_drops_names_the_command_that_moves_it() {
+    use crate::plugin_lock::{JAR, serve};
+    use rv_test_support::http::Response;
+    let dropped = Arc::new(AtomicBool::new(false));
+    let server = StubServer::start({
+        let dropped = Arc::clone(&dropped);
+        move |request| {
+            let path = request.path.as_str();
+            let (path, sidecar) = match path.strip_suffix(".sha256") {
+                Some(path) => (path, true),
+                None => (path, false),
+            };
+            if !path.ends_with("/maven-metadata.xml") {
+                return serve(request, None, |_| (JAR, true), |_| false);
+            }
+            let versions = match dropped.load(Ordering::SeqCst) {
+                true => "<version>1</version>",
+                false => "<version>1</version><version>2</version>",
+            };
+            let body = format!(
+                "<metadata><groupId>t</groupId><artifactId>lib</artifactId><versioning>\
+                 <versions>{versions}</versions></versioning></metadata>"
+            );
+            match sidecar {
+                true => Response::new(200, crate::common::sha256_hex(body.as_bytes())),
+                false => Response::new(200, body),
+            }
+        }
+    });
+    let (home, project) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let root = project.path();
+    fs::write(
+        root.join("pom.xml"),
+        pom(
+            "app",
+            &format!(
+                "<repositories><repository><id>r</id><url>http://{}/</url></repository>\
+                 </repositories><dependencies><dependency><groupId>t</groupId>\
+                 <artifactId>lib</artifactId><version>[1,3)</version></dependency>\
+                 </dependencies>",
+                server.addr()
+            ),
+        ),
+    )
+    .unwrap();
+    assert_success(&run_raeva(root, home.path(), &["sync"]), "sync");
+    let version = || {
+        let lock = fs::read_to_string(root.join("raeva.lock")).unwrap();
+        let lock = rv_lock::Lockfile::from_toml(&lock).unwrap();
+        let row = (lock.platforms[0].artifacts.iter())
+            .find(|row| row.coordinate.artifact_id() == "lib")
+            .expect("the dependency's row");
+        row.coordinate.version().to_string()
+    };
+    assert_eq!(version(), "2");
+    crate::reactor_sync::age_snapshot_checks(
+        home.path(),
+        &root.join("raeva.lock"),
+        crate::reactor_sync::TWO_DAYS,
+    );
+    dropped.store(true, Ordering::SeqCst);
+    assert_success(
+        &run_raeva(root, home.path(), &["sync", "--frozen"]),
+        "frozen",
+    );
+    let fresh = TempDir::new().unwrap();
+    let cold = run_raeva(root, fresh.path(), &["sync", "--frozen"]);
+    assert_eq!(cold.status.code(), Some(7));
+    let told = String::from_utf8_lossy(&cold.stderr);
+    assert!(
+        told.contains("Run 'raeva sync --update' and commit raeva.lock"),
+        "{told}"
+    );
+    for home in [home.path(), fresh.path()] {
+        assert_success(&run_raeva(root, home, &["sync"]), "sync");
+        assert_eq!(version(), "2", "a plain sync keeps the lock");
+    }
+    assert_success(
+        &run_raeva(root, home.path(), &["sync", "--update"]),
+        "sync --update",
+    );
+    assert_eq!(version(), "1");
+}

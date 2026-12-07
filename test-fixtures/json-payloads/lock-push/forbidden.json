@@ -1,0 +1,15 @@
+{
+  "exit_code": 3,
+  "stdout": {
+    "code": "AUTH",
+    "data": {
+      "warnings": []
+    },
+    "error": "raeva Cloud at 127.0.0.1 refused the push: HTTP 403: forbidden",
+    "exit_code": 3,
+    "hints": [
+      "RAEVA_CLOUD_TOKEN must hold an API token of the org with the write:inventory scope (or write, admin or *), from a member with the write, admin or owner role; a token bound to another org is refused"
+    ],
+    "success": false
+  }
+}

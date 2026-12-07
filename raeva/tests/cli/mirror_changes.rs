@@ -433,3 +433,364 @@ fn a_replay_the_server_fails_keeps_its_error() {
     assert_ne!(frozen.status.code(), Some(0), "{stderr}");
     assert!(stderr.contains("503"), "{stderr}");
 }
+
+/// How the plugin or project repository `r` answers a home that reaches it
+/// itself, not through a `*` mirror.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Reached {
+    Answers,
+    /// Refuses connections, so each file comes from Central.
+    Refuses,
+    /// Answers 404 for every file.
+    Lacks,
+    /// Answers 404 for POMs only.
+    LacksPoms,
+    /// Answers 404 for jars only.
+    LacksJars,
+    /// Serves other bytes for `t:dep:1`'s jar than the mirror does.
+    OtherBytes,
+}
+
+/// What reads the files the project takes through `r`: `t:dep:1` and the
+/// parents `t:rich-parent:1` and `t:grand:1` below it.
+#[derive(Clone, Copy, Debug)]
+enum Read {
+    /// The plugin `t:demo-maven-plugin:1`, from `r` as a plugin repository.
+    Plugin,
+    /// The dependency `t:lib:1`, from `r` as a project repository.
+    Dependency,
+    /// The plugin, and the modules `t:dep:1`.
+    SharedFile,
+    /// The plugin, and the modules `t:lib:1`, which shares its parents.
+    SharedParent,
+    /// The plugin's own tree takes `t:dep:2` over the `t:dep:1` of its
+    /// dependency `t:mid:1`, reading only the POM of `t:dep:1`, whose file
+    /// and POM the modules pin.
+    LosingVersion,
+    /// [`Read::SharedParent`], with the modules' `t:lib:1` from a project
+    /// repository `m` apart from the plugin repository, which answers as
+    /// `r` does.
+    SharedParentApart,
+    /// The plugin, whose POM takes `t:dep` by the range `[1,2)`, which the
+    /// repositories' lists of its versions resolve to 1.
+    PluginRange,
+}
+
+/// The POMs of `t:demo-maven-plugin:1` and `t:lib:1`, each with the parent
+/// `t:rich-parent:1` and the dependency `t:dep:1`, and of those parents.
+/// With `losing`, the plugin depends on `t:dep:2` and `t:mid:1` instead,
+/// and `t:mid:1` on `t:dep:1`; with `ranged`, on `t:dep:[1,2)`.
+fn parented_pom(path: &str, losing: bool, ranged: bool) -> Option<String> {
+    let parent = |artifact: &str| {
+        format!(
+            "<parent><groupId>t</groupId><artifactId>{artifact}</artifactId>\
+             <version>1</version></parent>"
+        )
+    };
+    let project =
+        |body: String| format!("<project><modelVersion>4.0.0</modelVersion>{body}</project>");
+    let dependency = |artifact: &str, version: &str| {
+        format!(
+            "<dependency><groupId>t</groupId><artifactId>{artifact}</artifactId>\
+             <version>{version}</version></dependency>"
+        )
+    };
+    Some(match path {
+        "/t/demo-maven-plugin/1/demo-maven-plugin-1.pom" if losing => project(format!(
+            "<groupId>t</groupId><artifactId>demo-maven-plugin</artifactId><version>1</version>\
+             <packaging>maven-plugin</packaging><dependencies>{}{}</dependencies>",
+            dependency("dep", "2"),
+            dependency("mid", "1")
+        )),
+        "/t/mid/1/mid-1.pom" => project(format!(
+            "<groupId>t</groupId><artifactId>mid</artifactId><version>1</version>\
+             <dependencies>{}</dependencies>",
+            dependency("dep", "1")
+        )),
+        "/t/demo-maven-plugin/1/demo-maven-plugin-1.pom" | "/t/lib/1/lib-1.pom" => {
+            let artifact = path.split('/').nth(2)?;
+            let packaging = if artifact == "lib" {
+                "jar"
+            } else {
+                "maven-plugin"
+            };
+            let version = if ranged && artifact != "lib" {
+                "[1,2)"
+            } else {
+                "1"
+            };
+            project(format!(
+                "{}<artifactId>{artifact}</artifactId><packaging>{packaging}</packaging>\
+                 <dependencies>{}</dependencies>",
+                parent("rich-parent"),
+                dependency("dep", version)
+            ))
+        }
+        "/t/rich-parent/1/rich-parent-1.pom" => project(format!(
+            "{}<artifactId>rich-parent</artifactId><packaging>pom</packaging>",
+            parent("grand")
+        )),
+        "/t/grand/1/grand-1.pom" => project(
+            "<groupId>t</groupId><artifactId>grand</artifactId><version>1</version>\
+             <packaging>pom</packaging>"
+                .to_string(),
+        ),
+        _ => return None,
+    })
+}
+
+/// A repository with [`parented_pom`]'s POMs and, for every other file, what
+/// the plugin tests' stub serves, `t:dep`'s jar as `dep_jar`.
+fn parented_answer(
+    request: &rv_test_support::http::Request,
+    (losing, ranged): (bool, bool),
+    dep_jar: &'static [u8],
+) -> Response {
+    use crate::plugin_lock::{JAR, serve};
+    let path = request.path.trim_end_matches(".sha256");
+    if let Some((group, artifact)) = (path.strip_suffix("/maven-metadata.xml"))
+        .and_then(|dir| dir.trim_start_matches('/').rsplit_once('/'))
+    {
+        let body = format!(
+            "<metadata><groupId>{}</groupId><artifactId>{artifact}</artifactId><versioning>\
+             <release>1</release><versions><version>1</version></versions></versioning>\
+             </metadata>",
+            group.replace('/', ".")
+        );
+        return match request.path.ends_with(".sha256") {
+            true => Response::new(200, crate::common::sha256_hex(body.as_bytes())),
+            false => Response::new(200, body),
+        };
+    }
+    match parented_pom(path, losing, ranged) {
+        Some(body) if request.path.ends_with(".sha256") => {
+            Response::new(200, crate::common::sha256_hex(body.as_bytes()))
+        }
+        Some(body) => Response::new(200, body),
+        None => serve(
+            request,
+            None,
+            move |artifact| (if artifact == "dep" { dep_jar } else { JAR }, true),
+            |_| false,
+        ),
+    }
+}
+
+/// The URL of the row of `artifact` in group `t` in `lock`.
+fn recorded(lock: &str, artifact: &str) -> String {
+    let at = lock
+        .find(&format!("group = \"t\"\nartifact = \"{artifact}\"\n"))
+        .unwrap_or_else(|| panic!("no row of t:{artifact}:\n{lock}"));
+    let line = lock[..at].rfind("repo_url = \"").unwrap();
+    let url = &lock[line + "repo_url = \"".len()..];
+    url[..url.find('"').unwrap()].to_string()
+}
+
+/// A project that takes `read`'s files through `r` at `r_url`, its lock
+/// written behind a `*` mirror and, in a copy, behind a Central-only one,
+/// each checked by `sync --frozen` behind the other. Returns both locks and
+/// both exit codes, the `*` home's lock first.
+fn two_homes(read: Read, reached: Reached) -> [(String, i32); 2] {
+    let losing = (
+        matches!(read, Read::LosingVersion),
+        matches!(read, Read::PluginRange),
+    );
+    let mirror =
+        StubServer::start(move |request| parented_answer(request, losing, crate::plugin_lock::JAR));
+    let repository = || {
+        StubServer::start(move |request| {
+            let path = request.path.trim_end_matches(".sha256");
+            match reached {
+                Reached::Lacks => Response::new(404, ""),
+                Reached::LacksPoms if path.ends_with(".pom") => Response::new(404, ""),
+                Reached::LacksJars if path.ends_with(".jar") => Response::new(404, ""),
+                Reached::OtherBytes => {
+                    parented_answer(request, losing, crate::plugin_lock::OTHER_JAR)
+                }
+                _ => parented_answer(request, losing, crate::plugin_lock::JAR),
+            }
+        })
+    };
+    // Port 1 takes root to listen on, so no stub of a test running beside
+    // this one answers there.
+    let url = |server: &StubServer, name: &str| match reached {
+        Reached::Refuses => format!("http://127.0.0.1:1/{name}/"),
+        _ => format!("http://{}/", server.addr()),
+    };
+    let (r, m) = (repository(), repository());
+    let r_url = url(&r, "r");
+    let m_url = match read {
+        Read::SharedParentApart => url(&m, "m"),
+        _ => r_url.clone(),
+    };
+    let mirror_url = format!("http://{}/", mirror.addr());
+    let plugin = format!(
+        "<pluginRepositories><pluginRepository><id>r</id><url>{r_url}</url>\
+         </pluginRepository></pluginRepositories><build><plugins><plugin><groupId>t</groupId>\
+         <artifactId>demo-maven-plugin</artifactId><version>1</version><executions>\
+         <execution><phase>validate</phase><goals><goal>run</goal></goals></execution>\
+         </executions></plugin></plugins></build>"
+    );
+    let dependency = |artifact: &str| {
+        let id = if m_url == r_url { "r" } else { "m" };
+        format!(
+            "<repositories><repository><id>{id}</id><url>{m_url}</url></repository>\
+             </repositories><dependencies><dependency><groupId>t</groupId>\
+             <artifactId>{artifact}</artifactId><version>1</version></dependency>\
+             </dependencies>"
+        )
+    };
+    let body = match read {
+        Read::Plugin | Read::PluginRange => format!("<packaging>pom</packaging>{plugin}"),
+        Read::Dependency => dependency("lib"),
+        Read::SharedFile | Read::LosingVersion => {
+            format!("<packaging>pom</packaging>{}{plugin}", dependency("dep"))
+        }
+        Read::SharedParent | Read::SharedParentApart => {
+            format!("<packaging>pom</packaging>{}{plugin}", dependency("lib"))
+        }
+    };
+    let config = match read {
+        Read::Dependency => "",
+        _ => "[plugins]\nlock = true\n",
+    };
+    let homes = [("*", "central"), ("central", "*")];
+    homes.map(|(locked, ci)| {
+        let project = TempDir::new().unwrap();
+        fs::write(
+            project.path().join("pom.xml"),
+            format!(
+                "<project><modelVersion>4.0.0</modelVersion><groupId>app</groupId>\
+                 <artifactId>app</artifactId><version>1</version>{body}</project>"
+            ),
+        )
+        .unwrap();
+        fs::write(project.path().join("raeva.toml"), config).unwrap();
+        let code = frozen_after(project.path(), "", (locked, &mirror_url), (ci, &mirror_url));
+        let lock = fs::read_to_string(project.path().join("raeva.lock")).unwrap();
+        (lock.replace(&r_url, "<r>/").replace(&m_url, "<r>/"), code)
+    })
+}
+
+/// Two homes that differ only in their mirror and in whether `r` answers
+/// them pass each other's locks where the pins hold, though the locks
+/// record other repositories: behind a `*` mirror each file is `r`'s, the
+/// first repository searched, and behind a Central-only one Central's
+/// where `r` did not serve it. Other bytes still fail both ways.
+fn each_reach(read: Read) {
+    each_of(
+        read,
+        &[
+            Reached::Answers,
+            Reached::Refuses,
+            Reached::Lacks,
+            Reached::LacksPoms,
+            Reached::LacksJars,
+            Reached::OtherBytes,
+        ],
+    );
+}
+
+/// [`each_reach`] for the ways `reached` that `r` answers.
+fn each_of(read: Read, reached: &[Reached]) {
+    let central = |url: &str| {
+        [
+            "https://repo1.maven.org/maven2/",
+            "https://repo.maven.apache.org/maven2/",
+        ]
+        .contains(&url)
+    };
+    for &reached in reached {
+        let [(star, from_star), (only, from_only)] = two_homes(read, reached);
+        let cell = format!("{read:?} {reached:?}");
+        let expected = match reached {
+            Reached::OtherBytes => 7,
+            _ => 0,
+        };
+        assert_eq!(
+            from_star, expected,
+            "{cell}: the * lock behind Central only"
+        );
+        assert_eq!(
+            from_only, expected,
+            "{cell}: the Central-only lock behind *"
+        );
+        assert_eq!(recorded(&star, "dep"), "<r>/", "{cell}");
+        let dep = recorded(&only, "dep");
+        // A jar is asked of `r` before Central, wherever its POM came from.
+        match reached {
+            Reached::Answers | Reached::OtherBytes | Reached::LacksPoms => {
+                assert_eq!(dep, "<r>/", "{cell}")
+            }
+            Reached::Refuses | Reached::Lacks | Reached::LacksJars => {
+                assert!(central(&dep), "{cell}: {dep}")
+            }
+        }
+        assert_eq!(star == only, reached == Reached::Answers, "{cell}");
+    }
+}
+
+#[test]
+fn a_plugin_file_passes_between_two_mirror_setups() {
+    each_reach(Read::Plugin);
+}
+
+#[test]
+fn a_dependency_passes_between_two_mirror_setups() {
+    each_reach(Read::Dependency);
+}
+
+#[test]
+fn a_file_the_modules_and_a_plugin_read_passes_between_two_mirror_setups() {
+    each_reach(Read::SharedFile);
+}
+
+#[test]
+fn a_parent_the_modules_and_a_plugin_read_passes_between_two_mirror_setups() {
+    each_reach(Read::SharedParent);
+}
+
+#[test]
+fn a_pom_a_plugin_reads_of_a_file_the_modules_pin_passes_between_two_mirror_setups() {
+    each_reach(Read::LosingVersion);
+}
+
+#[test]
+fn a_parent_from_two_repositories_passes_between_two_mirror_setups() {
+    each_of(
+        Read::SharedParentApart,
+        // A sync behind Central only refuses the jars' 404: the plugins
+        // read the POM from `r`, the modules from `m`. Where they lack only
+        // the POMs, the plugins take the jar from `r` and the modules from
+        // `m`, each its POM from Central, which raeva.lock cannot record
+        // for each build.
+        &[
+            Reached::Answers,
+            Reached::Refuses,
+            Reached::Lacks,
+            Reached::OtherBytes,
+        ],
+    );
+}
+
+/// A range in a plugin's dependencies passes where both homes read its
+/// list from one repository, and fails where `r` listed no version in one
+/// home:
+/// the lock records the list under Central there, and the export lists the
+/// version under the recorded repository for every set.
+#[test]
+fn a_plugin_range_fails_between_two_mirror_setups_where_another_repository_listed_it() {
+    each_of(
+        Read::PluginRange,
+        &[
+            Reached::Answers,
+            Reached::LacksPoms,
+            Reached::LacksJars,
+            Reached::OtherBytes,
+        ],
+    );
+    for reached in [Reached::Refuses, Reached::Lacks] {
+        let [(_, from_star), (_, from_only)] = two_homes(Read::PluginRange, reached);
+        assert_eq!((from_star, from_only), (7, 7), "{reached:?}");
+    }
+}

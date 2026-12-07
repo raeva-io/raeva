@@ -35,6 +35,11 @@ pub(crate) fn parse_dynamic_version_token(token: &str) -> Option<DynamicVersionT
 /// Free `value` on a thread of its own: freeing a resolution's large maps
 /// and graphs takes a while and nothing waits for it.
 pub(crate) fn drop_in_background<T: Send + 'static>(value: T) {
+    // A test's directories are removed when it returns, and Windows cannot
+    // remove one while a file in it is still open.
+    if cfg!(test) {
+        return drop(value);
+    }
     let freed = std::thread::Builder::new().spawn(move || drop(value));
     drop(freed);
 }

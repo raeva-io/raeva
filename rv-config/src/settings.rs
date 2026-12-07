@@ -159,6 +159,19 @@ fn non_empty_id<'de, D: serde::Deserializer<'de>>(
     Ok(id)
 }
 
+/// A `urls` that, when written, lists a URL: an empty list would read as
+/// one left out, which for an entry with an id sends it by id alone.
+fn listed_urls<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    let urls = Vec::<String>::deserialize(deserializer)?;
+    if urls.is_empty() {
+        return Err(serde::de::Error::custom(
+            "urls lists no URL; list where the entry may be sent, or, for an entry with \
+             an id, leave `urls` out",
+        ));
+    }
+    Ok(urls)
+}
+
 /// A repository to resolve from: a `[[repositories]]` entry in `raeva.toml` or
 /// `config.toml`, or a repository of an active settings.xml profile.
 ///
@@ -278,6 +291,12 @@ pub struct AuthConfig {
     /// `<configuration><httpHeaders>`.
     #[serde(default)]
     pub token: Option<SecretString>,
+    /// Where an `[[auth]]` entry's credential may be sent: each request,
+    /// redirect hops included, must fall under one of these URLs. An entry
+    /// without an id lists at least one; one with an id may list some, and
+    /// then needs both. Empty for a settings.xml `<server>`.
+    #[serde(default, deserialize_with = "listed_urls")]
+    pub urls: Vec<String>,
     /// A settings.xml `<server>` with a username and no bearer token whose
     /// Maven-encrypted password raeva could not decrypt. It sends nothing
     /// for its id, and lower sources do not answer for it, so a repository
@@ -317,7 +336,19 @@ impl AuthConfig {
             username: None,
             password: None,
             token: None,
+            urls: Vec::new(),
             password_dropped: false,
+        }
+    }
+
+    /// Whether this entry's credential may be sent to `url`: an entry with
+    /// an id that lists no URLs goes by id; otherwise `url` has the scheme,
+    /// host and port of one of [`Self::urls`] and a path under its path, at
+    /// a segment boundary.
+    pub fn sends_to(&self, url: &str) -> bool {
+        match self.urls.is_empty() {
+            true => self.id.is_some(),
+            false => crate::config::url_under(&self.urls, url),
         }
     }
 }
@@ -369,6 +400,12 @@ pub struct ProxyConfig {
     /// only its own scheme and leaves alone what `NO_PROXY` names.
     #[serde(skip)]
     pub environment: Option<crate::EnvironmentProxy>,
+    /// Set for a `<proxy>` of a settings file the checkout selected, with
+    /// `-s` or a `-Duser.home` in `.mvn/`: the project's choice, so a plain
+    /// `http:` request through it carries no credential of the user's
+    /// `config.toml`.
+    #[serde(skip)]
+    pub checkout: bool,
 }
 
 impl ProxyConfig {
@@ -387,6 +424,7 @@ impl ProxyConfig {
             token: None,
             non_proxy_hosts: Vec::new(),
             environment: None,
+            checkout: false,
         }
     }
 }

@@ -294,14 +294,8 @@ fn package_component(
     } else if package.system_path.is_some() {
         package.system_sha256.as_ref().map(ToString::to_string)
     } else {
-        artifacts
-            .get(&package.coordinate)
-            .and_then(|artifact| {
-                artifact
-                    .checksums
-                    .iter()
-                    .find_map(rv_maven_types::Digest::as_sha256)
-            })
+        (artifacts.get(&package.coordinate))
+            .and_then(|artifact| artifact.sha256())
             .map(ToString::to_string)
     };
     let hashes = sha256
@@ -477,6 +471,25 @@ fn dependency_of(package: &LockModulePackage) -> Dependency {
         packaging: package.maven_type().to_string(),
         classifier: coordinate.classifier().map(str::to_string),
     }
+}
+
+/// The purl `raeva vuln` queries and reports `package` by, or `None` for
+/// a coordinate no purl can spell.
+pub(crate) fn vulnerability_purl(package: &LockModulePackage) -> Option<String> {
+    dependency_of(package).purl().ok()
+}
+
+/// The purl of a file no module package reads, such as a plugin's jar or
+/// a parent POM: its extension stands for the type.
+pub(crate) fn file_purl(coordinate: &ArtifactCoord) -> Option<String> {
+    let mut dependency = Dependency::new(
+        coordinate.group_id(),
+        coordinate.artifact_id(),
+        coordinate.version(),
+    );
+    dependency.packaging = coordinate.extension().to_string();
+    dependency.classifier = coordinate.classifier().map(str::to_string);
+    dependency.purl().ok()
 }
 
 pub(crate) fn maven_purl(

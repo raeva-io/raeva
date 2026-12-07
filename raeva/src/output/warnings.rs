@@ -4,7 +4,7 @@
 //! run's [`super::Output`]. In `--json` mode they become the envelope's
 //! `warnings` array; otherwise they are summarized on stderr at exit.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Mutex;
 
 use serde_json::Value;
@@ -40,7 +40,9 @@ pub(crate) enum WarningCode {
     Sha256FileMismatch,
     /// Only a SHA-1 checksum sidecar was available for an artifact.
     WeakHashFallback,
-    CrossHostMirror,
+    /// `raeva store gc` could not read a recorded project's raeva.lock and
+    /// kept what its last recorded use held instead.
+    GcLockUnreadable,
     /// The store index or the metadata cache was damaged or not SQLite, so
     /// raeva deleted it and started a new one.
     DatabaseRecreated,
@@ -48,7 +50,6 @@ pub(crate) enum WarningCode {
     /// repository a fetched POM declared, on an origin neither the
     /// configuration nor the project's POMs name.
     IdCredentialWithheld,
-    DefaultCredentialWithheld,
     /// A `<repository>` a fetched parent POM declared was ignored because
     /// it is not an http or https URL.
     FetchedPomRepoRefused,
@@ -62,6 +63,10 @@ pub(crate) enum WarningCode {
     /// `\`, which Maven's HTTP transport refuses.
     RepoUrlBackslash,
     ProjectRepoUrlFromFetchedPom,
+    /// The build `[plugins] record` names starts after the sync withheld a
+    /// credential or gave a repository a fetched POM's trust, which Maven
+    /// decides for itself.
+    RecordedBuildFollowsMaven,
     /// A `<repository>` declared by a transitive POM was ignored.
     TransitiveRepoDropped,
     /// The current platform or host JDK is missing from raeva.lock, so the
@@ -116,6 +121,8 @@ pub(crate) enum WarningCode {
     /// export-m2 wrote into the Maven local repository other builds share,
     /// so it removed no metadata and `mvn -o` there is not a locked build.
     ExportSharedRepository,
+    /// `raeva mvn` could not remove the local repository of its run.
+    MvnRepositoryLeft,
     /// An earlier export-m2 into the local repository did not finish, as
     /// its `.raeva-export-unfinished` file shows.
     ExportUnfinished,
@@ -134,6 +141,9 @@ pub(crate) enum WarningCode {
     /// `lock verify --download` could not resolve raeva.lock again as
     /// `sync --frozen` does.
     FrozenResolutionFailed,
+    /// The frozen check `sync --build` ends with refused the raeva.lock
+    /// that sync wrote.
+    FrozenCheckFailed,
     /// A remote repository has no checksum file for a download, and the
     /// run accepted that.
     ChecksumMissing,
@@ -162,6 +172,9 @@ pub(crate) enum WarningCode {
     /// A POM read a set environment variable outside the
     /// `allow_env_substitution` allowlist, which reads as unset.
     EnvVarHidden,
+    /// A plain `raeva sync` kept the plugin tables for another Maven
+    /// release than the project's Maven Wrapper downloads.
+    WrapperMavenNotLocked,
     /// A `raeva doctor` check: raeva.lock pins no plugins or extensions.
     PluginsNotLocked,
     /// A `raeva doctor` check: raeva.lock lacks the plugin tables raeva.toml
@@ -186,7 +199,8 @@ pub(crate) enum WarningCode {
     HostJdkJava4shell,
     /// A `raeva doctor` check: raeva.lock cannot be read.
     LockUnreadable,
-    /// A `raeva doctor` check: no CI file runs `raeva sync --frozen`.
+    /// A `raeva doctor` check: no CI file runs `raeva sync --frozen` or
+    /// `raeva mvn`.
     CiCheckMissing,
     /// A `raeva doctor` check: `.gitattributes` does not mark raeva.lock as
     /// generated.
@@ -269,6 +283,29 @@ impl WarningCollector {
         guard.entry(key).or_insert(warning);
     }
 
+    /// The warnings of `codes` collected so far.
+    pub(crate) fn of(&self, codes: &[WarningCode]) -> Vec<Warning> {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.values())
+            .filter(|warning| codes.contains(&warning.code))
+            .cloned()
+            .collect()
+    }
+
+    /// Drops the warnings of `code` collected so far, and returns them.
+    pub(crate) fn discard(&self, code: WarningCode) -> Vec<Warning> {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dropped = Vec::new();
+        guard.retain(|_, warning| {
+            let keep = warning.code != code;
+            if !keep {
+                dropped.push(warning.clone());
+            }
+            keep
+        });
+        dropped
+    }
+
     /// Drains the collector and returns the distinct warnings in sorted
     /// order.
     pub(crate) fn take(&self) -> Vec<Warning> {
@@ -288,19 +325,12 @@ impl WarningCollector {
                 return true;
             }
             let context = &warning.context;
-            let skipped_endpoint = if warning.code == WarningCode::AuthFallback {
-                "refusing_endpoint"
-            } else {
-                "skipped_endpoint"
-            };
-            let (Some(skipped), Some(serving), Some(file)) = (
-                context[skipped_endpoint].as_str(),
-                context["serving_endpoint"].as_str(),
-                context["file"].as_str(),
-            ) else {
+            let Some(file) = context["file"].as_str() else {
                 return true;
             };
-            // Two mirrors can show one masked endpoint; their ids tell them apart.
+            // A pair is one line by the names it shows: two mirrors can show
+            // one masked endpoint, and the ids tell them apart, while one id
+            // reached at two endpoints, such as Central's, reads as one.
             let skipped_name = if warning.code == WarningCode::AuthFallback {
                 "refusing"
             } else {
@@ -314,17 +344,14 @@ impl WarningCollector {
                 context["serving"].as_str().unwrap_or_default().to_string(),
             );
             fallbacks
-                .entry((
-                    warning.code,
-                    skipped.to_string(),
-                    serving.to_string(),
-                    names,
-                ))
+                .entry((warning.code, names))
                 .or_insert_with(|| (warning.clone(), BTreeSet::new()))
                 .1
                 .insert(file.to_string());
             false
         });
+        // One figure per host, read once, for the warnings that share it.
+        let mut waits: HashMap<String, f64> = HashMap::new();
         for (mut warning, files) in fallbacks.into_values() {
             let context = &warning.context;
             let serving = context["serving"].as_str().unwrap_or("unknown");
@@ -339,9 +366,28 @@ impl WarningCollector {
                 let reason = context["reason"]
                     .as_str()
                     .unwrap_or("repository unreachable");
-                format!(
-                    "Repository `{skipped}` failed for {coordinate} ({reason}){more}; using the copy from `{serving}`. The versions and repositories a resolution picks can depend on that, so check the connection (VPN) or repository `{skipped}` before committing raeva.lock."
-                )
+                let mut message = if context["restored"] == true {
+                    format!(
+                        "Repository `{skipped}` failed for {coordinate} ({reason}){more}; the copy from `{serving}` matches its pin in raeva.lock, and the full check of raeva.lock made here before stands."
+                    )
+                } else if context["checked"] == true {
+                    format!(
+                        "Repository `{skipped}` failed for {coordinate} ({reason}){more}; the check of raeva.lock took the copy from `{serving}`, and is made again on each run while `{skipped}` fails."
+                    )
+                } else {
+                    format!(
+                        "Repository `{skipped}` failed for {coordinate} ({reason}){more}; using the copy from `{serving}`. The versions and repositories a resolution picks can depend on that, so check the connection (VPN) or repository `{skipped}` before committing raeva.lock."
+                    )
+                };
+                if let Some(waited) = written_off(context).filter(|_| reason == TIMED_OUT) {
+                    let seconds = *(waits.entry(waited.host.clone())).or_insert_with(|| {
+                        (waited.waited.as_secs_f64() * 10.0).round().max(1.0) / 10.0
+                    });
+                    message.push_str(&waited_note(skipped, &waited, seconds));
+                    warning.context["waited_seconds"] = seconds.into();
+                    warning.context["waited_host"] = waited.host.into();
+                }
+                message
             } else {
                 let refusing = context["refusing"].as_str().unwrap_or("unknown");
                 let unset: Vec<String> = context["unset_variables"]
@@ -429,6 +475,46 @@ impl WarningCollector {
     }
 }
 
+/// The host a `REPOSITORY_FALLBACK` warning's `context` names as skipped,
+/// when every attempt of a request there timed out connecting.
+fn written_off(context: &Value) -> Option<rv_repo::WrittenOff> {
+    let endpoint = url::Url::parse(context["skipped_endpoint"].as_str()?).ok()?;
+    let skipped = context["skipped"].as_str()?;
+    rv_repo::Heard::written_off(&endpoint.origin().ascii_serialization(), skipped)
+}
+
+/// What waiting `seconds` for the host of the repository `skipped`, which
+/// did not answer, cost, and the ways out. It names the repository by its id
+/// and the host by its origin, as a URL path may hold a token; a wait other
+/// repositories on that host shared is told as one.
+fn waited_note(skipped: &str, waited: &rv_repo::WrittenOff, seconds: f64) -> String {
+    let ways = match waited.attempts {
+        1 => {
+            "take it out of the POM, settings.xml or raeva.toml that declares it, or replace it \
+              with a mirror that answers"
+        }
+        _ => {
+            "take it out of the POM, settings.xml or raeva.toml that declares it, replace it \
+              with a mirror that answers, or set RAEVA_RETRIES=0 to wait for one timeout only"
+        }
+    };
+    let host = &waited.host;
+    if let Some(others) = &waited.shared {
+        return format!(
+            " Waiting for its host {host} took {seconds:.1} s of this run, one wait shared \
+             with {others}: {ways}."
+        );
+    }
+    match skipped.is_empty() || skipped.contains("://") {
+        true => format!(" Waiting for its host {host} took {seconds:.1} s of this run: {ways}."),
+        false => format!(" Waiting for `{skipped}` took {seconds:.1} s of this run: {ways}."),
+    }
+}
+
+/// The reason of a `REPOSITORY_FALLBACK` warning for a connection that
+/// timed out: the one failure whose wait the warning gives.
+const TIMED_OUT: &str = "connection timed out";
+
 /// One line per warning code, except `AUTH_FALLBACK` and
 /// `REPOSITORY_FALLBACK` print each repository pair, each starting with
 /// `warning: `, in code order, from the distinct
@@ -468,8 +554,11 @@ pub(crate) fn summarize(warnings: &[Warning], list_all: &str) -> Vec<String> {
             // A file is warned about only when a run downloads it, but
             // raeva.lock marks it, and `--frozen` lists the marks.
             let list_all = match code {
-                WarningCode::ChecksumMissing => "'raeva sync --frozen' lists them",
-                _ => list_all,
+                WarningCode::ChecksumMissing => format!(
+                    "'{}' lists them",
+                    crate::output::command_line("sync --frozen")
+                ),
+                _ => list_all.to_string(),
             };
             let mut line = describe(group[0]);
             if group.len() > 1 {
@@ -650,6 +739,48 @@ impl tracing::field::Visit for SecCodeVisitor {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_wait_note_gives_the_ways_out_and_retries_only_when_there_were_any() {
+        let waited = |attempts, shared: Option<&str>| rv_repo::WrittenOff {
+            waited: std::time::Duration::ZERO,
+            attempts,
+            host: "https://10.255.255.1".to_string(),
+            shared: shared.map(str::to_string),
+        };
+        let note = super::waited_note("first", &waited(4, None), 45.04);
+        assert_eq!(
+            note,
+            " Waiting for `first` took 45.0 s of this run: take it out of the POM, settings.xml \
+             or raeva.toml that declares it, replace it with a mirror that answers, or set \
+             RAEVA_RETRIES=0 to wait for one timeout only."
+        );
+        assert_eq!(
+            super::waited_note("first", &waited(1, None), 0.1),
+            " Waiting for `first` took 0.1 s of this run: take it out of the POM, settings.xml \
+             or raeva.toml that declares it, or replace it with a mirror that answers."
+        );
+        // A repository with no id is named by its host, never by its URL.
+        let note = super::waited_note("https://10.255.255.1/TOKEN/m2/", &waited(1, None), 3.0);
+        assert!(
+            note.starts_with(" Waiting for its host https://10.255.255.1 took 3.0 s of this run: "),
+            "{note}"
+        );
+        let note = super::waited_note("a", &waited(1, Some("`b`, `c`, `d` and 1 more")), 44.1);
+        assert!(
+            note.starts_with(
+                " Waiting for its host https://10.255.255.1 took 44.1 s of this run, one wait \
+                 shared with `b`, `c`, `d` and 1 more: "
+            ),
+            "{note}"
+        );
+        // An empty id is no name either.
+        let note = super::waited_note("", &waited(1, None), 2.0);
+        assert!(
+            note.starts_with(" Waiting for its host https://10.255.255.1 took 2.0 s"),
+            "{note}"
+        );
+    }
+
     use strum::IntoEnumIterator;
 
     use super::WarningCode;
@@ -809,6 +940,7 @@ mod tests {
                                 unset_variables: vec!["CORP_TOKEN".to_string()],
                             })
                         }),
+                        kept: false,
                     },
                 );
                 fallback.served(
@@ -861,8 +993,10 @@ mod tests {
         assert!(collector.take().is_empty());
     }
 
+    /// Pairs that show the same names are one warning, whatever endpoints
+    /// they were reached at, so no line prints twice.
     #[test]
-    fn auth_fallback_groups_by_both_endpoints_and_preserves_other_warnings() {
+    fn auth_fallback_groups_by_the_names_shown_and_preserves_other_warnings() {
         use super::{Warning, WarningCollector, summarize};
         let collector = WarningCollector::default();
         for (refusing, serving, file) in [
@@ -881,22 +1015,46 @@ mod tests {
             collector.push(Warning::new(WarningCode::PomProblem, message));
         }
         let warnings = collector.take();
-        assert_eq!(warnings.len(), 5);
-        assert!(
-            warnings[..3]
-                .iter()
-                .all(|warning| !warning.message.contains("more file"))
-        );
-        assert_eq!(warnings[3].message, "a");
-        assert_eq!(warnings[4].message, "z");
+        assert_eq!(warnings.len(), 3);
+        assert!(warnings[0].message.contains("(and 2 more files)"));
+        assert_eq!(warnings[1].message, "a");
+        assert_eq!(warnings[2].message, "z");
         assert_eq!(
-            warnings[3].to_json()["context"]["file"],
+            warnings[1].to_json()["context"]["file"],
             serde_json::Value::Null
         );
         assert_eq!(
-            summarize(&warnings[3..], "'raeva --json sync' lists them"),
+            summarize(&warnings[1..], "'raeva --json sync' lists them"),
             ["warning: POM_PROBLEM: a and 1 more ('raeva --json sync' lists them)"]
         );
+    }
+
+    /// One repository id reached at two endpoints is one line, its files
+    /// counted once; another refusing id is a line of its own.
+    #[test]
+    fn auth_fallback_is_one_line_per_repository_id() {
+        use super::{Warning, WarningCollector};
+        let collector = WarningCollector::default();
+        let files = (0..3).map(|n| ("spring-releases", "repo.spring.io", n));
+        let other = (1..5).map(|n| ("spring-releases", "plugins.spring.io", n));
+        let corp = [("corp", "corp.example", 9)];
+        for (refusing, endpoint, file) in files.chain(other).chain(corp) {
+            collector.push(
+                Warning::new(WarningCode::AuthFallback, "event").with_context(serde_json::json!({
+                    "refusing": refusing, "serving": "central", "refusing_endpoint": endpoint,
+                    "serving_endpoint": "repo.maven.apache.org", "coordinate": "g:a:1",
+                    "status": 401, "file": format!("f{file}.jar"),
+                })),
+            );
+        }
+        let mut lines: Vec<_> = collector.take().into_iter().map(|w| w.message).collect();
+        lines.sort();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[0].starts_with("Repository `corp` refused g:a:1 (HTTP 401);"),
+            "{lines:?}"
+        );
+        assert!(lines[1].contains("`spring-releases`") && lines[1].contains("(and 4 more files)"));
     }
 
     /// A repository that several POMs declare is one warning listing them.

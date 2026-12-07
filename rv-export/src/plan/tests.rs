@@ -5,8 +5,9 @@ use super::{
 use crate::error::ExportError;
 use crate::warning::ExportWarning;
 use rv_lock::{LockArtifact, LockPlatform, Lockfile, Platform};
-use rv_maven_types::{ArtifactCoord, BlobId, Digest, Gav, Sha1};
+use rv_maven_types::{ArtifactCoord, BlobId, Digest, Gav};
 use rv_repo::Repository;
+use rv_store::ServedRoute;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -62,7 +63,7 @@ fn mirror(id: Option<&str>, url: &str, mirror_of: &str) -> rv_config::MirrorConf
 fn query_ids_cover_recorded_configured_and_mirror_ids() {
     let root = tempfile::tempdir().unwrap();
     let lock = Lockfile::from_toml(
-        "schema_version = 10\n\n[metadata]\nrepo_ids = \"https://nexus.corp/repo/\\tcorp\"\n",
+        "schema_version = 11\n\n[metadata]\nrepo_ids = \"https://nexus.corp/repo/\\tcorp\"\n",
     )
     .expect("well-formed lines decode");
     let config =
@@ -82,8 +83,9 @@ fn query_ids_cover_recorded_configured_and_mirror_ids() {
 }
 
 /// A stored file stands in for a row when the row's repository served it,
-/// directly or through a mirror of an id the project declares, or for a
-/// SHA-256 pin, when another declared repository served it. An id only the
+/// through the route of an id the project declares there, directly or
+/// through a mirror, or for a SHA-256 pin, when another declared repository
+/// served it. An id only the
 /// lock records picks no mirror: another project may declare it.
 #[test]
 fn stored_files_stand_in_for_the_repositories_the_project_trusts() {
@@ -92,13 +94,11 @@ fn stored_files_stand_in_for_the_repositories_the_project_trusts() {
     const M: &str = "https://m.example/";
     let root = tempfile::tempdir().unwrap();
     let mut lock = Lockfile::from_toml(&format!(
-        "schema_version = 10\n\n[metadata]\nrepo_ids = \"{R}\\tgood\\n{R}\\tevil\"\n"
+        "schema_version = 11\n\n[metadata]\nrepo_ids = \"{R}\\tgood\\n{R}\\tevil\"\n"
     ))
     .unwrap();
     let mut row = package("org.example", "lib", "1.0", "jar", None);
     row.checksums = vec![Digest::Sha256(BlobId::from_bytes(b"x"))];
-    let mut sha1_row = row.clone();
-    sha1_row.checksums = vec![Digest::Sha1(Sha1::from_bytes(b"x"))];
     lock.platforms.push(test_platform(
         Platform::current().unwrap(),
         vec![row.clone()],
@@ -107,40 +107,47 @@ fn stored_files_stand_in_for_the_repositories_the_project_trusts() {
         Platform::current().unwrap(),
         vec![Repository::new(Some("good".into()), R, true, true)],
     )]);
-    let served = |repo: &str, endpoint: &str| [(repo.to_string(), endpoint.to_string())];
+    // An id-less mirror on another origin than the repository has no id.
+    let served = |repo: &str, endpoint: &str, id: &str| {
+        [ServedRoute {
+            repo_url: repo.into(),
+            endpoint_url: endpoint.into(),
+            endpoint_id: id.into(),
+        }]
+    };
 
     let config = config_with_repos(root.path(), &[S]).with_mirrors(vec![mirror(None, M, "evil")]);
     let plan = ExportPlan::from_lock(&config, &lock, &project).unwrap();
-    assert!(plan.admits(&row, &served(R, R)));
+    assert!(plan.admits(&row, &served(R, R, "good")));
     assert!(
-        !plan.admits(&row, &served(R, M)),
+        !plan.admits(&row, &served(R, R, "evil")),
+        "another id at the declared URL"
+    );
+    assert!(
+        !plan.admits(&row, &served(R, M, "")),
         "a mirror of an id only the lock records"
     );
     assert!(
-        plan.admits(&row, &served(S, S)),
-        "a declared fallback for a SHA-256 pin"
-    );
-    assert!(
-        !plan.admits(&sha1_row, &served(S, S)),
-        "no fallback for a SHA-1 pin"
+        plan.admits(&row, &served(S, S, "repo")),
+        "a declared fallback"
     );
     assert!(!plan.admits(
         &row,
-        &served("https://evil.example/", "https://evil.example/")
+        &served("https://evil.example/", "https://evil.example/", "evil")
     ));
 
     let config = config_with_repos(root.path(), &[S]).with_mirrors(vec![mirror(None, M, "good")]);
     let plan = ExportPlan::from_lock(&config, &lock, &project).unwrap();
     assert!(
-        plan.admits(&row, &served(R, M)),
+        plan.admits(&row, &served(R, M, "")),
         "a mirror of a declared id"
     );
     let config = config_with_repos(root.path(), &[S]).with_mirrors(vec![mirror(None, M, "*")]);
     let plan = ExportPlan::from_lock(&config, &lock, &HashMap::new()).unwrap();
-    assert!(!plan.admits(&row, &served(R, M)), "R is not declared");
+    assert!(!plan.admits(&row, &served(R, M, "")), "R is not declared");
     let plan = ExportPlan::from_lock(&config, &lock, &project).unwrap();
     assert!(
-        plan.admits(&row, &served(R, M)),
+        plan.admits(&row, &served(R, M, "")),
         "a mirror of every repository"
     );
 }
@@ -154,7 +161,7 @@ fn stored_files_stand_in_for_the_repositories_the_project_trusts() {
 fn marker_ids_follow_the_mirror_configured_now() {
     let root = tempfile::tempdir().unwrap();
     let lock = Lockfile::from_toml(
-        "schema_version = 10\n\n[metadata]\nrepo_ids = \"https://repo1.maven.org/maven2/\\tcentral\\nhttps://nexus.corp/repo/\\tcorp\"\n",
+        "schema_version = 11\n\n[metadata]\nrepo_ids = \"https://repo1.maven.org/maven2/\\tcentral\\nhttps://nexus.corp/repo/\\tcorp\"\n",
     )
     .expect("well-formed lines decode");
     let config = config_with_repos(root.path(), &["https://configured.example/"]);
@@ -205,7 +212,7 @@ fn marker_ids_follow_the_mirror_configured_now() {
 fn an_id_less_configured_repository_takes_its_mirror_id() {
     let root = tempfile::tempdir().unwrap();
     let lock = Lockfile::from_toml(
-        "schema_version = 10\n\n[metadata]\nrepo_ids = \"https://nexus.corp/repo/\\tcorp\"\n",
+        "schema_version = 11\n\n[metadata]\nrepo_ids = \"https://nexus.corp/repo/\\tcorp\"\n",
     )
     .expect("well-formed lines decode");
     let config = |mirrors| {
@@ -247,7 +254,7 @@ fn an_id_less_configured_repository_takes_its_mirror_id() {
 fn a_configured_id_joins_the_ids_recorded_for_its_url() {
     let root = tempfile::tempdir().unwrap();
     let lock = Lockfile::from_toml(
-        "schema_version = 10\n\n[metadata]\nrepo_ids = \"https://configured.example/\\trepo\\nhttps://configured.example/\\tsnapshots\"\n",
+        "schema_version = 11\n\n[metadata]\nrepo_ids = \"https://configured.example/\\trepo\\nhttps://configured.example/\\tsnapshots\"\n",
     )
     .expect("well-formed lines decode");
     let config = config_with_repos(root.path(), &["https://configured.example/"]);
@@ -402,7 +409,8 @@ fn a_support_pom_takes_the_ids_of_every_platform() {
 }
 
 /// A companion POM two platforms read from other repositories than their
-/// jar keeps the repositories of both, and only those.
+/// jar keeps the repositories of both, and only those, and the jar names
+/// none of them.
 #[test]
 fn a_companion_pom_keeps_the_origins_of_every_platform() {
     let mut lock = Lockfile::new();
@@ -424,6 +432,8 @@ fn a_companion_pom_keeps_the_origins_of_every_platform() {
     let rows = external_artifacts(&lock);
     let poms: Vec<&str> = rows[0].pom_origins().collect();
     assert_eq!(poms, ["https://a.example/", "https://b.example/"]);
+    let files: Vec<&str> = rows[0].file_origins().collect();
+    assert_eq!(files, [rows[0].repo_url.as_str()]);
 }
 
 /// A plugin without a version that two JDKs took at other versions from
@@ -531,7 +541,7 @@ fn a_recorded_directory_takes_the_mirror_its_spelled_declaration_picks() {
         "external:*,!central",
     )]);
     let lock = Lockfile::from_toml(
-        "schema_version = 10\n\n[metadata]\nrepo_ids = \"../plugins/\\tp\\n./repo/\\tlocal-repo\"\n",
+        "schema_version = 11\n\n[metadata]\nrepo_ids = \"../plugins/\\tp\\n./repo/\\tlocal-repo\"\n",
     )
     .unwrap();
     let in_project = url::Url::from_directory_path(project.join("repo"))

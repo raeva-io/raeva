@@ -131,6 +131,15 @@ impl Repository {
         self.descriptor.0 = descriptor;
     }
 
+    /// Whether a request to `self` and one to `other` go out alike: to the
+    /// same repository, through the same mirror, with the same credential.
+    pub fn asked_alike(&self, other: &Self) -> bool {
+        self == other
+            && self.declared_url() == other.declared_url()
+            && self.provenance() == other.provenance()
+            && self.descriptor() == other.descriptor()
+    }
+
     /// The URL as declared, before [`normalize_repo_url`].
     pub fn declared_url(&self) -> &str {
         &self.declared_url.0
@@ -161,6 +170,13 @@ impl Repository {
     pub(crate) fn set_url(&mut self, url: &str) {
         self.url = normalize_repo_url(url);
         self.declared_url.0 = url.trim().to_string();
+    }
+
+    /// Take the id and URLs of the endpoint a route decided.
+    pub(crate) fn set_endpoint(&mut self, id: Option<String>, url: String, declared_url: String) {
+        self.id = id;
+        self.url = url;
+        self.declared_url.0 = declared_url;
     }
 
     /// [`Self::set_url`] for a mirror, which declares its URL as written.
@@ -384,6 +400,10 @@ impl Repository {
 
     pub(crate) fn url_for_path(&self, path: &str) -> Result<Url> {
         let base = self.base_url()?;
+        // A URL such as `mavengem:https://…` cannot take a joined path.
+        if !matches!(base.scheme(), "http" | "https" | "file") {
+            return Err(crate::error::RepoError::NoTransport);
+        }
         let trimmed = path.trim_start_matches('/');
 
         // Reject a parent-directory segment up front. `Url::join` collapses

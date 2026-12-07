@@ -5,8 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use rv_maven_model::{EffectivePlugins, Plugin};
-use rv_maven_types::MavenMode;
+use rv_maven_model::{EffectivePlugins, MavenChange, Plugin};
 use rv_repo::{RepoError, Repository};
 
 use super::PluginMetadata;
@@ -24,8 +23,12 @@ impl Planner<'_> {
         model: &EffectivePlugins,
         repos: &[Repository],
     ) -> Result<(String, String)> {
+        let release = self.resolver().ctx.config.lock.maven.release.clone();
         let groups = self.resolver().ctx.config.plugin_groups();
-        let candidates = Self::prefix_candidates(model, groups);
+        let mut candidates = Self::prefix_candidates(model, groups);
+        if !release.has(MavenChange::ProjectPluginGroups) {
+            candidates.retain(|(_, artifacts)| artifacts.is_none());
+        }
         // The project's plugins decide too, those of the plugin groups among
         // them.
         let declared: Vec<_> = (model.plugins.iter())
@@ -40,38 +43,40 @@ impl Planner<'_> {
             return Ok(found.clone());
         }
         let declared = || model.plugins.iter().chain(&model.plugin_management);
-        let found = match self.resolver().ctx.config.lock.maven.mode {
-            // Maven 3.10.0 asks the project first: the declared and managed
-            // plugins whose artifactId holds the prefix, then the other
-            // declared ones, managed ones not among them.
-            MavenMode::Maven310 => {
-                let mut plugins: Vec<&Plugin> = Vec::new();
-                let named = declared().filter(|plugin| plugin.artifact_id.contains(prefix));
-                for plugin in named.chain(&model.plugins) {
-                    if !plugins.iter().any(|known| known.key() == plugin.key()) {
-                        plugins.push(plugin);
-                    }
-                }
-                match (self.prefix_from_project(module, prefix, plugins, model, repos)).await? {
-                    Some(found) => Some(found),
-                    None => {
-                        self.prefix_from_metadata(prefix, &candidates, repos)
-                            .await?
-                    }
-                }
-            }
-            // Maven 3.9.12 asks the project's plugins only when no group
-            // metadata lists the prefix.
-            MavenMode::Maven39 => match self
-                .prefix_from_metadata(prefix, &candidates, repos)
-                .await?
-            {
+        let found = if release.has(MavenChange::PrefixMetadataFirst) {
+            // The project's plugins only when no group metadata lists the
+            // prefix.
+            match (self.prefix_from_metadata(prefix, &candidates, repos)).await? {
                 Some(found) => Some(found),
                 None => {
                     let plugins = declared().collect();
                     (self.prefix_from_project(module, prefix, plugins, model, repos)).await?
                 }
-            },
+            }
+        } else {
+            let plugins: Vec<&Plugin> = match release.has(MavenChange::PrefixNamedPluginsFirst) {
+                // The declared and managed plugins whose artifactId holds
+                // the prefix, then the other declared ones, managed ones not
+                // among them.
+                true => {
+                    let mut plugins: Vec<&Plugin> = Vec::new();
+                    let named = declared().filter(|plugin| plugin.artifact_id.contains(prefix));
+                    for plugin in named.chain(&model.plugins) {
+                        if !plugins.iter().any(|known| known.key() == plugin.key()) {
+                            plugins.push(plugin);
+                        }
+                    }
+                    plugins
+                }
+                false => declared().collect(),
+            };
+            match (self.prefix_from_project(module, prefix, plugins, model, repos)).await? {
+                Some(found) => Some(found),
+                None => {
+                    self.prefix_from_metadata(prefix, &candidates, repos)
+                        .await?
+                }
+            }
         };
         let found = found.ok_or_else(|| ResolveError::ArtifactNotFound {
             dropped_repos: Vec::new(),
@@ -102,14 +107,18 @@ impl Planner<'_> {
                             searched: Vec::new(),
                         });
                     }
-                    Err(
-                        RepoError::NotFound(_)
-                        | RepoError::ReleasesDisabled { .. }
-                        | RepoError::BlockedMirror(_),
-                    ) => continue,
                     Err(error) => {
-                        let repo = client.effective_repository(repo);
-                        warn_skipped(&repo, group_id, &error.to_string());
+                        rv_repo::moved_on(&error);
+                        if !matches!(
+                            error,
+                            RepoError::NotFound(_)
+                                | RepoError::ReleasesDisabled { .. }
+                                | RepoError::BlockedMirror(_)
+                        ) && !error.is_kept_refusal()
+                        {
+                            let repo = client.effective_repository(repo);
+                            warn_skipped(&repo, group_id, &error.to_string());
+                        }
                         continue;
                     }
                 };

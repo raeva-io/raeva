@@ -3,7 +3,10 @@
 Each case is a dependency graph. The script writes its POMs, empty jars and
 version metadata into a scratch file:// repository, runs
 `mvn dependency:list` on the root with each distribution, and compares the
-resolved set with the case's `expect 3.9:` and `expect 3.10:` lines. The
+resolved set with the case's `expect 3.9:` and `expect 3.10:` lines, or
+for a mode that names a release, such as 3.10.2, the `expect` line of the
+newest release of its line up to it (`expect 3.10.1:` before `expect
+3.10:`). The
 Rust tests in rv-resolver/src/solver/tests/modes.rs solve the same cases
 in each mode and compare with the same lines.
 
@@ -86,6 +89,18 @@ def parse_cases(text):
         else:
             current["projects"].append(line)
     return cases
+
+
+def expected(expect, mode):
+    """The expectation for `mode`: a line, a release, or a line with a
+    collector."""
+    parts = mode.split("-")[0].split(".")
+    if len(parts) != 3 or not all(part.isdigit() for part in parts):
+        return expect.get(mode)
+    line, patch = ".".join(parts[:2]), int(parts[2])
+    releases = [key for key in expect if key.startswith(line + ".") and key[len(line) + 1:].isdigit()]
+    taken = [key for key in releases if int(key[len(line) + 1:]) <= patch]
+    return expect[max(taken, key=lambda key: int(key[len(line) + 1:]))] if taken else expect.get(line)
 
 
 def ga(text):
@@ -282,7 +297,7 @@ def main():
             run_dir.mkdir(parents=True)
             (run_dir / "pom.xml").write_text(root_pom(case, repo))
             got = run_maven(mvn, run_dir, args)
-            want = case["expect"].get(mode)
+            want = expected(case["expect"], mode)
             if mode == "3.9-bf" and want is None:
                 want = case["expect"].get("3.10")
             if mode == "3.10-df" and want is None:

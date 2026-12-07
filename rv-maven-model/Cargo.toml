@@ -25,6 +25,7 @@ indexmap.workspace = true
 quick-xml.workspace = true
 fancy-regex.workspace = true
 serde.workspace = true
+strum.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 url.workspace = true

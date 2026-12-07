@@ -7,7 +7,7 @@ use std::sync::Arc;
 use futures::StreamExt;
 use rv_config::Config;
 use rv_lock::{LockOrigins, Lockfile, PinnedRow, Platform};
-use rv_maven_types::{BlobId, Digest};
+use rv_maven_types::{ArtifactCoord, BlobId};
 use rv_repo::{ArtifactRequest, LockRepositorySelector, RepoClient, Repository, RestoreContext};
 use rv_resolver::RootRepositories;
 use rv_store::Store;
@@ -15,7 +15,7 @@ use tokio::task::JoinSet;
 
 use crate::commands::lock_inputs::ReactorModel;
 use crate::error::report::LISTED_FAILURES;
-use crate::error::{CliError, Result};
+use crate::error::{CliError, ErrorClass, Refetch, Result};
 use crate::output::command_line;
 
 pub(super) async fn ensure_artifacts(
@@ -31,8 +31,7 @@ pub(super) async fn ensure_artifacts(
     // `CliError::Download`, so a transient error still exits as a network
     // failure.
     let mut failures = Vec::new();
-    let mut checksum_failure_lines = Vec::new();
-    let mut first_repo_error: Option<rv_repo::RepoError> = None;
+    let mut mismatches = Vec::new();
     for rv_repo::DownloadResult {
         package, result, ..
     } in results
@@ -40,43 +39,98 @@ pub(super) async fn ensure_artifacts(
         let Err(err) = result else {
             continue;
         };
-        if let rv_repo::RepoError::ChecksumMismatch {
-            subject,
-            expected,
-            actual,
-            check: rv_repo::IntegritySource::LockPin,
-            ..
-        } = &err
-        {
-            // Render the coordinate and the two hashes verbatim. The
-            // coordinate the mismatch is reported under names which pin
-            // failed, and it is not always the package's own artifact: a
-            // package's companion POM carries a `...:pom` coordinate and its
-            // own pin.
-            checksum_failure_lines.push(format!(
-                "{subject}: expected {} {}, got {}",
-                expected.algorithm(),
-                expected.hex(),
-                actual.hex()
-            ));
+        if let Some(mismatch) = pin_mismatch(&err) {
+            mismatches.push(mismatch);
         } else {
-            failures.push(format!("{package}: {err}"));
-            first_repo_error.get_or_insert(err);
+            failures.push((package, err));
         }
     }
 
-    if !checksum_failure_lines.is_empty() {
-        return Err(replaced_files(format_checksum_failure_details(
-            &checksum_failure_lines,
-            &failures,
-        )));
+    if !mismatches.is_empty() {
+        let failures: Vec<_> = (failures.iter())
+            .map(|(package, err)| format!("{package}: {err}"))
+            .collect();
+        return Err(mismatched(mismatches, &failures));
     }
+    held_elsewhere(lock, store, contexts, failures).await
+}
 
-    if let Some(first) = first_repo_error {
-        return Err(CliError::Download { failures, first });
+/// The error for files other than raeva.lock pins, each a line from
+/// [`pin_mismatch`], listed with the other failures. The advice about
+/// changed bytes holds while any of them is a real file of its kind.
+fn mismatched(mismatches: Vec<(String, bool)>, failures: &[String]) -> CliError {
+    let real_files = mismatches.iter().any(|(_, real)| *real);
+    let lines: Vec<String> = mismatches.into_iter().map(|(line, _)| line).collect();
+    let details = format_checksum_failure_details(&lines, failures);
+    match real_files {
+        true => replaced_files(details),
+        false => CliError::lockfile_mismatch_with(details, crate::error::report::NOT_THE_FILE),
     }
+}
 
-    Ok(())
+/// The failures of a restore, `(package, error)` in order, as one error.
+/// Those that could not reach the repositories for files the store holds as
+/// fetched through another route of the repository are named by one message
+/// for them all, and not one by one.
+async fn held_elsewhere(
+    lock: &Lockfile,
+    store: &Store,
+    contexts: &[RestoreContext<'_>],
+    failures: Vec<(String, rv_repo::RepoError)>,
+) -> Result<()> {
+    let network = |err: &rv_repo::RepoError| ErrorClass::of(err) == ErrorClass::Network;
+    let rerouted = match failures.iter().any(|(_, err)| network(err)) {
+        true => (rv_repo::rerouted(store, lock, contexts).await).unwrap_or_default(),
+        false => Vec::new(),
+    };
+    let held: HashSet<String> = (rerouted.iter())
+        .flat_map(|group| &group.files)
+        .map(ToString::to_string)
+        .collect();
+    // A package's failure may be its POM's.
+    let poms: HashMap<String, String> = (lock.platforms.iter())
+        .filter(|_| !held.is_empty())
+        .flat_map(|entry| &entry.artifacts)
+        .map(|artifact| {
+            let pom = ArtifactCoord::of(artifact.pom_gav(), "pom", None);
+            (artifact.coord().to_string(), pom.to_string())
+        })
+        .collect();
+    let rerouted_failure = |package: &String, err: &rv_repo::RepoError| {
+        network(err)
+            && (held.contains(package) || poms.get(package).is_some_and(|pom| held.contains(pom)))
+    };
+    // A host that answered, as with a 429, was reached: the message names
+    // its answer.
+    let refetch = (failures.iter())
+        .filter(|(package, err)| rerouted_failure(package, err))
+        .map(|(_, err)| Refetch::of(err))
+        .reduce(Refetch::and);
+    let folded = |package: &String, err: &rv_repo::RepoError| {
+        refetch.is_some() && rerouted_failure(package, err)
+    };
+    let (listed, unlisted): (Vec<_>, Vec<_>) =
+        (failures.into_iter()).partition(|(package, err)| !folded(package, err));
+    let lines = (listed.iter())
+        .map(|(package, err)| format!("{package}: {err}"))
+        .collect();
+    let whole = listed.is_empty();
+    let Some((_, first)) = (listed.into_iter()).chain(unlisted).next() else {
+        return Ok(());
+    };
+    let cause = CliError::Download {
+        failures: lines,
+        first,
+    };
+    Err(match refetch {
+        Some(refetch) => CliError::Rerouted {
+            cause: Box::new(cause),
+            rerouted,
+            refetch,
+            whole,
+        },
+        None => cause,
+    })
 }
 
 /// Fetch the POMs and files `lock` pins for the platforms of `models`
@@ -99,7 +153,7 @@ pub(super) fn prefetch_pinned(
     }
     let trusted = (client.policy())
         .admit(
-            models.iter().flat_map(ReactorModel::declared_repositories),
+            models.iter().flat_map(ReactorModel::vouched_repositories),
             rv_repo::Declaration::LocalPom,
         )
         .admitted;
@@ -263,16 +317,14 @@ impl PinnedFetches {
             let (support, rows): (Vec<_>, Vec<_>) =
                 (entry.pinned_files()).partition(|file| matches!(file.row, PinnedRow::Support(..)));
             for file in support.into_iter().chain(rows) {
-                if let Digest::Sha256(blob) = &file.pin {
-                    // A pom-packaged file is the POM a resolution reads as
-                    // its model, so it is fetched as that POM.
-                    let request = ArtifactRequest::from(&file.key);
-                    let is_file = matches!(file.row, PinnedRow::File(_))
-                        && !(request.packaging == "pom"
-                            && request.classifier.as_deref().is_none_or(str::is_empty));
-                    let origin = file.origins.first().copied();
-                    fetch(origin, file.key, blob, !is_file, is_file);
-                }
+                // A pom-packaged file is the POM a resolution reads as its
+                // model, so it is fetched as that POM.
+                let request = ArtifactRequest::from(&file.key);
+                let is_file = matches!(file.row, PinnedRow::File(_))
+                    && !(request.packaging == "pom"
+                        && request.classifier.as_deref().is_none_or(str::is_empty));
+                let origin = file.origins.first().copied();
+                fetch(origin, file.key, &file.pin, !is_file, is_file);
             }
         }
         fetches
@@ -319,29 +371,12 @@ async fn run(
 }
 
 /// Refuse a resolution that pins a release file or timestamped snapshot
-/// build of `lock` to other bytes. A file `lock` pins by SHA-1 alone is
-/// hashed in `store`, where the resolution put it.
+/// build of `lock` to other bytes.
 /// Only `sync --update` accepts them, as it does for a download.
-pub(super) async fn check_repinned(lock: &Lockfile, fresh: &Lockfile, store: &Store) -> Result<()> {
-    let mut lines = Vec::new();
-    for (path, locked, served) in lock.repinned_releases(fresh) {
-        let got = if locked.as_sha256().is_some() {
-            format!("got {served}")
-        } else {
-            match store.check_pin_async(&served, &locked).await? {
-                rv_store::PinCheck::Match => continue,
-                rv_store::PinCheck::Mismatch { actual } => format!("got {actual}"),
-                rv_store::PinCheck::Missing => {
-                    "and the resolved file is not in the store to check".to_string()
-                }
-            }
-        };
-        lines.push(format!(
-            "{path}: expected {} {}, {got}",
-            locked.algorithm(),
-            locked.hex()
-        ));
-    }
+pub(super) fn check_repinned(lock: &Lockfile, fresh: &Lockfile) -> Result<()> {
+    let lines: Vec<_> = (lock.repinned_releases(fresh).into_iter())
+        .map(|(path, locked, served)| format!("{path}: expected sha256 {locked}, got {served}"))
+        .collect();
     if lines.is_empty() {
         return Ok(());
     }
@@ -350,6 +385,50 @@ pub(super) async fn check_repinned(lock: &Lockfile, fresh: &Lockfile, store: &St
         lines.len(),
         listed(&lines, LISTED_FAILURES)
     )))
+}
+
+/// The line a mismatch against a lock pin lists, and whether the bytes
+/// served are a file of the kind pinned, which the advice about changed
+/// bytes fits. The coordinate the mismatch is reported under names which pin
+/// failed, and it is not always the package's own artifact: a package's
+/// companion POM carries a `...:pom` coordinate and its own pin.
+fn pin_mismatch(err: &rv_repo::RepoError) -> Option<(String, bool)> {
+    let rv_repo::RepoError::ChecksumMismatch {
+        subject,
+        artifact,
+        expected,
+        actual,
+        check: rv_repo::IntegritySource::LockPin,
+        served,
+    } = err
+    else {
+        return None;
+    };
+    let digests = format!(
+        "expected {} {}, got {}",
+        expected.algorithm(),
+        expected.hex(),
+        actual.hex()
+    );
+    let unlike = served.as_ref().and_then(|served| served.unlike);
+    let Some(served) = served else {
+        return Some((format!("{subject}: {digests}"), true));
+    };
+    let name = artifact
+        .as_ref()
+        .map_or_else(|| subject.to_string(), ToString::to_string);
+    let server = served.server();
+    let line = match unlike {
+        Some(unlike) if unlike.is_empty() => {
+            format!("{name}: the {server} answered with {}", unlike.describe())
+        }
+        Some(unlike) => format!(
+            "{name}: the {server} answered with {}; {digests}",
+            unlike.describe()
+        ),
+        None => format!("{name}: {digests} from the {server}"),
+    };
+    Some((line, unlike.is_none()))
 }
 
 fn replaced_files(details: String) -> CliError {
@@ -407,7 +486,7 @@ mod tests {
 
     use rv_test_support::http::{Response, StubServer};
 
-    use super::format_checksum_failure_details;
+    use super::{format_checksum_failure_details, mismatched, pin_mismatch};
 
     /// The files go `concurrency` at a time, each until it has arrived: the
     /// next one is asked for while the first one's checksum file, as slow as
@@ -475,5 +554,108 @@ mod tests {
         );
         assert!(!details.contains("g:a:10:jar"), "{details}");
         assert!(details.ends_with("g:b:2\n... and 2 more"), "{details}");
+    }
+
+    /// A pin mismatch names the repository that served the bytes, and says
+    /// so when they are plainly not the file, which the advice about
+    /// changed bytes does not fit.
+    #[test]
+    fn a_pin_mismatch_names_the_repository_and_a_page_in_place_of_the_file() {
+        use rv_maven_types::{ArtifactCoord, Digest, HashAlgorithm};
+        use rv_repo::{IntegritySource, RepoError, Served, Unlike};
+
+        let mismatch =
+            |served: Option<(Option<&str>, Option<Unlike>)>| RepoError::ChecksumMismatch {
+                subject: "g:a:1:jar from https://repo.example/m2/g/a/1/a-1.jar".into(),
+                artifact: Some(Box::new(ArtifactCoord::new("g", "a", "1", "jar", None))),
+                expected: Digest::of_bytes(HashAlgorithm::Sha256, b"a"),
+                actual: Digest::of_bytes(HashAlgorithm::Sha256, b"b"),
+                check: IntegritySource::LockPin,
+                served: served.map(|(mirror, unlike)| {
+                    Box::new(Served {
+                        repo_id: Some("corp".to_string()),
+                        repo_url: "https://repo.example/m2/".to_string(),
+                        mirror: mirror.map(str::to_string),
+                        unlike,
+                    })
+                }),
+            };
+        let (expected, actual) = (
+            Digest::of_bytes(HashAlgorithm::Sha256, b"a"),
+            Digest::of_bytes(HashAlgorithm::Sha256, b"b"),
+        );
+        let digests = format!("expected sha256 {}, got {}", expected.hex(), actual.hex());
+        assert_eq!(
+            pin_mismatch(&mismatch(None)),
+            Some((
+                format!("g:a:1:jar from https://repo.example/m2/g/a/1/a-1.jar: {digests}"),
+                true
+            ))
+        );
+        assert_eq!(
+            pin_mismatch(&mismatch(Some((None, None)))),
+            Some((
+                format!(
+                    "g:a:1:jar: {digests} from the repository 'corp' (https://repo.example/m2/)"
+                ),
+                true
+            ))
+        );
+        assert_eq!(
+            pin_mismatch(&mismatch(Some((
+                Some("https://gate.example/"),
+                Some(Unlike::HtmlForJar)
+            )))),
+            Some((
+                format!(
+                    "g:a:1:jar: the mirror https://gate.example/ of the repository 'corp' \
+                     (https://repo.example/m2/) answered with an HTML page, not a jar; {digests}"
+                ),
+                false
+            ))
+        );
+        assert_eq!(
+            pin_mismatch(&mismatch(Some((None, Some(Unlike::EmptyForJar))))),
+            Some((
+                "g:a:1:jar: the repository 'corp' (https://repo.example/m2/) answered with an \
+                 empty body, not a jar"
+                    .to_string(),
+                false
+            ))
+        );
+        let sidecar = RepoError::ChecksumMismatch {
+            subject: "g/a/1/a-1.jar".into(),
+            artifact: None,
+            expected,
+            actual,
+            check: IntegritySource::Sidecar,
+            served: None,
+        };
+        assert_eq!(pin_mismatch(&sidecar), None);
+    }
+
+    /// A batch of pages names the access rules; one real file among them
+    /// keeps the advice about changed bytes.
+    #[test]
+    fn a_batch_with_one_real_file_keeps_the_advice_about_changed_bytes() {
+        let hint = |mismatches: Vec<(String, bool)>| {
+            let crate::error::CliError::LockfileMismatch { hint, .. } = mismatched(mismatches, &[])
+            else {
+                panic!("a lock mismatch");
+            };
+            hint.unwrap_or_default()
+        };
+        let page = || {
+            (
+                "g:a:1:jar: the repository 'r' (u) answered with …".to_string(),
+                false,
+            )
+        };
+        let real = || ("g:b:1:jar: expected …".to_string(), true);
+        assert!(hint(vec![page(), page()]).starts_with("A login page"));
+        for batch in [vec![page(), real()], vec![real()]] {
+            let hint = hint(batch);
+            assert!(hint.contains("'raeva sync --update'"), "{hint}");
+        }
     }
 }

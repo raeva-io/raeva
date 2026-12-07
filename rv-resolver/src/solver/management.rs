@@ -94,6 +94,11 @@ impl Management {
         }
     }
 
+    /// The artifact handlers the keys are made with.
+    pub(crate) fn types(&self) -> &ArtifactTypes {
+        &self.types
+    }
+
     pub(crate) fn managed(&self, dependency: &Dependency) -> Option<&Dependency> {
         self.entry(&dependency.group_id, &dependency.artifact_id, dependency)
     }

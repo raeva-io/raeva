@@ -86,6 +86,9 @@ pub struct CommandLine {
     pub profiles: Vec<String>,
     /// Each `-s` value, in order, as written.
     pub settings: Vec<String>,
+    /// The directory `mvn` runs in, from which it reads a relative `-s`;
+    /// `None` for the one raeva runs in.
+    pub maven_dir: Option<PathBuf>,
 }
 
 impl CommandLine {
@@ -121,6 +124,7 @@ impl CommandLine {
             defines: clean(defines)?,
             profiles: clean(profiles)?,
             settings: clean(settings)?,
+            maven_dir: None,
         })
     }
 }
@@ -258,12 +262,17 @@ fn sh_echo_keeps(text: &str) -> bool {
 }
 
 /// The property a `-D` value sets, as `MavenCli` reads it: the name before
-/// the first `=`, trimmed, and the rest, or `true` without a value.
+/// the first `=`, trimmed as Java's `String.trim` trims, of every character
+/// up to U+0020 and no other, and the rest, or `true` without a value.
 pub fn define_property(define: &str) -> (&str, &str) {
     match define.find('=') {
-        Some(equals) if equals > 0 => (define[..equals].trim(), &define[equals + 1..]),
-        _ => (define.trim(), "true"),
+        Some(equals) if equals > 0 => (java_trim(&define[..equals]), &define[equals + 1..]),
+        _ => (java_trim(define), "true"),
     }
+}
+
+fn java_trim(text: &str) -> &str {
+    text.trim_matches(|c: char| c <= ' ')
 }
 
 /// The `-D` and `-P` options of one `.mvn/maven.config` merged with a
@@ -345,13 +354,13 @@ pub enum MavenConfigError {
     /// differently attached to its option and apart from it. Holds the
     /// value.
     #[error(
-        "mvn reads the quotes of {} differently attached to the option and apart from it; drop them",
-        bounded(.0)
+        "mvn reads the quotes of a quoted option value differently attached to the option and \
+         apart from it; drop them"
     )]
     QuotedValue(String),
     /// A `-D` value with no property name, such as `-D=`, which Maven
     /// refuses with "key can't be empty". Holds the value.
-    #[error("-D{} has no property name: write -Dname or -Dname=value", bounded(.0))]
+    #[error("a -D option has no property name: write -Dname or -Dname=value")]
     EmptyPropertyName(String),
     /// A `-P` value that takes a JVM system property or a variable raeva
     /// does not read from the host, so the profile it names is unknown.
@@ -365,6 +374,9 @@ pub enum MavenConfigError {
     /// the interpolation error's message.
     #[error("invalid property value: {0}")]
     Interpolation(String),
+    /// An option the locked Maven release reads unlike those raeva follows.
+    #[error("{0}")]
+    Unfollowed(String),
 }
 
 /// `(short, long, takes a value, value optional)` for every option in
@@ -473,6 +485,8 @@ pub(crate) struct MavenArgs {
     pub(crate) line: CommandLine,
     /// Its reactor selection options, each once.
     pub(crate) selection: Vec<&'static str>,
+    /// Whether it holds `-o` (`--offline`).
+    pub(crate) offline: bool,
 }
 
 /// One argument of `mvn`'s command line as `CLIManager.parse` reads it.
@@ -487,6 +501,9 @@ enum Word {
     Unknown(String),
     /// An argument that is no option, such as a goal, or one after `--`.
     Argument(String),
+    /// The `--` that ends the options, and the argument it was split from,
+    /// as `-B--`, where it is not an argument of its own.
+    End { glued: Option<String> },
 }
 
 /// `args` as `CLIManager.parse` reads them: `CleanArgument.cleanArgs`, then
@@ -497,10 +514,15 @@ enum Word {
 fn read_args(args: &[&str]) -> Result<(Vec<Word>, bool), MavenConfigError> {
     let (cleaned, open) = clean_args_open(args)?;
     let mut words = Vec::new();
-    let mut tokens = flatten(cleaned).into_iter().peekable();
-    while let Some(token) = tokens.next() {
+    let flattened = flatten(&cleaned);
+    let mut tokens = (flattened.into_iter())
+        .map(|(token, from)| (token, from.map(|at| cleaned[at].clone())))
+        .peekable();
+    while let Some((token, glued)) = tokens.next() {
         if token == "--" {
-            words.extend((tokens.by_ref().filter(|token| token != "--")).map(Word::Argument));
+            words.push(Word::End { glued });
+            let rest = tokens.by_ref().map(|(token, _)| token);
+            words.extend(rest.filter(|token| token != "--").map(Word::Argument));
             break;
         }
         if token == "-" || !token.starts_with('-') {
@@ -512,11 +534,13 @@ fn read_args(args: &[&str]) -> Result<(Vec<Word>, bool), MavenConfigError> {
             continue;
         };
         let value = match tokens.peek() {
-            Some(next)
+            Some((next, _))
                 if option.takes_value
                     && !(next.starts_with('-') && self::option(next).is_some()) =>
             {
-                tokens.next().map(|next| strip_quotes(&next).to_string())
+                tokens
+                    .next()
+                    .map(|(next, _)| strip_quotes(&next).to_string())
             }
             _ => None,
         };
@@ -532,34 +556,57 @@ fn read_args(args: &[&str]) -> Result<(Vec<Word>, bool), MavenConfigError> {
 /// The `-D`, `-P` and `-s` values of `MAVEN_ARGS`, which `mvn` splits at
 /// white space, without removing quotes, and puts before the command
 /// line's arguments, read as [`read_args`] reads them, or why raeva cannot
-/// read it as `mvn` does: a file pattern, which `sh` expands against the
-/// working directory, or on Windows a character `mvn.cmd` or the java
-/// launcher reads, as a quote, a delayed expansion `!` or a `cmd`
-/// operator; a quote left open, which joins `mvn`'s own arguments; or an
-/// option that is not Maven's or that [`MAVEN_ARGS_REFUSED`] holds. Names
-/// the option, never a value. Also its [`REACTOR_SELECTION`] options.
+/// read it as `mvn` does, as a message that starts with "it": a file
+/// pattern, which `sh` expands against the working directory, or on
+/// Windows a character `mvn.cmd` or the java launcher reads, as a quote, a
+/// delayed expansion `!` or a `cmd` operator; a quote left open, which
+/// joins `mvn`'s own arguments; a `--`, after which `mvn` reads its own
+/// arguments as goals; or an option that is not Maven's or that
+/// [`MAVEN_ARGS_REFUSED`] holds. Names the option, never a value. Also its
+/// [`REACTOR_SELECTION`] options and whether it holds `-o`.
 pub(crate) fn maven_args(args: &str) -> Result<MavenArgs, String> {
+    let unread = |why: String| {
+        format!(
+            "it {why}, which raeva cannot read as mvn does; pass the option to both raeva and \
+             mvn, or put it in .mvn/maven.config"
+        )
+    };
     let (refused, reader) = match cfg!(windows) {
         true => ("\"*?[!&|<>^%\r\n", "mvn.cmd"),
         false => ("*?[", "the shell mvn runs in"),
     };
     if let Some(found) = args.chars().find(|c| refused.contains(*c)) {
-        return Err(format!("holds {found:?}, which {reader} expands"));
+        return Err(unread(format!("holds {found:?}, which {reader} expands")));
     }
     let words: Vec<&str> = (args.split([' ', '\t', '\n']))
         .filter(|word| !word.is_empty())
         .collect();
-    let (words, open) = read_args(&words).map_err(|_| "holds a lone '\"'".to_string())?;
+    let lone = |_| unread("holds a lone '\"'".to_string());
+    // An option's value too: `mvn` then reads the arguments after it as
+    // they are written, so raeva's `-Dmaven.repo.local=...` is no option.
+    if clean_args(&words)
+        .map_err(lone)?
+        .iter()
+        .any(|word| word == "--")
+    {
+        return Err(ends_options("--"));
+    }
+    let (words, open) = read_args(&words).map_err(lone)?;
     if open {
-        return Err("holds a quote it does not close, which joins mvn's own arguments".into());
+        return Err(unread(
+            "holds a quote it does not close, which joins mvn's own arguments".into(),
+        ));
     }
     let mut read = MavenArgs::default();
     for word in words {
         let (token, found, value) = match word {
             Word::Argument(_) => continue,
+            Word::End { glued } => return Err(ends_options(glued.as_deref().unwrap_or("--"))),
             Word::Unknown(token) => {
-                let named = bounded(token.split('=').next().unwrap_or_default());
-                return Err(format!("holds {named}, which Maven 3.9 does not know"));
+                return Err(unread(format!(
+                    "holds {}, which Maven 3.9 does not know",
+                    unknown_named(&token)
+                )));
             }
             Word::Option {
                 token,
@@ -569,21 +616,225 @@ pub(crate) fn maven_args(args: &str) -> Result<MavenArgs, String> {
         };
         let named = bounded(token.split('=').next().unwrap_or_default());
         if MAVEN_ARGS_REFUSED.contains(&found.name) {
-            return Err(format!("holds {named}"));
+            return Err(unread(format!("holds {named}")));
         }
         match (found.name, value) {
             ("D", Some(value)) => read.line.defines.push(value),
             ("P", Some(value)) => read.line.profiles.push(value),
             ("s", Some(value)) => read.line.settings.push(value),
             (_, None) if found.takes_value && !found.value_optional => {
-                return Err(format!("holds {named} without its value"));
+                return Err(unread(format!("holds {named} without its value")));
             }
             _ => {}
         }
+        read.offline |= found.name == "o";
         if let Some(selection) = reactor_selection(found)
             && !read.selection.contains(&selection)
         {
             read.selection.push(selection);
+        }
+    }
+    Ok(read)
+}
+
+/// Why `MAVEN_ARGS` cannot hold `word`, a `--` or an argument that ends in
+/// one, as `-B--`.
+fn ends_options(word: &str) -> String {
+    let split = match word {
+        "--" => "",
+        _ => ", which mvn splits into an option and a --",
+    };
+    format!(
+        "it holds {}{split}; mvn puts MAVEN_ARGS before its own arguments and reads every \
+         argument after a -- as a goal, so it would not read the options raeva mvn gives it, \
+         as the local repository of the files raeva.lock pins; remove the -- from MAVEN_ARGS",
+        bounded(word)
+    )
+}
+
+/// How a message names `token`, a `-` argument that names no option,
+/// without the text joined to an option, which may be a value: the longest
+/// option it starts with, as `-gs` of `-gsSECRET` (Maven 3.9.12 also reads
+/// `--gs`), else its dashes and first letter.
+fn unknown_named(token: &str) -> String {
+    let (dashes, body) = match token.strip_prefix("--") {
+        Some(body) => ("--", body),
+        None => ("-", token.strip_prefix('-').unwrap_or(token)),
+    };
+    let names = (OPTIONS.iter()).flat_map(|(short, long, _, _)| [*short, *long]);
+    let joined = (names.flatten())
+        .filter(|name| body.starts_with(name))
+        .max_by_key(|name| name.len());
+    match joined {
+        Some(name) => format!("{dashes}{name} with text joined to it"),
+        None => format!(
+            "an argument that starts with {dashes}{}",
+            body.chars().next().map(String::from).unwrap_or_default()
+        ),
+    }
+}
+
+/// What raeva reads of the arguments `raeva mvn` runs `mvn` with.
+#[derive(Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BuildArguments {
+    /// The `-D`, `-P` and `-s` values, which raeva resolves and checks
+    /// with as Maven builds with them.
+    pub line: CommandLine,
+    /// The phases and goals, in order.
+    pub targets: Vec<String>,
+}
+
+/// `args` as `mvn` reads them: their `-D`, `-P` and `-s`
+/// values and their phases and goals. Every other Maven option only
+/// changes how Maven runs, not which files it reads, and stays Maven's.
+///
+/// # Errors
+///
+/// Why raeva cannot run Maven with them on the local repository of the
+/// files raeva.lock pins, naming the option, never a value: a POM (`-f`)
+/// or global settings (`-gs`) other than the check reads, a local
+/// repository, an option Maven does not know, one without its value, a
+/// quote Maven would close with the arguments raeva adds, or an end of the
+/// options that is not the first `--` argument, before which raeva adds
+/// its own.
+pub fn build_arguments(args: &[String]) -> Result<BuildArguments, String> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    // raeva adds its options before the first `--` argument: Maven must
+    // read the arguments before it as options that end there. Maven 3.9.12
+    // and 3.10.0 split `-B--` into `-B --`, take the `--` after `-D` or
+    // `--color` as its value, and join a quote across it.
+    let end = (args.iter()).position(|arg| *arg == "--");
+    let before = &args[..end.unwrap_or(args.len())];
+    if let Ok((words, open)) = read_args(before) {
+        if open && end.is_some() {
+            // Maven closes a quote only in an argument that starts with one.
+            let opened = (before.iter())
+                .rposition(|arg| arg.starts_with('"'))
+                .unwrap_or(0);
+            return Err(format!(
+                "argument {} opens a quote that Maven ends only at a later argument starting \
+                 with a quote, or never, so it would read the options raeva adds before '--' \
+                 inside the quote; close the quote before '--'",
+                opened + 1
+            ));
+        }
+        for word in &words {
+            if let Word::End {
+                glued: Some(glued), ..
+            } = word
+            {
+                return Err(format!(
+                    "{} ends in '--', which Maven splits off and reads as the end of its \
+                     options, so it would read the options raeva adds after it as goals; write \
+                     -- as an argument of its own",
+                    bounded(glued)
+                ));
+            }
+        }
+        if let (
+            Some(_),
+            Some(Word::Option {
+                token,
+                option,
+                value: None,
+            }),
+        ) = (end, words.last())
+            && option.takes_value
+        {
+            return Err(format!(
+                "{} has no value before '--', so Maven would take the '--' as its value and \
+                 read what follows as options; give {} its value, or remove it",
+                bounded(token),
+                bounded(token)
+            ));
+        }
+    }
+    // Maven strips the quotes of `"--"` and reads what follows as goals,
+    // the local repository raeva adds after the options among them.
+    if (args.iter()).any(|arg| *arg != "--" && arg.trim_matches('"') == "--") {
+        return Err(
+            "an argument is a quoted '--', after which Maven reads the options raeva \
+                    adds as goals; write -- without quotes"
+                .to_string(),
+        );
+    }
+    let (words, open) = read_args(&args).map_err(|_| "an argument is a lone '\"'".to_string())?;
+    if open {
+        return Err(
+            "an argument opens a quote that no later one closes, which Maven would \
+                    close with the arguments raeva adds after them"
+                .to_string(),
+        );
+    }
+    let mut read = BuildArguments::default();
+    for word in words {
+        let (token, found, value) = match word {
+            Word::Argument(target) => {
+                read.targets.push(target);
+                continue;
+            }
+            Word::End { .. } => continue,
+            Word::Unknown(token) => {
+                return Err(format!(
+                    "{} is not an option of Maven 3.9 or 3.10; raeva's own options go before \
+                     'mvn', as in 'raeva --json mvn test'",
+                    unknown_named(&token)
+                ));
+            }
+            Word::Option {
+                token,
+                option,
+                value,
+            } => (token, option, value),
+        };
+        let named = bounded(token.split('=').next().unwrap_or_default());
+        match (found.name, value) {
+            ("f", _) => {
+                return Err(format!(
+                    "{named} builds another POM than raeva.lock is checked for; run raeva with \
+                     -C <the project directory> instead"
+                ));
+            }
+            ("gs", _) => {
+                return Err(format!(
+                    "{named} reads a global settings file, which raeva does not read; pass the \
+                     file with -s if the build needs it"
+                ));
+            }
+            ("itr", _) => {
+                return Err(format!(
+                    "{named} changes the repositories Maven resolves from, which raeva reads \
+                     from .mvn/maven.config; put it there"
+                ));
+            }
+            ("llr", _) => {
+                return Err(format!(
+                    "{named} reads the local repository as Maven 2 wrote it, unlike the one \
+                     raeva mvn makes of the files raeva.lock pins"
+                ));
+            }
+            ("D", Some(value)) => {
+                let (name, _) = define_property(&value);
+                if name == "maven.repo.local"
+                    || ["maven.repo.local.tail", "maven.repo.local.head"]
+                        .iter()
+                        .any(|chained| name.starts_with(chained))
+                {
+                    return Err(format!(
+                        "-D{} sets the local repository, which raeva mvn sets itself, to a \
+                         repository of the files raeva.lock pins; remove it",
+                        bounded(name)
+                    ));
+                }
+                read.line.defines.push(value);
+            }
+            ("P", Some(value)) => read.line.profiles.push(value),
+            ("s", Some(value)) => read.line.settings.push(value),
+            (_, None) if found.takes_value && !found.value_optional => {
+                return Err(format!("{named} has no value"));
+            }
+            _ => {}
         }
     }
     Ok(read)
@@ -659,35 +910,36 @@ fn clean_args_open(args: &[&str]) -> Result<(Vec<String>, bool), MavenConfigErro
 }
 
 /// `GnuParser.flatten`: `--opt=value` and `-Xvalue` become an option token
-/// followed by a value token.
-fn flatten(args: Vec<String>) -> Vec<String> {
+/// followed by a value token, which comes with the index of the argument
+/// it was split from.
+fn flatten(args: &[String]) -> Vec<(String, Option<usize>)> {
     let mut tokens = Vec::with_capacity(args.len());
-    let mut args = args.into_iter();
-    while let Some(arg) = args.next() {
+    let mut args = args.iter().enumerate();
+    while let Some((at, arg)) = args.next() {
         if arg == "--" {
-            tokens.push(arg);
-            tokens.extend(args.by_ref());
+            tokens.push((arg.clone(), None));
+            tokens.extend(args.by_ref().map(|(_, arg)| (arg.clone(), None)));
             break;
         }
-        if arg == "-" || !arg.starts_with('-') || option(&arg).is_some() {
-            tokens.push(arg);
+        if arg == "-" || !arg.starts_with('-') || option(arg).is_some() {
+            tokens.push((arg.clone(), None));
             continue;
         }
         let name = arg
             .strip_prefix("--")
             .or_else(|| arg.strip_prefix('-'))
-            .unwrap_or(&arg);
-        if let Some(equals) = name.find('=')
-            && option(&name[..equals]).is_some()
-        {
-            let split = arg.find('=').unwrap_or(arg.len());
-            tokens.push(arg[..split].to_string());
-            tokens.push(arg[split + 1..].to_string());
-        } else if arg.is_char_boundary(2) && option(&arg[..2]).is_some() {
-            tokens.push(arg[..2].to_string());
-            tokens.push(arg[2..].to_string());
-        } else {
-            tokens.push(arg);
+            .unwrap_or(arg);
+        let split = match name.find('=') {
+            Some(equals) if option(&name[..equals]).is_some() => arg.find('=').map(|at| (at, 1)),
+            _ if arg.is_char_boundary(2) && option(&arg[..2]).is_some() => Some((2, 0)),
+            _ => None,
+        };
+        match split {
+            Some((end, skip)) => {
+                tokens.push((arg[..end].to_string(), None));
+                tokens.push((arg[end + skip..].to_string(), Some(at)));
+            }
+            None => tokens.push((arg.clone(), None)),
         }
     }
     tokens
@@ -824,6 +1076,37 @@ pub fn parse_for(
     };
     let defines = written.defines.iter().chain(&command_line.defines);
     let profiles = command_line.profiles.iter().chain(&written.profiles);
+    let release = environment.maven_release();
+    let interpolated = rv_maven_model::MavenChange::CommandLineInterpolated;
+    let utf8 = rv_maven_model::MavenChange::MavenConfigUtf8;
+    if !release.has(utf8) && content.is_some_and(|content| !content.is_ascii()) {
+        let construct = "text that is not ASCII in .mvn/maven.config";
+        return Err(MavenConfigError::Unfollowed(
+            release.unfollowed(construct, utf8),
+        ));
+    }
+    if !release.has(interpolated) {
+        // The value `mvn` keeps of each: a name's last `-D`, every `-P`, the
+        // first `-s`. A `-D` value is not shown, as it may be a secret.
+        let mut kept = BTreeMap::new();
+        for define in defines.clone() {
+            let (name, value) = define_property(define);
+            kept.insert(name, value);
+        }
+        let define = (kept.into_iter()).find(|(_, value)| value.contains("${"));
+        let settings = (command_line.settings.first()).or(written.settings.as_ref());
+        let construct = match define {
+            Some((name, _)) => Some(format!("the value of -D{}", bounded(name))),
+            None => (profiles.clone().chain(settings))
+                .find(|value| value.contains("${"))
+                .map(|value| format!("the option value {}", bounded(value))),
+        };
+        if let Some(construct) = construct {
+            return Err(MavenConfigError::Unfollowed(
+                release.unfollowed(&construct, interpolated),
+            ));
+        }
+    }
     let mut options = MavenConfigOptions::default();
     let system_properties = host_system_properties(environment);
     let mut raw = PropertyMap::new();
@@ -943,6 +1226,7 @@ pub fn with_maven_config(content: Option<&str>, command_line: &CommandLine) -> C
         settings: (command_line.settings.iter().cloned())
             .chain(written.settings)
             .collect(),
+        maven_dir: command_line.maven_dir.clone(),
     }
 }
 
@@ -951,7 +1235,7 @@ pub fn with_maven_config(content: Option<&str>, command_line: &CommandLine) -> C
 /// String.trim, then the action's prefix.
 pub fn profile_actions(value: &str) -> impl Iterator<Item = (bool, &str)> {
     (value.split(',').filter(|action| !action.is_empty())).map(|action| {
-        let action = action.trim_matches(|c: char| c <= ' ');
+        let action = java_trim(action);
         match action.strip_prefix(['-', '!']) {
             Some(id) => (true, id),
             None => (false, action.strip_prefix('+').unwrap_or(action)),
@@ -977,7 +1261,8 @@ pub fn profile_action(inactive: bool, id: &str) -> String {
 /// and the system properties, with `${session.rootDirectory}` and
 /// `${session.topDirectory}` as `project_root` and
 /// `maven.multiModuleProjectDirectory` as the launcher's directory. A
-/// relative path is taken from the working directory, as Maven takes it.
+/// relative path is taken from the directory `mvn` runs in, as Maven
+/// takes it: [`CommandLine::maven_dir`], else the working directory.
 ///
 /// # Errors
 ///
@@ -1011,7 +1296,11 @@ pub fn settings_file(
         .interpolate_str_exact(value, environment)
         .map_err(|error| MavenConfigError::Interpolation(error.to_string()))?;
     refuse_rootless(&value)?;
-    let path = std::path::absolute(&value).unwrap_or_else(|_| value.into());
+    let value = match &command_line.maven_dir {
+        Some(dir) if Path::new(&value).is_relative() => dir.join(value),
+        _ => PathBuf::from(value),
+    };
+    let path = std::path::absolute(&value).unwrap_or(value);
     Ok(Some(
         (path.components())
             .filter(|component| *component != Component::CurDir)
@@ -1037,6 +1326,11 @@ pub fn ignored_options(content: &str) -> Result<Vec<&'static str>, MavenConfigEr
 /// Whether `.mvn/maven.config` holds `-o` (`--offline`).
 pub(crate) fn sets_offline(content: Option<&str>) -> bool {
     content.is_some_and(|content| written_values(content).is_ok_and(|written| written.offline))
+}
+
+/// Whether `.mvn/maven.config` holds `-q` (`--quiet`).
+pub(crate) fn sets_quiet(content: Option<&str>) -> bool {
+    content.is_some_and(|content| written_values(content).is_ok_and(|written| written.quiet))
 }
 
 /// Whether `.mvn/maven.config` holds `-itr`
@@ -1070,6 +1364,8 @@ struct Written {
     /// The first `-s` value.
     settings: Option<String>,
     global_settings: bool,
+    /// `-q` (`--quiet`).
+    quiet: bool,
     offline: bool,
     ignore_transitive_repositories: bool,
     /// The [`REACTOR_SELECTION`] options, each once.
@@ -1089,6 +1385,10 @@ fn written_values(content: &str) -> Result<Written, MavenConfigError> {
                 entries.push(entry);
                 continue;
             }
+            // Maven reads the file apart from the command line, which its
+            // `--` does not reach.
+            Word::End { .. } => continue,
+            // Maven's own message, for the project's file.
             Word::Unknown(token) => return Err(MavenConfigError::UnrecognizedOption(token)),
             Word::Option { option, value, .. } => (option, value),
         };
@@ -1098,6 +1398,7 @@ fn written_values(content: &str) -> Result<Written, MavenConfigError> {
             _ => {}
         }
         written.offline |= option.name == "o";
+        written.quiet |= option.name == "q";
         written.ignore_transitive_repositories |= option.name == "itr";
         if let Some(selection) = reactor_selection(option)
             && !written.selection.contains(&selection)
@@ -1156,7 +1457,7 @@ mod tests {
         }
         for args in ["-gs /b/settings.xml", "--global-settings /b/settings.xml"] {
             let error = maven_args(args).unwrap_err();
-            assert!(error.starts_with("holds -"), "{args}: {error}");
+            assert!(error.starts_with("it holds -"), "{args}: {error}");
         }
         let read = maven_args("-B -V --show-version -nsu -ntp -T 1C -Duser.home=/a -Pci").unwrap();
         assert_eq!(
@@ -1191,11 +1492,11 @@ mod tests {
             ("-itr", "-itr"),
             ("-llr", "-llr"),
             ("-pl", "-pl"),
-            ("-plcore", "-plcore"),
+            ("-plcore", "-pl with text joined to it"),
         ] {
             let error = maven_args(args).unwrap_err();
             assert!(
-                error.starts_with(&format!("holds {named}")),
+                error.starts_with(&format!("it holds {named}")),
                 "{args}: {error}"
             );
         }
@@ -1543,6 +1844,51 @@ mod tests {
         assert_eq!(options.properties.get("k").map(String::as_str), Some("v"));
     }
 
+    /// Maven 3.9.0 and 3.9.1 expand no option value, which raeva does not
+    /// follow, so it refuses one with `${...}` for them; measured with Maven
+    /// 3.9.1 and 3.9.2 on `test-fixtures/maven-parity/maven-config` and
+    /// `command-line`.
+    #[test]
+    fn an_option_to_expand_is_refused_before_maven_3_9_2() {
+        let parsed = |content: &str, version: &str| {
+            let release = rv_maven_model::MavenRelease::of_version(version).unwrap();
+            let environment = ModelEnvironment::default().with_maven_release(release);
+            parse_for(
+                Some(content),
+                &CommandLine::default(),
+                &environment,
+                Path::new("/project"),
+            )
+        };
+        for content in [
+            "-Dk=${user.home}\n",
+            "-P${k}\n-Dk=x\n",
+            "-s\n${k}/settings.xml\n",
+        ] {
+            let Err(MavenConfigError::Unfollowed(message)) = parsed(content, "3.9.1") else {
+                panic!("{content:?} is refused for 3.9.1");
+            };
+            assert!(
+                message.starts_with("Maven 3.9.1 reads the ")
+                    && !message.contains("user.home")
+                    && message.contains("unlike Maven 3.9.2 and later"),
+                "{message}"
+            );
+            assert!(parsed(content, "3.9.2").is_ok(), "{content:?}");
+        }
+        assert!(parsed("-Dk=v\n-Pp\n", "3.9.0").is_ok());
+        let Err(MavenConfigError::Unfollowed(message)) = parsed("-Dk=\u{e9}\n", "3.9.11") else {
+            panic!("non-ASCII maven.config is refused for 3.9.11");
+        };
+        assert!(
+            message.contains("not ASCII") && message.contains("Maven 3.9.12 and later"),
+            "{message}"
+        );
+        assert!(parsed("-Dk=\u{e9}\n", "3.9.12").is_ok());
+        // A value `mvn` does not keep is not read.
+        assert!(parsed("-Dk=${bad}\n-Dk=good\n-s\nsettings.xml\n", "3.9.1").is_ok());
+    }
+
     /// `MavenCli` expands `-D` values against the JVM's system properties
     /// and then every other option value, `-P` included, against the system
     /// properties holding the `-D` values too.
@@ -1803,5 +2149,75 @@ mod tests {
             );
         }
         assert!(parse("-fae\n-ff\n-fn\n").is_ok());
+    }
+
+    #[test]
+    fn build_arguments_are_read_as_mvn_reads_them() {
+        let strings = |args: &[&str]| args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        let read = build_arguments(&strings(&["-DskipTests", "-B", "-ntp", "package"])).unwrap();
+        assert_eq!(read.line.defines, ["skipTests"]);
+        assert_eq!(read.targets, ["package"]);
+        let read = build_arguments(&strings(&[
+            "-D",
+            "x=y",
+            "-Pci,!slow",
+            "-s",
+            "s.xml",
+            "-T",
+            "4",
+            "-pl",
+            "a,b",
+            "-am",
+            "-show-version",
+            "-l",
+            "log.txt",
+            "clean",
+            "verify",
+            "--",
+            "-weird",
+        ]))
+        .unwrap();
+        assert_eq!(read.line.defines, ["x=y"]);
+        assert_eq!(read.line.profiles, ["ci,!slow"]);
+        assert_eq!(read.line.settings, ["s.xml"]);
+        assert_eq!(read.targets, ["clean", "verify", "-weird"]);
+        for refused in [
+            &["-f", "x/pom.xml", "test"][..],
+            &["-fx/pom.xml", "test"],
+            &["--file=x", "test"],
+            &["-gs", "g.xml", "test"],
+            &["-itr", "test"],
+            &["\"--\"", "test"],
+            &["test", "--legacy-local-repository"],
+            &["test", "-Dmaven.repo.local=/x"],
+            &["test", "--define=maven.repo.local.tail="],
+            &["--json", "test"],
+            &["test", "\"-ep", "alpha:beta"],
+            &["test", "-D"],
+        ] {
+            let error = build_arguments(&strings(refused)).unwrap_err();
+            assert!(!error.contains("alpha") && !error.contains("/x"), "{error}");
+        }
+    }
+
+    /// Maven 3.9.12 refuses `-gsSECRET` as an unknown option; the refusal
+    /// names the option it starts with, never the text joined to it, which
+    /// may be a value, also in `MAVEN_ARGS`.
+    #[test]
+    fn an_unknown_option_is_named_without_the_text_joined_to_it() {
+        for (token, named) in [
+            ("-gsSECRET", "-gs with text joined to it"),
+            ("-ntpSECRET", "-ntp with text joined to it"),
+            ("--colorSECRET", "--color with text joined to it"),
+            ("-ZSECRET=SECRET", "an argument that starts with -Z"),
+            ("--gsSECRET", "--gs with text joined to it"),
+            ("--zzSECRET=SECRET", "an argument that starts with --z"),
+        ] {
+            let error = build_arguments(&[token.to_string(), "test".to_string()]).unwrap_err();
+            assert!(error.starts_with(named), "{token}: {error}");
+            let error = maven_args(token).unwrap_err();
+            assert!(error.contains(named), "{token}: {error}");
+            assert!(!error.contains("SECRET"), "{token}: {error}");
+        }
     }
 }

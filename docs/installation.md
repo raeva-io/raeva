@@ -14,6 +14,7 @@ one native `raeva` executable each. Select the archive for your OS and CPU.
 | Windows x86_64 | `x86_64-pc-windows-msvc` |
 
 Linux and macOS archives use `.tar.gz`, and the Windows archive `.zip`.
+Windows also has an `.msi` installer.
 Download the archive and its checksum file from the same release, verify the
 checksum, extract it, and put `raeva` in a directory on `PATH`. Run `raeva --version` to check it.
 
@@ -23,5 +24,18 @@ TLS still reads the system certificate store. Install your distribution's
 `ca-certificates` package, including in Alpine containers.
 
 On GitHub Actions, setup-raeva selects musl on Alpine and other musl
-containers. Pin the raeva version in CI. See the [README](../README.md#install)
-for Homebrew, installers, and Rust installation commands.
+containers. Pin the raeva version in CI. See the [README](../README.md#quick-start)
+for the install script, Homebrew, and the Windows installer command.
+
+With Rust 1.89 or newer, `cargo binstall raeva` installs a prebuilt binary
+and `cargo install --locked raeva` builds from source.
+
+## An `rv` alias
+
+The command is `raeva`. Raeva does not install an `rv` command, since other
+tools use that name. To type `rv` anyway, add `alias rv=raeva` to your shell
+profile, or link it into a directory on your `PATH`:
+
+```bash
+ln -s "$(command -v raeva)" ~/.local/bin/rv
+```

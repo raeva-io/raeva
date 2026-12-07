@@ -1,7 +1,7 @@
 use std::fs::{File, Metadata};
 use std::io;
 
-use rv_maven_types::{ArtifactCoord, BlobId, Digest};
+use rv_maven_types::{ArtifactCoord, BlobId, Digest, Sha256};
 
 use crate::error::{IoResultExt, Result};
 use crate::index;
@@ -36,7 +36,7 @@ pub struct StoredFor {
     /// Whether the index names the blob for the coordinate.
     pub indexed: bool,
     /// [`Store::served_by`] for the coordinate and the blob.
-    pub served_by: Vec<(String, String)>,
+    pub served_by: Vec<crate::ServedRoute>,
 }
 
 /// What the store holds for a blob id.
@@ -81,14 +81,14 @@ impl Store {
     pub async fn check_pin_async(&self, blob: &BlobId, pin: &Digest) -> Result<PinCheck> {
         let store = self.clone();
         let (blob, pin) = (blob.clone(), pin.clone());
-        crate::store::blocking(move || store.check_pin(&blob, &pin)).await
+        crate::store::blocking(&self.hold, move || store.check_pin(&blob, &pin)).await
     }
 
-    /// [`Store::check_pin`] for a SHA-256 pin, without reading a file
-    /// unchanged since it last hashed to `blob`: the pin is then compared
-    /// with `blob`. A matching SHA-256 blob is made durable before its
-    /// checked stamp is recorded, so an unchanged match also proves durability.
-    pub fn check_pin_unless_unchanged(&self, blob: &BlobId, pin: &Digest) -> Result<PinCheck> {
+    /// [`Store::check_pin`], without reading a file unchanged since it last
+    /// hashed to `blob`: the pin is then compared with `blob`. A matching
+    /// blob is made durable before its checked stamp is recorded, so an
+    /// unchanged match also proves durability.
+    pub fn check_pin_unless_unchanged(&self, blob: &BlobId, pin: &Sha256) -> Result<PinCheck> {
         let (check, queued) = self.check_pin_queued(blob, pin)?;
         self.record_checks(queued.into_iter().collect())?;
         Ok(check)
@@ -98,11 +98,8 @@ impl Store {
     fn check_pin_queued(
         &self,
         blob: &BlobId,
-        pin: &Digest,
+        pin: &Sha256,
     ) -> Result<(PinCheck, Option<QueuedCheck>)> {
-        let Digest::Sha256(pinned) = pin else {
-            return Ok((self.check_pin(blob, pin)?, None));
-        };
         let (stored, queued) = self.stored_blob_queued(blob)?;
         Ok((
             match stored {
@@ -110,7 +107,7 @@ impl Store {
                 StoredBlob::Other(actual) => PinCheck::Mismatch {
                     actual: actual.to_string(),
                 },
-                StoredBlob::Intact if pinned == blob => PinCheck::Match,
+                StoredBlob::Intact if pin == blob => PinCheck::Match,
                 StoredBlob::Intact => PinCheck::Mismatch {
                     actual: blob.to_string(),
                 },
@@ -187,11 +184,14 @@ impl Store {
     pub async fn check_pin_unless_unchanged_async(
         &self,
         blob: &BlobId,
-        pin: &Digest,
+        pin: &Sha256,
     ) -> Result<PinCheck> {
         let store = self.clone();
         let (blob, pin) = (blob.clone(), pin.clone());
-        crate::store::blocking(move || store.check_pin_unless_unchanged(&blob, &pin)).await
+        crate::store::blocking(&self.hold, move || {
+            store.check_pin_unless_unchanged(&blob, &pin)
+        })
+        .await
     }
 
     /// [`Store::check_pin_unless_unchanged`] on the blocking pool and, on a
@@ -199,12 +199,12 @@ impl Store {
     pub async fn check_served_pin_async(
         &self,
         blob: &BlobId,
-        pin: &Digest,
+        pin: &Sha256,
         key: &ArtifactCoord,
-    ) -> Result<(PinCheck, Vec<(String, String)>)> {
+    ) -> Result<(PinCheck, Vec<crate::ServedRoute>)> {
         let store = self.clone();
         let (blob, pin, key) = (blob.clone(), pin.clone(), key.clone());
-        crate::store::blocking(move || {
+        crate::store::blocking(&self.hold, move || {
             let check = store.check_pin_unless_unchanged(&blob, &pin)?;
             let served_by = match check {
                 PinCheck::Match => store.pool.run(|conn| index::served_by(conn, &key, &blob))?,
@@ -223,12 +223,12 @@ impl Store {
     pub async fn check_pin_queued_async(
         &self,
         blob: &BlobId,
-        pin: &Digest,
+        pin: &Sha256,
         key: Option<&ArtifactCoord>,
     ) -> Result<(PinCheck, Option<QueuedCheck>, Result<StoredFor>)> {
         let store = self.clone();
         let (blob, pin, key) = (blob.clone(), pin.clone(), key.cloned());
-        crate::store::blocking(move || {
+        crate::store::blocking(&self.hold, move || {
             let (check, queued) = store.check_pin_queued(&blob, &pin)?;
             let stored = match (&check, key) {
                 (PinCheck::Match, Some(key)) => store.pool.run(|conn| {
@@ -248,12 +248,15 @@ impl Store {
     /// stamps.
     pub async fn record_checks_async(&self, checks: Vec<QueuedCheck>) -> Result<()> {
         let store = self.clone();
-        crate::store::blocking(move || store.record_checks(checks)).await
+        crate::store::blocking(&self.hold, move || store.record_checks(checks)).await
     }
 }
 
+/// What the store records of a blob it hashed, so that it hashes it again
+/// only once the file changed: device, inode, size, and modification and
+/// change times.
 #[cfg(unix)]
-pub(crate) fn file_stamp(_file: &File, meta: &Metadata) -> Option<String> {
+pub fn file_stamp(_file: &File, meta: &Metadata) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     Some(format!(
         "{} {} {} {}.{} {}.{}",
@@ -272,7 +275,7 @@ pub(crate) fn file_stamp(_file: &File, meta: &Metadata) -> Option<String> {
 /// system keeps no change time or file id.
 #[cfg(windows)]
 #[allow(unsafe_code)]
-pub(crate) fn file_stamp(file: &File, meta: &Metadata) -> Option<String> {
+pub fn file_stamp(file: &File, meta: &Metadata) -> Option<String> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_BASIC_INFO, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS, FileBasicInfo, FileIdInfo,
@@ -323,7 +326,6 @@ mod tests {
         let blob = store.put_bytes(b"hello").await.unwrap();
         let key = rv_maven_types::ArtifactCoord::new("org.test", "demo", "1", "jar", None);
         store.add_artifact(&key, &blob).await.unwrap();
-        let pin = Digest::Sha256(blob.clone());
         let durability = &crate::store::root_shared(&store.root).durability;
         let before = durability.registered();
         let conn = store.pool.conn();
@@ -334,7 +336,7 @@ mod tests {
         );
 
         assert_eq!(
-            store.check_pin_unless_unchanged(&blob, &pin).unwrap(),
+            store.check_pin_unless_unchanged(&blob, &blob).unwrap(),
             PinCheck::Match
         );
         assert_eq!(
@@ -354,7 +356,7 @@ mod tests {
             Some(blob.clone())
         );
         assert_eq!(
-            store.check_pin_unless_unchanged(&blob, &pin).unwrap(),
+            store.check_pin_unless_unchanged(&blob, &blob).unwrap(),
             PinCheck::Match
         );
         assert!(
@@ -373,7 +375,7 @@ mod tests {
         };
         let version = data_version();
         assert_eq!(
-            store.check_pin_unless_unchanged(&blob, &pin).unwrap(),
+            store.check_pin_unless_unchanged(&blob, &blob).unwrap(),
             PinCheck::Match
         );
         assert_eq!(
@@ -399,7 +401,7 @@ mod tests {
         // Simulate bit rot: the corrupt file still has its last checked stamp.
         crate::index::set_checked_stamp(&conn, &blob, &stamp).unwrap();
         assert_eq!(
-            store.check_pin_unless_unchanged(&blob, &pin).unwrap(),
+            store.check_pin_unless_unchanged(&blob, &blob).unwrap(),
             PinCheck::Match
         );
         assert!(matches!(
@@ -408,7 +410,7 @@ mod tests {
         ));
         assert_eq!(crate::index::checked_stamp(&conn, &blob).unwrap(), None);
         assert!(matches!(
-            store.check_pin_unless_unchanged(&blob, &pin).unwrap(),
+            store.check_pin_unless_unchanged(&blob, &blob).unwrap(),
             PinCheck::Mismatch { .. }
         ));
         store.put_bytes(b"hello").await.unwrap();
@@ -452,14 +454,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
         let blob = store.put_bytes(b"hello").await.unwrap();
-        let sha256 = Digest::Sha256(blob.clone());
         for _ in 0..2 {
             assert_eq!(
-                store.check_pin_unless_unchanged(&blob, &sha256).unwrap(),
+                store.check_pin_unless_unchanged(&blob, &blob).unwrap(),
                 PinCheck::Match
             );
         }
-        let other = Digest::Sha256(BlobId::from_bytes(b"other"));
+        let other = BlobId::from_bytes(b"other");
         let actual = blob.to_string();
         assert_eq!(
             store.check_pin_unless_unchanged(&blob, &other).unwrap(),
@@ -471,7 +472,7 @@ mod tests {
         std::fs::write(&path, b"tampered").unwrap();
         let actual = BlobId::from_bytes(b"tampered").to_string();
         assert_eq!(
-            store.check_pin_unless_unchanged(&blob, &sha256).unwrap(),
+            store.check_pin_unless_unchanged(&blob, &blob).unwrap(),
             PinCheck::Mismatch { actual }
         );
     }
@@ -483,9 +484,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
         let blob = store.put_bytes(b"hello").await.unwrap();
-        let sha256 = Digest::Sha256(blob.clone());
         assert_eq!(
-            store.check_pin_unless_unchanged(&blob, &sha256).unwrap(),
+            store.check_pin_unless_unchanged(&blob, &blob).unwrap(),
             PinCheck::Match
         );
 
@@ -505,7 +505,7 @@ mod tests {
         drop(file);
         let actual = BlobId::from_bytes(b"jello").to_string();
         assert_eq!(
-            store.check_pin_unless_unchanged(&blob, &sha256).unwrap(),
+            store.check_pin_unless_unchanged(&blob, &blob).unwrap(),
             PinCheck::Mismatch { actual }
         );
     }
@@ -525,7 +525,7 @@ mod tests {
         assert!(!store.exists_async(&blob).await);
         assert_eq!(store.check_pin(&blob, &pin).unwrap(), PinCheck::Missing);
         assert_eq!(
-            store.check_pin_unless_unchanged(&blob, &pin).unwrap(),
+            store.check_pin_unless_unchanged(&blob, &blob).unwrap(),
             PinCheck::Missing
         );
         store.put_bytes(b"hello").await.unwrap();
@@ -568,8 +568,7 @@ mod tests {
             // synced or checked by this process.
             std::fs::rename(&path, dir.path().join(format!("old-{index}"))).unwrap();
             std::fs::write(&path, bytes).unwrap();
-            let pin = Digest::Sha256(blob.clone());
-            let (check, check_queued) = store.check_pin_queued(&blob, &pin).unwrap();
+            let (check, check_queued) = store.check_pin_queued(&blob, &blob).unwrap();
             assert_eq!(check, PinCheck::Match);
             queued.push(check_queued.expect("a hashed file waits for its sync"));
             assert_eq!(crate::index::checked_stamp(&conn, &blob).unwrap(), None);

@@ -1,0 +1,121 @@
+{
+  "format": 1,
+  "project": "payments",
+  "commit": "3f2a9c1e5b7d4f6a8c0e2b4d6f8a0c2e4b6d8f0a",
+  "committed_at": "2026-11-20T09:14:03Z",
+  "branch": "main",
+  "default_branch": "main",
+  "lock_sha256": "9d5e3c1a7b9f2d4e6a8c0b2d4f6e8a0c2b4d6f8e0a2c4b6d8f0e2a4c6b8d0f2e",
+  "raeva_version": "0.7.0",
+  "platforms": [
+    {
+      "platform": "linux-x86_64",
+      "jdk": "17",
+      "modules": [
+        {
+          "path": "pom.xml",
+          "group": "com.example.payments",
+          "artifact": "payments-parent",
+          "version": "1.4.0-SNAPSHOT",
+          "packaging": "pom",
+          "packages": [
+            {
+              "group": "org.apache.maven.plugins",
+              "artifact": "maven-compiler-plugin",
+              "version": "3.13.0",
+              "type": "jar",
+              "kind": "plugin",
+              "scope": null,
+              "direct": true,
+              "sha256": "6a7a0e8e4d0c1b2f3a4e5d6c7b8a9f0e1d2c3b4a5f6e7d8c9b0a1f2e3d4c5b6a",
+              "repositories": ["central"]
+            }
+          ]
+        },
+        {
+          "path": "service/pom.xml",
+          "group": "com.example.payments",
+          "artifact": "payments-service",
+          "version": "1.4.0-SNAPSHOT",
+          "packaging": "jar",
+          "packages": [
+            {
+              "group": "com.example.payments",
+              "artifact": "payments-api",
+              "version": "1.4.0-SNAPSHOT",
+              "type": "jar",
+              "kind": "module",
+              "scope": "compile",
+              "direct": true,
+              "repositories": []
+            },
+            {
+              "group": "org.apache.logging.log4j",
+              "artifact": "log4j-api",
+              "version": "2.17.1",
+              "type": "jar",
+              "kind": "dependency",
+              "scope": "compile",
+              "direct": false,
+              "sha256": "b0d8a4c43e1b43f4d8e0d9a1f6f43c2e7b6a5d4c3b2a1f0e9d8c7b6a5f4e3d2c",
+              "repositories": ["central"]
+            },
+            {
+              "group": "org.apache.logging.log4j",
+              "artifact": "log4j-core",
+              "version": "2.17.1",
+              "type": "jar",
+              "kind": "dependency",
+              "scope": "compile",
+              "direct": true,
+              "sha256": "c1a6e3c2d4b5f6a7e8d9c0b1a2f3e4d5c6b7a8f9e0d1c2b3a4f5e6d7c8b9a0f1",
+              "repositories": ["central", "corp-mirror"]
+            },
+            {
+              "group": "org.junit.jupiter",
+              "artifact": "junit-jupiter-api",
+              "version": "5.11.3",
+              "type": "jar",
+              "kind": "dependency",
+              "scope": "test",
+              "direct": true,
+              "sha256": "d2b7f4e3c5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2",
+              "repositories": ["central"]
+            }
+          ]
+        },
+        {
+          "path": "api/pom.xml",
+          "group": "com.example.payments",
+          "artifact": "payments-api",
+          "version": "1.4.0-SNAPSHOT",
+          "packaging": "jar",
+          "packages": [
+            {
+              "group": "com.example.vendor",
+              "artifact": "hsm-client",
+              "version": "4.2",
+              "type": "jar",
+              "kind": "system",
+              "scope": "system",
+              "direct": true,
+              "sha256": "e3c8a5f4d6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3",
+              "repositories": []
+            },
+            {
+              "group": "org.slf4j",
+              "artifact": "slf4j-api",
+              "version": "2.0.16",
+              "type": "jar",
+              "classifier": null,
+              "kind": "dependency",
+              "scope": "compile",
+              "direct": true,
+              "repositories": ["central"]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

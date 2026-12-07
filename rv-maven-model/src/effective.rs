@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use crate::model::{Activated, Lineage};
 use crate::properties::{ProjectInfo, PropertyMap};
 use crate::source::{ImportCoord, ModelPolicy, ModelSource, ParentLookup};
-use crate::{ActivationContext, ModelEnvironment, Pom, PomError};
+use crate::{ActivationContext, Coordinate, ModelEnvironment, Pom, PomError};
 
 /// An effective Maven group/artifact/version coordinate.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -82,6 +82,9 @@ pub struct EffectiveDescriptor {
     pub has_unread_parent: bool,
     /// Whether a parent the build went on without may decide [`Self::gav`].
     unread_parent_decides: bool,
+    /// The coordinates of [`Self::gav`] whose value a POM fetched from a
+    /// repository wrote or read.
+    fetched_coordinates: Vec<Coordinate>,
 }
 
 impl EffectiveDescriptor {
@@ -89,6 +92,25 @@ impl EffectiveDescriptor {
     /// POM's first, including those [`Self::active_profiles`] leaves out.
     pub fn selected_profiles(&self) -> &[Vec<String>] {
         &self.selected_profiles
+    }
+
+    /// Whether a POM fetched from a repository wrote or read the value of
+    /// `field` in [`Self::gav`].
+    pub fn fetched_coordinate(&self, field: Coordinate) -> bool {
+        self.fetched_coordinates.contains(&field)
+    }
+
+    /// The coordinates whose value a POM fetched from a repository wrote or
+    /// read.
+    pub fn fetched_coordinates(&self) -> &[Coordinate] {
+        &self.fetched_coordinates
+    }
+
+    /// Take `gav`, decided by a build that read this POM's whole lineage,
+    /// in which a fetched POM wrote or read the `fetched` coordinates.
+    pub fn decide_gav(&mut self, gav: Gav, fetched: Vec<Coordinate>) {
+        self.gav = gav;
+        self.fetched_coordinates = fetched;
     }
 
     /// Whether [`Self::gav`] may change once the parents this build went on
@@ -200,6 +222,7 @@ impl Activated {
             pom.repositories,
             &properties,
             &project,
+            true,
         )?;
         // Only checks without resolution read these, so what they read from
         // the host is no input of the build, and a `java.version` read
@@ -214,14 +237,20 @@ impl Activated {
                     vec![repo],
                     &properties,
                     &detached,
+                    false,
                 )
                 .ok()
             })
             .flatten()
             .collect();
 
+        let fetched_coordinates = (Coordinate::ALL.into_iter())
+            .filter(|field| project.fetched_fields.contains(field.name()))
+            .collect();
+
         Ok(EffectiveDescriptor {
             unread_parent_decides,
+            fetched_coordinates,
             repositories,
             plugin_repositories,
             gav: Gav {
@@ -317,10 +346,6 @@ fn resolution_context(pom: &Pom, ctx: &ActivationContext) -> Vec<Option<String>>
     let mut conservative = pom.unread_parent.is_some();
     while let Some(input) = pending.pop() {
         for name in crate::properties::expression_names(&input) {
-            let name = name
-                .strip_prefix("project.properties.")
-                .or_else(|| name.strip_prefix("pom.properties."))
-                .unwrap_or(name);
             if reads.contains_key(name) {
                 continue;
             }
@@ -407,7 +432,9 @@ fn context_coordinates(
                         && !name.starts_with("project.")
                         && !name.starts_with("pom.")
                         && name != "basedir"
-                        && (name != "rootDirectory" || ctx.root_directory().is_none())
+                        && (name != "rootDirectory"
+                            || ctx.root_directory().is_none()
+                            || !crate::properties::bare_root_directory(&ctx.environment))
                     {
                         properties.insert(name, value);
                     }
@@ -492,6 +519,7 @@ fn reads_host_values(pom: &Pom, properties: &PropertyMap, project: &ProjectInfo)
     let (environment, read) = ModelEnvironment::builder()
         .jdk_version("17")
         .build()
+        .with_maven_release(project.environment.maven_release().clone())
         .probed();
     !crate::model::project_info_in(
         pom,
@@ -916,7 +944,16 @@ mod tests {
                 format!("file://{}/r", root.display()),
             ),
         ] {
-            let environment = host.environment("linux", "x86_64").with_maven_mode(mode);
+            // 3.10.0 reads the bare `${rootDirectory}` as the project's too.
+            let release = match mode {
+                rv_maven_types::MavenMode::Maven39 => crate::MavenRelease::builtin(mode),
+                rv_maven_types::MavenMode::Maven310 => {
+                    crate::MavenRelease::of_version("3.10.0").unwrap()
+                }
+            };
+            let environment = host
+                .environment("linux", "x86_64")
+                .with_maven_release(release);
             let mut ctx = ActivationContext::new(environment);
             ctx.base_dir = Some(base.clone());
             ctx.property_source = crate::PropertySource::User;

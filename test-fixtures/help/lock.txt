@@ -6,6 +6,7 @@ Commands:
   verify  Check that the store holds every locked artifact with its pinned checksum
   info    Show lockfile metadata and statistics
   diff    Compare two lockfiles without resolving or downloading
+  push    Send the lock's packages to raeva Cloud's dependency inventory (optional)
   help    Print this message or the help of the given subcommand(s)
 
 Options:

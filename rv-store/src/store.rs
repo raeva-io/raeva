@@ -5,23 +5,29 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tempfile::{NamedTempFile, TempPath};
+use tempfile::{NamedTempFile, PathPersistError, TempPath};
 
 use crate::durability::Durability;
-use crate::error::{IoResultExt, Result, StoreError};
+use crate::error::{IoResultExt, LockHolder, Result, StoreError};
 use crate::index;
 use crate::paths;
 use crate::pin::StoredBlob;
 use crate::sqlite;
 use rv_fs::{
-    is_nofollow_symlink, lock_exclusive_until, open_lock_file, opened_is_regular, unfollowed,
+    is_nofollow_symlink, lock_exclusive_until, lock_shared_until, open_lock_file,
+    opened_is_regular, unfollowed,
 };
 use rv_maven_types::{ArtifactCoord, BlobId};
 
-const INDEX_DB: &str = "index.sqlite";
+pub(crate) const INDEX_DB: &str = "index.sqlite";
 
 pub(crate) const TMP_DIR: &str = "tmp";
 const LOCK_FILE: &str = ".lock";
+/// The lock every open [`Store`] holds shared and `raeva store gc` takes
+/// exclusive, apart from [`LOCK_FILE`], which a writer holds only briefly.
+pub(crate) const GC_LOCK_FILE: &str = "gc.lock";
+/// How long opening a store waits for a `raeva store gc` to finish with it.
+const GC_WAIT: Duration = Duration::from_secs(600);
 /// r2d2 pool size for the SQLite index: enough for the resolver's fan-out
 /// without running into the per-process file-descriptor ceiling.
 const POOL_SIZE: u32 = 8;
@@ -35,7 +41,7 @@ pub(crate) const INDEX: sqlite::Spec = sqlite::Spec {
               PRAGMA foreign_keys=ON;
               PRAGMA temp_store=MEMORY;",
     max_size: POOL_SIZE,
-    generation: 2,
+    generation: 4,
     init: index::init_db,
     lock: |path| Ok(Box::new(StoreLock::acquire(path.parent().unwrap_or(path))?)),
 };
@@ -182,14 +188,84 @@ pub(crate) fn sync_before_publish(file: &File) -> Result<()> {
         .io_context(|| "failed to sync blob".to_string())
 }
 
+/// Move a staged file to a path unless an entry is there, refusing with
+/// `AlreadyExists` if one is, and with `Unsupported` where the file system
+/// has no way to.
+type Exclusive = fn(TempPath, &Path) -> std::result::Result<(), PathPersistError>;
+
+/// An exclusive rename, or a hard link where the file system has no such
+/// rename. tempfile's `persist_noclobber` returns macOS's `ENOTSUP` without
+/// trying the link, and returns Linux's `EPERM` from either call, which is a
+/// refusal from a rename but from a link says the file system has no links.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn exclusive_rename(temp: TempPath, target: &Path) -> std::result::Result<(), PathPersistError> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use rustix::io::Errno;
+    let lacking = |errno: Errno| [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS].contains(&errno);
+    let error = match renameat_with(CWD, &*temp, CWD, target, RenameFlags::NOREPLACE) {
+        Ok(()) => {
+            let _ = temp.keep();
+            return Ok(());
+        }
+        Err(errno) if errno == Errno::INVAL || lacking(errno) => match fs::hard_link(&temp, target)
+        {
+            // Dropping the temporary path removes its name.
+            Ok(()) => return Ok(()),
+            Err(err) => match Errno::from_io_error(&err) {
+                Some(errno)
+                    if lacking(errno)
+                        || (cfg!(any(target_os = "linux", target_os = "android"))
+                            && errno == Errno::PERM) =>
+                {
+                    std::io::Error::new(std::io::ErrorKind::Unsupported, err)
+                }
+                _ => err,
+            },
+        },
+        Err(errno) => errno.into(),
+    };
+    Err(PathPersistError { error, path: temp })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+fn exclusive_rename(temp: TempPath, target: &Path) -> std::result::Result<(), PathPersistError> {
+    temp.persist_noclobber(target)
+}
+
+/// `temp` at `target` unless an entry is there. A file system with neither
+/// an exclusive rename nor hard links, such as exFAT on macOS, gets a
+/// check for the entry and a plain rename: every publisher holds the store
+/// lock, which the caller holds too, so none comes between the two.
+fn persist_unless_there(
+    temp: TempPath,
+    target: &Path,
+    exclusive: Exclusive,
+) -> std::result::Result<(), PathPersistError> {
+    let temp = match exclusive(temp, target) {
+        Err(err) if cfg!(unix) && err.error.kind() == std::io::ErrorKind::Unsupported => {
+            tracing::debug!(path = %target.display(), error = %err.error, "no exclusive rename here; renaming under the store lock");
+            err.path
+        }
+        done => return done,
+    };
+    match fs::symlink_metadata(target) {
+        Ok(_) => Err(PathPersistError {
+            error: std::io::ErrorKind::AlreadyExists.into(),
+            path: temp,
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => temp.persist(target),
+        Err(error) => Err(PathPersistError { error, path: temp }),
+    }
+}
+
 /// Link `temp` at `target` without replacing a file already there, so a
 /// concurrent writer of the same bytes keeps its inode. A file found there is
 /// reused if it hashes to `id`; a corrupt one is replaced once. Returns
 /// whether this call published the file.
-fn persist_blob(temp: TempPath, target: &Path, id: &BlobId) -> Result<bool> {
+fn persist_blob(temp: TempPath, target: &Path, id: &BlobId, exclusive: Exclusive) -> Result<bool> {
     let mut temp = temp;
     for retry in [false, true] {
-        match temp.persist_noclobber(target) {
+        match persist_unless_there(temp, target, exclusive) {
             Ok(()) => {
                 if is_regular_file(target) {
                     return Ok(true);
@@ -204,8 +280,12 @@ fn persist_blob(temp: TempPath, target: &Path, id: &BlobId) -> Result<bool> {
             }
             Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => temp = err.path,
             Err(err) => {
-                return Err(err.error)
-                    .io_context(|| format!("failed to persist blob to {}", target.display()));
+                let error = err.error;
+                let message = format!("failed to persist blob to {}: {error}", target.display());
+                return Err(StoreError::IoError(std::io::Error::new(
+                    error.kind(),
+                    message,
+                )));
             }
         }
         match verify_blob_at_path(target, id) {
@@ -231,13 +311,22 @@ fn persist_blob(temp: TempPath, target: &Path, id: &BlobId) -> Result<bool> {
 /// queue it for the next sync. Returns the sync ticket and whether this call
 /// published the file.
 pub(crate) fn publish_blob(root: &Path, temp: TempPath, id: &BlobId) -> Result<(u64, bool)> {
+    publish_blob_with(root, temp, id, exclusive_rename)
+}
+
+fn publish_blob_with(
+    root: &Path,
+    temp: TempPath,
+    id: &BlobId,
+    exclusive: Exclusive,
+) -> Result<(u64, bool)> {
     let target = root.join(paths::blob_path(id));
     let created = {
         let _lock = StoreLock::acquire(root)?;
         let parent = target.parent().expect("a blob path has a parent");
         fs::create_dir_all(parent)
             .io_context(|| format!("failed to create blob directory {}", parent.display()))?;
-        persist_blob(temp, &target, id)?
+        persist_blob(temp, &target, id, exclusive)?
     };
     let durability = &root_shared(root).durability;
     let ticket = durability.register(&paths::blob_root(root), &target, created)?;
@@ -266,12 +355,97 @@ pub(crate) fn record_hashed_stamp(
     Ok(())
 }
 
+/// `task` on the blocking pool, holding `hold` until it ends: a caller that
+/// is dropped does not stop the task.
 pub(crate) async fn blocking<T: Send + 'static>(
+    hold: &StoreHold,
     task: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
-    tokio::task::spawn_blocking(task)
-        .await
-        .map_err(|e| StoreError::IoError(std::io::Error::other(e)))?
+    let hold = hold.clone();
+    tokio::task::spawn_blocking(move || {
+        let _hold = hold;
+        task()
+    })
+    .await
+    .map_err(|e| StoreError::IoError(std::io::Error::other(e)))?
+}
+
+/// A shared lock on the store's `gc.lock`, which `raeva store gc` takes
+/// exclusive before it decides what to remove. Every clone of a [`Store`]
+/// holds it; a blocking task that reads or writes blob files outside the
+/// store's own methods carries one ([`Store::hold`]), so a task that
+/// outlives its caller still holds off a GC.
+#[derive(Clone)]
+pub struct StoreHold(#[allow(dead_code)] Arc<File>);
+
+impl StoreHold {
+    /// Wait for a shared lock on `root`'s `gc.lock`, calling the notice
+    /// [`on_gc_wait`] set when a GC holds it.
+    fn acquire(root: &Path) -> Result<Self> {
+        let path = root.join(GC_LOCK_FILE);
+        let mut file = open_lock_file(&path)
+            .io_context(|| format!("failed to open lock file {}", path.display()))?;
+        match file.try_lock_shared() {
+            Ok(()) => return Ok(Self(Arc::new(file))),
+            Err(fs::TryLockError::WouldBlock) => {
+                if let Some(notice) = GC_WAIT_NOTICE.get() {
+                    notice(root);
+                }
+            }
+            Err(fs::TryLockError::Error(e)) => {
+                return Err(e).io_context(|| format!("failed to lock {}", path.display()));
+            }
+        }
+        match lock_shared_until(&mut file, Instant::now() + GC_WAIT) {
+            Ok(()) => Ok(Self(Arc::new(file))),
+            Err(fs::TryLockError::WouldBlock) => Err(StoreError::LockTimeout {
+                path,
+                waited: GC_WAIT,
+                holder: LockHolder::Gc,
+            }),
+            Err(fs::TryLockError::Error(e)) => {
+                Err(e).io_context(|| format!("failed to lock {}", path.display()))
+            }
+        }
+    }
+}
+
+impl StoreHold {
+    /// Wait until `wait` has passed for an exclusive lock on `root`'s
+    /// `gc.lock`, calling `on_wait` first when another holder has it.
+    pub(crate) fn exclusive(root: &Path, wait: Duration, on_wait: impl FnOnce()) -> Result<Self> {
+        let path = root.join(GC_LOCK_FILE);
+        let mut file = open_lock_file(&path)
+            .io_context(|| format!("failed to open lock file {}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => return Ok(Self(Arc::new(file))),
+            Err(fs::TryLockError::WouldBlock) => on_wait(),
+            Err(fs::TryLockError::Error(e)) => {
+                return Err(e).io_context(|| format!("failed to lock {}", path.display()));
+            }
+        }
+        match lock_exclusive_until(&mut file, Instant::now() + wait) {
+            Ok(()) => Ok(Self(Arc::new(file))),
+            Err(fs::TryLockError::WouldBlock) => Err(StoreError::LockTimeout {
+                path,
+                waited: wait,
+                holder: LockHolder::StoreUsers,
+            }),
+            Err(fs::TryLockError::Error(e)) => {
+                Err(e).io_context(|| format!("failed to lock {}", path.display()))
+            }
+        }
+    }
+}
+
+type GcWaitNotice = Box<dyn Fn(&Path) + Send + Sync>;
+
+static GC_WAIT_NOTICE: OnceLock<GcWaitNotice> = OnceLock::new();
+
+/// Set what a [`Store::open`] that waits for a `raeva store gc` says first,
+/// given the store's path. Only the first call takes effect.
+pub fn on_gc_wait(notice: impl Fn(&Path) + Send + Sync + 'static) {
+    let _ = GC_WAIT_NOTICE.set(Box::new(notice));
 }
 
 /// The repository a coordinate's bytes were downloaded from, recorded by
@@ -284,11 +458,41 @@ pub struct Origin {
     /// The repository or mirror URL that served the bytes. The index keeps
     /// both URLs as [`rv_config::stored_urls`] names them.
     pub endpoint_url: String,
+    /// The id whose credentials the request carried: the mirror's under a
+    /// mirror, else the repository's; empty for none.
+    pub endpoint_id: String,
     /// Whether the bytes matched the repository's checksum file.
     pub checksum_verified: bool,
     /// Whether this repository served these bytes, rather than a lockfile
     /// recording it as their origin after they came from elsewhere.
     pub served: bool,
+}
+
+impl Origin {
+    /// The route the bytes came through.
+    pub fn route(&self) -> ServedRoute {
+        ServedRoute {
+            repo_url: self.repo_url.clone(),
+            endpoint_url: self.endpoint_url.clone(),
+            endpoint_id: self.endpoint_id.clone(),
+        }
+    }
+}
+
+/// A route a request takes for a repository: the repository URL raeva.lock
+/// records, the endpoint asked, which is a mirror's under a mirror, and the
+/// id whose credentials the request carried. The store keeps, per file, the
+/// routes that served its bytes; a stored file is another read's answer only
+/// through a route that served it, so bytes one id's credential fetched are
+/// never another id's.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ServedRoute {
+    /// As [`Origin::repo_url`].
+    pub repo_url: String,
+    /// As [`Origin::endpoint_url`].
+    pub endpoint_url: String,
+    /// As [`Origin::endpoint_id`].
+    pub endpoint_id: String,
 }
 
 /// Content-addressed artifact store: blobs named by the SHA-256 of their
@@ -298,11 +502,20 @@ pub struct Origin {
 pub struct Store {
     pub(crate) root: PathBuf,
     pub(crate) pool: Arc<sqlite::Db>,
+    pub(crate) hold: StoreHold,
 }
 
 impl Store {
     /// Opens or creates the store at `path`.
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_held(path, StoreHold::acquire)
+    }
+
+    /// [`Store::open`] holding `gc.lock` as `hold` takes it.
+    pub(crate) fn open_held(
+        path: &Path,
+        hold: impl FnOnce(&Path) -> Result<StoreHold>,
+    ) -> Result<Self> {
         let blob_root = paths::blob_root(path);
         let tmp = path.join(TMP_DIR);
         for (dir, what) in [(path, "store"), (&blob_root, "blob"), (&tmp, "temp")] {
@@ -310,6 +523,7 @@ impl Store {
                 .io_context(|| format!("failed to create {what} directory {}", dir.display()))?;
         }
 
+        let hold = hold(path)?;
         // Two processes must not race on switching to WAL or creating the
         // schema, so this takes the store lock; the sweep takes it with a
         // try-lock of its own.
@@ -320,7 +534,49 @@ impl Store {
         Ok(Self {
             root: path.to_path_buf(),
             pool,
+            hold,
         })
+    }
+
+    /// Record that `lock_name`, the lock of the project in `project_dir`,
+    /// was used now with the files `blobs` holds: what it pins and what a
+    /// command wrote from the store beside it. `raeva store gc` keeps what a
+    /// recent use and each project's lock hold. A use of the same files
+    /// recorded within the last hour stands for this one, so a command
+    /// that changes nothing does not write the index.
+    pub async fn record_use(
+        &self,
+        project_dir: &Path,
+        lock_name: &str,
+        blobs: std::collections::BTreeSet<BlobId>,
+    ) -> Result<()> {
+        let pool = self.pool.clone();
+        let project_dir = index::path_bytes(project_dir);
+        let lock_name = lock_name.to_string();
+        let used_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| {
+                i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+            });
+        blocking(&self.hold, move || {
+            let pin_set = index::pin_set_id(&blobs);
+            let recent = |conn: &mut rusqlite::Connection| {
+                index::recently_used(conn, &project_dir, &lock_name, &pin_set, used_at)
+            };
+            if pool.run(recent)? {
+                return Ok(());
+            }
+            pool.write(|conn| {
+                index::record_use(conn, &project_dir, &lock_name, &pin_set, &blobs, used_at)
+            })
+        })
+        .await
+    }
+
+    /// The shared lock this store holds on `gc.lock`, for a blocking task
+    /// that reads or writes blob files by path ([`StoreHold`]).
+    pub fn hold(&self) -> StoreHold {
+        self.hold.clone()
     }
 
     /// Stores `bytes` and returns their blob id. Content already stored,
@@ -332,7 +588,7 @@ impl Store {
         let bytes: Arc<[u8]> = Arc::from(bytes);
         let store = self.clone();
         // Hashing multi-MB payloads would stall an async worker.
-        blocking(move || {
+        blocking(&self.hold, move || {
             let id = BlobId::from_bytes(&bytes);
             store.put_bytes_blocking(id, &bytes)
         })
@@ -344,7 +600,7 @@ impl Store {
     pub async fn put_bytes_with_id(&self, id: BlobId, bytes: &[u8]) -> Result<BlobId> {
         let bytes: Arc<[u8]> = Arc::from(bytes);
         let store = self.clone();
-        blocking(move || store.put_bytes_blocking(id, &bytes)).await
+        blocking(&self.hold, move || store.put_bytes_blocking(id, &bytes)).await
     }
 
     fn put_bytes_blocking(&self, id: BlobId, bytes: &[u8]) -> Result<BlobId> {
@@ -390,7 +646,7 @@ impl Store {
     /// [`Self::read_blob`] on the blocking pool.
     pub async fn read_blob_async(&self, id: &BlobId) -> Result<Option<Vec<u8>>> {
         let (store, id) = (self.clone(), id.clone());
-        blocking(move || store.read_blob(&id)).await
+        blocking(&self.hold, move || store.read_blob(&id)).await
     }
 
     /// The bytes of blob `id`, read through [`Self::open_blob`].
@@ -428,7 +684,7 @@ impl Store {
         }
         let pool = self.pool.clone();
         let root = self.root.clone();
-        blocking(move || {
+        blocking(&self.hold, move || {
             // A row may name a blob another process published and has not
             // synced, so every blob a row names is synced first, with
             // everything this process published so far.
@@ -478,7 +734,7 @@ impl Store {
         let pool = self.pool.clone();
         let path = self.get_path(id);
         let (key, id) = (key.clone(), id.clone());
-        blocking(move || {
+        blocking(&self.hold, move || {
             Ok(pool
                 .run(|conn| index::lookup_artifact(conn, &key))?
                 .as_ref()
@@ -495,11 +751,11 @@ impl Store {
         &self,
         key: &ArtifactCoord,
         id: &BlobId,
-    ) -> Result<(bool, Vec<(String, String)>)> {
+    ) -> Result<(bool, Vec<ServedRoute>)> {
         let pool = self.pool.clone();
         let path = self.get_path(id);
         let (key, id) = (key.clone(), id.clone());
-        blocking(move || {
+        blocking(&self.hold, move || {
             let (found, served_by) = pool.run(|conn| -> Result<_> {
                 Ok((
                     index::lookup_artifact(conn, &key)?,
@@ -514,21 +770,21 @@ impl Store {
         .await
     }
 
-    /// Keep as evidence that each (repository, endpoint) served the blob for
-    /// its coordinate, as a [served](Origin::served) origin does, without
-    /// recording it as that route's answer.
+    /// Keep as evidence that each route served the blob for its coordinate,
+    /// as a [served](Origin::served) origin does, without recording it as
+    /// that route's answer.
     pub async fn record_served(
         &self,
-        rows: Vec<(ArtifactCoord, BlobId, String, String)>,
+        rows: Vec<(ArtifactCoord, BlobId, ServedRoute)>,
     ) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
         let pool = self.pool.clone();
-        blocking(move || {
+        blocking(&self.hold, move || {
             pool.write(|conn| {
-                for (key, id, repo_url, endpoint_url) in &rows {
-                    index::add_served(conn, key, id, repo_url, endpoint_url)?;
+                for (key, id, route) in &rows {
+                    index::add_served(conn, key, id, route)?;
                 }
                 Ok(())
             })
@@ -544,7 +800,7 @@ impl Store {
             return Ok(());
         }
         let pool = self.pool.clone();
-        blocking(move || {
+        blocking(&self.hold, move || {
             pool.write(|conn| {
                 for (key, id, origin) in &rows {
                     index::add_origin(conn, key, id, origin)?;
@@ -555,17 +811,16 @@ impl Store {
         .await
     }
 
-    /// The repository and endpoint URLs [`Self::record_origins`] recorded
-    /// as having [served](Origin::served) `id` for `key`. A hint, like
+    /// The routes [`Self::record_origins`] recorded as having
+    /// [served](Origin::served) `id` for `key`. A hint, like
     /// [`Self::lookup_artifact`].
-    pub async fn served_by(
-        &self,
-        key: &ArtifactCoord,
-        id: &BlobId,
-    ) -> Result<Vec<(String, String)>> {
+    pub async fn served_by(&self, key: &ArtifactCoord, id: &BlobId) -> Result<Vec<ServedRoute>> {
         let pool = self.pool.clone();
         let (key, id) = (key.clone(), id.clone());
-        blocking(move || pool.run(|conn| index::served_by(conn, &key, &id))).await
+        blocking(&self.hold, move || {
+            pool.run(|conn| index::served_by(conn, &key, &id))
+        })
+        .await
     }
 
     /// Each row whose origin [`Self::record_origins`] has not recorded as its
@@ -578,18 +833,11 @@ impl Store {
             return Ok(Vec::new());
         }
         let pool = self.pool.clone();
-        blocking(move || {
+        blocking(&self.hold, move || {
             let found = pool.run(|conn| {
                 (rows.iter())
                     .map(|(key, _, origin)| {
-                        index::lookup_origin(
-                            conn,
-                            key,
-                            &origin.repo_url,
-                            &origin.endpoint_url,
-                            true,
-                            true,
-                        )
+                        index::lookup_origin(conn, key, &origin.route(), true, true)
                     })
                     .collect::<Result<Vec<_>>>()
             })?;
@@ -600,33 +848,24 @@ impl Store {
         .await
     }
 
-    /// The blob `endpoint_url` served for `key` under `repo_url`, as [`Self::record_origins`]
+    /// The blob `route` served for `key`, as [`Self::record_origins`]
     /// recorded it, skipping one admitted without a checksum unless
     /// `allow_unverified`, and one a lockfile recorded rather than the
     /// repository [served](Origin::served) unless `allow_recorded`. Unlike
-    /// [`Self::lookup_artifact`], another repository or mirror's bytes for the
-    /// coordinate never answer. A hint, like [`Self::lookup_artifact`].
+    /// [`Self::lookup_artifact`], another route's bytes for the coordinate
+    /// never answer. A hint, like [`Self::lookup_artifact`].
     pub async fn lookup_artifact_from(
         &self,
         key: &ArtifactCoord,
-        repo_url: &str,
-        endpoint_url: &str,
+        route: &ServedRoute,
         allow_unverified: bool,
         allow_recorded: bool,
     ) -> Result<Option<BlobId>> {
         let pool = self.pool.clone();
-        let (key, repo_url, endpoint_url) =
-            (key.clone(), repo_url.to_string(), endpoint_url.to_string());
-        blocking(move || {
+        let (key, route) = (key.clone(), route.clone());
+        blocking(&self.hold, move || {
             pool.run(|conn| {
-                index::lookup_origin(
-                    conn,
-                    &key,
-                    &repo_url,
-                    &endpoint_url,
-                    allow_unverified,
-                    allow_recorded,
-                )
+                index::lookup_origin(conn, &key, &route, allow_unverified, allow_recorded)
             })
         })
         .await
@@ -641,7 +880,10 @@ impl Store {
     pub async fn lookup_artifact(&self, key: &ArtifactCoord) -> Result<Option<BlobId>> {
         let pool = self.pool.clone();
         let owned = key.clone();
-        let found = blocking(move || pool.run(|conn| index::lookup_artifact(conn, &owned))).await?;
+        let found = blocking(&self.hold, move || {
+            pool.run(|conn| index::lookup_artifact(conn, &owned))
+        })
+        .await?;
         tracing::debug!(%key, hit = found.is_some(), "artifact lookup");
         Ok(found)
     }
@@ -655,7 +897,7 @@ impl Store {
         let pool = self.pool.clone();
         let root = self.root.clone();
         let key = key.clone();
-        blocking(move || {
+        blocking(&self.hold, move || {
             pool.run_locked(|conn| {
                 let Some(id) = index::lookup_artifact(conn, &key)? else {
                     return Ok(None);
@@ -686,7 +928,7 @@ impl Store {
             .map(|(index, id)| {
                 let store = self.clone();
                 async move {
-                    let verified = blocking(move || {
+                    let verified = blocking(&self.hold, move || {
                         Ok((store.stored_blob(&id)? == StoredBlob::Intact).then_some(id))
                     });
                     (index, verified.await)
@@ -707,9 +949,10 @@ impl Store {
 /// it through [`sqlite::Db::run_locked`], never around [`sqlite::Db::run`].
 ///
 /// `flock(2)` locks belong to open file descriptions, so separate opens of
-/// `.lock` do not exclude each other within one process. The `_intra` guard
-/// serializes this process's callers per store root first. Both waits share
-/// one deadline.
+/// `.lock` exclude each other within one process too. The `_intra` guard
+/// queues this process's callers per store root first, so they wait on each
+/// other in memory and a timeout names a thread here as the holder. Both
+/// waits share one deadline.
 pub(crate) struct StoreLock {
     file: File,
     _intra: IntraGuard,
@@ -786,7 +1029,8 @@ impl StoreLock {
                 .acquire(deadline)
                 .ok_or_else(|| StoreError::LockTimeout {
                     path: lock_path.clone(),
-                    holder_info: "another thread in this process".to_string(),
+                    waited: timeout,
+                    holder: LockHolder::Thread,
                 })?;
         // Not truncated on open: a contender must not wipe the holder's info.
         let mut file = open_lock_file(&lock_path)
@@ -799,7 +1043,10 @@ impl StoreLock {
                 let info = info.trim();
                 return Err(StoreError::LockTimeout {
                     path: lock_path,
-                    holder_info: if info.is_empty() { "unknown" } else { info }.to_string(),
+                    waited: timeout,
+                    holder: LockHolder::Process(
+                        if info.is_empty() { "unknown" } else { info }.to_string(),
+                    ),
                 });
             }
             Err(fs::TryLockError::Error(e)) => return Err(StoreError::IoError(e)),
@@ -902,6 +1149,14 @@ mod tests {
         assert_eq!(most.load(Ordering::SeqCst), 1);
     }
 
+    fn route(repo: &str, endpoint: &str, id: &str) -> crate::ServedRoute {
+        crate::ServedRoute {
+            repo_url: repo.into(),
+            endpoint_url: endpoint.into(),
+            endpoint_id: id.into(),
+        }
+    }
+
     #[tokio::test]
     async fn only_unrecorded_origins_are_returned() {
         let dir = tempdir().unwrap();
@@ -912,6 +1167,7 @@ mod tests {
             let origin = crate::Origin {
                 repo_url: "https://repo.example/".into(),
                 endpoint_url: "https://repo.example/".into(),
+                endpoint_id: "repo".into(),
                 checksum_verified: false,
                 served: true,
             };
@@ -937,6 +1193,7 @@ mod tests {
             let origin = crate::Origin {
                 repo_url: repo.into(),
                 endpoint_url: format!("{repo}mirror/"),
+                endpoint_id: "mirror".into(),
                 checksum_verified: false,
                 served,
             };
@@ -949,9 +1206,10 @@ mod tests {
         store.record_origins(rows).await.unwrap();
         assert_eq!(
             store.served_by(&key, &blob).await.unwrap(),
-            [(
-                "https://a.example/".into(),
-                "https://a.example/mirror/".into()
+            [route(
+                "https://a.example/",
+                "https://a.example/mirror/",
+                "mirror"
             )]
         );
         let other = BlobId::from_bytes(b"other");
@@ -959,15 +1217,8 @@ mod tests {
 
         let newer = store.put_bytes(b"newer").await.unwrap();
         let (_, _, origin) = row("https://a.example/", true);
-        let lookup = |allow_recorded| {
-            store.lookup_artifact_from(
-                &key,
-                "https://b.example/",
-                "https://b.example/mirror/",
-                true,
-                allow_recorded,
-            )
-        };
+        let b = route("https://b.example/", "https://b.example/mirror/", "mirror");
+        let lookup = |allow_recorded| store.lookup_artifact_from(&key, &b, true, allow_recorded);
         assert_eq!(lookup(false).await.unwrap(), None);
         assert_eq!(lookup(true).await.unwrap(), Some(blob.clone()));
         store
@@ -979,7 +1230,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn artifact_evidence_requires_the_declared_repository_and_serving_endpoint() {
+    async fn artifact_evidence_requires_the_declared_repository_serving_endpoint_and_id() {
         let dir = tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
         let key = coord("demo", None);
@@ -997,6 +1248,7 @@ mod tests {
                     crate::Origin {
                         repo_url: declared.into(),
                         endpoint_url: endpoint.into(),
+                        endpoint_id: "private".into(),
                         checksum_verified: true,
                         served: true,
                     },
@@ -1010,22 +1262,34 @@ mod tests {
         ] {
             assert_eq!(
                 store
-                    .lookup_artifact_from(&key, declared, endpoint, false, false)
+                    .lookup_artifact_from(&key, &route(declared, endpoint, "private"), false, false)
                     .await
                     .unwrap(),
                 Some(BlobId::from_bytes(bytes))
             );
+            assert_eq!(
+                store
+                    .lookup_artifact_from(&key, &route(declared, endpoint, "public"), false, false)
+                    .await
+                    .unwrap(),
+                None
+            );
         }
         assert_eq!(
             store
-                .lookup_artifact_from(&key, mirror, mirror, false, false)
+                .lookup_artifact_from(&key, &route(mirror, mirror, "private"), false, false)
                 .await
                 .unwrap(),
             None
         );
         assert_eq!(
             store
-                .lookup_artifact_from(&key, declared, "https://other.example/", false, false)
+                .lookup_artifact_from(
+                    &key,
+                    &route(declared, "https://other.example/", "private"),
+                    false,
+                    false,
+                )
                 .await
                 .unwrap(),
             None
@@ -1248,10 +1512,10 @@ mod tests {
         let origin = crate::Origin {
             repo_url: "https://repo.example/".into(),
             endpoint_url: "https://repo.example/".into(),
+            endpoint_id: "repo".into(),
             checksum_verified: true,
             served: true,
         };
-        let url = || "https://repo.example/".to_string();
         let pin = Digest::Sha256(BlobId::from_bytes(b"other"));
         let expect = Expect {
             sidecar: None,
@@ -1263,11 +1527,11 @@ mod tests {
                 .await
                 .unwrap_err(),
             (store
-                .record_origins(vec![(coord("c", None), id.clone(), origin)])
+                .record_origins(vec![(coord("c", None), id.clone(), origin.clone())])
                 .await)
                 .unwrap_err(),
             (store
-                .record_served(vec![(coord("c", None), id.clone(), url(), url())])
+                .record_served(vec![(coord("c", None), id.clone(), origin.route())])
                 .await)
                 .unwrap_err(),
             store.lookup_artifact(&coord("b", None)).await.unwrap_err(),
@@ -1404,12 +1668,13 @@ mod tests {
         let body = b"served bytes";
         let sha1 = Digest::Sha1(Sha1::from_bytes(body));
         let sha256 = Digest::Sha256(BlobId::from_bytes(body));
-        let other = Digest::Sha256(BlobId::from_bytes(b"locked bytes"));
+        let locked = BlobId::from_bytes(b"locked bytes");
+        let other = Digest::Sha256(locked.clone());
 
         let bad = coord("bad", None);
         for (sidecar, pin, failed) in [
             (&other, None, Expectation::Sidecar),
-            (&sha1, Some(&other), Expectation::Pin),
+            (&sha1, Some(&locked), Expectation::Pin),
         ] {
             let expect = Expect {
                 sidecar: Some(sidecar),
@@ -1437,7 +1702,7 @@ mod tests {
         let good = coord("good", None);
         let expect = Expect {
             sidecar: Some(&sha1),
-            pin: Some(&sha256),
+            pin: Some(sha256.as_sha256().unwrap()),
         };
         let verified = put(&store, body, expect, Some(&good)).await.unwrap();
         assert_eq!(verified.size, body.len() as u64);
@@ -1537,5 +1802,282 @@ mod tests {
         let store = Store::open(&root).unwrap();
         let path = store.get_path(&BlobId::from_bytes(payload));
         assert_eq!(std::fs::read(path).unwrap(), payload);
+    }
+
+    /// A file system with neither an exclusive rename nor hard links, as
+    /// exFAT on macOS answers both. The store lock is held meanwhile.
+    #[cfg(unix)]
+    fn no_exclusive_rename(
+        temp: tempfile::TempPath,
+        target: &std::path::Path,
+    ) -> Result<(), tempfile::PathPersistError> {
+        let root = target.ancestors().nth(4).unwrap();
+        let lock = super::open_lock_file(&root.join(LOCK_FILE)).unwrap();
+        let held = matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock));
+        assert!(held, "the store lock is not held");
+        let lacks = std::io::Error::from(rustix::io::Errno::NOTSUP);
+        let error = std::io::Error::new(std::io::ErrorKind::Unsupported, lacks);
+        Err(tempfile::PathPersistError { error, path: temp })
+    }
+
+    /// The exclusive rename moves the file to a free name and refuses a
+    /// taken one, keeping the staged file for the caller.
+    #[cfg(unix)]
+    #[test]
+    fn an_exclusive_rename_refuses_a_taken_name() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let target = root.join("target");
+        super::exclusive_rename(staged(root, b"first"), &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"first");
+        let err = super::exclusive_rename(staged(root, b"second"), &target).unwrap_err();
+        assert_eq!(err.error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&err.path).unwrap(), b"second");
+        drop(err);
+        assert_eq!(std::fs::read(&target).unwrap(), b"first");
+        assert_eq!(std::fs::read_dir(root.join(TMP_DIR)).unwrap().count(), 0);
+    }
+
+    /// A refusal of the exclusive rename, such as `EPERM` from an immutable
+    /// directory, fails the publish, whether or not the blob is there.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_exclusive_rename_is_no_missing_one() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let id = BlobId::from_bytes(b"lib");
+        let refused = |temp: tempfile::TempPath, _: &std::path::Path| {
+            let error = rustix::io::Errno::PERM.into();
+            Err(tempfile::PathPersistError { error, path: temp })
+        };
+        let publish = || super::publish_blob_with(root, staged(root, b"lib"), &id, refused);
+        assert!(publish().is_err());
+        let path = root.join(super::paths::blob_path(&id));
+        assert!(!path.exists());
+        super::publish_blob(root, staged(root, b"lib"), &id).unwrap();
+        assert!(publish().is_err());
+        assert_eq!(std::fs::read_dir(root.join(TMP_DIR)).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    fn staged(root: &std::path::Path, bytes: &[u8]) -> tempfile::TempPath {
+        use std::io::Write;
+        std::fs::create_dir_all(root.join(TMP_DIR)).unwrap();
+        let mut temp = tempfile::NamedTempFile::new_in(root.join(TMP_DIR)).unwrap();
+        temp.write_all(bytes).unwrap();
+        temp.into_temp_path()
+    }
+
+    /// Without an exclusive rename the store publishes a blob by the store
+    /// lock: a new one is published, an intact one kept with its inode, a
+    /// corrupt one replaced, and of two writers at once one publishes.
+    #[cfg(unix)]
+    #[test]
+    fn a_blob_is_published_where_the_file_system_has_no_exclusive_rename() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let id = BlobId::from_bytes(b"lib");
+        let path = root.join(super::paths::blob_path(&id));
+        let publish = |bytes: &[u8]| {
+            super::publish_blob_with(root, staged(root, bytes), &id, no_exclusive_rename)
+                .unwrap()
+                .1
+        };
+        assert!(publish(b"lib"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"lib");
+        let inode = std::fs::metadata(&path).unwrap().ino();
+        assert!(!publish(b"lib"));
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"torn").unwrap();
+        assert!(publish(b"lib"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"lib");
+        assert_eq!(std::fs::read_dir(root.join(TMP_DIR)).unwrap().count(), 0);
+
+        let other = BlobId::from_bytes(b"other");
+        let barrier = Arc::new(Barrier::new(2));
+        let writers: Vec<_> = (0..2)
+            .map(|_| {
+                let (root, barrier, other) = (root.to_path_buf(), barrier.clone(), other.clone());
+                std::thread::spawn(move || {
+                    let temp = staged(&root, b"other");
+                    barrier.wait();
+                    super::publish_blob_with(&root, temp, &other, no_exclusive_rename)
+                        .unwrap()
+                        .1
+                })
+            })
+            .collect();
+        let created: Vec<bool> = writers.into_iter().map(|w| w.join().unwrap()).collect();
+        assert_eq!(created.iter().filter(|created| **created).count(), 1);
+        let path = root.join(super::paths::blob_path(&other));
+        assert_eq!(std::fs::read(path).unwrap(), b"other");
+        assert_eq!(std::fs::read_dir(root.join(TMP_DIR)).unwrap().count(), 0);
+    }
+
+    /// An exclusive rename the file system refuses for another reason fails
+    /// the publish with that reason.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_publish_says_why() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let id = BlobId::from_bytes(b"lib");
+        let refused = |temp: tempfile::TempPath, _: &std::path::Path| {
+            let error = std::io::Error::from_raw_os_error(rustix::io::Errno::IO.raw_os_error());
+            Err(tempfile::PathPersistError { error, path: temp })
+        };
+        let err = super::publish_blob_with(root, staged(root, b"lib"), &id, refused).unwrap_err();
+        let path = root.join(super::paths::blob_path(&id));
+        let expected = format!("failed to persist blob to {}: ", path.display());
+        let err = err.to_string();
+        assert!(
+            err.contains(&expected) && err.ends_with("(os error 5)"),
+            "{err}"
+        );
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(root.join(TMP_DIR)).unwrap().count(), 0);
+    }
+
+    fn count(store: &Store, sql: &str) -> i64 {
+        (store.pool.conn())
+            .query_row(sql, [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    }
+
+    /// A use adds its pin set once; a use of the same set again moves only
+    /// its time, and another set is a use of its own.
+    #[tokio::test]
+    async fn a_use_records_its_pin_set_once() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let project = dir.path().join("project");
+        let (a, b) = (BlobId::from_bytes(b"a"), BlobId::from_bytes(b"b"));
+        let both: std::collections::BTreeSet<_> = [a.clone(), b].into();
+        for blobs in [both.clone(), both, [a].into()] {
+            (store.record_use(&project, "raeva.lock", blobs))
+                .await
+                .unwrap();
+        }
+        assert_eq!(count(&store, "SELECT count(*) FROM pin_sets"), 3);
+        assert_eq!(
+            count(&store, "SELECT count(DISTINCT pin_set) FROM pin_sets"),
+            2
+        );
+        assert_eq!(count(&store, "SELECT count(*) FROM lock_uses"), 2);
+        (store.pool.conn())
+            .execute("UPDATE lock_uses SET used_at = 1", [])
+            .unwrap();
+        let again = || [BlobId::from_bytes(b"a")].into();
+        (store.record_use(&project, "raeva.lock", again()))
+            .await
+            .unwrap();
+        let used = "SELECT max(used_at) FROM lock_uses";
+        assert!(count(&store, used) > 1);
+        // A use within the hour stands for the next.
+        let earlier = count(&store, used) - super::index::USE_GRANULARITY + 60;
+        (store.pool.conn())
+            .execute("UPDATE lock_uses SET used_at = ?1", [earlier])
+            .unwrap();
+        (store.record_use(&project, "raeva.lock", again()))
+            .await
+            .unwrap();
+        assert_eq!(count(&store, used), earlier);
+    }
+
+    /// A project directory whose name is not UTF-8 is kept as its bytes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_project_directory_is_kept_exactly() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let name = std::ffi::OsStr::from_bytes(b"caf\xe9");
+        let project = dir.path().join(name);
+        (store.record_use(&project, "raeva.lock", Default::default()))
+            .await
+            .unwrap();
+        let kept: Vec<u8> = (store.pool.conn())
+            .query_row("SELECT project_dir FROM lock_uses", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(kept, project.as_os_str().as_bytes());
+    }
+
+    /// The registry starts with the first use recorded in the index, as
+    /// in a new one, and stays.
+    #[tokio::test]
+    async fn the_registry_starts_with_the_first_use() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let started = "SELECT started_at FROM gc_registry";
+        assert_eq!(count(&store, "SELECT count(*) FROM gc_registry"), 0);
+        let project = dir.path().join("project");
+        let used = || store.record_use(&project, "raeva.lock", Default::default());
+        used().await.unwrap();
+        let now = (std::time::SystemTime::now())
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert!((count(&store, started) - now).abs() < 60);
+        (store.pool.conn())
+            .execute("UPDATE gc_registry SET started_at = 7", [])
+            .unwrap();
+        used().await.unwrap();
+        assert_eq!(count(&store, started), 7);
+        assert_eq!(count(&store, "SELECT count(*) FROM gc_registry"), 1);
+    }
+
+    /// A GC's exclusive lock waits for every open store and for a blocking
+    /// task one started, after the store is dropped.
+    ///
+    /// Windows: `LockFileEx` locks per handle, and a closed handle's lock
+    /// may be released only after `CloseHandle` returns.
+    #[tokio::test]
+    async fn an_open_store_and_its_tasks_hold_off_a_gc() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let gc = || rv_fs::open_lock_file(&dir.path().join(super::GC_LOCK_FILE)).unwrap();
+        assert!(gc().try_lock().is_err());
+        let (finish, wait) = std::sync::mpsc::channel::<()>();
+        let (started, running) = std::sync::mpsc::channel::<()>();
+        let (done, finished) = std::sync::mpsc::channel::<()>();
+        let task = super::blocking(&store.hold, move || {
+            started.send(()).unwrap();
+            let _ = wait.recv();
+            done.send(()).unwrap();
+            Ok(())
+        });
+        // The caller gives up while the task runs.
+        assert!(futures_util::FutureExt::now_or_never(task).is_none());
+        running.recv().unwrap();
+        drop(store);
+        assert!(gc().try_lock().is_err());
+        finish.send(()).unwrap();
+        finished.recv().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        rv_fs::lock_exclusive_until(&mut gc(), deadline).unwrap();
+    }
+
+    /// A store opened while a GC holds `gc.lock` says so and waits for it.
+    ///
+    /// Windows: the wait is a blocking `LockFileEx` on a handle `ReOpenFile`
+    /// made, so it does not stall the waiting handle's other reads.
+    #[test]
+    fn opening_a_store_waits_for_a_gc() {
+        static NOTICED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        super::on_gc_wait(|_| NOTICED.store(true, Ordering::SeqCst));
+        let dir = tempdir().unwrap();
+        drop(Store::open(dir.path()).unwrap());
+        let gc = rv_fs::open_lock_file(&dir.path().join(super::GC_LOCK_FILE)).unwrap();
+        gc.lock().unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            gc.unlock().unwrap();
+        });
+        Store::open(dir.path()).unwrap();
+        assert!(NOTICED.load(Ordering::SeqCst));
+        release.join().unwrap();
     }
 }

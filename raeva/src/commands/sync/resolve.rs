@@ -341,7 +341,7 @@ pub(crate) async fn resolution_trust(
     let failed = resolve_reactor_lock(
         config,
         store,
-        client.clone(),
+        client.clone().holding_lock_choices(),
         &platforms,
         models,
         Some(&replay),
@@ -388,7 +388,83 @@ pub(crate) async fn validate_frozen_resolution(
     Ok((resolved.lock, resolved.trusted_repositories))
 }
 
-/// [`validate_frozen_resolution`], returning the whole resolution.
+/// [`validate_frozen_resolution`], returning the whole resolution. A lock
+/// it finds out of date names the profiles turned on or off since first.
+pub(super) async fn recompute(
+    config: &Config,
+    store: Arc<Store>,
+    client: RepoClient,
+    lock: &Lockfile,
+    models: &[ReactorModel],
+    models_match: bool,
+    output: &Output,
+) -> Result<ResolvedReactorLock> {
+    resolve_again(config, store, client, lock, models, models_match, output)
+        .await
+        .map_err(|err| {
+            // Without the network a profile's new file shows as one raeva
+            // cannot fetch.
+            let err = match unpinned_pom(&err, lock) {
+                Some(coord) if models_changed_profiles(lock, models) => {
+                    CliError::lockfile_mismatch(format!(
+                        "raeva.lock is out of date: the build reads {coord}, which raeva.lock \
+                         does not pin"
+                    ))
+                }
+                _ => err,
+            };
+            crate::commands::lock_inputs::with_profile_change(err, lock, models)
+        })
+}
+
+fn models_changed_profiles(lock: &Lockfile, models: &[ReactorModel]) -> bool {
+    models.iter().any(|model| {
+        matches!(
+            lock.model_drift(&[model.current(lock)]),
+            Some(rv_lock::inputs::ModelDrift::Profiles { .. })
+        )
+    })
+}
+
+/// The POM `error`, a resolution's failure, could not fetch, where `lock`
+/// pins no such POM: what a changed build reads, which an up-to-date lock
+/// pins every one of.
+pub(crate) fn unpinned_pom(error: &CliError, lock: &Lockfile) -> Option<String> {
+    use rv_resolver::ResolveError as E;
+    let CliError::Resolve(error) = error else {
+        return None;
+    };
+    let mut error: &E = error;
+    let coord = loop {
+        error = match error {
+            E::Repo {
+                coord: Some(coord), ..
+            } => break coord,
+            E::SearchedModel { error, .. }
+            | E::Declared { error, .. }
+            | E::Plugin { error, .. }
+            | E::MultipleArtifactErrors { first: error, .. } => &**error,
+            _ => return None,
+        };
+    };
+    let plain = |part: &&str| {
+        !part.is_empty()
+            && (part.bytes()).all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    let parts: Vec<&str> = coord.split(':').collect();
+    let [group, artifact, version] = parts[..] else {
+        return None;
+    };
+    if !parts.iter().all(plain) || version.ends_with("SNAPSHOT") {
+        return None;
+    }
+    let path = rv_maven_types::layout::artifact_path_from_parts(
+        group, artifact, version, version, "pom", None,
+    );
+    (!lock.pinned_paths().contains_key(&path)).then(|| coord.clone())
+}
+
+/// [`recompute`] without the profiles.
 ///
 /// `models_match` says the inputs are unchanged, so the lock's version
 /// choices stand as a plain sync would keep them: the resolution replays
@@ -401,7 +477,13 @@ pub(crate) async fn validate_frozen_resolution(
 /// is out of date: its versions are no longer listed where the resolution
 /// reads, as when a mirror lists less than the one the lock was written
 /// behind. Otherwise the replay's error stands.
-pub(super) async fn recompute(
+///
+/// Unchanged inputs are first checked from what raeva holds: the replay
+/// under the lock's choices ([`RepoClient::holding_lock_choices`]). When
+/// that does not pass, its result is dropped and the check above runs
+/// from scratch ([`RepoClient::with_fresh_memory`]), and only its result
+/// counts.
+async fn resolve_again(
     config: &Config,
     store: Arc<Store>,
     client: RepoClient,
@@ -412,13 +494,14 @@ pub(super) async fn recompute(
 ) -> Result<ResolvedReactorLock> {
     // The plugin tables are checked on their own.
     let lock = &*lock.without_plugins();
+    let client = client.not_reading_ahead();
     let (_prefetch, observer) =
         super::download::prefetch_pinned(config, &client, &store, lock, models);
     let platforms: Vec<_> = models.iter().map(|model| model.platform.clone()).collect();
     if client.is_offline() {
         seed_support_poms(config, &store, &client, lock, models).await;
     }
-    let resolve = async |replay| {
+    let resolve = async |client: &RepoClient, replay| {
         let mut resolved = resolve_reactor_lock(
             config,
             store.clone(),
@@ -438,31 +521,77 @@ pub(super) async fn recompute(
             &resolved.reads,
             &resolved.trusted_repositories,
         )?;
-        check_repinned(lock, &resolved.lock, &store).await?;
-        match drift(config, lock, &resolved) {
+        check_repinned(lock, &resolved.lock)?;
+        match drift(config, lock, &resolved, models_match) {
             Some(err) => Err(err),
             None => Ok(resolved),
         }
     };
-    let replay = models_match.then(|| Replay {
+    let replayed = || Replay {
         lock,
         applied: AtomicBool::new(false),
-    });
-    let resolved = match resolve(replay.as_ref()).await {
-        Ok(resolved) => resolved,
-        Err(err) if replay.as_ref().is_some_and(Replay::applied) => match resolve(None).await {
-            Ok(resolved) => resolved,
-            Err(drift @ CliError::LockfileMismatch { .. }) if no_locked_version(&err) => {
-                return Err(drift);
+    };
+    let (held, replay) = (replayed(), models_match.then(replayed));
+    let check = async |client: &RepoClient| match resolve(client, replay.as_ref()).await {
+        Ok(resolved) => Ok(resolved),
+        Err(err) if replay.as_ref().is_some_and(Replay::applied) => {
+            match resolve(client, None).await {
+                Ok(resolved) => Ok(resolved),
+                Err(drift @ CliError::LockfileMismatch { .. }) if no_locked_version(&err) => {
+                    Err(drift)
+                }
+                Err(_) => Err(err),
             }
-            Err(_) => return Err(err),
-        },
+        }
+        Err(err) => Err(err),
+    };
+    // Unchanged inputs are first checked from what raeva holds, under the
+    // lock's choices. Anything but a pass is checked again from scratch.
+    let first = match models_match {
+        true => resolve(&client.clone().holding_lock_choices(), Some(&held)).await,
+        false => check(&client).await,
+    };
+    let resolved = match first {
+        Ok(resolved) => resolved,
+        Err(first) if models_match => check(&client.with_fresh_memory())
+            .await
+            .map_err(|second| checked_again(config, first, second))?,
         Err(err) => return Err(err),
     };
     if let Some(note) = model_change_note(lock, &resolved.lock, models) {
         output.note(&note);
     }
     Ok(resolved)
+}
+
+/// The error `second` of a check made again after its first pass, from
+/// what raeva holds, ended in `first`. When the second could not reach a
+/// repository, it also names what the first found, the lock's trouble
+/// there.
+pub(super) fn checked_again(config: &Config, first: CliError, second: CliError) -> CliError {
+    let env = crate::error::HintEnv::for_config(config);
+    let network = |err: &CliError| err.diagnose(&env).status == crate::error::ExitStatus::Network;
+    if !network(&second) || network(&first) {
+        return second;
+    }
+    CliError::WithHint {
+        cause: Box::new(second),
+        hint: format!("{FIRST_FOUND}{first}"),
+    }
+}
+
+const FIRST_FOUND: &str = "From what raeva holds, the check found: ";
+
+/// `err`, with what the first pass of `checked` found ([`checked_again`]),
+/// for a later step's failure that stands in for it.
+pub(super) fn with_first_finding(err: CliError, checked: &CliError) -> CliError {
+    match checked {
+        CliError::WithHint { hint, .. } if hint.starts_with(FIRST_FOUND) => CliError::WithHint {
+            cause: Box::new(err),
+            hint: hint.clone(),
+        },
+        _ => err,
+    }
 }
 
 /// Whether a resolution failed because no listed version is one the lock
@@ -521,8 +650,14 @@ async fn seed_support_poms(
 }
 
 /// The mismatch of `lock` with a resolution merged under its mode's
-/// platform rules, if they differ.
-fn drift(config: &Config, lock: &Lockfile, resolved: &ResolvedReactorLock) -> Option<CliError> {
+/// platform rules, if they differ; `inputs_match` when the lock's inputs
+/// are unchanged.
+fn drift(
+    config: &Config,
+    lock: &Lockfile,
+    resolved: &ResolvedReactorLock,
+    inputs_match: bool,
+) -> Option<CliError> {
     let origins = rv_lock::LockOrigins::for_root(&config.project_root);
     let selectors: HashMap<_, _> = lock
         .platforms
@@ -552,17 +687,43 @@ fn drift(config: &Config, lock: &Lockfile, resolved: &ResolvedReactorLock) -> Op
     let drift = lock.resolution_drift(&resolved.lock, declared, declared_for_support_poms)?;
     let diff = super::diff::format_frozen_diff(lock, &resolved.lock);
     let details = if diff.is_empty() {
-        format!("raeva.lock is out of date: resolving again gives other results: {drift}")
+        format!("{DRIFTED}{drift}")
     } else {
-        format!(
-            "raeva.lock is out of date: resolving again gives other results: {drift}; these \
-             entries change:\n{diff}"
-        )
+        format!("{DRIFTED}{drift}; these entries change:\n{diff}")
     };
     Some(match crate::commands::lock_inputs::jdk_hint(config, lock) {
         Some(hint) => CliError::lockfile_mismatch_with(details, hint),
+        None if inputs_match => CliError::lockfile_mismatch_with(details, inputs_match_hint()),
         None => CliError::lockfile_mismatch(details),
     })
+}
+
+/// How a frozen check's refusal of a lock that the resolution of its
+/// dependencies no longer gives begins.
+const DRIFTED: &str = "raeva.lock is out of date: resolving again gives other results: ";
+
+/// Whether `error` is a frozen check's refusal of a lock that the
+/// resolution of its dependencies no longer gives, which its plugin tables
+/// have no part in, with the profile change that caused it named or not.
+pub(crate) fn dependencies_drifted(error: &CliError) -> bool {
+    let drift = &DRIFTED["raeva.lock is out of date: ".len()..];
+    matches!(error, CliError::LockfileMismatch { details, .. }
+        if details.starts_with(DRIFTED)
+            || (details.starts_with("raeva.lock is out of date: ")
+                && details.contains(&format!(", and with it {drift}"))))
+}
+
+/// What to run for a lock whose inputs match but whose check fails, as
+/// one can in a home without the answers another home kept: a plain sync
+/// keeps such a lock.
+pub(super) fn inputs_match_hint() -> String {
+    format!(
+        "Run '{}' and commit raeva.lock: its inputs are unchanged, so a plain '{}' keeps it. \
+         --update also moves what a version range, LATEST, RELEASE or a SNAPSHOT chooses; read \
+         'git diff raeva.lock' first",
+        crate::output::command_line("sync --update"),
+        crate::output::command_line("sync")
+    )
 }
 
 /// Overrides the resolver's stall timeout, in whole seconds. `0` disables

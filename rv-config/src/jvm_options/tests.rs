@@ -212,34 +212,21 @@ fn option_words_split_as_the_java_launcher_and_hotspot_split_them() {
     assert_eq!(jvm_words(b"-Da=\"open"), None);
 }
 
-/// `.mvn/jvm.config`'s own `-D` values, split as the shell splits `mvn`'s
-/// unquoted `$MAVEN_OPTS`, the last of a name winning, stay whatever a
-/// later channel sets; a pattern the shell may glob is kept as written.
+/// `.mvn/jvm.config`'s `-D` values, split as the shell splits `mvn`'s
+/// unquoted `$MAVEN_OPTS`, the last of a name winning, give way to a later
+/// channel.
 #[test]
-fn jvm_config_keeps_its_own_values() {
+fn jvm_config_values_give_way_to_a_later_channel() {
     let dir = tempfile::tempdir().unwrap();
     let options = read_with(
         &[("MAVEN_OPTS", "-Dvalue=opts")],
-        Some(
-            "-Xmx256m\n-Dflag -Dempty=\t-Dvalue=one=two\r\n-Dsplit=one=two -Dvalue=last -ea -Dglob=*.jar",
-        ),
+        Some("-Xmx256m\n-Dflag -Dempty=\t-Dvalue=one=two\r\n-Dsplit=one=two -Dvalue=last -ea"),
         dir.path(),
     );
-    let own: Vec<(&str, &str)> = (options.jvm_config().iter())
-        .map(|(name, value)| (name.as_str(), value.as_str()))
-        .collect::<std::collections::BTreeMap<_, _>>()
-        .into_iter()
-        .collect();
-    assert_eq!(
-        own,
-        [
-            ("empty", ""),
-            ("flag", ""),
-            ("glob", "*.jar"),
-            ("split", "one=two"),
-            ("value", "last"),
-        ]
-    );
+    let from = |value: &str| Some(format!("{value} from {JVM_CONFIG}"));
+    assert_eq!(value(&options, "empty"), from(""));
+    assert_eq!(value(&options, "flag"), from(""));
+    assert_eq!(value(&options, "split"), from("one=two"));
     assert_eq!(
         value(&options, "value").as_deref(),
         Some("opts from MAVEN_OPTS")
@@ -256,11 +243,11 @@ fn jvm_config_values_keep_other_white_space() {
         let text = format!("-Duser.home=/h{space}x -Dz=1");
         let options = read_with(&[], Some(&text), dir.path());
         assert_eq!(
-            options.jvm_config()["user.home"],
-            format!("/h{space}x"),
+            value(&options, "user.home"),
+            Some(format!("/h{space}x from {JVM_CONFIG}")),
             "{space:?}"
         );
-        assert_eq!(options.jvm_config()["z"], "1");
+        assert_eq!(value(&options, "z"), Some(format!("1 from {JVM_CONFIG}")));
     }
 }
 
@@ -276,8 +263,13 @@ fn jvm_config_takes_the_option_files_it_names() {
     .unwrap();
     std::fs::write(dir.path().join("vm"), "-Db=vm").unwrap();
     let options = read_with(&[("JDK_JAVA_OPTIONS", "-Dd=4")], Some("@opts"), dir.path());
-    let own = options.jvm_config();
-    assert_eq!(own.get("a").map(String::as_str), Some("from file"));
-    assert_eq!(own.get("b").map(String::as_str), Some("vm"));
-    assert_eq!(own.get("d"), None);
+    assert_eq!(
+        value(&options, "a"),
+        Some(format!("from file from {JVM_CONFIG}"))
+    );
+    assert_eq!(value(&options, "b"), Some(format!("vm from {JVM_CONFIG}")));
+    assert_eq!(
+        value(&options, "d").as_deref(),
+        Some("4 from JDK_JAVA_OPTIONS")
+    );
 }

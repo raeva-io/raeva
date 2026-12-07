@@ -325,7 +325,7 @@ pub(crate) fn refuse_secret_coordinates<'a>(
         let Some(text) = text.filter(|text| text.contains("${")) else {
             continue;
         };
-        let Ok((_, names)) = properties.interpolate_str_reading(text, project) else {
+        let Ok((_, names, _)) = properties.interpolate_str_reading(text, project) else {
             continue;
         };
         if let Some(input) = project.environment.secret_input(&names) {

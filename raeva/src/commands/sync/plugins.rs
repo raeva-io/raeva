@@ -618,14 +618,13 @@ async fn resolve(
     request.test_classpaths = (entry.modules.iter())
         .map(|module| (module.path.clone(), module.clone()))
         .collect();
-    let (mut files, reads, sets) = resolver
-        .resolve_plugins(
-            &model.workspace,
-            &entry.platform,
-            &request,
-            Sha256::from_bytes(b""),
-        )
-        .await?;
+    let (mut files, reads, sets) = Box::pin(resolver.resolve_plugins(
+        &model.workspace,
+        &entry.platform,
+        &request,
+        Sha256::from_bytes(b""),
+    ))
+    .await?;
     files.relativize_read_origins(&rv_lock::LockOrigins::for_root(&config.project_root))?;
     let maven39 = config.lock.maven.mode() == rv_maven_types::MavenMode::Maven39;
     let split_id = model.workspace.split_repository_id(config).is_some();

@@ -559,7 +559,9 @@ async fn dispatch(
         Commands::Mvn(args) => Some(args.args.clone()),
         _ => None,
     };
-    let mut result = run_command(cli.command, &session).await;
+    // Keep the largest command future out of the runtime's block_on stack.
+    // In debug builds a plugin sync otherwise overflows 8 MiB on Windows.
+    let mut result = Box::pin(run_command(cli.command, &session)).await;
     let failure = match &mut result {
         Err(err) => Some(err),
         Ok(report) => report.failure_mut(),

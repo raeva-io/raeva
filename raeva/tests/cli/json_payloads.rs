@@ -897,7 +897,7 @@ fn cloud_read_success_and_refusal() {
                 "project":"payments","branch":"main","current":true,"commit":"abcdef1234567890",
                 "committed_at":"2026-11-20T09:14:03Z","push_id":"b",
                 "module":{"path":"pom.xml","group":"org.example","artifact":"payments","version":"1"},
-                "platform":"linux-x86_64","jdk":"17","group":"org.example","artifact":"lib","version":"1",
+                "platform":host_platform(),"jdk":"17","group":"org.example","artifact":"lib","version":"1",
                 "type":"jar","kind":"dependency","scope":"compile","direct":true
             }]})
         };

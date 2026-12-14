@@ -969,9 +969,11 @@ fn sync_in_a_module_directory_names_the_reactor() {
         );
     }
     #[cfg(unix)]
-    assert_success(&paste(&module, &create), &create);
+    {
+        assert_success(&paste(&module, &create), &create);
+        fs::remove_file(root.join("raeva.lock")).expect("remove the lock just created");
+    }
     // A plain sync there says the reactor has none too.
-    fs::remove_file(root.join("raeva.lock")).expect("remove the lock just created");
     let plain = run(&module, &["sync", "--offline"]);
     assert_status(&plain, 2, "sync in a module of an unlocked reactor");
     let stderr = String::from_utf8_lossy(&plain.stderr);
@@ -7428,12 +7430,17 @@ fn export_lists_a_range_version_and_not_an_exact_pin() {
     }
     fs::write(&lock_path, written.replace(line, to_two)).unwrap();
     let output = project.raeva(&["--json", "sync", "--frozen", "--offline"]);
+    let expected = format!(
+        "range version org.test:pick 2 of module 'a/pom.xml' on platform '{}' \
+         is the highest it records under a repository, and neither a version its \
+         packages hold (1)",
+        host()
+    );
     assert!(
-        envelope(&output)["error"].as_str().unwrap().contains(
-            "range version org.test:pick 2 of module 'a/pom.xml' on platform 'linux-x86_64' \
-             is the highest it records under a repository, and neither a version its \
-             packages hold (1)"
-        ),
+        envelope(&output)["error"]
+            .as_str()
+            .unwrap()
+            .contains(&expected),
         "{}",
         String::from_utf8_lossy(&output.stdout)
     );
@@ -8608,7 +8615,10 @@ fn an_update_of_one_platform_keeps_another_whose_lost_pom_changed() {
         [true, false],
         "{written}"
     );
-    assert_success(&project.raeva(&["sync", "--frozen", "--offline"]), "frozen");
+    assert_success(
+        &project.raeva(&["sync", "--frozen", "--offline", "--platforms", platforms]),
+        "frozen",
+    );
     assert_eq!(fs::read_to_string(&lock_path).unwrap(), written);
 }
 

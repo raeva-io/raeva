@@ -323,7 +323,7 @@ fn a_settings_profile_activated_apart_in_a_module_is_refused() {
     let output = project.raeva(&["sync", "--offline", "-s", &settings]);
     assert!(!output.status.success());
     let err = crate::common::stderr(&output);
-    assert!(err.contains("app/pom.xml"), "{err}");
+    assert!(err.replace('\\', "/").contains("app/pom.xml"), "{err}");
     assert!(
         err.contains("<activation><file> of the settings.xml"),
         "{err}"

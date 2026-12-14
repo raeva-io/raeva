@@ -397,7 +397,8 @@ pub(crate) async fn run(args: &SyncArgs, session: &Session) -> Result<Report> {
         }
     };
     let home = selected.as_ref().map(|selected| selected.home.as_path());
-    let (mut report, recorded, put_back) = synced_for_launcher(args, session, home, false).await?;
+    let (mut report, recorded, put_back) =
+        Box::pin(synced_for_launcher(args, session, home, false)).await?;
     crate::restore::keep(
         (edited.and_then(build::Edited::keep))
             .into_iter()
@@ -470,7 +471,8 @@ pub(crate) async fn run_for_launcher(
     launcher: Option<&Path>,
     reuse_check: bool,
 ) -> Result<Report> {
-    let (report, _, put_back) = synced_for_launcher(args, session, launcher, reuse_check).await?;
+    let (report, _, put_back) =
+        Box::pin(synced_for_launcher(args, session, launcher, reuse_check)).await?;
     crate::restore::forgive(put_back.and_then(PutBack::keep));
     Ok(Report::data(report))
 }

@@ -892,6 +892,23 @@ mod tests {
             .next()
     }
 
+    // Keep each Git marker style independently runnable. Each one starts
+    // a process for every ordered pair, which is expensive on Windows.
+    #[test]
+    fn git_merge_preserves_pins() {
+        check_merged_pins("");
+    }
+
+    #[test]
+    fn git_merge_preserves_pins_diff3() {
+        check_merged_pins("--diff3");
+    }
+
+    #[test]
+    fn git_merge_preserves_pins_zdiff3() {
+        check_merged_pins("--zdiff3");
+    }
+
     /// Whatever text git's merge of two locks writes, unless a conflict
     /// cuts a row that pins files, each side read from it pins only what
     /// one of the two locks pins, and the sides disagree only where the two
@@ -900,8 +917,7 @@ mod tests {
     /// disagree on it too, or git merged the lines of that file's row
     /// outside the conflicts, so both sides read it alike, as from a merge
     /// with no conflict.
-    #[test]
-    fn a_merge_of_two_locks_invents_no_pin_and_no_disagreement() {
+    fn check_merged_pins(style: &str) {
         type Rows = Vec<(&'static str, &'static str, char, char)>;
         type Poms = Vec<(&'static str, char, bool)>;
         let base: (Rows, Poms) = (
@@ -946,58 +962,58 @@ mod tests {
                 versions.push((rows, poms));
             }
         }
-        let text = |(rows, poms): &(Rows, Poms)| rows_lock(rows, poms);
-        let pins = |text: &str| {
-            let lock = crate::Lockfile::from_toml(text).unwrap();
-            (lock.pinned_paths().into_iter())
-                .map(|(path, (digest, _))| (path, digest.to_string()))
-                .collect::<std::collections::BTreeMap<_, _>>()
-        };
+        let versions: Vec<_> = versions
+            .iter()
+            .map(|(rows, poms)| {
+                let text = rows_lock(rows, poms);
+                let lock = crate::Lockfile::from_toml(&text).unwrap();
+                let pins = lock
+                    .pinned_paths()
+                    .into_iter()
+                    .map(|(path, (digest, _))| (path, digest.to_string()))
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                (text, lock, pins)
+            })
+            .collect();
         let dir = tempfile::tempdir().unwrap();
-        let base = text(&base);
+        let base = rows_lock(&base.0, &base.1);
         let mut conflicts = 0;
-        for ours in &versions {
-            for theirs in &versions {
-                let (ours, theirs) = (text(ours), text(theirs));
-                let (a, b) = (pins(&ours), pins(&theirs));
-                for style in ["", "--diff3", "--zdiff3"] {
-                    let Some(merge) = merged(dir.path(), style, [&base, &ours, &theirs]) else {
-                        continue;
-                    };
-                    conflicts += 1;
-                    if !cut_rows(&merge).is_empty() {
-                        continue;
-                    }
-                    let sides = recover_pins(&merge).unwrap_or_else(|err| panic!("{err}\n{merge}"));
-                    for (side, lock) in &sides {
-                        for (path, (digest, _)) in lock.pinned_paths() {
-                            let digest = digest.to_string();
-                            assert!(
-                                a.get(&path) == Some(&digest) || b.get(&path) == Some(&digest),
-                                "{side:?} pins {path} {digest}, which neither lock does:\n{merge}"
-                            );
-                        }
-                    }
-                    let locks: Vec<&crate::Lockfile> = sides.iter().map(|(_, lock)| lock).collect();
-                    let found = disagreements(&locks);
-                    for found in &found {
-                        let (one, other) = (a.get(&found.path), b.get(&found.path));
+        for (ours, left, a) in &versions {
+            for (theirs, right, b) in &versions {
+                let Some(merge) = merged(dir.path(), style, [&base, ours, theirs]) else {
+                    continue;
+                };
+                conflicts += 1;
+                if !cut_rows(&merge).is_empty() {
+                    continue;
+                }
+                let sides = recover_pins(&merge).unwrap_or_else(|err| panic!("{err}\n{merge}"));
+                for (side, lock) in &sides {
+                    for (path, (digest, _)) in lock.pinned_paths() {
+                        let digest = digest.to_string();
                         assert!(
-                            one.is_some() && other.is_some() && one != other,
-                            "{found:?}, though the locks agree:\n{merge}"
+                            a.get(&path) == Some(&digest) || b.get(&path) == Some(&digest),
+                            "{side:?} pins {path} {digest}, which neither lock does:\n{merge}"
                         );
                     }
-                    let whole =
-                        [&ours, &theirs].map(|text| crate::Lockfile::from_toml(text).unwrap());
-                    for real in disagreements(&[&whole[0], &whole[1]]) {
-                        let read = [&sides[0].1, &sides[1].1].map(|lock| record(lock, &real.path));
-                        assert!(
-                            found.iter().any(|found| found.path == real.path)
-                                || (read[0].is_some() && read[0] == read[1]),
-                            "the locks disagree on {}, the sides read {read:?}:\n{merge}",
-                            real.path
-                        );
-                    }
+                }
+                let locks: Vec<&crate::Lockfile> = sides.iter().map(|(_, lock)| lock).collect();
+                let found = disagreements(&locks);
+                for found in &found {
+                    let (one, other) = (a.get(&found.path), b.get(&found.path));
+                    assert!(
+                        one.is_some() && other.is_some() && one != other,
+                        "{found:?}, though the locks agree:\n{merge}"
+                    );
+                }
+                for real in disagreements(&[left, right]) {
+                    let read = [&sides[0].1, &sides[1].1].map(|lock| record(lock, &real.path));
+                    assert!(
+                        found.iter().any(|found| found.path == real.path)
+                            || (read[0].is_some() && read[0] == read[1]),
+                        "the locks disagree on {}, the sides read {read:?}:\n{merge}",
+                        real.path
+                    );
                 }
             }
         }

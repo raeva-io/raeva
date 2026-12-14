@@ -4341,10 +4341,8 @@ fn printed_commands_carry_the_project_directory_given_with_dash_c() {
     );
 
     // A path that holds a space, or starts with a dash, as a shell reads it.
-    for (name, given, shown) in [
-        ("my p1", "../my p1", "'../my p1'"),
-        ("-p1", "../-p1", "../-p1"),
-    ] {
+    for (name, given) in [("my p1", "../my p1"), ("-p1", "../-p1")] {
+        let shown = crate::common::shell_word(given);
         let dir = work.path().join(name);
         fs::create_dir(&dir).unwrap();
         crate::common::write_empty_pom(&dir.join("pom.xml"));
@@ -4952,8 +4950,9 @@ fn mvn_names_in_its_hint_a_define_java_does_not_read_as_the_local_repository() {
         &["mvn", "-D\u{a0}maven.repo.local=x", "test"],
     );
     let said = stderr(&output);
+    let define = crate::common::shell_word("-D\u{a0}maven.repo.local");
     assert!(
-        said.contains("maven.repo.local'=<value> --build test"),
+        said.contains(&format!("{define}=<value> --build test")),
         "{said}"
     );
     assert!(!root.join("mvnw.args").exists(), "Maven ran");

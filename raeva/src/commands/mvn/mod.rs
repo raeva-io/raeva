@@ -1666,7 +1666,11 @@ mod tests {
             .unwrap()
             .unwrap();
         let printf = command.replacen("raeva", "printf '%s\\0'", 1);
-        let Ok(output) = (std::process::Command::new("bash").args(["-c", &printf])).output() else {
+        let Ok(output) = std::process::Command::new("bash")
+            .env("LC_ALL", "C")
+            .args(["-c", &printf])
+            .output()
+        else {
             eprintln!("skipped: no bash");
             return;
         };

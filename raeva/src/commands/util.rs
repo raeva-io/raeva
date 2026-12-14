@@ -105,10 +105,12 @@ fn escaped_word(pieces: impl Iterator<Item = Piece>, powershell: bool) -> String
             #[cfg(unix)]
             (Piece::Byte(byte), true) => write!(out, "$([char]0x{byte:04x})"),
             (Piece::Char(c @ ('\\' | '\'')), false) => write!(out, "\\{c}"),
-            (Piece::Char(c), false) if unshown(c) && c.is_ascii() => {
-                write!(out, "\\x{:02x}", u32::from(c))
-            }
-            (Piece::Char(c), false) if unshown(c) => write!(out, "\\u{:04x}", u32::from(c)),
+            // Bash 3.2 on macOS and Bash in the C locale can paste a
+            // Unicode escape literally. Byte escapes survive both.
+            (Piece::Char(c), false) if unshown(c) => c
+                .encode_utf8(&mut [0; 4])
+                .bytes()
+                .try_for_each(|byte| write!(out, "\\x{byte:02x}")),
             // PowerShell ends a double-quoted string at any of the quotes,
             // and expands after `$` and the backtick.
             (Piece::Char(c @ ('`' | '$' | '"' | '\u{201C}' | '\u{201D}' | '\u{201E}')), true) => {
@@ -986,7 +988,7 @@ mod parse_tests {
         assert_eq!(quote_word("e\u{1b}[31mred", Posix), r"$'e\x1b[31mred'");
         assert_eq!(
             quote_word("a'b\\\u{7}\u{202e}", Posix),
-            r"$'a\'b\\\x07\u202e'"
+            r"$'a\'b\\\x07\xe2\x80\xae'"
         );
         assert_eq!(
             quote_word("e\u{1b}`$\"\u{201c}", Windows),

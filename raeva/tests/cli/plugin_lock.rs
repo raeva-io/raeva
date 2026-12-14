@@ -18832,7 +18832,11 @@ fn separate_platform_exports_keep_their_own_range_choices() {
     assert_success(&second, "sync of windows");
     let path = root.join("raeva.lock");
     let lock = fs::read(&path).unwrap();
-    for args in [&["sync", "--frozen"][..], &["sync"]] {
+    let both = "linux-x86_64,windows-x86_64";
+    for args in [
+        &["sync", "--frozen", "--platforms", both][..],
+        &["sync", "--platforms", both],
+    ] {
         assert_success(&run_raeva(root, home.path(), args), "sync of both");
         assert_eq!(fs::read(&path).unwrap(), lock);
     }
@@ -18866,7 +18870,7 @@ fn separate_platform_exports_keep_their_own_range_choices() {
             "export-m2",
             "--offline",
             "--platforms",
-            "linux-x86_64,windows-x86_64",
+            both,
             "--m2-path",
             target.path().to_str().unwrap(),
         ],

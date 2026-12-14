@@ -13,12 +13,12 @@ fn host() -> String {
     rv_lock::Platform::current().expect("platform").to_string()
 }
 
-/// A supported platform other than this machine's.
+/// Pick the other Maven OS family. Both Linux and macOS match Unix.
 fn other() -> &'static str {
-    if host() == "linux-x86_64" {
-        "windows-x86_64"
-    } else {
+    if cfg!(windows) {
         "linux-x86_64"
+    } else {
+        "windows-x86_64"
     }
 }
 
@@ -1112,14 +1112,20 @@ fn sync_in_a_module_directory_names_the_reactor() {
     let output = run(&module, &["mvn", "-pl", "modules/io", "package"]);
     assert_status(&output, 3, "mvn -pl of no module from the module");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains(&format!(
-            "Maven reads the -pl entry modules/io from {}, where it names no module, so raeva \
-             suggests no command",
-            dunce::canonicalize(&module).expect("module").display()
-        )) && !stderr.contains("modules/io/modules/io"),
+    // The working directory can use a Windows short name such as RUNNER~1.
+    let shown = stderr
+        .split_once("Maven reads the -pl entry modules/io from ")
+        .and_then(|(_, rest)| {
+            rest.split_once(", where it names no module, so raeva suggests no command")
+        })
+        .unwrap_or_else(|| panic!("{stderr}"))
+        .0;
+    assert_eq!(
+        dunce::canonicalize(shown).unwrap(),
+        dunce::canonicalize(&module).unwrap(),
         "{stderr}"
     );
+    assert!(!stderr.contains("modules/io/modules/io"), "{stderr}");
     fs::remove_file(root.join("raeva.lock")).expect("remove the reactor's lock");
     // The suggestion keeps the -C, without which sync here is refused.
     let tree = raeva(&["-C", ".", "tree"]);
@@ -5033,11 +5039,7 @@ fn export_writes_the_release_marker_the_resolution_read() {
 /// write them merged.
 #[test]
 fn export_of_sections_that_pin_other_exact_versions_is_written() {
-    let (host_family, other_family) = if cfg!(windows) {
-        ("windows", "unix")
-    } else {
-        ("unix", "windows")
-    };
+    let (host_family, other_family) = families();
     let profile = |family: &str, version: &str| {
         format!(
             "<profile><id>{family}</id><activation><os><family>{family}</family></os>\

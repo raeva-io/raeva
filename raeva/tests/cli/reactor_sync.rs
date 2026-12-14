@@ -1807,7 +1807,7 @@ fn a_lock_in_other_text_fails_frozen_until_a_sync_rewrites_it() {
     let current: [&[&str]; 5] = [
         &frozen,
         &["lock", "verify"],
-        &["export-m2", "--dry-run"],
+        &["export-m2", "--dry-run", "--platforms", FIXTURE_PLATFORMS],
         &["export-checksums"],
         &["sbom"],
     ];

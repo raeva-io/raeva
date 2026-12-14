@@ -1,7 +1,10 @@
 use std::process::ExitCode;
 
 /// The exit status of the `raeva` binary. Every exit code raeva returns comes from
-/// this enum; the exit-code table in docs/json-output.md documents the same values.
+/// this enum, except 129, 130 and 143, which `main` returns for SIGHUP, Ctrl-C
+/// and SIGTERM, the code clap exits with for its own usage errors, and the
+/// status of the Maven `raeva mvn` runs, which it passes on. The exit-code
+/// table in docs/json-output.md lists the enum's values and 129, 130 and 143.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(test, derive(strum::EnumIter))]
 #[repr(u8)]
@@ -68,7 +71,8 @@ mod tests {
     }
 
     /// The exit-code table in docs/json-output.md lists every status and nothing else,
-    /// besides 130 and 143, which `main` returns for Ctrl-C and SIGTERM.
+    /// besides 129, 130 and 143, which `main` returns for SIGHUP, Ctrl-C and
+    /// SIGTERM.
     #[test]
     fn the_docs_list_exactly_the_statuses() {
         let documented = rv_test_support::fixtures::markdown_first_column(
@@ -78,7 +82,7 @@ mod tests {
         let mut expected: Vec<String> = ExitStatus::iter()
             .map(|status| status.code().to_string())
             .collect();
-        expected.extend(["130".to_string(), "143".to_string()]);
+        expected.extend(["129", "130", "143"].map(String::from));
         assert_eq!(documented, expected, "docs/json-output.md exit-code table");
     }
 

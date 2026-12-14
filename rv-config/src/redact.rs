@@ -469,7 +469,7 @@ pub fn register_named_secret(value: &str) {
 
 /// Words and versions that coordinates, scopes and switches spell, and text
 /// shorter than 4 characters.
-pub(crate) fn ordinary_value(value: &str) -> bool {
+pub fn ordinary_value(value: &str) -> bool {
     const WORDS: [&str; 12] = [
         "true", "false", "null", "none", "compile", "runtime", "provided", "system", "import",
         "test", "release", "latest",

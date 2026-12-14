@@ -688,7 +688,7 @@ async fn invalid_remote_descriptor_discards_inherited_dependencies_without_retry
                 <version>1</version><scope>system</scope></dependency>";
         let parent = format!(
             "<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version>
-                <dependencies><dependency><groupId>g</groupId><artifactId>x</artifactId>
+                <packaging>pom</packaging><dependencies><dependency><groupId>g</groupId><artifactId>x</artifactId>
                 <version>1</version></dependency>{}</dependencies></project>",
             if inherited { invalid } else { "" },
         );
@@ -2265,7 +2265,7 @@ fn file_repositories_come_only_from_the_project_pom() {
     let hostile = |url: &str| {
         let xml = format!(
             "<project><repositories>
-                   <repository><id>local</id><url>{url}</url></repository>
+                   <repository><id>here</id><url>{url}</url></repository>
                    <repository><id>web</id><url>https://web.example/m2/</url></repository>
                  </repositories></project>"
         );
@@ -2292,7 +2292,7 @@ fn file_repositories_come_only_from_the_project_pom() {
     assert_eq!(urls(&parent), ["https://web.example/m2/"]);
 
     let mut pom = Pom::parse(
-        "<project><repositories><repository><id>local</id>
+        "<project><repositories><repository><id>here</id>
                <url>file:///srv/maven/</url></repository></repositories></project>",
     )
     .unwrap();

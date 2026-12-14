@@ -70,6 +70,10 @@ pub(crate) struct Node {
     /// The repository whose metadata named this SNAPSHOT build. As in
     /// Maven, the build's files come from it alone.
     pub build_repo: Option<RepoRef>,
+    /// The repository whose list named this version for the range that
+    /// took it. As in Maven, the version's files come from it alone, and
+    /// its POM from any.
+    pub listed_repo: Option<RepoRef>,
     /// The build `coord` names when its version is one a `SNAPSHOT`
     /// resolved to through its metadata, which may name a build Maven reads
     /// as a release, such as JitPack's `main-0d99b1a098-1` of
@@ -325,10 +329,13 @@ impl Graph {
 
     pub(crate) fn add_edge(&mut self, from: NodeIndex, to: NodeIndex, edge: Edge) -> EdgeIndex {
         // Requeues and repeated paths must not multiply a declaration's edge.
-        if let Some(existing) = self
-            .graph
-            .edges_connecting(from, to)
-            .find(|e| e.weight() == &edge)
+        // A newly reached node cannot have a duplicate. Avoid scanning every
+        // sibling for each direct dependency in a wide graph.
+        if self.graph.edges_directed(to, Incoming).next().is_some()
+            && let Some(existing) = self
+                .graph
+                .edges_connecting(from, to)
+                .find(|e| e.weight() == &edge)
         {
             return existing.id();
         }

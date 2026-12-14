@@ -4,7 +4,7 @@
 //! skip rules decide the bytes `raeva sync` writes, so they change only with
 //! the schema. Reading goes text, then a check of the table shape that
 //! names the first unknown or missing key, then the raw structs, then
-//! [`Lockfile`] through `TryFrom`, which decodes every field into its type
+//! [`Lockfile`] through a decoder that checks every field against its type
 //! and runs every check a written lockfile passes. A value of the model
 //! therefore always holds a valid lockfile, however it was read.
 
@@ -23,9 +23,9 @@ use crate::Scope;
 use crate::ambient::AmbientInput;
 use crate::error::{LockError, printable};
 use crate::lock::{
-    EvictedRange, ExtensionJar, LockArtifact, LockEdge, LockModule, LockModulePackage,
-    LockPlatform, LockResolution, Lockfile, MetadataVersion, ModelInputs, RangeVersion, SupportPom,
-    check_schema_version,
+    EvictedRange, ExtensionJar, ExtensionRole, LockArtifact, LockEdge, LockModule,
+    LockModulePackage, LockPlatform, LockResolution, Lockfile, MetadataVersion, ModelInputs,
+    RangeVersion, SupportPom, check_schema_version,
 };
 use crate::lock_origin::{decode_repo_id_lines, encode_repo_id_lines};
 use crate::platform::Platform;
@@ -177,6 +177,8 @@ struct RawSupportPom {
     snapshot: Option<RawSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     missing_checksum: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lost: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -257,10 +259,20 @@ struct RawModule {
     range_versions: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    Current,
+    Baseline,
+}
+
 /// Parse `contents`, the text of the lockfile at `path`, into a valid
 /// [`Lockfile`]. The origin check against the project directory is the
 /// caller's.
-pub(crate) fn decode(contents: &str, path: &Path) -> Result<Lockfile, LockError> {
+pub(crate) fn decode(
+    contents: &str,
+    path: &Path,
+    purpose: Purpose,
+) -> Result<(Lockfile, u32), LockError> {
     // A marker can be valid TOML inside a multiline string, but never a
     // valid lockfile row.
     if let Some(line) = crate::conflict::first_marker_line(contents) {
@@ -287,12 +299,38 @@ pub(crate) fn decode(contents: &str, path: &Path) -> Result<Lockfile, LockError>
         .ok_or_else(|| LockError::Invalid("schema_version must be a whole number".to_string()))?;
     // A lock of another schema is refused as such before its keys are
     // judged by this schema's rules.
-    check_schema_version(version)?;
+    let previous =
+        purpose == Purpose::Baseline && (version, crate::LOCKFILE_SCHEMA_VERSION) == (11, 12);
+    if !previous {
+        check_schema_version(version)?;
+    }
     check_shape(&doc)?;
     let raw: RawLockfile = toml::Value::Table(doc)
         .try_into()
         .map_err(|err| toml_error(path, &err, ""))?;
-    Lockfile::try_from(raw)
+    let lock = Lockfile::decode_checked(raw)?;
+    if previous {
+        // Schema 12 adds only the lost marker and the extension role
+        // column. Neither is valid on a file labelled schema 11.
+        for platform in &lock.platforms {
+            if platform.support_poms.values().any(|p| p.lost) {
+                return Err(LockError::Invalid(
+                    "schema 11 has no lost marker on support POMs".into(),
+                ));
+            }
+            if platform
+                .modules
+                .iter()
+                .flat_map(|m| &m.extensions)
+                .any(|jar| jar.role.is_core())
+            {
+                return Err(LockError::Invalid(
+                    "schema 11 has no extension role column".into(),
+                ));
+            }
+        }
+    }
+    Ok((lock, version))
 }
 
 /// The artifact rows, support POMs and modules' build extension jars of
@@ -390,11 +428,9 @@ fn toml_error(path: &Path, err: &toml::de::Error, contents: &str) -> LockError {
     }
 }
 
-impl TryFrom<RawLockfile> for Lockfile {
-    type Error = LockError;
-
-    fn try_from(raw: RawLockfile) -> Result<Self, LockError> {
-        check_schema_version(raw.schema_version)?;
+impl Lockfile {
+    /// The caller has checked the schema and table shape before deserialization.
+    fn decode_checked(raw: RawLockfile) -> Result<Self, LockError> {
         let resolution = raw
             .resolution
             .map(decode_resolution)
@@ -690,6 +726,9 @@ fn decode_platform(raw: RawPlatform, platform: Platform) -> Result<LockPlatform,
             snapshot,
             missing_checksum: only_true(pom.missing_checksum, || {
                 format!("missing_checksum of support POM '{coord}' on {on}")
+            })?,
+            lost: only_true(pom.lost, || {
+                format!("lost of support POM '{coord}' on {on}")
             })?,
         };
         if support_poms.insert(pom.coordinate, pin).is_some() {
@@ -1026,12 +1065,19 @@ pub(crate) fn decode_metadata_versions(
 fn decode_extension(line: &str, row: &str) -> Result<ExtensionJar, LockError> {
     let invalid = || {
         LockError::Invalid(format!(
-            "build extension {:?} of {row} must be 'group:artifact:version', with \
-             ':classifier' for a classified jar, a tab and the SHA-256 of its jar",
+            "extension {:?} of {row} must be 'group:artifact:version', with \
+             ':classifier' for a classified jar, a tab and the SHA-256 of its jar, optionally \
+             followed by a tab and 'core' or 'core+build'",
             printable(line)
         ))
     };
-    let (coord, sha256) = line.split_once('\t').ok_or_else(invalid)?;
+    let (coord, pin) = line.split_once('\t').ok_or_else(invalid)?;
+    let (sha256, role) = match pin.split_once('\t') {
+        None => (pin, ExtensionRole::Build),
+        Some((sha, "core")) => (sha, ExtensionRole::Core),
+        Some((sha, "core+build")) => (sha, ExtensionRole::Both),
+        Some(_) => return Err(invalid()),
+    };
     let mut parts = coord.split(':');
     let (Some(group), Some(artifact), Some(version), classifier, None) = (
         parts.next(),
@@ -1049,6 +1095,7 @@ fn decode_extension(line: &str, row: &str) -> Result<ExtensionJar, LockError> {
         gav: Gav::new(group, artifact, version),
         classifier: classifier.map(str::to_string),
         sha256: lowercase_sha256(sha256).ok_or_else(invalid)?,
+        role,
     };
     jar.coord().validate().map_err(|_| invalid())?;
     Ok(jar)
@@ -1057,7 +1104,14 @@ fn decode_extension(line: &str, row: &str) -> Result<ExtensionJar, LockError> {
 /// The `extensions` lines of a module.
 pub(crate) fn encode_extensions(module: &LockModule) -> String {
     let lines: Vec<String> = (module.extensions.iter())
-        .map(|jar| format!("{jar}\t{}", jar.sha256))
+        .map(|jar| {
+            let marker = match jar.role {
+                ExtensionRole::Build => "",
+                ExtensionRole::Core => "\tcore",
+                ExtensionRole::Both => "\tcore+build",
+            };
+            format!("{jar}\t{}{}", jar.sha256, marker)
+        })
         .collect();
     lines.join("\n")
 }
@@ -1572,6 +1626,7 @@ fn encode_platform(platform: &LockPlatform) -> Result<RawPlatform, LockError> {
                 sha256: pin.sha256.to_string(),
                 snapshot: pin.snapshot.as_ref().map(encode_snapshot),
                 missing_checksum: pin.missing_checksum.then_some(true),
+                lost: pin.lost.then_some(true),
             })
             .collect(),
         plugins: platform
@@ -1666,6 +1721,7 @@ const SUPPORT_POM: &Shape = &[
     "sha256",
     "snapshot?",
     "missing_checksum?",
+    "lost?",
 ];
 const ARTIFACT: &Shape = &[
     "coordinate",

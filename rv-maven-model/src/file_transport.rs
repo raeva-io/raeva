@@ -15,6 +15,19 @@ use rv_maven_types::MavenMode;
 /// relative path taken under `base`, the directory `mvn` runs in; `None`
 /// for a URL Maven reads as written or does not read.
 pub fn directory_url(url: &str, mode: MavenMode, base: &Path) -> Option<String> {
+    let path = directory_path(url, mode)?;
+    Some(crate::directory_uri(&under(&path, base)))
+}
+
+/// Whether Maven reads `url` in `mode` as a directory that depends on where
+/// `mvn` runs, as `file:repo` or `file:../repo`.
+pub fn reads_relative(url: &str, mode: MavenMode) -> bool {
+    directory_path(url, mode).is_some_and(|path| !path.is_absolute())
+}
+
+/// The path of the directory Maven reads for `url` in `mode`, as written;
+/// `None` for a URL Maven reads as written or does not read.
+fn directory_path(url: &str, mode: MavenMode) -> Option<PathBuf> {
     let maven_310 = mode == MavenMode::Maven310;
     let (linked, rest) =
         match (url.strip_prefix("symlink+")).or_else(|| url.strip_prefix("hardlink+")) {
@@ -37,7 +50,7 @@ pub fn directory_url(url: &str, mode: MavenMode, base: &Path) -> Option<String> 
     if protocol == "file" && !linked && path.has_root() {
         return None;
     }
-    Some(crate::directory_uri(&under(path, base)))
+    Some(path.to_path_buf())
 }
 
 /// Why `url` may not serve as a repository, as a clause after "its URL",

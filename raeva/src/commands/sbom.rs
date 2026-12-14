@@ -37,6 +37,7 @@ Output:
             ("sbom --module app/pom.xml", ""),
             ("sbom --module com.acme:app", ""),
             ("sbom -o bom.json", ""),
+            ("sbom --module app/pom.xml --artifact app/target/app.jar -o app.cdx.json", ""),
             ("sbom --module app/pom.xml --vex vex.json", ""),
         ])
     )
@@ -56,19 +57,40 @@ pub(crate) struct SbomArgs {
     #[arg(
         long,
         value_name = "FILE",
+        help = "Include the SHA-256 of a built file for one module and the exact lockfile hash"
+    )]
+    artifact: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "FILE",
         help = "Add the analyses an OpenVEX file records (repeatable)"
     )]
     vex: Vec<PathBuf>,
 }
 
 pub(crate) fn run(args: &SbomArgs, session: &Session) -> Result<Report> {
+    if let Some(path) = &args.output {
+        refuse_project_input(path)?;
+    }
     let vex = VexSet::load(&args.vex)?;
     let config = session.config()?;
     let output = session.output();
     // The freshness check's reactor models also give the license evidence.
-    let (lock, models, _) = session.fresh_lockfile(&config, false)?;
+    let (lock, source) = super::util::read_lockfile_with_source(&config.lock_path)?;
+    let lock_hash = args
+        .artifact
+        .as_ref()
+        .map(|_| hex::encode(Sha256::digest(source.as_bytes())));
+    drop(source);
+    let (lock, models, _) = session.check_fresh_lockfile(&config, lock, false)?;
     let selected_targets = args.targets.select(&lock)?;
     let targets = selected_targets.targets();
+    if args.artifact.is_some() && targets.len() > 1 {
+        return Err(CliError::Usage(format!(
+            "--artifact needs one build target. Select the target that built the file with --platform or --jdk. Recorded targets include {} and {}",
+            targets[0], targets[1]
+        )));
+    }
     let platform = selected_targets.sbom_platform(&args.module)?;
     let selection = args.module.select(&platform)?;
     output.note(&format!(
@@ -94,18 +116,40 @@ pub(crate) fn run(args: &SbomArgs, session: &Session) -> Result<Report> {
             .any(|(_, module, _)| crate::commands::vex::same_module(product, module))
     });
     let mut root = adapted.root;
+    if let Some(path) = &args.artifact {
+        if selection.modules().len() != 1 {
+            return Err(CliError::Usage(
+                "--artifact needs one module. Select it with --module app/pom.xml".into(),
+            ));
+        }
+        if !path.is_file() {
+            return Err(CliError::Usage(format!(
+                "--artifact {} must name an existing file",
+                path.display()
+            )));
+        }
+        if let Some(output) = &args.output
+            && let Ok(target) = std::fs::canonicalize(output)
+            && std::fs::canonicalize(path).map_err(CliError::io_at(path))? == target
+        {
+            return Err(CliError::Usage(
+                "--artifact and --output must name different files".into(),
+            ));
+        }
+        root.hashes.push(rv_sbom::Hash {
+            algorithm: rv_sbom::HashAlgorithm::Sha256,
+            value: rv_config::file_sha256(path).map_err(CliError::io_at(path))?,
+        });
+    }
     let mut components = adapted.components;
-    let paths: BTreeSet<_> = selection
-        .modules()
-        .iter()
-        .map(|m| m.path.as_str())
-        .collect();
+    // The target merge checked that a module's graph agrees on every
+    // platform that includes it. License evidence remains platform-specific.
     let mut licenses = std::collections::BTreeMap::new();
     for original in &selected_targets.platforms {
         let modules: Vec<_> = original
             .modules
             .iter()
-            .filter(|m| paths.contains(m.path.as_str()))
+            .filter_map(|m| adapted.models.get(&m.path).map(|sources| (m, sources)))
             .collect();
         if modules.is_empty() {
             continue;
@@ -118,7 +162,6 @@ pub(crate) fn run(args: &SbomArgs, session: &Session) -> Result<Report> {
             original,
             &model.workspace,
             &modules,
-            &listed,
             &mut licenses,
         )?;
     }
@@ -129,7 +172,20 @@ pub(crate) fn run(args: &SbomArgs, session: &Session) -> Result<Report> {
             .cloned()
             .expect("every merged component has original target evidence");
     }
-    let identity = document_identity(&targets, &root, &components, &vulnerabilities)?;
+    let identity = document_identity(
+        &targets,
+        &root,
+        &components,
+        &vulnerabilities,
+        lock_hash.as_deref(),
+    )?;
+    let mut properties: Vec<_> = targets
+        .iter()
+        .map(|target| ("raeva:target".to_owned(), target.to_string()))
+        .collect();
+    if let Some(hash) = lock_hash {
+        properties.push(("raeva:lock:sha256".into(), hash));
+    }
     let document = CycloneDxGenerator {
         tool_name: "raeva".to_string(),
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -137,13 +193,7 @@ pub(crate) fn run(args: &SbomArgs, session: &Session) -> Result<Report> {
         serial_number: format!("urn:uuid:{identity}"),
         vulnerabilities,
     }
-    .generate_with_properties(
-        &components,
-        &targets
-            .iter()
-            .map(|target| ("raeva:target".to_string(), target.to_string()))
-            .collect::<Vec<_>>(),
-    )?;
+    .generate_with_properties(&components, &properties)?;
 
     // A file gets what stdout would: no value of a secret the
     // configuration took.
@@ -151,19 +201,40 @@ pub(crate) fn run(args: &SbomArgs, session: &Session) -> Result<Report> {
     let Some(path) = &args.output else {
         return Ok(Report::document(document));
     };
-    // A link the user names as the output is written at the file it
-    // names, as a shell's `>` would; the rename would replace the link.
-    let target = match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_symlink() => {
-            std::fs::canonicalize(path).map_err(crate::error::CliError::io_at(path))?
-        }
-        _ => path.clone(),
-    };
-    crate::commands::write_atomic(&target, format!("{document}\n").as_bytes())?;
+    crate::commands::util::write_output(path, format!("{document}\n").as_bytes())?;
     Ok(Report::data(SbomWritten {
         path: path.clone(),
         targets,
     }))
+}
+
+/// Refuse `path`, the file `-o` names, where it is, or links to, a file a
+/// Maven project reads: a pom.xml, raeva.toml, raeva.lock, or a file under
+/// a `.mvn` directory. A typing slip would replace it with the SBOM.
+fn refuse_project_input(path: &std::path::Path) -> Result<()> {
+    let input = |path: &std::path::Path| {
+        let named = |name: &str| {
+            path.file_name()
+                .is_some_and(|file| file.to_string_lossy().eq_ignore_ascii_case(name))
+        };
+        ["pom.xml", "raeva.toml", "raeva.lock"]
+            .iter()
+            .any(|name| named(name))
+            || (path
+                .parent()
+                .into_iter()
+                .flat_map(std::path::Path::components))
+            .any(|part| part.as_os_str() == ".mvn")
+    };
+    let target = std::fs::canonicalize(path).ok();
+    match input(path) || target.as_deref().is_some_and(input) {
+        true => Err(CliError::Usage(format!(
+            "-o {} names a file of the Maven project, which the SBOM would replace: name \
+             another file",
+            crate::output::inline_text(&path.display().to_string())
+        ))),
+        false => Ok(()),
+    }
 }
 
 /// `raeva sbom -o FILE`: the document went to a file.
@@ -378,11 +449,14 @@ fn document_identity(
     root: &Component,
     components: &[Component],
     vulnerabilities: &[VulnerabilityAnalysis],
+    lock_hash: Option<&str>,
 ) -> Result<String> {
     #[derive(Serialize)]
     struct IdentityInput<'a> {
         tool_version: &'static str,
         targets: &'a [ReportTarget],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        lock_hash: Option<&'a str>,
         root: &'a Component,
         components: &'a [Component],
         #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -392,6 +466,7 @@ fn document_identity(
     let input = serde_json::to_vec(&IdentityInput {
         tool_version: env!("CARGO_PKG_VERSION"),
         targets,
+        lock_hash,
         root,
         components,
         vulnerabilities: vulnerabilities
@@ -445,30 +520,31 @@ mod tests {
             properties: Vec::new(),
         };
 
-        let first =
-            document_identity(&[target("linux-x86_64", None)], &root, &[], &[]).expect("identity");
-        let second =
-            document_identity(&[target("linux-x86_64", None)], &root, &[], &[]).expect("identity");
+        let first = document_identity(&[target("linux-x86_64", None)], &root, &[], &[], None)
+            .expect("identity");
+        let second = document_identity(&[target("linux-x86_64", None)], &root, &[], &[], None)
+            .expect("identity");
         assert_eq!(first, second);
         assert_eq!(first.as_bytes()[14], b'8');
 
-        let other =
-            document_identity(&[target("macos-aarch64", None)], &root, &[], &[]).expect("identity");
+        let other = document_identity(&[target("macos-aarch64", None)], &root, &[], &[], None)
+            .expect("identity");
         assert_ne!(first, other);
 
-        let jdk_other = document_identity(&[target("linux-x86_64", Some("21"))], &root, &[], &[])
-            .expect("identity");
+        let jdk_other =
+            document_identity(&[target("linux-x86_64", Some("21"))], &root, &[], &[], None)
+                .expect("identity");
         assert_ne!(first, jdk_other);
         let targets = [target("linux-x86_64", None)];
         let mut licensed = root.clone();
         licensed.licenses.push(rv_sbom::License::Id("MIT".into()));
         assert_ne!(
             first,
-            document_identity(&targets, &licensed, &[], &[]).unwrap()
+            document_identity(&targets, &licensed, &[], &[], None).unwrap()
         );
         assert_ne!(
             first,
-            document_identity(&targets, &root, &[licensed], &[]).unwrap()
+            document_identity(&targets, &root, &[licensed], &[], None).unwrap()
         );
         let analysis = super::VulnerabilityAnalysis {
             id: "CVE-X".into(),
@@ -478,13 +554,13 @@ mod tests {
             affects: vec![root.purl.clone()],
         };
         let with_vex =
-            document_identity(&targets, &root, &[], std::slice::from_ref(&analysis)).unwrap();
+            document_identity(&targets, &root, &[], std::slice::from_ref(&analysis), None).unwrap();
         assert_ne!(first, with_vex);
         let mut changed = analysis;
         changed.detail = Some("other/pom.xml: nothing".into());
         assert_ne!(
             with_vex,
-            document_identity(&targets, &root, &[], &[changed]).unwrap()
+            document_identity(&targets, &root, &[], &[changed], None).unwrap()
         );
     }
 

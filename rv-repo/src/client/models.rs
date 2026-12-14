@@ -14,7 +14,9 @@ use rv_maven_types::{
     layout::metadata_path, resolves_through_snapshot_metadata,
 };
 
-use super::requests::{self, DeferredWarnings, LateCheck, LateSha256, wrong_sha256};
+use super::requests::{
+    self, DeferredWarnings, LateCheck, LateSha256, Sha256AfterSha1, wrong_sha256,
+};
 use super::{RepoClient, SnapshotResolution, validate_coord_components};
 use crate::artifact::ArtifactRequest;
 use crate::auth::{Auth, SentCredential};
@@ -151,7 +153,9 @@ impl Miss {
     fn kept(status: &[u8], route: &Route<'_>, path: &str, sent: Option<&Auth>) -> Option<Self> {
         let url = redact_url(route.endpoint.url_for_path(path).ok()?);
         match status {
-            b"404" => Some(Self::Absent(format!("{url} (HTTP 404)").into())),
+            b"404" => Some(Self::Absent(crate::Missing::kept(format!(
+                "{url} (HTTP 404, remembered from an earlier run)"
+            )))),
             b"401" | b"403" => Some(Self::Refused {
                 status: reqwest::StatusCode::from_bytes(status).ok()?,
                 url,
@@ -220,16 +224,7 @@ pub(super) fn share_unanswered(err: RepoError, path: &str) -> RepoError {
 }
 
 fn unanswered(err: &RepoError, path: &str) -> bool {
-    let asked = match err.cause() {
-        RepoError::Http(http) if http.is_timeout() && http.is_request() && !http.is_connect() => {
-            http.url().map(Url::path)
-        }
-        RepoError::Transfer(io) => (io.get_ref())
-            .and_then(|io| io.downcast_ref::<crate::fetch::NoHeaders>())
-            .map(|timeout| timeout.path.as_str()),
-        _ => None,
-    };
-    asked.is_some_and(|asked| asked.ends_with(path))
+    crate::fetch::unanswered_path(err).is_some_and(|asked| asked.ends_with(path))
 }
 
 /// One lock per remote metadata path, held while it is fetched, so that
@@ -913,7 +908,7 @@ impl RepoClient {
             route.picked_under(self.credential_generation()),
             self.require_checksums,
             pin.is_some(),
-            pin.or_else(|| self.lock_pin(&path))
+            pin.or_else(|| self.checking_pin(&path))
                 .map(ToString::to_string)
                 .unwrap_or_default()
         );
@@ -1231,6 +1226,11 @@ impl RepoClient {
             .or_else(|| self.lock_pin(path))
             .filter(|_| !matches!(table, CacheTable::Miss))
             .cloned();
+        // Other bytes than a `lost` pin's are no miss: it only spares the
+        // copy that matches it a checksum file.
+        let lost = (self.lock_lost.get(path))
+            .filter(|_| pin.is_none() && !matches!(table, CacheTable::Miss))
+            .cloned();
         let refresh_before = self.renew_before(table, path);
         let pinned = pin.is_some();
         // `--update` asks again for the checksum file of a POM raeva.lock
@@ -1249,8 +1249,12 @@ impl RepoClient {
             let differs = |entry: &CacheEntry| pin.as_ref().is_some_and(|pin| *pin != entry.sha256);
             // A row that matches the pin needs no checksum file, as a
             // download the pin verifies needs none.
-            let unchecked =
-                |entry: &CacheEntry| require_checksum && !entry.checksum_checked && pin.is_none();
+            let unchecked = |entry: &CacheEntry| {
+                require_checksum
+                    && !entry.checksum_checked
+                    && pin.is_none()
+                    && lost.as_ref() != Some(&entry.sha256)
+            };
             // A guess leaves a damaged row for the read that uses it to
             // report and drop.
             let entry = match read {
@@ -1291,16 +1295,18 @@ impl RepoClient {
                     entry.fetched_at,
                     entry.expires_at,
                     entry.checksum_checked,
+                    lost.as_ref() == Some(&entry.sha256),
                 ))),
                 None => Ok(None),
             }
         })
         .await
         .map_err(|e| RepoError::Internal(format!("cache task panicked: {e}")))??;
-        Ok(found.map(|(bytes, fetched_at, expires_at, checked)| {
+        Ok(found.map(|(bytes, fetched_at, expires_at, checked, lost)| {
             // A cached copy the lock pins keeps the marker raeva.lock
             // gives it: the run did not fetch it. Under `--update` a marked
             // one, checked, answers for it.
+            let pinned = pinned || (lost && !checked);
             if matches!(table, CacheTable::Pom) && (!pinned || recheck) && read == PomRead::Use {
                 self.note_admission(&origin, &note, checked);
             }
@@ -1857,29 +1863,38 @@ impl RepoClient {
         })
     }
 
-    /// Whether `bytes`, which do not match `checksum`, are vouched for all
-    /// the same: when `checksum` is the `.sha256`, the `.sha1`, else the
-    /// `.md5`, which Maven checks, decides, with a warning. Checksum files
-    /// guard against a broken transfer from the server that publishes them,
-    /// which a matching one rules out, and raeva.lock pins the SHA-256 of
-    /// the bytes.
-    pub(super) async fn maven_vouches(
+    /// Whether `bytes`, which do not match `checksum` and so failed with
+    /// `err`, are vouched for all the same; the error that refuses them
+    /// otherwise. When `checksum` is the `.sha256`, the `.sha1`, else the
+    /// `.md5`, which Maven checks, decides, with a warning. When it is the
+    /// `.sha1`, asked for in place of the `.sha256` at a repository that let
+    /// a `.sha256` request time out, the `.sha256` decides, as it does at
+    /// any other repository. Checksum files guard against a broken transfer
+    /// from the server that publishes them, which a matching one rules out,
+    /// and raeva.lock pins the SHA-256 of the bytes.
+    pub(super) async fn vouched(
         &self,
         route: &Route<'_>,
         path: &str,
         bytes: &[u8],
         checksum: &Digest,
+        err: RepoError,
         warnings: &mut DeferredWarnings,
-    ) -> bool {
-        if checksum.algorithm() != HashAlgorithm::Sha256 {
-            return false;
-        }
-        match self.maven_checksum(route, path).await {
-            Ok(Some(maven)) if verify_checksum(bytes, &maven, path).is_ok() => {
-                warnings.push(wrong_sha256(&route.endpoint, path, maven.algorithm()));
-                true
-            }
-            _ => false,
+    ) -> Result<()> {
+        match checksum.algorithm() {
+            HashAlgorithm::Sha256 => match self.maven_checksum(route, path).await {
+                Ok(Some(maven)) if verify_checksum(bytes, &maven, path).is_ok() => {
+                    warnings.push(wrong_sha256(&route.endpoint, path, maven.algorithm()));
+                    Ok(())
+                }
+                _ => Err(err),
+            },
+            HashAlgorithm::Sha1 => match self.sha256_after_sha1(route, path).await {
+                Some(Sha256AfterSha1::Digest(sha256)) => verify_checksum(bytes, &sha256, path),
+                Some(Sha256AfterSha1::Unanswered) => Err(requests::sha1_without_sha256(err)),
+                Some(Sha256AfterSha1::Absent) | None => Err(err),
+            },
+            _ => Err(err),
         }
     }
 
@@ -1908,7 +1923,7 @@ impl RepoClient {
         // raeva.lock's pin checks the file without its sidecar, which is
         // read only when the bytes do not match.
         let required_pin = pin.or_else(|| self.release_lock_pin(path));
-        let sha256 = pin.or_else(|| self.lock_pin(path));
+        let sha256 = pin.or_else(|| self.checking_pin(path));
         for attempt in 0..=1 {
             // A publisher may update metadata and its sidecar separately, so refetch both.
             // A failed file request ends both and is the result, whichever
@@ -1929,12 +1944,9 @@ impl RepoClient {
                             if let Some(checksum) =
                                 self.probe_checksum(route, path, &mut probed, None).await?
                             {
-                                if let Err(err) = verify_checksum(&bytes, &checksum, path)
-                                    && !self
-                                        .maven_vouches(route, path, &bytes, &checksum, &mut probed)
-                                        .await
-                                {
-                                    return Err(err);
+                                if let Err(err) = verify_checksum(&bytes, &checksum, path) {
+                                    self.vouched(route, path, &bytes, &checksum, err, &mut probed)
+                                        .await?;
                                 }
                                 verified = true;
                             }
@@ -1998,13 +2010,8 @@ impl RepoClient {
                 Some(checksum) => {
                     if let Err(err) = verify_checksum(&bytes, &checksum, path) {
                         if !remote_metadata {
-                            if self
-                                .maven_vouches(route, path, &bytes, &checksum, warnings)
-                                .await
-                            {
-                                return Ok((bytes, Checked::Verified, late));
-                            }
-                            return Err(err);
+                            (self.vouched(route, path, &bytes, &checksum, err, warnings)).await?;
+                            return Ok((bytes, Checked::Verified, late));
                         }
                         if attempt == 0 {
                             continue;
@@ -2015,14 +2022,10 @@ impl RepoClient {
                         // Central's snapshot repository did for publishers
                         // that deploy only Maven's default checksums, leaves
                         // it stale while those still match the bytes.
-                        if self
-                            .maven_vouches(route, path, &bytes, &checksum, warnings)
-                            .await
-                        {
-                            return Ok((bytes, Checked::Verified, None));
-                        }
-                        if fail {
-                            return Err(err);
+                        match (self.vouched(route, path, &bytes, &checksum, err, warnings)).await {
+                            Ok(()) => return Ok((bytes, Checked::Verified, None)),
+                            Err(err) if fail => return Err(err),
+                            Err(_) => {}
                         }
                         // Even Maven's ignore policy emits this diagnostic in
                         // raeva, so accepting inconsistent metadata is visible.

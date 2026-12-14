@@ -13,6 +13,43 @@ use std::fs;
 #[cfg(unix)]
 use tempfile::tempdir;
 
+/// An option or value clap refuses is a USAGE envelope with `--json`, with
+/// clap's message and tip, and clap's text without it.
+#[test]
+fn a_refused_option_is_a_usage_envelope() {
+    let (project, home) = common::temp_project();
+    for (args, said) in [
+        (
+            &["sync", "--platforms", "bogus-os"][..],
+            "invalid value 'bogus-os' for '--platforms",
+        ),
+        (&["sync", "--b"], "a similar argument exists: '--build'"),
+    ] {
+        let output = raeva_command(project.path(), home.path())
+            .arg("--json")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_status(&output, 2, &format!("{args:?}"));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let envelope: serde_json::Value = serde_json::from_str(&stdout).expect("one envelope");
+        assert_eq!(envelope["code"], "USAGE", "{stdout}");
+        let error = envelope["error"].as_str().unwrap();
+        assert!(error.contains(said) && !error.contains("Usage:"), "{error}");
+        assert!(
+            output.stderr.is_empty(),
+            "{:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = raeva_command(project.path(), home.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert_status(&text, 2, &format!("{args:?} without --json"));
+        assert!(text.stdout.is_empty() && common::stderr(&text).starts_with("error: "));
+    }
+}
+
 /// `raeva --json sync --frozen` against a stale lockfile fails fast without any
 /// network call. We use this as the controllable failure path to assert the
 /// stdout/stderr discipline.
@@ -101,6 +138,52 @@ fn export_checksums_escapes_controls_in_the_printed_path() {
         "stdout must not carry a raw escape: {stdout:?}"
     );
     assert!(stdout.contains("\\u{1b}[31mred"), "{stdout:?}");
+}
+
+/// A `-C` path with a terminal control in it is printed in a suggestion
+/// with the control escaped, as a word the shell reads back as that path.
+// Windows file names cannot hold control characters.
+#[cfg(unix)]
+#[test]
+fn a_suggested_command_names_a_directory_with_a_control_in_it() {
+    let parent = tempdir().unwrap();
+    fs::create_dir(parent.path().join("e\u{1b}[31mred")).unwrap();
+    write_empty_pom(&parent.path().join("e\u{1b}[31mred/pom.xml"));
+    let home = tempdir().unwrap();
+    let raeva = |args: &[&str]| {
+        (common::raeva_typed(home.path())
+            .current_dir(parent.path())
+            .args(args))
+        .output()
+        .expect("run raeva")
+    };
+    let frozen = ["-C", "e\u{1b}[31mred", "sync", "--frozen", "--offline"];
+    let missing = raeva(&frozen);
+    assert_status(&missing, 3, "no raeva.lock");
+    let said = common::stderr(&missing);
+    let command = "raeva -C $'e\\x1b[31mred' sync";
+    assert!(said.contains(&format!("Run '{command}'")), "{said}");
+    let Ok(bash) = std::process::Command::new("bash").arg("--version").output() else {
+        eprintln!("skipped the paste: no bash");
+        return;
+    };
+    assert!(bash.status.success());
+    let raeva_bin = std::path::Path::new(env!("CARGO_BIN_EXE_raeva"));
+    let mut paste = std::process::Command::new("bash");
+    for (name, value) in common::raeva_typed(home.path()).get_envs() {
+        match value {
+            Some(value) => paste.env(name, value),
+            None => paste.env_remove(name),
+        };
+    }
+    paste.env("PATH", common::test_path(&[raeva_bin.parent().unwrap()]));
+    let pasted = (paste
+        .current_dir(parent.path())
+        .args(["-c", &format!("{command} --offline")]))
+    .output()
+    .expect("run bash");
+    assert_success(&pasted, command);
+    assert_success(&raeva(&frozen), "sync --frozen after the paste");
 }
 
 /// A path, coordinate or repository id with terminal controls in it is

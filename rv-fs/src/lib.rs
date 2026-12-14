@@ -27,11 +27,13 @@ mod path_utils;
 mod run_dir;
 mod unfollowed;
 
-pub use atomic_write::{NewFileAccess, temp_file_in, write_file_atomic};
+pub use atomic_write::{
+    NewFileAccess, remove_dead_temp_files, temp_file_in, unheld_temp_file, write_file_atomic,
+};
 pub use file_lock::{lock_exclusive_until, lock_shared_until};
 pub use path_utils::{
     canonicalize_existing_prefix, is_short_name_alias, join_module_pom, join_pom_entry,
-    join_pom_entry_pom_xml, plain_name_is_safe, plain_path,
+    join_pom_entry_pom_xml, long_path, plain_name_is_safe, plain_path,
 };
 pub use run_dir::{Inherited, RunDir, Swept, sweep};
 pub use unfollowed::{is_nofollow_symlink, open_lock_file, opened_is_regular, unfollowed};

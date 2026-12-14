@@ -8,6 +8,94 @@ use std::path::Path;
 use crate::schemas::{assert_schema_valid, cyclonedx_validator};
 
 #[test]
+fn sbom_binds_a_selected_module_to_the_supplied_artifact_and_exact_lock() {
+    let (project, home) = scope_project();
+    let jar = project.path().join("delivered.jar");
+    fs::write(&jar, b"first release").unwrap();
+    let run = |extra: &[&str]| {
+        raeva_command(project.path(), home.path())
+            .current_dir(project.path())
+            .args(["sbom", "--offline", "--artifact", "delivered.jar"])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let aggregate = run(&[]);
+    assert!(!aggregate.status.success());
+    assert!(String::from_utf8_lossy(&aggregate.stderr).contains("--module"));
+    let generate = || {
+        let output = run(&["--module", "app/pom.xml"]);
+        assert_success(&output, "sbom for delivered artifact");
+        let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_schema_valid(&cyclonedx_validator(), &doc);
+        doc
+    };
+    let doc = generate();
+    assert_eq!(generate(), doc);
+    assert!(!doc.to_string().contains("delivered.jar"));
+    let metadata = &doc["metadata"];
+    assert_eq!(metadata["component"]["name"], "app");
+    assert_eq!(
+        metadata["component"]["hashes"],
+        serde_json::json!([{
+            "alg": "SHA-256", "content": rv_config::file_sha256(&jar).unwrap()
+        }])
+    );
+    let lock = project.path().join("raeva.lock");
+    assert!(
+        metadata["properties"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!({
+                "name": "raeva:lock:sha256", "value": rv_config::file_sha256(&lock).unwrap()
+            }))
+    );
+    fs::write(&jar, b"rebuild").unwrap();
+    assert_ne!(generate()["serialNumber"], doc["serialNumber"]);
+    let overwrite = run(&["--module", "app/pom.xml", "-o", "./delivered.jar"]);
+    assert!(!overwrite.status.success());
+    assert_eq!(fs::read(&jar).unwrap(), b"rebuild");
+    fs::remove_file(&jar).unwrap();
+    assert!(!run(&["--module", "app/pom.xml"]).status.success());
+}
+
+#[test]
+fn artifact_sbom_selects_a_single_build_target() {
+    let (project, home) = scope_project();
+    let invoke = |args: &[&str]| {
+        raeva_command(project.path(), home.path())
+            .current_dir(project.path())
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let sync = invoke(&[
+        "sync",
+        "--offline",
+        "--platforms",
+        "linux-x86_64,macos-aarch64",
+    ]);
+    assert_success(&sync, "lock two targets with the same dependencies");
+    fs::write(project.path().join("app.jar"), b"release").unwrap();
+    let args = [
+        "sbom",
+        "--offline",
+        "--module",
+        "app/pom.xml",
+        "--artifact",
+        "app.jar",
+    ];
+    let ambiguous = invoke(&args);
+    assert!(!ambiguous.status.success());
+    assert!(String::from_utf8_lossy(&ambiguous.stderr).contains("--platform"));
+    let one = invoke(&[&args[..], &["--platform", "linux-x86_64"]].concat());
+    assert_success(&one, "one artifact target");
+    let document = String::from_utf8(one.stdout).unwrap();
+    assert!(document.contains("linux-x86_64"));
+    assert!(!document.contains("macos-aarch64"));
+}
+
+#[test]
 fn sbom_defaults_to_reproducible_cyclonedx_on_stdout() {
     let (project, home) = temp_project();
     // `zeta` (row 1, as raeva.lock sorts them) depends on `alpha`.
@@ -61,6 +149,54 @@ fn sbom_defaults_to_reproducible_cyclonedx_on_stdout() {
         assert!(component.get("licenses").is_none());
         assert_eq!(component["hashes"][0]["alg"], "SHA-256");
     }
+}
+
+/// `-o` refuses a file the Maven project reads, directly or through a
+/// link, and leaves it as it was; another existing file it replaces.
+#[test]
+fn sbom_output_refuses_a_file_of_the_project() {
+    let (project, home) = temp_project();
+    write_demo_lock(
+        project.path(),
+        home.path(),
+        &[("alpha", "jar", None, Scope::Compile)],
+        Vec::new(),
+    );
+    let root = project.path();
+    fs::create_dir_all(root.join("module/.mvn")).unwrap();
+    fs::write(root.join("module/pom.xml"), "<project/>").unwrap();
+    fs::write(root.join("module/.mvn/maven.config"), "-Pci\n").unwrap();
+    let mut targets = vec!["pom.xml", "raeva.lock", "raeva.toml", "module/pom.xml"];
+    targets.push("module/.mvn/maven.config");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(root.join("pom.xml"), root.join("sbom.json")).unwrap();
+        targets.push("sbom.json");
+    }
+    for target in targets {
+        let before = fs::read(root.join(target)).ok();
+        let output = raeva_command(root, home.path())
+            .args(["sbom", "-o"])
+            .arg(root.join(target))
+            .output()
+            .expect("run raeva sbom");
+        crate::common::assert_status(&output, 2, target);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("names a file of the Maven project, which the SBOM would replace"),
+            "{target}: {stderr}"
+        );
+        assert_eq!(fs::read(root.join(target)).ok(), before, "{target}");
+    }
+    fs::write(root.join("old.json"), "old").unwrap();
+    let output = raeva_command(root, home.path())
+        .args(["sbom", "-o"])
+        .arg(root.join("old.json"))
+        .output()
+        .expect("run raeva sbom");
+    assert_success(&output, "sbom -o over another file");
+    let written = fs::read_to_string(root.join("old.json")).unwrap();
+    assert!(written.contains("CycloneDX"), "{written}");
 }
 
 fn license_project() -> (tempfile::TempDir, tempfile::TempDir) {
@@ -170,6 +306,34 @@ fn sbom_emits_effective_licenses_offline_from_locked_bytes() {
         assert_success(&written, "write the SBOM through a link");
         assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
         assert_eq!(fs::read(&file).unwrap(), first.stdout);
+    }
+    // `-o /dev/stdout` with stdout appended to a log adds the document to
+    // the log, as `>>` asks, and replaces nothing.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let log = project.path().join("build.log");
+        fs::write(&log, b"earlier\n").unwrap();
+        let inode = || fs::metadata(&log).unwrap().ino();
+        let before = inode();
+        let appended = fs::OpenOptions::new().append(true).open(&log).unwrap();
+        let written = raeva_command(project.path(), home.path())
+            .args(["sbom", "--offline", "-o", "/dev/stdout"])
+            .stdout(appended)
+            .output()
+            .unwrap();
+        assert_success(&written, "write the SBOM to stdout appended to a log");
+        assert_eq!(inode(), before, "the log was replaced");
+        let text = fs::read(&log).unwrap();
+        assert!(
+            text.starts_with(b"earlier\n"),
+            "{}",
+            String::from_utf8_lossy(&text)
+        );
+        assert_eq!(
+            text[b"earlier\n".len()..][..first.stdout.len()],
+            first.stdout
+        );
     }
 
     let store = rv_store::Store::open(&home.path().join("store")).unwrap();
@@ -1355,7 +1519,7 @@ fn a_dependency_parent_range_can_select_a_reactor_module() {
             "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>\
              <artifactId>root</artifactId><version>1</version><packaging>pom</packaging>\
              <licenses><license><name>MIT</name></license></licenses>\
-             <repositories><repository><id>local</id><url>file://{}/repository/</url>\
+             <repositories><repository><id>here</id><url>file://{}/repository/</url>\
              </repository></repositories><modules><module>a</module></modules></project>",
             root.display()
         ),
@@ -1418,7 +1582,7 @@ fn a_dependency_parent_can_be_a_module_whose_version_a_remote_parent_decides() {
     );
     publish("ext/ext/1", "ext-1.jar", b"jar");
     let repositories = format!(
-        "<repositories><repository><id>local</id><url>file://{}/repository/</url>\
+        "<repositories><repository><id>here</id><url>file://{}/repository/</url>\
          </repository></repositories>",
         root.display()
     );
@@ -1494,7 +1658,7 @@ fn a_dependency_with_an_unparseable_pom_has_no_licenses() {
         format!(
             "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId>\
              <artifactId>app</artifactId><version>1</version>\
-             <repositories><repository><id>local</id><url>file://{}/repository/</url>\
+             <repositories><repository><id>here</id><url>file://{}/repository/</url>\
              </repository></repositories><dependencies><dependency><groupId>ext</groupId>\
              <artifactId>ext</artifactId><version>1</version></dependency></dependencies>\
              </project>",

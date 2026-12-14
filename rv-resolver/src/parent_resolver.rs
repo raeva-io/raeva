@@ -89,8 +89,16 @@ impl LocalParents {
             return Ok(());
         };
         let path = rv_fs::plain_path(&path).display().to_string();
-        rv_maven_model::check_project_pom(&bytes, named.then_some(path.as_str()))
-            .map_err(|error| (path, error))
+        let name = named.then_some(path.as_str());
+        match &self.cache {
+            Some(cache) => cache.parsed.check_strictly(
+                &rv_maven_types::BlobId::from_bytes(&bytes),
+                &bytes,
+                name,
+            ),
+            None => rv_maven_model::check_project_pom(&bytes, name),
+        }
+        .map_err(|error| (path, error))
     }
 
     pub(crate) fn load(&self, parent: &Parent) -> Option<Pom> {
@@ -382,6 +390,23 @@ pub(crate) fn accepted_local_parents(
     boundary: &Path,
     parsed: Option<&ParsedPomCache>,
 ) -> Vec<PathBuf> {
+    let (chain, _) = local_parent_hops(pom_path, pom, boundary, parsed);
+    chain.into_iter().map(|(_, path)| path).collect()
+}
+
+/// The local parents of a lineage, each with the `<parent>` that names it,
+/// and the `<parent>` it ends at without reading it locally.
+pub(crate) type ParentHops = (Vec<(Parent, PathBuf)>, Option<Parent>);
+
+/// [`accepted_local_parents`], each with the `<parent>` that names it, and
+/// the `<parent>` the walk ended at without reading it locally, which Maven
+/// reads from a repository.
+pub(crate) fn local_parent_hops(
+    pom_path: &Path,
+    pom: &Pom,
+    boundary: &Path,
+    parsed: Option<&ParsedPomCache>,
+) -> ParentHops {
     let mut chain = Vec::new();
     let mut pom = std::borrow::Cow::Borrowed(pom);
     let mut seen: HashSet<PathBuf> = HashSet::new();
@@ -389,21 +414,21 @@ pub(crate) fn accepted_local_parents(
     let mut base_dir = pom_path.parent().unwrap_or(Path::new(".")).to_path_buf();
 
     for _ in 0..MAX_PARENT_CHAIN_DEPTH {
-        let Some(parent) = pom.parent.as_ref() else {
+        let Some(parent) = pom.parent.clone() else {
             break;
         };
-        let Some(hop) = accept_local_parent(&base_dir, boundary, parent, parsed) else {
-            break;
+        let Some(hop) = accept_local_parent(&base_dir, boundary, &parent, parsed) else {
+            return (chain, Some(parent));
         };
         if !seen.insert(canonical_or_owned(&hop.path)) {
             break;
         }
         base_dir = hop.path.parent().unwrap_or(Path::new(".")).to_path_buf();
-        chain.push(hop.path);
+        chain.push((parent, hop.path));
         pom = std::borrow::Cow::Owned(hop.pom);
     }
 
-    chain
+    (chain, None)
 }
 
 fn canonical_or_owned(path: &Path) -> PathBuf {
@@ -480,6 +505,7 @@ pub(crate) fn build_activation_context(
     ctx.settings_properties = settings_properties;
     ctx.settings_property_names = config.defined_settings_properties();
     ctx.configured_central = config.configures_central();
+    ctx.goals = (config.plugins.as_ref()).map_or_else(Vec::new, |plugins| plugins.goals.clone());
     ctx
 }
 
@@ -624,6 +650,34 @@ mod tests {
     /// directory inside the boundary and nowhere else. A path escaping the
     /// boundary, a POM with other coordinates, one over the input limit and
     /// an empty `<relativePath/>` all fall through to the repository.
+    #[test]
+    fn strict_checks_follow_the_bytes_and_name_each_failed_lookup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let path = root.join("pom.xml");
+        write(
+            root,
+            &[
+                ("pom.xml", pom_xml("root")),
+                ("child/pom.xml", String::new()),
+            ],
+        );
+        let cache = Arc::<LocalParentCache>::default();
+        let local = LocalParents::new(root.join("child"), root.to_owned()).cached_in(cache);
+        let declared = parent("root", "1.0.0", None);
+        assert!(local.load(&declared).is_some());
+        local.check_strictly(&declared, true).unwrap();
+        std::fs::write(&path, "<project><unknown/></project>").unwrap();
+        for named in [false, true] {
+            let (actual, error) = local.check_strictly(&declared, named).unwrap_err();
+            assert!(
+                matches!(error, PomError::Strict { path, .. } if path == named.then_some(actual))
+            );
+        }
+        std::fs::write(path, pom_xml("root")).unwrap();
+        local.check_strictly(&declared, true).unwrap();
+    }
+
     #[test]
     fn local_parents_load_only_a_contained_matching_parent() {
         let tmp = tempfile::tempdir().unwrap();

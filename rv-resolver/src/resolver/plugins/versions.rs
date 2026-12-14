@@ -68,21 +68,69 @@ impl Planner<'_> {
         artifact_id: &str,
         repos: &[Repository],
     ) -> Result<String> {
-        // A frozen check holds the version the lock took for the module
-        // when a newer one was marked since, while a repository still
-        // lists it; one the module names itself, such as a goal's, only
-        // when it took no other.
+        // A frozen check holds the version the lock took for the module,
+        // whatever the metadata marks or lists now, and reads none; one the
+        // module names itself, such as a goal's, only when it took no other.
         let key = (
             module.to_string(),
             extension,
             format!("{group_id}:{artifact_id}"),
         );
-        let held: Vec<&String> = self.held.get(&key).into_iter().flatten().collect();
-        let named = |held: &&String| self.named.contains(&format!("{}:{held}", key.2));
+        let resolver = self.resolver();
+        let mode = resolver.ctx.config.lock.maven.mode();
+        if let Some(caps) = resolver
+            .ctx
+            .version_caps
+            .as_deref()
+            .filter(|caps| caps.replays_choices())
+        {
+            let held = caps.held.get(&key).map(Vec::as_slice).unwrap_or_default();
+            let named = |v: &String| self.named.contains(&format!("{}:{v}", key.2));
+            let all_named = held.iter().all(named);
+            // A plugin the reactor builds at the version its marker took has
+            // no set to hold it: the marker answers for it.
+            let built = |version: &Version| {
+                !extension && self.built_in_reactor(group_id, artifact_id, Some(version.as_str()))
+            };
+            let marked = || {
+                caps.marker(
+                    group_id,
+                    artifact_id,
+                    MetadataVersionKind::Release,
+                    mode,
+                    built,
+                )
+            };
+            let Some(version) = held
+                .iter()
+                .filter(|v| all_named || !named(v))
+                .filter_map(|v| Version::parse(v).ok())
+                .max_by(|a, b| a.cmp_in(b, mode))
+                .or_else(|| marked().cloned())
+            else {
+                let what = if extension {
+                    "build extension"
+                } else {
+                    "plugin"
+                };
+                return Err(ResolveError::UnrecordedChoice {
+                    coord: format!("{group_id}:{artifact_id}"),
+                    requirement: format!("a {what} declared without a version"),
+                });
+            };
+            let version = version.as_str().to_string();
+            self.markers.insert(rv_lock::MetadataVersion {
+                group: group_id.to_string(),
+                artifact: artifact_id.to_string(),
+                kind: MetadataVersionKind::Release,
+                version: version.clone(),
+            });
+            return Ok(version);
+        }
         // Modules that list one URL with other policies or ids read other
         // metadata, and take other versions.
         let cache_key = format!(
-            "{} {:?} {:?}",
+            "{} {:?}",
             key.2,
             (repos.iter())
                 .map(|repo| (
@@ -91,40 +139,17 @@ impl Planner<'_> {
                     repo.releases_enabled,
                     repo.snapshots_enabled
                 ))
-                .collect::<Vec<_>>(),
-            (held.iter())
-                .map(|held| (held, named(held)))
                 .collect::<Vec<_>>()
         );
         if let Some(version) = self.versions.get(&cache_key) {
             return Ok(version.clone());
         }
-        let resolver = self.resolver();
         let versions = resolver
             .plugin_versions(group_id, artifact_id, repos)
             .await?;
-        let mode = resolver.ctx.config.lock.maven.mode();
         let support_poms = self.support_poms.as_ref();
-        let taken: Vec<&String> = held.iter().copied().filter(|held| !named(held)).collect();
-        let held = (if taken.is_empty() { held } else { taken })
-            .into_iter()
-            .filter(|held| versions.listed.contains(*held))
-            .filter_map(|held| Version::parse(held).ok())
-            .max_by(|a, b| a.cmp_in(b, mode));
         let mut chosen = None;
-        // The held version first, which a spelling listed before it that
-        // compares equal hides from the candidates.
-        let held_first = held.as_ref().map(|held| held.as_str().to_string());
-        for version in held_first.into_iter().chain(candidates(&versions, mode)) {
-            // Nor another spelling of the held version.
-            let newer = |held: &Version| {
-                Version::parse(&version).is_ok_and(|taken| {
-                    taken.as_str() != held.as_str() && taken.cmp_in(held, mode).is_ge()
-                })
-            };
-            if held.as_ref().is_some_and(newer) {
-                continue;
-            }
+        for version in candidates(&versions, mode) {
             if (resolver.compatible(group_id, artifact_id, &version, repos, support_poms)).await? {
                 chosen = Some(version);
                 break;
@@ -163,7 +188,7 @@ impl PlatformResolver {
             .ctx
             .client
             .as_ref()
-            .ok_or(ResolveError::NoRepositories)?;
+            .ok_or(ResolveError::MissingRepoClient)?;
         let coord: Coord = format!("{group_id}:{artifact_id}:0")
             .parse()
             .map_err(ResolveError::Version)?;
@@ -332,7 +357,7 @@ impl PlatformResolver {
             .ctx
             .client
             .as_ref()
-            .ok_or(ResolveError::NoRepositories)?;
+            .ok_or(ResolveError::MissingRepoClient)?;
         let request = ArtifactRequest {
             group_id: group_id.to_string(),
             artifact_id: artifact_id.to_string(),

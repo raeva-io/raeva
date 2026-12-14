@@ -5,6 +5,141 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-14
+
+### Breaking
+
+- [Upgrade from 0.7.0](docs/ci.md#upgrade-from-070) by running
+  `raeva sync` and reviewing the new schema 12 lock. Ranges and
+  SNAPSHOTs can move. `raeva sync --frozen` and `raeva mvn` refuse a
+  schema 11 project lock (exit 3) and leave it untouched.
+  The new lock also pins, in `support_poms`, the POM of each version a
+  range read but did not take. Locks grow by about 2%, but one with an
+  open-ended range over an artifact with 426 published versions grew 3.9
+  times.
+  [How big the lock gets](docs/project-fit.md#how-big-the-lock-gets) says
+  how to keep such a lock small.
+- Rust library users should rebuild the `rv-*` crates together. Set the
+  `role` on `ExtensionJar` and match the new `MavenChange` and
+  `IntegritySource` variants. `RepoError::RedirectRejected` includes
+  `target`. In `CloudConfig`, use `project_url` and `user_url` in place of
+  `url`. Pass the Maven release to `profile_action` and `profile_actions`.
+- `Resolver::with_locked_versions` also takes the plugin and range tables.
+  `replayed_locked_versions` and `ResolveError::NoRepositories` have been
+  removed. Handle `ResolveError::UnrecordedChoice` for a frozen replay
+  that needs a missing choice, and the `platform` field on `Declared`.
+
+### Added
+
+- [Self-hosted Renovate](docs/ci.md#relock-dependency-bot-pull-requests)
+  can use `raeva sync --no-build` to refresh the lock without launching
+  Maven. Projects with `[plugins] record` need a trusted build job.
+- Compare a pull request against a 0.7.0 lock with `raeva lock diff`,
+  including `--check`, `raeva lock check-versions --base` and
+  `raeva vuln --baseline`. An `OLDER_LOCK_BASELINE` warning explains
+  what the previous format could record.
+- Run `raeva try` beside the top-level POM to preview transitive dependencies,
+  version differences between modules and SNAPSHOTs before writing a lock.
+  Use `--platforms` to preview the OS and architecture pairs used in CI.
+- Find a dependency locally with `raeva lock find`. Use
+  `raeva lock check-versions` to check exact versions. Pass `--base`
+  to catch new mismatches while older modules migrate.
+- Teams using Raeva Cloud can look up projects and dependencies with
+  `raeva cloud projects`, `raeva cloud find` and `raeva cloud versions`.
+  `raeva lock check-versions --cloud` reads the team's targets and checks
+  the lock locally.
+- `raeva sbom --artifact FILE` adds the SHA-256 of a release file and the
+  exact lockfile digest to CycloneDX JSON for one module and build target.
+
+### Fixed
+
+- Follow Maven 3.10.3 when resolving transitive dependencies across
+  version conflicts and cycles, and when activating profiles in reactor
+  BOMs. Select the exact Maven release used by your build.
+- Plugin locking includes the test providers selected by Surefire and
+  Failsafe 2.19 through 2.22.x. Run `raeva sync` to refresh an existing build lock
+  before using it offline.
+- Private `export-m2` repositories retain more of the version lists that
+  Maven consulted. A version that lost can still affect another
+  dependency's scope or whether it appears at all.
+- The breadth-first collector now keeps a version range's constraint
+  when a later request for an exact version reuses its cached descriptor.
+  An affected dependency can change version or report a conflict.
+  `export-m2` keeps the version listing Maven needs to make the same
+  choice offline. Use the same raeva build locally and in CI. If a
+  frozen check reports a changed graph, run `raeva sync` and inspect
+  the lock diff before recreating the seed. A frozen check can also
+  succeed with older pins. To check what a fresh resolution would pick,
+  run `raeva sync --update` in a clean worktree. This can move other
+  ranges and snapshots too.
+- A frozen check (`raeva sync --frozen`, `raeva mvn`) of an unchanged lock
+  failed with exit 7 once a release above the locked one appeared in a
+  version range whose other versions bring a parent, a BOM, a version
+  range or a dependency with a parent. The error named an entry that had
+  not changed, such as the parent of a lower version (`support POM removed
+  for ...`), and not the new release. `raeva.lock` now pins the POM of
+  every version a range read, and the check passes only under the versions
+  the lock records: it no longer falls back to the repository's current
+  listing. Such a project was also resolved three times and is now
+  resolved once. [Frozen checks](docs/offline-builds.md#frozen-checks)
+  names the one kind of range that is still offered every version listed.
+- When no repository lists any more the versions the lock records for a
+  range, a parent range, or a plugin or build extension declared without a
+  version, a frozen check exits 7. Where no version still listed would
+  change the lock, it names the versions no repository lists. 0.7.0 exited
+  5 there, with `no available version for ...`, or `Parent POM not found`
+  for a parent range.
+- The musl builds (`x86_64-unknown-linux-musl` and
+  `aarch64-unknown-linux-musl`, the archive the CI guide installs) use
+  mimalloc instead of musl's own memory allocator, which takes a lock on
+  every call and made them several times slower than the glibc builds on
+  large projects. With the fix above, a warm `raeva sync --frozen` of
+  apache/flink (169 modules, 32 cores, median of 3 runs) went from 6.4 s
+  to 2.5 s with the glibc build and from 49 s to 2.7 s with the musl
+  build. Peak memory went from 911 to about 560 MiB with glibc. With musl
+  it went from 535 to about 570 MiB, or to about 950 MiB on a host that
+  sets transparent huge pages to `always`.
+- A repository that never answers `.sha256` requests no longer stalls a
+  cold sync for minutes. raeva waits out one such request per repository,
+  warns `SHA256_UNANSWERED` once for it, and for the rest of the run
+  accepts a file there that matches its `.sha1` without asking for its
+  `.sha256`. Any other file is checked as before.
+- With a Maven that raeva does not lock builds for, such as Ubuntu 24.04's
+  3.8.7, `raeva sync --build` no longer blames `raeva.toml`, and names the
+  command that adds a wrapper: `mvn wrapper:wrapper -Dmaven=3.9.16`.
+- `raeva mvn` with a `-D` the plugin tables were not resolved with names
+  that option, the conditions that changed and up to five inputs they
+  read, where it listed every input the tables read, and its suggestion
+  repeats a `-D` value only where it is `true` or `false`. Without a `-D`
+  they read, `raeva mvn` and `raeva sync --frozen` first suggest passing
+  the `-D` or `-P` options the lock was written with. Where the tables
+  read the JDK's full version (`java.version`), which a patch release
+  changes, both suggest `[lock] jdks`.
+- When Apache RAT fails a `raeva mvn` build, a note says that RAT checks
+  `raeva.toml` too. A `raeva.toml` of comments alone, such as a license
+  header, keeps them above the tables `raeva sync --build` adds.
+- `raeva mvn`, `raeva tree` and `raeva sync --frozen` below the project
+  root, as in a module directory or in `src/`, name the root and `-C`, or
+  `raeva -C <root> sync` where the root has no `raeva.lock` yet. A "not
+  found" answer kept from an earlier run says so and names `raeva sync
+  --update`. A Maven Wrapper that fails to start is blamed on the network
+  only when its output shows a failed download or connection.
+- `raeva vuln` on a project whose dependencies are all on the test
+  classpath says that it scanned none and names `--include-test`, where it
+  said it found no vulnerabilities in 0 dependencies.
+- A closed terminal or a dropped SSH session (SIGHUP) stops raeva as
+  Ctrl-C does: it puts back what the run owes and exits 129, and during
+  `raeva mvn` the signal reaches Maven too. Under `nohup` raeva keeps
+  running.
+- raeva no longer waits at exit for a blocking read it gave up on, such as
+  one on a hung network mount: it exits about 2 s after printing its
+  result.
+- `raeva export-m2` writes the parent a parent version range selected, as
+  the lock records it, not the highest one the lock pins, and for a `pom`
+  dependency with a classifier also the plain POM of its coordinate.
+- A plugin class path that reads one POM from two repositories pins it
+  with both origins and refuses differing bytes, as a module does.
+
 ## [0.7.0] - 2026-12-07
 
 ### Breaking
@@ -101,7 +236,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sync (exit 5), naming the dependency and the property.
 - A command raeva suggests carries the run's `-C`.
 
-## [0.6.1] - 2026-11-26
+## [0.6.1] - 2026-11-27
 
 `raeva.lock` is schema 10. After you upgrade, run `raeva sync` once and
 commit `raeva.lock` in the same pull request as the version bump. Until
@@ -586,7 +721,7 @@ docs.rs.
   (`Lockfile::extra`, `ConfigError`) and `strum` 0.28 parse errors from
   `FromStr` on enums such as `Scope`.
 
-## [0.4.0] - 2026-10-13
+## [0.4.0] - 2026-10-12
 
 Maven-compatible conflict resolution, redirects from project repositories,
 faster cold syncs of large reactors, and more robust downloads. Resolution
@@ -904,6 +1039,7 @@ Initial public release.
 - TLS trust is delegated to the OS trust store on every platform via
   `rustls-tls-native-roots`.
 
+[0.8.0]: https://github.com/raeva-io/raeva/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/raeva-io/raeva/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/raeva-io/raeva/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/raeva-io/raeva/compare/v0.5.3...v0.6.0

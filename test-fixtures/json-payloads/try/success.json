@@ -1,0 +1,33 @@
+{
+  "exit_code": 0,
+  "stdout": {
+    "data": {
+      "targets": [
+        {
+          "direct": 5,
+          "modules": 1,
+          "multiple_versions": [],
+          "packages": 6,
+          "platform": "<host-platform>",
+          "snapshots": [],
+          "transitive_example": {
+            "brings_in": "org.golden:util:1.0:jar",
+            "dependency": "org.golden:core:1.1:jar",
+            "module": "pom.xml"
+          }
+        }
+      ],
+      "warnings": [
+        {
+          "code": "WEAK_HASH_FALLBACK",
+          "context": {
+            "count": 2,
+            "path": "org/golden/util/1.0/util-1.0.jar"
+          },
+          "message": "2 files were verified with a SHA-1 or MD5 checksum (weak hash algorithms), such as org/golden/util/1.0/util-1.0.jar; the repositories should provide SHA-256 checksums"
+        }
+      ]
+    },
+    "success": true
+  }
+}

@@ -26,7 +26,12 @@ const DOCTOR_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
     ("--offline doctor", "Check the project and the store only"),
     ("--json doctor", "Output as JSON"),
 ]))]
-pub(crate) struct DoctorArgs {}
+pub(crate) struct DoctorArgs {
+    /// The reactor whose module the project directory is, where `-C` did
+    /// not name it.
+    #[arg(skip)]
+    pub(crate) module_of: Option<std::path::PathBuf>,
+}
 
 struct Row {
     check: String,
@@ -110,7 +115,7 @@ impl Outcome {
     }
 }
 
-pub(crate) async fn run(_args: &DoctorArgs, session: &Session) -> Result<Report> {
+pub(crate) async fn run(args: &DoctorArgs, session: &Session) -> Result<Report> {
     let config = session.config_async().await?;
     let mut rows = vec![trust_roots_row(), store_row(&config.paths.store_dir)];
     let host = config.host();
@@ -131,7 +136,7 @@ pub(crate) async fn run(_args: &DoctorArgs, session: &Session) -> Result<Report>
         &launch_options,
     ));
     // The project checks read local files only, before any request.
-    let preflight = preflight::check(&config, session.offline());
+    let preflight = preflight::check(&config, session.offline(), args.module_of.as_deref());
     rows.extend(preflight.rows);
 
     if session.offline() {
@@ -746,9 +751,19 @@ async fn probe(
         .as_ref()
         .map(|mirror| format!("via mirror {}", mirror.id.as_deref().unwrap_or("<unnamed>")));
     let plugins = target.plugins.then(|| "plugin repository".to_string());
+    let proxy = match route
+        .endpoint
+        .base_url()
+        .ok()
+        .and_then(|url| client.proxy_for(&url))
+    {
+        Some(proxy) => Some(proxy_note(config, &proxy).await),
+        None => None,
+    };
     let notes: Vec<String> = (target.declared_in.iter().cloned())
         .chain(plugins)
         .chain(mirror)
+        .chain(proxy)
         .collect();
     if !notes.is_empty() {
         label.push_str(&format!(" ({})", notes.join(", ")));
@@ -1043,6 +1058,35 @@ fn user_entry_hint(resolved: &Repository) -> String {
          withheld: it goes only to the origins at which your config.toml declares '{id}', \
          and this repository's origin is not one of them; list this repository's URL in the \
          entry's urls if it should get the credential"
+    )
+}
+
+/// The proxy `shown` (`host:port`) a repository's requests go through,
+/// where it was set, and whether it takes a connection.
+async fn proxy_note(config: &Config, shown: &str) -> String {
+    let from = (config.proxies().iter())
+        .find(|proxy| crate::error::proxy_label(proxy) == shown)
+        .map_or(
+            "config.toml or settings.xml".to_string(),
+            |proxy| match &proxy.environment {
+                Some(environment) => environment.variable.to_string(),
+                None => "config.toml or settings.xml".to_string(),
+            },
+        );
+    let answers = matches!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::net::TcpStream::connect(shown)
+        )
+        .await,
+        Ok(Ok(_))
+    );
+    format!(
+        "through the proxy {shown} from {from}, which {}",
+        match answers {
+            true => "answers",
+            false => "does not answer",
+        }
     )
 }
 
@@ -1566,7 +1610,7 @@ mod tests {
                 "config.toml",
                 &format!(
                     "[[repositories]]\nid = \"corp\"\nurl = \"http://{0}/repo/\"\n{1}\n\
-                     [[auth]]\nusername = \"u\"\npassword = \"p\"\n\
+                     [[auth]]\nusername = \"u\"\npassword = \"doctor-test-password\"\n\
                      urls = [\"http://{0}/{path}/\"]\n",
                     server.addr(),
                     local_central(&central),
@@ -1611,7 +1655,7 @@ mod tests {
         std::fs::create_dir_all(root.path().join(".m2")).expect(".m2");
         let server_entry = |id: &str| {
             format!(
-                "<server><id>{id}</id><username>u</username><password>p</password>\
+                "<server><id>{id}</id><username>u</username><password>doctor-test-password</password>\
                  <repositoryOrigins><repositoryOrigin>https://elsewhere.example\
                  </repositoryOrigin></repositoryOrigins></server>"
             )
@@ -1632,7 +1676,7 @@ mod tests {
                 "[lock]\nmaven = \"3.10\"\n\n[[repositories]]\nid = \"locked\"\n\
                  url = \"http://{0}/locked/\"\n\n[[repositories]]\nid = \"open\"\n\
                  url = \"http://{0}/open/\"\n{1}\n[[auth]]\nid = \"open\"\n\n\
-                 [[auth]]\nid = \"open\"\ntoken = \"t\"\n",
+                 [[auth]]\nid = \"open\"\ntoken = \"doctor-test-token\"\n",
                 server.addr(),
                 local_central(&server),
             ),
@@ -1695,7 +1739,7 @@ mod tests {
                 "config.toml",
                 &format!(
                     "[[mirrors]]\nid = \"corp\"\nmirror_of = [\"other\"]\n\
-                     url = \"http://{}/m/\"\n\n[[auth]]\nid = \"corp\"\ntoken = \"t\"\n",
+                     url = \"http://{}/m/\"\n\n[[auth]]\nid = \"corp\"\ntoken = \"doctor-test-token\"\n",
                     own.addr()
                 ),
             )
@@ -1768,7 +1812,7 @@ mod tests {
                 "[[repositories]]\nid = \"corp\"\nurl = \"http://{0}/corp/\"\n\
                  [[repositories]]\nid = \"open\"\nurl = \"http://{0}/open/\"\n\
                  [[repositories]]\nid = \"env\"\nurl = \"http://{0}/env/\"\n{1}\n\
-                 [[auth]]\nid = \"corp\"\ntoken = \"t\"\n",
+                 [[auth]]\nid = \"corp\"\ntoken = \"doctor-test-token\"\n",
                 server.addr(),
                 local_central(&server),
             ),
@@ -1951,7 +1995,7 @@ mod tests {
                 &format!(
                     "{}{}",
                     pom_repository("raeva", &format!("{base}/canary/")),
-                    pom_repository("local", &format!("{base}/empty/"))
+                    pom_repository("here", &format!("{base}/empty/"))
                 ),
                 "<module>child</module>",
             ),
@@ -1970,7 +2014,7 @@ mod tests {
         // Central is kept beside configured repositories; this one stands in
         // for it.
         let configured = format!(
-            "[[repositories]]\nid = \"local\"\nurl = \"{base}/empty/\"\n\
+            "[[repositories]]\nid = \"here\"\nurl = \"{base}/empty/\"\n\
              [[repositories]]\nid = \"central\"\nurl = \"{base}/central/\"\n"
         );
         let rows = probe_project(root.path(), "raeva.toml", &configured).await;
@@ -1978,7 +2022,7 @@ mod tests {
         assert_eq!(
             checks,
             [
-                "local",
+                "here",
                 "central",
                 "raeva (pom.xml)",
                 "module-repo (child/pom.xml)"
@@ -2000,7 +2044,7 @@ mod tests {
             .expect("write pom.xml");
         let rows = probe_project(root.path(), "raeva.toml", &configured).await;
         let checks: Vec<&str> = rows.iter().map(|row| row.check.as_str()).collect();
-        assert_eq!(checks, ["local", "central", "project repositories"]);
+        assert_eq!(checks, ["here", "central", "project repositories"]);
         assert_eq!(rows[2].outcome, Outcome::Config);
         assert!(
             rows[2].details.contains("pom.xml could not be read"),

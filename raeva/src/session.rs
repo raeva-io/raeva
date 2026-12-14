@@ -146,7 +146,7 @@ impl Session {
     /// from the lock alone. Also returns the reactor model of each locked
     /// platform the check discovered, and the repositories a resolution the
     /// check ran trusted. A command that `builds` on this machine's JDK also
-    /// needs it named; see [`crate::commands::read_fresh_lockfile`]. Call on
+    /// needs it named. Call on
     /// the blocking pool: the check may drive async resolution through the
     /// current runtime.
     pub(crate) fn fresh_lockfile(
@@ -154,12 +154,24 @@ impl Session {
         config: &Config,
         builds: bool,
     ) -> Result<(Lockfile, Vec<ReactorModel>, Vec<rv_repo::Repository>)> {
-        tokio::runtime::Handle::current().block_on(crate::commands::read_fresh_lockfile(
-            config,
-            builds,
-            self.offline(),
-            self.output(),
-        ))
+        self.check_fresh_lockfile(config, crate::commands::read_lockfile(config)?, builds)
+    }
+
+    pub(crate) fn check_fresh_lockfile(
+        &self,
+        config: &Config,
+        lock: Lockfile,
+        builds: bool,
+    ) -> Result<(Lockfile, Vec<ReactorModel>, Vec<rv_repo::Repository>)> {
+        tokio::runtime::Handle::current().block_on(
+            crate::commands::lock_inputs::check_fresh_lockfile(
+                config,
+                lock,
+                builds,
+                self.offline(),
+                self.output(),
+            ),
+        )
     }
 
     pub(crate) async fn config_async(&self) -> Result<Config> {

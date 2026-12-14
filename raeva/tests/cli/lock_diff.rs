@@ -53,14 +53,55 @@ fn identical_locks_exit_zero_and_keep_supplied_paths() {
         data,
         json!({
             "old": "old.lock", "new": "./new.lock", "changed": false, "causes": [],
-            "changes": [], "edge_changes": [], "pom_changes": [], "plugin_changes": [], "checksum_markers": [], "maven_release": null,
+            "changes": [], "edge_changes": [], "pom_changes": [], "plugin_changes": [], "repo_id_changes": [], "checksum_markers": [], "maven_release": null, "maven_mode": null,
             "changed_inputs": [],
             "platforms_added": [], "platforms_removed": [],
             "module_changes": [], "profile_changes": [],
-            "via_limited": false, "warnings": [],
+            "via_limited": false, "not_written": [], "warnings": [],
         })
     );
     assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+}
+
+/// A hand edit a frozen check refuses as text raeva would not write, which
+/// changes nothing the comparison reads, is named in the output.
+#[test]
+fn a_lock_raeva_would_not_write_is_named() {
+    let (project, home) = temp_project();
+    stage(
+        project.path(),
+        "lock-golden/round-trip/raeva.lock",
+        "old.lock",
+    );
+    let text = fs::read_to_string(project.path().join("old.lock")).unwrap();
+    fs::write(
+        project.path().join("new.lock"),
+        format!("# reviewed\n{text}"),
+    )
+    .unwrap();
+    let data = data(&diff(
+        project.path(),
+        home.path(),
+        "old.lock",
+        Some("new.lock"),
+    ));
+    assert_eq!(data["changed"], false);
+    assert_eq!(data["not_written"], json!(["new.lock"]));
+
+    let output = raeva_command(project.path(), home.path())
+        .current_dir(project.path())
+        .args(["--offline", "lock", "diff", "old.lock", "new.lock"])
+        .output()
+        .expect("lock diff");
+    assert_success(&output, "lock diff");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains(
+            "new.lock is not the text raeva writes for what it holds: a hand edit or another \
+             tool changed it"
+        ),
+        "{stdout}"
+    );
 }
 
 #[test]
@@ -590,4 +631,40 @@ fn snapshot_origin_lists_change_the_json_and_text_diff() {
             assert!(output.contains("(pom: https://poms.example/)"), "{output}");
         }
     }
+}
+
+/// A change of `[lock] maven` is a line of its own, which a change of a
+/// dependency beside it does not hide.
+#[test]
+fn a_maven_mode_change_is_named() {
+    let (project, home) = temp_project();
+    stage(
+        project.path(),
+        "lock-golden/round-trip/raeva.lock",
+        "old.lock",
+    );
+    let text = fs::read_to_string(project.path().join("old.lock")).unwrap();
+    let config = text
+        .lines()
+        .find(|line| line.starts_with("config_hash"))
+        .unwrap();
+    let digest = "da046b16d5e771f0135be2a01a91443d90debda6c64fe2042da4acb2d26650da";
+    let newer = (text.replacen(config, &format!("{config}\nmaven = \"3.10\""), 1))
+        .replace(digest, &"0".repeat(64));
+    fs::write(project.path().join("new.lock"), newer).unwrap();
+    let data = data(&diff(
+        project.path(),
+        home.path(),
+        "old.lock",
+        Some("new.lock"),
+    ));
+    assert_eq!(data["maven_mode"], json!({"old": "3.9", "new": "3.10"}));
+    assert_ne!(data["changes"], json!([]));
+    let mut command = raeva_command(project.path(), home.path());
+    command
+        .current_dir(project.path())
+        .args(["--offline", "lock", "diff", "old.lock", "new.lock"]);
+    let output = command.output().expect("lock diff");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("  Maven mode: 3.9 -> 3.10\n"), "{stdout}");
 }

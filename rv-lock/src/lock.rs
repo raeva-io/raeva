@@ -22,7 +22,7 @@ use crate::platform::Platform;
 
 /// The only schema this build reads and writes. A lock of any other schema
 /// is refused, and a plain `raeva sync` regenerates it.
-pub const LOCKFILE_SCHEMA_VERSION: u32 = 11;
+pub const LOCKFILE_SCHEMA_VERSION: u32 = 12;
 
 /// Model hash given to a platform built in memory without one (see
 /// [`LockPlatform::single_module`]). `raeva sync` always records the real hash.
@@ -137,13 +137,43 @@ impl Lockfile {
         files
     }
 
+    /// The paths of the POMs only pins marked [`SupportPom::lost`] name.
+    /// Their bytes decide nothing, so a resolution reads whatever a
+    /// repository serves there now, and other bytes are no replaced file.
+    pub fn lost_paths(&self) -> HashSet<String> {
+        let mut lost = HashSet::new();
+        let mut kept = HashSet::new();
+        for file in (self.platforms.iter()).flat_map(LockPlatform::pinned_files) {
+            match file.row {
+                crate::PinnedRow::Support(_, pin) if pin.lost => lost.insert(file.path()),
+                _ => kept.insert(file.path()),
+            };
+        }
+        lost.retain(|path| !kept.contains(path));
+        lost
+    }
+
+    /// The files at [`Self::lost_paths`], by file and pin, as
+    /// [`Self::pinned_files`] keys them.
+    pub fn lost_pins(&self) -> HashSet<(ArtifactCoord, Sha256)> {
+        let lost = self.lost_paths();
+        (self.platforms.iter())
+            .flat_map(LockPlatform::pinned_files)
+            .filter(|file| lost.contains(&file.path()))
+            .map(|file| (file.key, file.pin))
+            .collect()
+    }
+
     /// Each release file or timestamped snapshot build `fresh` pins that
     /// this lockfile pins to other bytes, by path, with this lockfile's pin
     /// and then `fresh`'s. Other bytes under the same path are a replaced
     /// file. Only non-unique snapshot filenames can be redeployed and are
     /// left out.
     pub fn repinned_releases(&self, fresh: &Lockfile) -> Vec<(String, Sha256, Sha256)> {
-        let pinned = self.pinned_paths();
+        let mut pinned = self.pinned_paths();
+        for path in self.lost_paths() {
+            pinned.remove(&path);
+        }
         let mut repinned: Vec<_> = fresh
             .sha256_files()
             .filter(|(path, ..)| !rv_maven_types::layout::is_mutable_snapshot_path(path))
@@ -287,6 +317,28 @@ impl Lockfile {
         }))
     }
 
+    /// This lockfile with only the sections at `sections`, in that order,
+    /// and only what they read: [`Self::repo_ids`] and the conditions and
+    /// host values of `[resolution] ambient_inputs` become theirs. An
+    /// export of the sections labels files with no id another section's
+    /// repositories carry.
+    pub fn sections(&self, sections: &[usize]) -> Result<Lockfile, LockError> {
+        let reads = self.target_reads();
+        let mut lock = Lockfile {
+            config_hash: self.config_hash.clone(),
+            maven: self.maven,
+            maven_release: self.maven_release.clone(),
+            resolution: self.resolution.clone(),
+            platforms: (sections.iter())
+                .map(|&at| self.platforms[at].clone())
+                .collect(),
+            repo_ids: RepoIds::new(),
+        };
+        let reads: Vec<TargetReads> = (sections.iter()).map(|&at| reads[at].clone()).collect();
+        lock.set_target_reads(&reads)?;
+        Ok(lock)
+    }
+
     /// Set [`Self::repo_ids`] after checking that raeva.lock can record every
     /// entry, so a value no lockfile can hold fails where it is built.
     pub fn set_repo_ids(&mut self, ids: RepoIds) -> Result<(), LockError> {
@@ -308,6 +360,8 @@ impl Lockfile {
         let maven = canonical.maven;
         let repo_ids = canonical.repo_ids.clone();
         let ambient = canonical.resolution.ambient_inputs.clone();
+        // Plugin tables add rows after the resolver settles the lost pins.
+        crate::merge::hold_taken_poms(&mut canonical.platforms);
         for platform in &mut canonical.platforms {
             if let Some(inputs) = &platform.model_inputs {
                 platform.model_hash =
@@ -533,10 +587,14 @@ impl Lockfile {
         for platform in &self.platforms {
             validate_platform(platform)?;
             self.check_target_reads(platform)?;
+            for module in &platform.modules {
+                check_range_versions(platform, module, self.maven)?;
+            }
         }
         self.check_read_unions()?;
         check_cross_platform_pins(&self.platforms)?;
         check_pom_pins(&self.platforms)?;
+        check_lost_rows(&self.platforms)?;
         Ok(())
     }
 
@@ -661,10 +719,35 @@ impl Lockfile {
     /// the schema are refused, as is an origin not spelled as the project
     /// directory holding `path` records it.
     pub fn read(path: &Path) -> Result<Self, LockError> {
-        Self::read_with_limit(path, MAX_LOCKFILE_BYTES)
+        Self::read_with_source(path).map(|(lock, _)| lock)
     }
 
-    fn read_with_limit(path: &Path, max_bytes: u64) -> Result<Self, LockError> {
+    /// Read the validated lock and the exact text it came from, including
+    /// line endings, for reports that identify the lock by its file hash.
+    pub fn read_with_source(path: &Path) -> Result<(Self, String), LockError> {
+        let contents = Self::read_text(path, MAX_LOCKFILE_BYTES)?;
+        let (lock, _) = codec::decode(&contents, path, codec::Purpose::Current)?;
+        lock.check_origins(&LockOrigins::for_lock_path(path))?;
+        Ok((lock, contents))
+    }
+
+    /// Read the old side of a comparison and its original schema number.
+    /// This also accepts schema 11 for comparing recorded pins and modules.
+    /// That schema lacks some POMs needed for replay. Never use the result
+    /// to resolve, export or rewrite a project. Use [`Self::read`] instead.
+    pub fn read_baseline(path: &Path) -> Result<(Self, u32), LockError> {
+        Self::parse_baseline(&Self::read_text(path, MAX_LOCKFILE_BYTES)?, path)
+    }
+
+    /// Like [`Self::read_baseline`], for text retrieved from version control.
+    /// Resolve project-relative origins against the file's checkout path.
+    pub fn parse_baseline(contents: &str, path: &Path) -> Result<(Self, u32), LockError> {
+        let (lock, version) = codec::decode(contents, path, codec::Purpose::Baseline)?;
+        lock.check_origins(&LockOrigins::for_lock_path(path))?;
+        Ok((lock, version))
+    }
+
+    fn read_text(path: &Path, max_bytes: u64) -> Result<String, LockError> {
         let context = || format!("failed to read lockfile {}", path.display());
         // `Read::take` enforces the cap at the read site so a file that grows
         // (or is replaced) after open still fails closed; `metadata` +
@@ -697,17 +780,14 @@ impl Lockfile {
                 path: path.to_path_buf(),
             });
         }
-        let lock = codec::decode(&contents, path)?;
-        // Origins are relative to the directory the lock is named in, not to
-        // a symlink's target: that is the project the lock belongs to.
-        lock.check_origins(&LockOrigins::for_lock_path(path))?;
-        Ok(lock)
+        Ok(contents)
     }
 
     /// Parse the text of a lockfile. Runs every check [`Lockfile::read`]
     /// runs except the origin check, which needs the lockfile's location.
     pub fn from_toml(contents: &str) -> Result<Self, LockError> {
-        codec::decode(contents, Path::new("raeva.lock"))
+        codec::decode(contents, Path::new("raeva.lock"), codec::Purpose::Current)
+            .map(|(lock, _)| lock)
     }
 
     /// The canonical text [`Lockfile::write_atomic`] writes.
@@ -721,7 +801,7 @@ impl Lockfile {
     /// Whether the file at `path` holds the text [`Lockfile::write_atomic`]
     /// writes for this lock, or it with CRLF line endings.
     pub fn is_written_at(&self, path: &Path) -> Result<bool, LockError> {
-        Ok(rewrite_unneeded(path, self.to_toml()?.as_bytes()))
+        Ok(self.prepare()?.is_written_at(path))
     }
 
     /// Write the canonical form to `path`, replacing the file so a reader
@@ -736,21 +816,16 @@ impl Lockfile {
     /// through it would let a link a checkout holds point the write at any
     /// file.
     pub fn write_atomic(&self, path: &Path) -> Result<(), LockError> {
-        let contents = self.to_toml()?;
-        self.check_origins(&LockOrigins::for_lock_path(path))?;
-        if rewrite_unneeded(path, contents.as_bytes()) {
-            return Ok(());
-        }
-        let failed =
-            |err| LockError::io(format!("failed to write lockfile {}", path.display()), err);
-        if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            return Err(failed(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "it is a symbolic link, which raeva does not write through; replace it with a \
-                 copy of the file it names",
-            )));
-        }
-        write_file_atomic(path, contents.as_bytes(), NewFileAccess::Shared).map_err(failed)
+        self.prepare()?.write_atomic(path)
+    }
+
+    /// Canonicalize and validate once when a caller needs both the bytes
+    /// and the write, or compares several files to the same lock.
+    pub fn prepare(&self) -> Result<PreparedLock<'_>, LockError> {
+        Ok(PreparedLock {
+            lock: self,
+            text: self.to_toml()?,
+        })
     }
 
     /// Refuse an origin with userinfo, a query or a fragment, which may hold
@@ -811,13 +886,56 @@ impl Lockfile {
     }
 }
 
+/// Canonical bytes tied to the lock they were rendered from. Path-specific
+/// origin and symlink checks still run at each write.
+pub struct PreparedLock<'a> {
+    lock: &'a Lockfile,
+    text: String,
+}
+
+impl PreparedLock<'_> {
+    /// The exact bytes a new file would receive.
+    pub fn as_bytes(&self) -> &[u8] {
+        self.text.as_bytes()
+    }
+
+    /// Like [`Lockfile::is_written_at`], without another render.
+    pub fn is_written_at(&self, path: &Path) -> bool {
+        rewrite_unneeded(path, self.as_bytes())
+    }
+
+    /// Like [`Lockfile::write_atomic`], without another render.
+    pub fn write_atomic(&self, path: &Path) -> Result<(), LockError> {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            rv_fs::remove_dead_temp_files(parent, std::time::Duration::from_secs(60));
+        }
+        self.lock.check_origins(&LockOrigins::for_lock_path(path))?;
+        if self.is_written_at(path) {
+            return Ok(());
+        }
+        let failed =
+            |err| LockError::io(format!("failed to write lockfile {}", path.display()), err);
+        if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(failed(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "it is a symbolic link, which raeva does not write through; replace it with a \
+                 copy of the file it names",
+            )));
+        }
+        write_file_atomic(path, self.as_bytes(), NewFileAccess::Shared).map_err(failed)
+    }
+}
+
 /// Whether `path` is, or links to, a regular file holding exactly
 /// `contents`, or them with CRLF line endings as a Git checkout on Windows
 /// may have.
 fn rewrite_unneeded(path: &Path, contents: &[u8]) -> bool {
-    // CRLF line endings at most double the size, so a longer file differs
-    // without being read whole.
-    let limit = 2 * contents.len() as u64;
+    // CRLF line endings at most double the size, and a byte order mark
+    // adds three bytes, so a longer file differs without being read whole.
+    let limit = 2 * contents.len() as u64 + 3;
     let read = || -> std::io::Result<Vec<u8>> {
         let mut existing = Vec::new();
         fs::File::open(path)?
@@ -827,9 +945,11 @@ fn rewrite_unneeded(path: &Path, contents: &[u8]) -> bool {
     };
     fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() <= limit)
         && read().is_ok_and(|existing| {
+            // An editor may add a byte order mark, which the reader skips.
+            let existing = existing.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&existing);
             existing == contents
                 || (existing.len() > contents.len()
-                    && String::from_utf8(existing)
+                    && std::str::from_utf8(existing)
                         .is_ok_and(|text| text.replace("\r\n", "\n").as_bytes() == contents))
         })
 }
@@ -961,6 +1081,28 @@ fn conflicting_extension_jar<P: std::borrow::Borrow<LockPlatform>>(
 /// resolved. `raeva sync` refuses to write such a lockfile; this catches a
 /// hand-edited one, and the carry-forward merge that could construct one,
 /// for every consumer at once.
+/// A POM an artifact row takes on any platform is pinned as strictly as
+/// the row, as [`crate::merge::settle_lost_poms`] writes it.
+fn check_lost_rows(platforms: &[LockPlatform]) -> Result<(), LockError> {
+    let rows: HashSet<String> = (platforms.iter())
+        .flat_map(|platform| &platform.artifacts)
+        .map(|row| row.coordinate.gav.to_string())
+        .collect();
+    for platform in platforms {
+        if let Some(coord) = (platform.support_poms.iter())
+            .find(|(coord, pin)| pin.lost && rows.contains(*coord))
+            .map(|(coord, _)| coord)
+        {
+            return Err(LockError::Invalid(format!(
+                "support POM '{coord}' on platform '{}' is marked lost, but an artifact row \
+                 takes it",
+                platform.platform
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn check_pom_pins(platforms: &[LockPlatform]) -> Result<(), LockError> {
     let support: HashMap<Gav, (&str, &SupportPom)> = platforms
         .iter()
@@ -1305,8 +1447,119 @@ fn validate_module(
                 module.path, platform.platform
             )));
         }
+        if platform.support_poms.get(coord).is_some_and(|pin| pin.lost) {
+            return Err(LockError::Invalid(format!(
+                "support POM '{coord}' on platform '{}' is marked lost, but module '{}' \
+                 takes it as a parent",
+                platform.platform, module.path
+            )));
+        }
     }
+    check_imported_boms(platform, module)?;
     Ok((used, shared))
+}
+
+/// A BOM a module imports for the versions of its packages is one the
+/// module's own model reads, never one only a losing node read. Where the
+/// module reads two versions of that BOM the lock does not say which one
+/// it imports, and neither is checked.
+fn check_imported_boms(platform: &LockPlatform, module: &LockModule) -> Result<(), LockError> {
+    let imports: BTreeSet<&str> = (module.packages.iter())
+        .filter_map(|package| package.managed.as_deref())
+        .filter(|source| source.kind == rv_maven_types::ManagedKind::Import)
+        .map(|source| source.pom.as_str())
+        .collect();
+    for pom in imports {
+        let mut read = (module.support_poms.iter())
+            .filter(|coord| coord.rsplit_once(':').is_some_and(|(name, _)| name == pom));
+        let (Some(coord), None) = (read.next(), read.next()) else {
+            continue;
+        };
+        if platform.support_poms.get(coord).is_some_and(|pin| pin.lost) {
+            return Err(LockError::Invalid(format!(
+                "support POM '{coord}' on platform '{}' is marked lost, but module '{}' \
+                 imports it as a BOM",
+                platform.platform, module.path
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// A module's range takes a version its packages hold, or one whose POM it
+/// pins, as a parent range's or one that relocates: under each repository,
+/// the highest version a module records for an artifact it holds is that
+/// one, and the versions below it are those the range read on the way,
+/// which need no pin. An artifact no package holds is not checked here, nor
+/// a reactor module, whose listed versions stand in for the reactor's.
+fn check_range_versions(
+    platform: &LockPlatform,
+    module: &LockModule,
+    mode: MavenMode,
+) -> Result<(), LockError> {
+    if module.range_versions.is_empty() {
+        return Ok(());
+    }
+    let parse = |version: &str| rv_maven_types::Version::parse(version).ok();
+    let mut highest: BTreeMap<(&str, &str, &str), &str> = BTreeMap::new();
+    for range in &module.range_versions {
+        let key = (
+            range.group.as_str(),
+            range.artifact.as_str(),
+            range.origin.as_str(),
+        );
+        let top = highest.entry(key).or_insert(range.version.as_str());
+        if (parse(top).zip(parse(&range.version)))
+            .is_some_and(|(top, version)| version.cmp_in(&top, mode).is_gt())
+        {
+            *top = range.version.as_str();
+        }
+    }
+    // Index only packages involved in a range, retaining lock order for diagnostics.
+    let mut held_by_artifact: foldhash::HashMap<_, Vec<_>> = highest
+        .keys()
+        .map(|&(group, artifact, _)| ((group, artifact), Vec::new()))
+        .collect();
+    for package in &module.packages {
+        let gav = &package.coordinate.gav;
+        if let Some(held) = held_by_artifact.get_mut(&(gav.group.as_str(), gav.artifact.as_str())) {
+            held.push(package);
+        }
+    }
+    for ((group, artifact, _), top) in highest {
+        let held = &held_by_artifact[&(group, artifact)];
+        let same = |version: &str| {
+            version == top
+                || (parse(version).zip(parse(top)))
+                    .is_some_and(|(one, other)| one.cmp_in(&other, mode).is_eq())
+        };
+        if held.is_empty()
+            || held.iter().any(|package| {
+                package.workspace_module.is_some() || same(package.coordinate.gav.version())
+            })
+        {
+            continue;
+        }
+        let name = format!("{group}:{artifact}");
+        let pinned = (module.support_poms.iter())
+            .filter_map(|coord| coord.rsplit_once(':'))
+            .any(|(read, version)| read == name && same(version));
+        if pinned {
+            continue;
+        }
+        return Err(LockError::Invalid(format!(
+            "range version {group}:{artifact} {top} of module '{}' on platform '{}' is the \
+             highest it records under a repository, and neither a version its packages hold \
+             ({}) nor one of its support POMs",
+            module.path,
+            platform.platform,
+            (held.iter())
+                .map(|package| package.coordinate.gav.version())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    Ok(())
 }
 
 /// Check every string in `lock` that a later check, a path, a URL or a
@@ -1399,7 +1652,7 @@ fn check_module_fields(module: &LockModule, mode: MavenMode, on: &str) -> Result
             || earlier.is_some_and(|earlier| earlier >= key(jar))
         {
             return Err(LockError::Invalid(format!(
-                "{row} lists build extension {} out of order, twice or invalid",
+                "{row} lists extension {} out of order, twice or invalid",
                 crate::error::printable(&jar.to_string())
             )));
         }
@@ -1595,8 +1848,12 @@ pub(crate) fn check_origin_text(origin: &str, row: &dyn Fn() -> String) -> Resul
 }
 
 /// The profile ids and POM paths [`LockPlatform::set_model_inputs`]
-/// recorded end up in `--frozen` messages.
+/// recorded end up in `--frozen` messages. A POM path is a module's or a
+/// local parent's, in the form of a module path.
 fn check_model_inputs(inputs: &ModelInputs, platform: &Platform) -> Result<(), LockError> {
+    for path in inputs.pom_hashes.keys() {
+        validate_module_path(path, LOCK_MODEL_POM_HASHES_KEY)?;
+    }
     let profiles = inputs
         .profiles
         .iter()
@@ -1924,9 +2181,9 @@ pub struct LockPlatform {
 }
 
 impl LockPlatform {
-    /// Each release or timestamped snapshot build extension jar the modules
-    /// record, with its path; a plain `-SNAPSHOT` one is left out, as its
-    /// file can be redeployed.
+    /// Each release or timestamped snapshot extension jar the modules record,
+    /// with its path; a plain `-SNAPSHOT` one is left out, as its file can be
+    /// redeployed.
     pub fn extension_jars(&self) -> impl Iterator<Item = (String, &ExtensionJar)> {
         (self.modules.iter())
             .flat_map(|module| &module.extensions)
@@ -2404,9 +2661,9 @@ pub struct LockModule {
     /// listed version its graph does not hold, sorted. Written as
     /// `evicted_ranges`, one per line, omitted when empty.
     pub evicted_ranges: Vec<EvictedRange>,
-    /// The build extensions whose artifact handlers this module's
-    /// resolution read to type a dependency, sorted. Written as `extensions`, one
-    /// per line, omitted when empty.
+    /// The extension jars whose artifact handlers this module's resolution
+    /// read to type a dependency, sorted. Written as `extensions`, one per
+    /// line, with an optional core-role marker, omitted when empty.
     pub extensions: Vec<ExtensionJar>,
     /// The versions this module's resolution took from repository metadata
     /// that the pins alone do not give `mvn -o`, sorted. Written as
@@ -2508,10 +2765,38 @@ impl std::str::FromStr for MetadataVersionKind {
     }
 }
 
-/// The jar of a build extension whose artifact handlers raeva read, which
-/// the module's graph digest covers. Written as `group:artifact:version`,
-/// then `:classifier` for a classified jar, and the jar's SHA-256,
-/// separated by a tab.
+/// Which extension realm caused a module to retain a jar.
+///
+/// A shared jar is represented once and carries both roles. This avoids
+/// making the lock's file pin ambiguous when a launcher extension is also a
+/// regular build extension.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ExtensionRole {
+    /// A `<build><extensions>` entry or an extension plugin.
+    #[default]
+    Build,
+    /// An entry of `.mvn/extensions.xml`.
+    Core,
+    /// The same jar was read by both kinds of realm.
+    Both,
+}
+
+impl ExtensionRole {
+    /// Whether this jar belongs to a launcher/core extension realm.
+    pub const fn is_core(self) -> bool {
+        matches!(self, Self::Core | Self::Both)
+    }
+
+    /// Whether this jar belongs to a module/build extension realm.
+    pub const fn is_build(self) -> bool {
+        matches!(self, Self::Build | Self::Both)
+    }
+}
+
+/// The jar of an extension whose artifact handlers raeva read, which the
+/// module's graph digest covers. Written as `group:artifact:version`, then
+/// `:classifier` for a classified jar, the jar's SHA-256, and an optional
+/// `core` or `core+build` role marker, separated by tabs.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ExtensionJar {
     /// The extension's coordinates.
@@ -2521,6 +2806,8 @@ pub struct ExtensionJar {
     pub classifier: Option<String>,
     /// The SHA-256 of its jar.
     pub sha256: Sha256,
+    /// The extension realm(s) that read this jar.
+    pub role: ExtensionRole,
 }
 
 impl ExtensionJar {
@@ -2545,8 +2832,9 @@ impl std::fmt::Display for ExtensionJar {
 /// module's graph does not hold: a range that lost to a nearer declaration,
 /// or one below a version that lost. Maven still reads the versions of such
 /// a range, so a frozen check offers it the versions it listed when
-/// raeva.lock was written, and an export lists one under the ids of the
-/// repository that listed them. One line per range and repository, of
+/// raeva.lock was written. An export lists the versions selected by
+/// [`crate::EvictedListing`] under the ids of the repository that listed
+/// them. One line per range and repository, of
 /// tab-separated columns: `group:artifact`, the range, the repository's
 /// origin, and the versions its list offered, separated by spaces.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -2883,6 +3171,11 @@ pub struct SupportPom {
     /// [`LockArtifact::missing_checksum`] says of a file. Written as
     /// `missing_checksum` when true.
     pub missing_checksum: bool,
+    /// Whether only a node that lost mediation, or what it brought in, read
+    /// the POM. Maven reads it offline and takes nothing from it, so the
+    /// export writes it when it can, and a frozen check neither needs nor
+    /// compares it. Written as `lost` when true.
+    pub lost: bool,
 }
 
 impl SupportPom {
@@ -2894,6 +3187,7 @@ impl SupportPom {
             sha256,
             snapshot: None,
             missing_checksum: false,
+            lost: false,
         }
     }
 
@@ -3209,6 +3503,7 @@ mod tests {
             gav: rv_maven_types::Gav::new("t", artifact, version),
             classifier: None,
             sha256: digest.to_string().repeat(64).parse().unwrap(),
+            role: super::ExtensionRole::Build,
         };
         let mut entry = locked_platform("linux-x86_64", vec![package("demo", "1.0", 'a')], 'b');
         entry.modules[0].extensions = vec![jar("ext", "1", 'c'), jar("snap", "1-SNAPSHOT", 'd')];
@@ -3277,6 +3572,7 @@ mod tests {
             gav: rv_maven_types::Gav::new("t", "guice", "4"),
             classifier: classifier.map(str::to_string),
             sha256: digest.to_string().repeat(64).parse().unwrap(),
+            role: super::ExtensionRole::Build,
         };
         let mut entry = locked_platform("linux-x86_64", vec![package("demo", "1.0", 'a')], 'b');
         entry.modules[0].extensions = vec![jar(None, 'c'), jar(Some("no_aop"), 'd')];
@@ -3302,6 +3598,76 @@ mod tests {
             let toml = toml.replace(&written, &edited);
             assert!(Lockfile::from_toml(&toml).is_err(), "{edited}");
         }
+    }
+
+    #[test]
+    fn previous_schema_cannot_contain_new_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("base.lock");
+        let mut old = crate::test_lock::linux_lock("1.0", 'a');
+        crate::test_lock::set_support_pom(&mut old, "com.example:parent:1", 'e');
+        let text = old
+            .to_toml()
+            .unwrap()
+            .replacen("schema_version = 12", "schema_version = 11", 1);
+        std::fs::write(&path, &text).unwrap();
+        assert_eq!(Lockfile::read_baseline(&path).unwrap().1, 11);
+        assert!(Lockfile::read(&path).is_err());
+        assert!(Lockfile::from_toml(&text).is_err());
+        let marked = text.replace(
+            "[[platforms.support_poms]]",
+            "[[platforms.support_poms]]\nlost = true",
+        );
+        assert_ne!(text, marked);
+        std::fs::write(&path, marked).unwrap();
+        assert!(
+            Lockfile::read_baseline(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("lost")
+        );
+    }
+
+    /// Legacy build lines remain byte-for-byte unchanged, while new core and
+    /// shared-role lines retain their role through the text codec.
+    #[test]
+    fn extension_roles_round_trip() {
+        let jar = |artifact: &str, digest: char, role| super::ExtensionJar {
+            gav: rv_maven_types::Gav::new("t", artifact, "1"),
+            classifier: None,
+            sha256: digest.to_string().repeat(64).parse().unwrap(),
+            role,
+        };
+        let mut entry = locked_platform("linux-x86_64", vec![package("demo", "1.0", 'a')], 'b');
+        entry.modules[0].extensions = vec![
+            jar("a-build", 'c', super::ExtensionRole::Build),
+            jar("b-core", 'd', super::ExtensionRole::Core),
+            jar("c-both", 'e', super::ExtensionRole::Both),
+        ];
+        let expected = lock(vec![entry]);
+        let toml = expected.to_toml().unwrap();
+        assert!(toml.contains(&format!("t:a-build:1\\t{}", "c".repeat(64))));
+        assert!(toml.contains(&format!("t:b-core:1\\t{}\\tcore", "d".repeat(64))));
+        assert!(toml.contains(&format!("t:c-both:1\\t{}\\tcore+build", "e".repeat(64))));
+        assert!(Lockfile::from_toml(&toml.replace("\\tcore+build", "\\tinvalid")).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("base.lock");
+        std::fs::write(
+            &path,
+            toml.replacen("schema_version = 12", "schema_version = 11", 1),
+        )
+        .unwrap();
+        assert!(
+            Lockfile::read_baseline(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("extension role")
+        );
+        let decoded = Lockfile::from_toml(&toml).unwrap();
+        assert_eq!(
+            decoded.platforms[0].modules[0].extensions,
+            expected.platforms[0].modules[0].extensions
+        );
     }
 
     /// A module's metadata versions round-trip, and a line raeva would not
@@ -3380,7 +3746,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("raeva.lock");
         std::fs::write(&path, "schema_version = 5\n").unwrap();
-        let err = Lockfile::read_with_limit(&path, 4).unwrap_err();
+        let err = Lockfile::read_text(&path, 4).unwrap_err();
         let message = err.to_string();
         match err {
             LockError::TooLarge { size, limit, .. } => {

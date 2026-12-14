@@ -1,0 +1,45 @@
+{
+  "exit_code": 0,
+  "stdout": {
+    "data": {
+      "coverage": {
+        "known_projects": 1,
+        "missing": []
+      },
+      "history": false,
+      "limit": 1000,
+      "matches": [
+        {
+          "artifact": "lib",
+          "branch": "main",
+          "classifier": null,
+          "commit": "abcdef1234567890",
+          "committed_at": "2026-11-20T09:14:03Z",
+          "current": true,
+          "direct": true,
+          "group": "org.example",
+          "jdk": "17",
+          "kind": "dependency",
+          "module": {
+            "artifact": "payments",
+            "group": "org.example",
+            "path": "pom.xml",
+            "version": "1"
+          },
+          "platform": "<host-platform>",
+          "project": "payments",
+          "push_id": "b",
+          "scope": "compile",
+          "type": "jar",
+          "version": "1"
+        }
+      ],
+      "next_cursor": null,
+      "project": null,
+      "query": "org.example:lib",
+      "truncated": false,
+      "warnings": []
+    },
+    "success": true
+  }
+}

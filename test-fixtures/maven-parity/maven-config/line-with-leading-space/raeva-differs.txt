@@ -1,0 +1,4 @@
+# raeva prints no maven.config entry that may hold a secret, where Maven
+# prints each as written, and says what Maven reads as an entry.
+result=failure
+error=Unrecognized maven.config file entries: [  <value>]; raeva prints none that may hold a secret

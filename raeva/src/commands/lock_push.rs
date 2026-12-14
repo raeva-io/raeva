@@ -1,19 +1,16 @@
 //! `raeva lock push`: send what raeva.lock resolved to raeva Cloud's
-//! dependency inventory. The document follows raeva Cloud's
-//! `docs/inventory.md`, format 1; nothing else in raeva talks to Cloud.
+//! dependency inventory, as a document of the format `FORMAT` names that
+//! `--dry-run` prints. docs/ci.md, "Send the inventory to raeva Cloud",
+//! shows its use, and docs/json-output.md the answer. Read-only inventory
+//! workflows live in `commands::cloud` and share its target/client setup.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
-use std::net::IpAddr;
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use clap::Args;
 use reqwest::StatusCode;
-use rv_http::body::{BodyError, read_limited};
 use rv_http::retry::{Cooldown, Outcome, RetryPolicy};
-use rv_lock::{LockArtifact, LockModule, LockPlatform, Lockfile, PackageSource, PluginRole, Scope};
-use rv_maven_types::ArtifactCoord;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Digest as _;
@@ -22,14 +19,17 @@ use crate::error::{CliError, CloudFailure, HintEnv, Result};
 use crate::output::{CommandOutput, Human, Report};
 use crate::session::Session;
 
+use super::cloud::{
+    self, CloudTarget, Failure, MAX_SERVER_TEXT, TOKEN_ENV, describe, is_busy, transport_outcome,
+    truncated, valid_commit,
+};
+use super::inventory::{InventoryPlatform, platform};
+use rv_lock::Lockfile;
+
+const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
+
 /// The document format this raeva sends.
 const FORMAT: u32 = 1;
-/// The environment variable that holds the API token, the only place raeva
-/// takes it from.
-pub(crate) const TOKEN_ENV: &str = "RAEVA_CLOUD_TOKEN";
-const URL_ENV: &str = "RAEVA_CLOUD_URL";
-const MIN_TOKEN_CHARS: usize = 16;
-const ORG_ENV: &str = "RAEVA_CLOUD_ORG";
 /// Cloud refuses more ids per package.
 const MAX_REPOSITORY_IDS: usize = 16;
 /// The bytes raeva Cloud takes in a type, scope or repository id, which
@@ -40,10 +40,6 @@ const MAX_PLATFORM_BYTES: usize = 64;
 /// The least time a push may take: raeva Cloud gives one 120 seconds by
 /// default, so its 408 arrives before raeva gives up.
 const MIN_PUSH_TIMEOUT: Duration = Duration::from_secs(150);
-const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
-const MAX_ERROR_BODY_BYTES: u64 = 64 * 1024;
-/// The most of a server's message an error shows.
-const MAX_SERVER_TEXT: usize = 300;
 
 #[derive(Debug, Clone, Args)]
 #[command(after_long_help = crate::commands::util::help_examples(&[
@@ -103,68 +99,12 @@ pub(crate) struct PushDocument {
     lock_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     raeva_version: Option<String>,
-    platforms: Vec<PushPlatform>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PushPlatform {
-    platform: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    jdk: Option<String>,
-    modules: Vec<PushModule>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PushModule {
-    path: String,
-    group: String,
-    artifact: String,
-    version: String,
-    packaging: String,
-    packages: Vec<PushPackage>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PushPackage {
-    group: String,
-    artifact: String,
-    version: String,
-    #[serde(rename = "type")]
-    type_: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    classifier: Option<String>,
-    kind: String,
-    scope: Option<String>,
-    direct: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    sha256: Option<String>,
-    repositories: Vec<String>,
-}
-
-/// What identifies a package in its module, as Cloud does.
-type PackageKey = (String, String, String, String, Option<String>, String);
-
-/// The value of [`TOKEN_ENV`] unless blank, hidden from every output when it
-/// is long enough to be a token.
-pub(crate) fn token_from_env() -> Option<String> {
-    let token = std::env::var(TOKEN_ENV)
-        .ok()
-        .filter(|token| !token.trim().is_empty());
-    if let Some(token) = token
-        .as_deref()
-        .filter(|t| t.chars().count() >= MIN_TOKEN_CHARS)
-    {
-        rv_config::register_literal_secret(token);
-    }
-    token
+    platforms: Vec<InventoryPlatform>,
 }
 
 pub(crate) async fn run(args: &LockPushArgs, session: &Session) -> Result<Report> {
     // Before anything quotes input, so no message can show the token.
-    let token = token_from_env();
+    let token = cloud::token_from_env();
     let config = session
         .blocking("config load", Session::lock_config)
         .await?;
@@ -192,7 +132,13 @@ pub(crate) async fn run(args: &LockPushArgs, session: &Session) -> Result<Report
         true => None,
         false => {
             let user_config = session.hint_env().user_config_location();
-            Some(Target::resolve(args, &config.cloud, token, &user_config)?)
+            Some(CloudTarget::resolve(
+                args.url.as_deref(),
+                args.org.as_deref(),
+                &config.cloud,
+                token,
+                &user_config,
+            )?)
         }
     };
     let (lock, bytes) = read_lock(&config)?;
@@ -214,7 +160,11 @@ pub(crate) async fn run(args: &LockPushArgs, session: &Session) -> Result<Report
         default_branch: args.default_branch.clone(),
         lock_sha256: hex::encode(sha2::Sha256::digest(&bytes)),
         raeva_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-        platforms: lock.platforms.iter().map(|p| platform(&lock, p)).collect(),
+        platforms: lock
+            .platforms
+            .iter()
+            .map(|p| platform(&lock, p, |_| true))
+            .collect(),
     };
     check_sendable(&document)?;
     let Some(target) = target else {
@@ -223,19 +173,7 @@ pub(crate) async fn run(args: &LockPushArgs, session: &Session) -> Result<Report
     };
     let body = serde_json::to_vec(&document)?;
     let timeout = Duration::from_secs(config.network.timeout).max(MIN_PUSH_TIMEOUT);
-    let mut builder = rv_http::client_defaults()
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none());
-    // A push to this machine goes through no proxy, so the token is sent
-    // only to the host the URL names.
-    if !loopback(&target.endpoint) {
-        for proxy in rv_repo::configured_proxies(&config)? {
-            builder = builder.proxy(proxy);
-        }
-    }
-    let client = builder
-        .build()
-        .map_err(|err| CliError::Internal(format!("HTTP client: {err}")))?;
+    let client = cloud::client(&config, &target, timeout)?;
     let policy = RetryPolicy::new(config.network.retries, timeout);
     let answer = send(&client, &config, &target, body, &policy, session).await?;
     Ok(Report::data(answer))
@@ -267,149 +205,6 @@ fn read_lock(config: &rv_config::Config) -> Result<(Lockfile, Vec<u8>)> {
                 path.display()
             ))),
         },
-    }
-}
-
-/// Where the document goes, with the token that may send it.
-struct Target {
-    endpoint: reqwest::Url,
-    token: secrecy::SecretString,
-}
-
-impl Target {
-    fn resolve(
-        args: &LockPushArgs,
-        cloud: &rv_config::CloudConfig,
-        token: Option<String>,
-        user_config: &str,
-    ) -> Result<Self> {
-        let setting = |flag: &Option<String>, env: &str, file: &Option<String>| {
-            (flag.clone())
-                .or_else(|| std::env::var(env).ok().filter(|value| !value.is_empty()))
-                .or_else(|| file.clone())
-        };
-        let url = setting(&args.url, URL_ENV, &cloud.url).ok_or_else(|| {
-            config_error(format!(
-                "no raeva Cloud URL: pass --url, set {URL_ENV}, or set url in the [cloud] table \
-                 of raeva.toml or of the user config {user_config}"
-            ))
-        })?;
-        let org = setting(&args.org, ORG_ENV, &cloud.org).ok_or_else(|| {
-            config_error(format!(
-                "no raeva Cloud org: pass --org, set {ORG_ENV}, or set org in the [cloud] table \
-                 of raeva.toml or of the user config {user_config}"
-            ))
-        })?;
-        let Some(token) = token else {
-            return Err(config_error(format!(
-                "{TOKEN_ENV} is not set: raeva takes the raeva Cloud API token only from it"
-            )));
-        };
-        // Output hides every occurrence of the token, which would mangle
-        // ordinary text for a value this short; no API token is.
-        if token.chars().count() < MIN_TOKEN_CHARS {
-            return Err(config_error(format!(
-                "{TOKEN_ENV} holds {} characters, too few for a raeva Cloud API token",
-                token.chars().count()
-            )));
-        }
-        if !token.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err(config_error(format!(
-                "{TOKEN_ENV} holds a character other than visible ASCII, which no raeva Cloud \
-                 API token has"
-            )));
-        }
-        if !is_org_name(&org) {
-            return Err(config_error(format!(
-                "the raeva Cloud org {} is not a slug or id: use 1 to 200 of a-z, A-Z, 0-9, \
-                 '.', '_' and '-'",
-                crate::output::inline_text(&org)
-            )));
-        }
-        let endpoint = endpoint(&url, &org)?;
-        Ok(Self {
-            endpoint,
-            token: secrecy::SecretString::from(token),
-        })
-    }
-}
-
-fn config_error(message: String) -> CliError {
-    CliError::Cloud {
-        failure: CloudFailure::Config,
-        message,
-        hints: Vec::new(),
-    }
-}
-
-/// Whether `url` names this machine: `localhost`, with or without a
-/// trailing dot, or a loopback address.
-fn loopback(url: &reqwest::Url) -> bool {
-    match url.host() {
-        Some(url::Host::Domain(name)) => {
-            (name.strip_suffix('.').unwrap_or(name)).eq_ignore_ascii_case("localhost")
-        }
-        Some(url::Host::Ipv4(ip)) => IpAddr::V4(ip).is_loopback(),
-        Some(url::Host::Ipv6(ip)) => IpAddr::V6(ip).to_canonical().is_loopback(),
-        None => false,
-    }
-}
-
-/// `{url}/orgs/{org}/inventory/pushes`, for an `https:` URL, or `http:` to
-/// this machine, without credentials, a query or a fragment.
-fn endpoint(url: &str, org: &str) -> Result<reqwest::Url> {
-    if let Some(part) = rv_config::secret_url_part(url) {
-        return Err(config_error(format!(
-            "the raeva Cloud URL {} has {part}; give the token in {TOKEN_ENV} and the URL \
-             without it",
-            rv_config::redact_url(url)
-        )));
-    }
-    let parsed = reqwest::Url::parse(url)
-        .ok()
-        .filter(|parsed| parsed.has_host())
-        .ok_or_else(|| {
-            config_error(format!(
-                "the raeva Cloud URL {} is not an http(s) URL",
-                rv_config::redact_url(url)
-            ))
-        })?;
-    match parsed.scheme() {
-        "https" => {}
-        "http" if loopback(&parsed) => {}
-        _ => {
-            return Err(config_error(format!(
-                "the raeva Cloud URL {} must use https (http only to this machine)",
-                rv_config::redact_url(url)
-            )));
-        }
-    }
-    let base = parsed.as_str().trim_end_matches('/');
-    reqwest::Url::parse(&format!("{base}/orgs/{org}/inventory/pushes")).map_err(|_| {
-        config_error(format!(
-            "the raeva Cloud URL {} cannot take a path",
-            rv_config::redact_url(url)
-        ))
-    })
-}
-
-fn is_org_name(org: &str) -> bool {
-    (1..=200).contains(&org.len())
-        && org
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        && !org.starts_with('.')
-}
-
-fn valid_commit(commit: &str) -> Result<String> {
-    let lower = commit.to_ascii_lowercase();
-    if matches!(lower.len(), 40 | 64) && lower.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Ok(lower)
-    } else {
-        Err(CliError::Usage(format!(
-            "--commit {} is not a full commit id: give its 40 or 64 hex digits",
-            crate::output::inline_text(commit)
-        )))
     }
 }
 
@@ -522,110 +317,6 @@ fn git_committer_time(root: &std::path::Path, commit: &str) -> Result<String> {
     }
 }
 
-fn platform(lock: &Lockfile, entry: &LockPlatform) -> PushPlatform {
-    let rows: BTreeMap<&ArtifactCoord, &LockArtifact> = (entry.artifacts.iter())
-        .map(|row| (&row.coordinate, row))
-        .collect();
-    let tables = entry.plugins.as_ref();
-    // A plugin row's origins include those the plugin sets read it from.
-    let ids = |row: &LockArtifact, plugin: bool| -> Vec<String> {
-        let maps = [
-            Some(entry.repo_ids.as_ref().unwrap_or(&lock.repo_ids)),
-            tables.filter(|_| plugin).map(|tables| &tables.repo_ids),
-        ];
-        let shared = (tables.filter(|_| plugin))
-            .and_then(|tables| tables.shared_origins.get(&row.coordinate));
-        let origins = (std::iter::once(&row.repo_url).chain(&row.other_repo_urls))
-            .chain(shared.into_iter().flatten());
-        let ids: BTreeSet<&String> = origins
-            .flat_map(|origin| maps.iter().flatten().filter_map(|map| map.get(origin)))
-            .flatten()
-            .collect();
-        ids.into_iter().cloned().collect()
-    };
-    let modules = (entry.modules.iter())
-        .map(|module| {
-            let mut packages: BTreeMap<PackageKey, PushPackage> = BTreeMap::new();
-            for package in &module.packages {
-                let row = rows.get(&package.coordinate).copied();
-                let (kind, sha256, repositories) = match package.source() {
-                    PackageSource::Repository => (
-                        "dependency",
-                        row.and_then(row_sha256),
-                        row.map(|row| ids(row, false)).unwrap_or_default(),
-                    ),
-                    PackageSource::Module(_) => ("module", None, Vec::new()),
-                    PackageSource::System(_) => (
-                        "system",
-                        package
-                            .system_sha256
-                            .as_ref()
-                            .map(|d| d.as_str().to_string()),
-                        Vec::new(),
-                    ),
-                };
-                let scope = match package.scope {
-                    Scope::Empty => "?".to_string(),
-                    scope => scope.lock_text().into_owned(),
-                };
-                add(
-                    &mut packages,
-                    PushPackage {
-                        group: package.coordinate.group_id().to_string(),
-                        artifact: package.coordinate.artifact_id().to_string(),
-                        version: package.coordinate.version().to_string(),
-                        type_: package.maven_type().to_string(),
-                        classifier: package.coordinate.classifier().map(str::to_string),
-                        kind: kind.to_string(),
-                        scope: Some(scope),
-                        direct: package.direct_scope.is_some(),
-                        sha256,
-                        repositories,
-                    },
-                );
-            }
-            let build = |coordinate: &ArtifactCoord, kind: &str, direct: bool| {
-                let row = rows.get(coordinate).copied();
-                PushPackage {
-                    group: coordinate.group_id().to_string(),
-                    artifact: coordinate.artifact_id().to_string(),
-                    version: coordinate.version().to_string(),
-                    type_: coordinate.extension().to_string(),
-                    classifier: coordinate.classifier().map(str::to_string),
-                    kind: kind.to_string(),
-                    scope: None,
-                    direct,
-                    sha256: row.and_then(row_sha256),
-                    repositories: row.map(|row| ids(row, true)).unwrap_or_default(),
-                }
-            };
-            for jar in &module.extensions {
-                let mut package = build(&jar.coord(), PluginRole::BuildExtension.as_str(), true);
-                package.sha256 = Some(jar.sha256.as_str().to_string());
-                add(&mut packages, package);
-            }
-            // A trace names no module, so its files belong to none.
-            let sets = (tables.iter().flat_map(|tables| &tables.sets))
-                .filter(|set| set.role != PluginRole::Record && set.modules.contains(&module.path));
-            for set in sets {
-                let own: Vec<Declared<'_>> = (set.coordinates.iter())
-                    .filter_map(|coordinate| declared(set.role, coordinate))
-                    .collect();
-                for coordinate in &set.artifacts {
-                    let direct = own.iter().any(|declared| declared.names(coordinate));
-                    add(&mut packages, build(coordinate, set.role.as_str(), direct));
-                }
-            }
-            push_module(module, packages.into_values().collect())
-        })
-        .collect();
-    PushPlatform {
-        platform: entry.platform.os_arch(),
-        jdk: entry.platform.jdk().map(str::to_string),
-        modules,
-    }
-}
-
 /// Refuse a document raeva Cloud would refuse for a value the lock
 /// records but Cloud does not take, naming it: Cloud counts bytes where the
 /// lock counts characters, and bounds module paths and platforms the lock
@@ -702,109 +393,10 @@ fn check_sendable(document: &PushDocument) -> Result<()> {
     Ok(())
 }
 
-/// Add `package`, or for one already listed under its key, which the same
-/// file in two plugin sets of one role gives, mark it direct when either is.
-fn add(packages: &mut BTreeMap<PackageKey, PushPackage>, package: PushPackage) {
-    let key = (
-        package.group.clone(),
-        package.artifact.clone(),
-        package.version.clone(),
-        package.type_.clone(),
-        package.classifier.clone(),
-        package.kind.clone(),
-    );
-    packages
-        .entry(key)
-        .and_modify(|listed| listed.direct |= package.direct)
-        .or_insert(package);
-}
-
-fn push_module(module: &LockModule, packages: Vec<PushPackage>) -> PushModule {
-    PushModule {
-        path: module.path.clone(),
-        group: module.gav.group.as_str().to_string(),
-        artifact: module.gav.artifact.as_str().to_string(),
-        version: module.gav.version().to_string(),
-        packaging: module.packaging.clone(),
-        packages,
-    }
-}
-
-fn row_sha256(row: &LockArtifact) -> Option<String> {
-    row.sha256().map(ToString::to_string)
-}
-
-/// A file a plugin set declares: its own coordinate.
-struct Declared<'a> {
-    group: &'a str,
-    artifact: &'a str,
-    extension: &'a str,
-    classifier: Option<&'a str>,
-    version: &'a str,
-}
-
-impl Declared<'_> {
-    fn names(&self, coordinate: &ArtifactCoord) -> bool {
-        coordinate.group_id() == self.group
-            && coordinate.artifact_id() == self.artifact
-            && coordinate.version() == self.version
-            && coordinate.extension() == self.extension
-            && coordinate.classifier() == self.classifier
-    }
-}
-
-/// A plugin set's coordinate: `group:artifact:version` for a plugin or an
-/// extension, the jar; `group:artifact:type[:classifier]:version` for a
-/// processor path or test provider entry, where `test-jar` is the `tests`
-/// jar.
-fn declared(role: PluginRole, coordinate: &str) -> Option<Declared<'_>> {
-    let parts: Vec<&str> = coordinate.split(':').collect();
-    let (group, artifact, type_, classifier, version) = match (role, parts.as_slice()) {
-        (PluginRole::ProcessorPath | PluginRole::TestProvider, [g, a, t, v]) => {
-            (*g, *a, *t, None, *v)
-        }
-        (PluginRole::ProcessorPath | PluginRole::TestProvider, [g, a, t, c, v]) => {
-            (*g, *a, *t, Some(*c), *v)
-        }
-        (PluginRole::ProcessorPath | PluginRole::TestProvider, _) => return None,
-        (_, [g, a, v]) => (*g, *a, "jar", None, *v),
-        _ => return None,
-    };
-    let (extension, classifier) = match type_ {
-        "test-jar" => ("jar", classifier.or(Some("tests"))),
-        "jar" | "maven-plugin" => ("jar", classifier),
-        other => (other, classifier),
-    };
-    Some(Declared {
-        group,
-        artifact,
-        extension,
-        classifier,
-        version,
-    })
-}
-
-/// How one attempt failed.
-enum Failure {
-    Transport(reqwest::Error),
-    Status {
-        status: StatusCode,
-        error: Option<String>,
-        code: Option<String>,
-    },
-    Invalid(String),
-    /// The answer ended short of its Content-Length without a transport
-    /// error, as an HTTP/2 stream a `NO_ERROR` reset ends does.
-    Truncated {
-        declared: u64,
-        read: u64,
-    },
-}
-
 async fn send(
     client: &reqwest::Client,
     config: &rv_config::Config,
-    target: &Target,
+    target: &CloudTarget,
     body: Vec<u8>,
     policy: &RetryPolicy,
     session: &Session,
@@ -813,7 +405,7 @@ async fn send(
     let cooldown = Cooldown::default();
     let attempt = || async {
         let response = client
-            .post(target.endpoint.clone())
+            .post(target.route("pushes"))
             .bearer_auth(target.token.expose_secret())
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header(reqwest::header::ACCEPT, "application/json")
@@ -856,132 +448,16 @@ async fn send(
     ))
 }
 
-fn transport_outcome(failure: Failure) -> Outcome<Failure> {
-    match &failure {
-        Failure::Transport(err) if rv_http::transient::transport_is_lookup_failure(err) => {
-            Outcome::Unresolved(failure)
-        }
-        Failure::Transport(err) if rv_http::transient::transport_is_retryable(err) => {
-            Outcome::transient(failure)
-        }
-        _ => Outcome::permanent(failure),
-    }
-}
-
 async fn answer(response: reqwest::Response) -> std::result::Result<PushAnswer, Outcome<Failure>> {
     let status = response.status();
-    let retry_after = rv_http::headers::retry_after(response.headers());
-    if status.is_success() {
-        let body = read(response, MAX_RESPONSE_BYTES).await?;
-        return serde_json::from_slice(&body).map_err(|_| {
-            Outcome::permanent(Failure::Invalid(format!(
-                "raeva Cloud answered {} without the id, created, project, commit, branch, \
-                 current and url of the push",
-                status.as_u16()
-            )))
-        });
-    }
-    // A failed read of an error body keeps the status's own outcome.
-    let (error, code) = match read(response, MAX_ERROR_BODY_BYTES).await {
-        Ok(body) => server_text(&body),
-        Err(_) => (None, None),
-    };
-    let failure = Failure::Status {
-        status,
-        error,
-        code,
-    };
-    if is_busy(status) {
-        Err(Outcome::Busy {
-            error: failure,
-            status,
-            retry_after,
-        })
-    } else {
-        Err(Outcome::permanent(failure))
-    }
-}
-
-/// The answers a push is retried after. A 408 is one too: a push is safe to
-/// repeat, and one that ran out of time may still hold its org's turn for a
-/// while, so it waits as for a busy answer.
-fn is_busy(status: StatusCode) -> bool {
-    status == StatusCode::REQUEST_TIMEOUT || rv_http::transient::status_is_transient(status)
-}
-
-async fn read(
-    response: reqwest::Response,
-    limit: u64,
-) -> std::result::Result<Vec<u8>, Outcome<Failure>> {
-    match read_limited(response, limit, |_| {}).await {
-        Ok(body) => Ok(body.to_vec()),
-        Err(BodyError::Transport(err)) => Err(transport_outcome(Failure::Transport(err))),
-        Err(BodyError::Truncated { declared, read }) => {
-            Err(Outcome::transient(Failure::Truncated { declared, read }))
-        }
-        Err(BodyError::TooLarge { .. }) => Err(Outcome::permanent(Failure::Invalid(
-            "raeva Cloud's answer is larger than raeva reads".to_string(),
-        ))),
-    }
-}
-
-/// The `error` and `code` of a refusal's JSON body, as one line each and
-/// cut to [`MAX_SERVER_TEXT`] characters: it is server text.
-fn server_text(body: &[u8]) -> (Option<String>, Option<String>) {
-    let Ok(value) = serde_json::from_slice::<Value>(body) else {
-        return (None, None);
-    };
-    let field = |name: &str| {
-        (value.get(name).and_then(Value::as_str))
-            .map(|text| truncated(&crate::output::inline_text(text), MAX_SERVER_TEXT))
-            .filter(|text| !text.is_empty())
-    };
-    (field("error"), field("code"))
-}
-
-fn truncated(text: &str, limit: usize) -> String {
-    match text.char_indices().nth(limit) {
-        Some((end, _)) => format!("{}...", &text[..end]),
-        None => text.to_string(),
-    }
-}
-
-fn describe(failure: &Failure) -> String {
-    match failure {
-        Failure::Transport(err) if err.is_timeout() => "the request timed out".to_string(),
-        // The answer had begun: the connection was made.
-        Failure::Transport(err) if err.is_body() || err.is_decode() => {
-            rv_http::transient::transport_detail(err)
-                .unwrap_or_else(|| "the answer ended early".to_string())
-        }
-        Failure::Transport(err) => {
-            match rv_http::tls_cause(err).filter(|tls| rv_http::tls_failure_is_permanent(tls)) {
-                Some(tls) => format!("TLS failed: {}", rv_http::describe_tls_failure(tls)),
-                None => match rv_http::transient::transport_detail(err) {
-                    Some(detail) => format!("could not connect: {detail}"),
-                    None => "could not connect".to_string(),
-                },
-            }
-        }
-        Failure::Status {
-            status,
-            error,
-            code,
-        } => {
-            let mut text = format!("HTTP {}", status.as_u16());
-            if let Some(code) = code {
-                text.push_str(&format!(" {code}"));
-            }
-            if let Some(error) = error {
-                text.push_str(&format!(": {error}"));
-            }
-            text
-        }
-        Failure::Invalid(message) => message.clone(),
-        Failure::Truncated { declared, read } => {
-            format!("the answer ended after {read} of its {declared} bytes")
-        }
-    }
+    let body = cloud::reply(response, MAX_RESPONSE_BYTES).await?;
+    serde_json::from_slice(&body).map_err(|_| {
+        Outcome::permanent(Failure::Invalid(format!(
+            "raeva Cloud answered {} without the id, created, project, commit, branch, \
+             current and url of the push",
+            status.as_u16()
+        )))
+    })
 }
 
 /// An answer whose body broke off: raeva Cloud was reached, and the push
@@ -1001,7 +477,7 @@ fn broke_off(failure: &Failure, host: &str) -> CliError {
 /// hyper-util did not tell apart.
 fn diagnose(
     failure: Failure,
-    target: &Target,
+    target: &CloudTarget,
     proxy_wants_credentials: bool,
     env: &HintEnv,
 ) -> CliError {
@@ -1207,7 +683,7 @@ mod tests {
         let Err(rv_http::retry::Outcome::Transient(failure)) = answer(response).await else {
             panic!("not a transient failure");
         };
-        let target = Target {
+        let target = CloudTarget {
             endpoint,
             token: secrecy::SecretString::from("t".to_string()),
         };
@@ -1317,122 +793,6 @@ mod tests {
     }
 
     #[test]
-    fn plugin_sets_become_packages_of_their_modules_once_per_role() {
-        use rv_lock::{PluginFiles, PluginRole, PluginSet};
-        use rv_maven_types::{Digest, Gav, Sha256};
-        let pinned = |coordinate: &ArtifactCoord, origin: &str| {
-            let mut row = LockArtifact::new(coordinate.clone(), origin);
-            row.checksums = vec![Digest::Sha256(Sha256::from_bytes(
-                coordinate.to_string().as_bytes(),
-            ))];
-            row.pom_sha256 = Some(Sha256::from_bytes(b"pom"));
-            row
-        };
-        let coordinate =
-            |artifact: &str| ArtifactCoord::new("org.example", artifact, "1.0", "jar", None);
-        let mut entry = LockPlatform::single_module(
-            "linux-x86_64".parse().unwrap(),
-            Gav::new("com.example", "app", "1.0"),
-            "jar",
-            vec![pinned(&coordinate("lib"), "https://repo.example/")],
-        );
-        let mut files = PluginFiles::new(Sha256::from_bytes(b"inputs"));
-        let plugins = "https://plugins.example/";
-        for (key, role, own, extra, declared) in [
-            (
-                'a',
-                PluginRole::Plugin,
-                "compiler",
-                "shared",
-                "org.example:compiler:1.0",
-            ),
-            (
-                'b',
-                PluginRole::Plugin,
-                "surefire",
-                "shared",
-                "org.example:surefire:1.0",
-            ),
-            (
-                'c',
-                PluginRole::BuildExtension,
-                "ext",
-                "shared",
-                "org.example:ext:1.0",
-            ),
-            (
-                'd',
-                PluginRole::ProcessorPath,
-                "proc",
-                "lib",
-                "org.example:proc:jar:1.0",
-            ),
-        ] {
-            let mut set = PluginSet::new(&format!("sha256:{}", key.to_string().repeat(64)), role);
-            set.coordinates = vec![declared.to_string()];
-            set.repo_urls = vec![plugins.to_string()];
-            set.artifacts = vec![coordinate(own), coordinate(extra)];
-            set.modules = vec!["pom.xml".to_string()];
-            files.tables.sets.push(set);
-            files.artifacts.push(pinned(&coordinate(own), plugins));
-        }
-        files.artifacts.push(pinned(&coordinate("shared"), plugins));
-        let mut trace = PluginSet::new(&format!("sha256:{}", "e".repeat(64)), PluginRole::Record);
-        trace.artifacts = vec![coordinate("traced")];
-        files.tables.sets.push(trace);
-        files.artifacts.push(pinned(&coordinate("traced"), plugins));
-        // The processor path reads the module's lib from the plugin
-        // repository too.
-        (files.tables.shared_origins).insert(coordinate("lib"), [plugins.to_string()].into());
-        let ids = files
-            .tables
-            .repo_ids
-            .entry(plugins.to_string())
-            .or_default();
-        ids.extend(["plugins".to_string(), "central".to_string()]);
-        entry.set_plugins(files, &rv_lock::RepoIds::new()).unwrap();
-        let mut lock = Lockfile::new();
-        lock.repo_ids.insert(
-            "https://repo.example/".to_string(),
-            ["corp".to_string()].into(),
-        );
-        entry.modules[0].extensions.push(rv_lock::ExtensionJar {
-            gav: Gav::new("org.example", "modext", "1.0"),
-            classifier: None,
-            sha256: Sha256::from_bytes(b"modext"),
-        });
-        lock.platforms.push(entry);
-        let document = platform(&lock, &lock.platforms[0]);
-        let summary: Vec<String> = (document.modules[0].packages.iter())
-            .map(|package| {
-                format!(
-                    "{} {} {:?} direct={} repos={} sha256={}",
-                    package.artifact,
-                    package.kind,
-                    package.scope,
-                    package.direct,
-                    package.repositories.join(","),
-                    package.sha256.is_some()
-                )
-            })
-            .collect();
-        assert_eq!(
-            summary,
-            [
-                "compiler plugin None direct=true repos=central,plugins sha256=true",
-                "ext build-extension None direct=true repos=central,plugins sha256=true",
-                "lib dependency Some(\"compile\") direct=true repos=corp sha256=true",
-                "lib processor-path None direct=false repos=central,corp,plugins sha256=true",
-                "modext build-extension None direct=true repos= sha256=true",
-                "proc processor-path None direct=true repos=central,plugins sha256=true",
-                "shared build-extension None direct=false repos=central,plugins sha256=true",
-                "shared plugin None direct=false repos=central,plugins sha256=true",
-                "surefire plugin None direct=true repos=central,plugins sha256=true",
-            ]
-        );
-    }
-
-    #[test]
     fn names_follow_the_cloud_rules() {
         assert!(check_project("payments").is_ok());
         assert!(check_project("9.a_b-c").is_ok());
@@ -1476,27 +836,11 @@ mod tests {
     }
 
     #[test]
-    fn a_declared_path_names_its_own_file_only() {
-        let jar = |classifier| ArtifactCoord::new("g", "a", "1", "jar", classifier);
-        let path = declared(PluginRole::ProcessorPath, "g:a:jar:1").unwrap();
-        assert!(path.names(&jar(None)));
-        assert!(!path.names(&jar(Some("sources"))));
-        let tests = declared(PluginRole::TestProvider, "g:a:test-jar:1").unwrap();
-        assert!(tests.names(&jar(Some("tests"))));
-        let classified = declared(PluginRole::ProcessorPath, "g:a:jar:x:1").unwrap();
-        assert!(classified.names(&jar(Some("x"))));
-        let plugin = declared(PluginRole::Plugin, "g:a:1").unwrap();
-        assert!(plugin.names(&jar(None)));
-        assert!(!plugin.names(&jar(Some("x"))));
-        assert!(declared(PluginRole::Plugin, "g:a:jar:1").is_none());
-    }
-
-    #[test]
     fn only_https_or_loopback_http_is_used() {
-        let url = |base| endpoint(base, "acme").map(|url| url.to_string());
+        let url = |base| cloud::endpoint(base, "acme").map(|url| url.to_string());
         assert_eq!(
             url("https://cloud.example/api/").unwrap(),
-            "https://cloud.example/api/orgs/acme/inventory/pushes"
+            "https://cloud.example/api/orgs/acme/inventory"
         );
         assert!(url("http://127.0.0.1:8080").is_ok());
         assert!(url("http://[::1]:8080").is_ok());
@@ -1523,11 +867,11 @@ mod tests {
             r#"{{"error":"bad\nvalue {}","code":"invalid_document"}}"#,
             "x".repeat(400)
         );
-        let (error, code) = server_text(body.as_bytes());
+        let (error, code) = cloud::server_text(body.as_bytes());
         let error = error.unwrap();
         assert!(!error.contains('\n'));
         assert!(error.chars().count() <= MAX_SERVER_TEXT + 3);
         assert_eq!(code.as_deref(), Some("invalid_document"));
-        assert_eq!(server_text(b"<html>"), (None, None));
+        assert_eq!(cloud::server_text(b"<html>"), (None, None));
     }
 }

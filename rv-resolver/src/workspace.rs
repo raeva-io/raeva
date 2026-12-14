@@ -7,14 +7,15 @@ use std::sync::Arc;
 
 use rv_config::maven_config::CommandLine;
 use rv_maven_model::{
-    ActivationContext, Coordinate, EffectiveDescriptor, Gav, MissingParent, ModelPolicy, Pom,
-    PomError, Provenance,
+    ActivationContext, Coordinate, EffectiveDescriptor, Gav, MissingParent, ModelPolicy, Parent,
+    Pom, PomError, Provenance,
 };
 use rv_maven_types::bounded;
 use thiserror::Error;
 
 use crate::parent_resolver::{
-    LocalParentCache, LocalParents, accepted_local_parents, local_parent_boundary,
+    LocalParentCache, LocalParents, ParentHops, accepted_local_parents, local_parent_boundary,
+    local_parent_hops,
 };
 use rv_maven_model::held::{Held, par_map_held};
 
@@ -183,29 +184,38 @@ impl Workspace {
         };
         let parents = Arc::new(LocalParentCache::new(parsed));
         Self::scan(&canonical_root, &root_pom, activation, &config, &parents)
-            .map(|workspace| workspace.with_local_parent_poms(&parents))
+            .and_then(|workspace| workspace.with_local_parent_poms(&parents))
     }
 
     /// Record the local parent POMs resolution accepts for this reactor's
-    /// modules, other than the modules themselves.
-    fn with_local_parent_poms(mut self, parents: &LocalParentCache) -> Self {
+    /// modules, other than the modules themselves, and refuse a parent
+    /// Maven reads from elsewhere than raeva.
+    fn with_local_parent_poms(
+        mut self,
+        parents: &LocalParentCache,
+    ) -> Result<Self, WorkspaceError> {
         let boundary = self.local_parent_boundary();
         let mut seen: HashSet<PathBuf> = self
             .modules
             .iter()
             .map(|module| module.file.clone())
             .collect();
-        let accepted = |module: &WorkspaceModule| -> Vec<PathBuf> {
-            accepted_local_parents(&module.file, &module.pom, &boundary, Some(parents.parsed()))
-                .into_iter()
-                .map(|parent| fs::canonicalize(&parent).unwrap_or(parent))
-                .collect()
+        let accepted = |module: &WorkspaceModule| {
+            let (hops, unread) =
+                local_parent_hops(&module.file, &module.pom, &boundary, Some(parents.parsed()));
+            let hops: Vec<_> = (hops.into_iter())
+                .map(|(parent, path)| (parent, fs::canonicalize(&path).unwrap_or(path)))
+                .collect();
+            (hops, unread)
         };
         let local_parents = par_map_held(&self.modules, accepted);
-        for (module, (local_parents, held)) in self.modules.iter_mut().zip(local_parents) {
+        let mut lineages = Vec::with_capacity(self.modules.len());
+        for (module, ((hops, unread), held)) in self.modules.iter_mut().zip(local_parents) {
             held.show();
-            module.local_parents = local_parents;
+            module.local_parents = hops.iter().map(|(_, path)| path.clone()).collect();
+            lineages.push((hops, unread));
         }
+        self.refuse_parents_read_apart(&lineages)?;
         let mut modules: Vec<_> = self.modules.iter().collect();
         modules.sort_by(|left, right| left.pom_path.cmp(&right.pom_path));
         let mut parents = Vec::new();
@@ -217,7 +227,53 @@ impl Workspace {
             }
         }
         self.local_parent_poms = parents;
-        self
+        Ok(self)
+    }
+
+    /// Refuse a module lineage that reads a parent from a local file where
+    /// Maven reads it from a repository. Maven keeps each parent it reads by
+    /// the coordinates its `<parent>` wrote and builds the projects in
+    /// discovery order: a parent first read from a repository is that copy
+    /// for every later project, and one first read from a file is read from a
+    /// repository by a later project whose `<relativePath>` names another
+    /// file. `lineages` are each module's local hops and the `<parent>` it
+    /// reads from a repository, in [`Self::modules`] order.
+    fn refuse_parents_read_apart(&self, lineages: &[ParentHops]) -> Result<(), WorkspaceError> {
+        let key = |parent: &Parent| {
+            (
+                parent.group_id.clone(),
+                parent.artifact_id.clone(),
+                parent.version.clone(),
+            )
+        };
+        // Each parent's first read: the file it came from, or none for a
+        // repository, and the module whose lineage read it.
+        let mut first: HashMap<_, (Option<&PathBuf>, &str)> = HashMap::new();
+        for (module, (hops, unread)) in self.modules.iter().zip(lineages) {
+            let reads = (hops.iter().map(|(parent, path)| (parent, Some(path))))
+                .chain(unread.iter().map(|parent| (parent, None)));
+            for (parent, path) in reads {
+                let (first_path, first_module) = *first
+                    .entry(key(parent))
+                    .or_insert((path, module.pom_path.as_str()));
+                if let Some(path) = path
+                    && first_path != Some(path)
+                {
+                    let shown = |path: &Path| normalized_relative_pom(&self.root, path);
+                    return Err(WorkspaceError::ParentReadApart {
+                        parent: format!(
+                            "{}:{}:{}",
+                            parent.group_id, parent.artifact_id, parent.version
+                        ),
+                        module: module.pom_path.clone(),
+                        local: shown(path),
+                        first_module: first_module.to_string(),
+                        first_local: first_path.map(|path| shown(path).into()),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     fn scan(
@@ -1010,6 +1066,46 @@ pub enum WorkspaceError {
         /// the POM's own `<modules>`.
         profile: Option<String>,
     },
+    /// A `<module>` entry keeps a `${...}` after discovery, which reads the
+    /// checkout's POMs only, interpolated it, while the declaring POM has a
+    /// parent outside the checkout that Maven reads and that may define the
+    /// property.
+    #[error(
+        "module `{}` declared by {declaring_pom} reads a property that discovery cannot fill: the \
+         POM has a parent outside the checkout, which Maven reads first and which may define it, \
+         while raeva finds the reactor's modules from the checkout alone; write the module's \
+         path out in <module>, or define the property in the POM",
+        bounded(module)
+    )]
+    UnreadModuleProperty {
+        /// The `<module>` entry, interpolated and trimmed.
+        module: String,
+        /// Root-relative path of the POM that declares it.
+        declaring_pom: String,
+    },
+    /// A module's lineage reads a parent from a local file, while Maven,
+    /// which keeps each parent by its coordinates, gives it the copy it read
+    /// from a repository or another file for a project it built before.
+    #[error(
+        "the parent {} that {module} reads from {local} is one Maven reads {} for {first_module}, \
+         which it builds first, and keeps by its coordinates: Maven then reads it from a \
+         repository for {module}, while raeva reads {local}; point the <relativePath> of \
+         each <parent> with these coordinates at one file, or give the copies different versions",
+        bounded(parent),
+        first_local.as_deref().map_or_else(|| "from a repository".to_string(), |path| format!("from {path}"))
+    )]
+    ParentReadApart {
+        /// The parent's coordinates as its `<parent>` writes them.
+        parent: String,
+        /// Root-relative path of the module whose lineage reads it.
+        module: String,
+        /// Root-relative path of the file raeva reads it from.
+        local: String,
+        /// Root-relative path of the module whose lineage read it first.
+        first_module: String,
+        /// The file that read came from, `None` for a repository.
+        first_local: Option<Box<str>>,
+    },
     /// `<modules>` lead back to a POM that is still being visited.
     #[error("aggregation cycle detected: {}", path_cycle(.cycle))]
     AggregationCycle {
@@ -1202,18 +1298,11 @@ impl Scanner {
         let pom_path = normalized_relative_pom(&self.root, canonical_pom);
         let bytes = read_project_input(canonical_pom)?;
         let mut pom = (self.parents.parsed())
-            .parse_project(&rv_maven_types::BlobId::from_bytes(&bytes), &bytes)
-            .map(Arc::unwrap_or_clone)
+            .checked_project(&bytes)
             .map_err(|source| WorkspaceError::InvalidPom {
                 path: pom_path.clone(),
                 source,
             })?;
-        rv_maven_model::check_project_pom(&bytes, None).map_err(|source| {
-            WorkspaceError::InvalidPom {
-                path: pom_path.clone(),
-                source,
-            }
-        })?;
         let path = canonical_pom.to_path_buf();
         pom.set_provenance(if root {
             Provenance::RootProject { path }
@@ -1258,6 +1347,12 @@ impl Scanner {
                     })
                     .flatten();
                 let profile = profile.map(|profile| profile.id.as_str());
+                if descriptor.has_unread_parent && entry.contains("${") {
+                    return Err(WorkspaceError::UnreadModuleProperty {
+                        module: entry.trim().to_string(),
+                        declaring_pom: pom_path.clone(),
+                    });
+                }
                 resolve_module(&self.root, canonical_pom, entry, profile)
             })
             .collect();
@@ -2419,6 +2514,224 @@ mod tests {
         );
     }
 
+    /// A `<module>` entry that keeps a `${...}` while its POM has a parent
+    /// outside the checkout is refused, in `<modules>`, in an active
+    /// profile's, or through a local parent whose own parent is outside:
+    /// Maven reads that parent first, and it may define the property. Without
+    /// such a parent the entry is a missing module, as it is for Maven, and a
+    /// property the checkout defines fills it in.
+    #[test]
+    fn module_entry_reading_a_property_of_an_unread_parent_is_refused() {
+        let parent = |artifact: &str, relative: &str| {
+            format!(
+                "<parent><groupId>org.test</groupId><artifactId>{artifact}</artifactId>\
+                 <version>1</version><relativePath>{relative}</relativePath></parent>"
+            )
+        };
+        let modules = "<modules><module>${service.dir}</module></modules>";
+        let defined = "<properties><service.dir>services/api</service.dir></properties>";
+        let in_profile = format!(
+            "<profiles><profile><id>p</id><activation><activeByDefault>true</activeByDefault>\
+             </activation>{modules}</profile></profiles>"
+        );
+        let local = format!(
+            "<project><modelVersion>4.0.0</modelVersion>{}<artifactId>base</artifactId>\
+             <version>1</version><packaging>pom</packaging></project>",
+            parent("gp", "")
+        );
+        let local_defining = format!(
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.test</groupId>\
+             <artifactId>base</artifactId><version>1</version><packaging>pom</packaging>\
+             {defined}</project>"
+        );
+        let unread = parent("base", "");
+        let through_local = parent("base", "b/pom.xml");
+        let cases: [(&str, &str, Option<&str>); 6] = [
+            (&unread, modules, None),
+            (&unread, &in_profile, None),
+            (&through_local, modules, Some(&local)),
+            ("<groupId>org.test</groupId>", modules, None),
+            (&unread, &format!("{defined}{modules}"), None),
+            (&through_local, modules, Some(&local_defining)),
+        ];
+        for (index, (parent, body, base)) in cases.into_iter().enumerate() {
+            let temp = tempfile::tempdir().expect("tempdir");
+            fs::write(
+                temp.path().join("pom.xml"),
+                format!(
+                    "<project><modelVersion>4.0.0</modelVersion>{parent}<artifactId>reactor\
+                     </artifactId><version>1</version><packaging>pom</packaging>{body}</project>"
+                ),
+            )
+            .expect("write pom.xml");
+            if let Some(base) = base {
+                fs::create_dir_all(temp.path().join("b")).expect("create b");
+                fs::write(temp.path().join("b/pom.xml"), base).expect("write b/pom.xml");
+            }
+            write_pom(&temp.path().join("services/api"), "api", &[]);
+            let discovered = Workspace::discover(temp.path());
+            match index {
+                0..=2 => assert!(
+                    matches!(&discovered, Err(WorkspaceError::UnreadModuleProperty {
+                        module, declaring_pom }) if module == "${service.dir}"
+                            && declaring_pom == "pom.xml"),
+                    "{index}: {:?}",
+                    discovered.map(|_| ())
+                ),
+                3 => assert!(
+                    matches!(&discovered, Err(WorkspaceError::MissingModule { module, .. })
+                        if module == "${service.dir}"),
+                    "{index}: {:?}",
+                    discovered.map(|_| ())
+                ),
+                _ => {
+                    let workspace = discovered.expect("discover");
+                    assert_eq!(
+                        module_artifacts(&workspace),
+                        [("pom.xml", "reactor"), ("services/api/pom.xml", "api")],
+                        "{index}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Maven keeps each parent it reads by its coordinates, in the order it
+    /// builds the projects: a parent one project read from a repository is
+    /// that copy for a later project whose `<relativePath>` names a file, as
+    /// is one read from another file. Maven 3.9.16 and 3.10.2 give the later
+    /// project the repository's parent in each refused layout, and the file
+    /// in each discovered one.
+    #[test]
+    fn a_parent_maven_reads_from_elsewhere_for_a_later_module_is_refused() {
+        let project = |parent: &str, artifact: &str, own: &str| {
+            format!(
+                "<project><modelVersion>4.0.0</modelVersion>{parent}<groupId>org.test</groupId>\
+                 <artifactId>{artifact}</artifactId><version>1</version>\
+                 <packaging>pom</packaging>{own}</project>"
+            )
+        };
+        let parent = |artifact: &str, relative: &str| {
+            format!(
+                "<parent><groupId>org.test</groupId><artifactId>{artifact}</artifactId>\
+                 <version>1</version><relativePath>{relative}</relativePath></parent>"
+            )
+        };
+        let modules = |names: &[&str]| -> String {
+            let entries: String = (names.iter())
+                .map(|name| format!("<module>{name}</module>"))
+                .collect();
+            format!("<modules>{entries}</modules>")
+        };
+        let base = project("", "base", "");
+        let local = parent("base", "../local-base/pom.xml");
+        let remote = parent("base", "");
+        // Each layout: the root's `<parent>`, its modules, the POMs, and the
+        // refusal as (module, file, first module, first file).
+        type Layout<'a> = (
+            String,
+            &'a [&'a str],
+            Vec<(&'a str, String)>,
+            Option<(&'a str, &'a str, &'a str, Option<&'a str>)>,
+        );
+        let layouts: Vec<Layout<'_>> = vec![
+            (
+                String::new(),
+                &["pub", "ws"],
+                vec![("pub", remote.clone()), ("ws", local.clone())],
+                Some(("ws/pom.xml", "local-base/pom.xml", "pub/pom.xml", None)),
+            ),
+            (
+                String::new(),
+                &["ws", "pub"],
+                vec![("pub", remote.clone()), ("ws", local.clone())],
+                None,
+            ),
+            (
+                String::new(),
+                &["wa", "pub", "wb"],
+                vec![
+                    ("wa", local.clone()),
+                    ("pub", remote.clone()),
+                    ("wb", local.clone()),
+                ],
+                None,
+            ),
+            (
+                String::new(),
+                &["wa", "wb"],
+                vec![
+                    ("wa", local.clone()),
+                    ("wb", parent("base", "../base-b/pom.xml")),
+                ],
+                Some((
+                    "wb/pom.xml",
+                    "base-b/pom.xml",
+                    "wa/pom.xml",
+                    Some("local-base/pom.xml"),
+                )),
+            ),
+            (
+                remote.clone(),
+                &["ws"],
+                vec![("ws", local.clone())],
+                Some(("ws/pom.xml", "local-base/pom.xml", "pom.xml", None)),
+            ),
+            (
+                String::new(),
+                &["sub", "ws"],
+                vec![("sub/pub", remote.clone()), ("ws", local.clone())],
+                Some(("ws/pom.xml", "local-base/pom.xml", "sub/pub/pom.xml", None)),
+            ),
+            (
+                String::new(),
+                &["ws", "sub"],
+                vec![("sub/pub", remote.clone()), ("ws", local.clone())],
+                None,
+            ),
+            // The parent a local parent names, read from a repository first.
+            (
+                String::new(),
+                &["mid", "ws"],
+                vec![
+                    ("mid", parent("via", "../via/pom.xml")),
+                    ("ws", local.clone()),
+                ],
+                Some(("ws/pom.xml", "local-base/pom.xml", "mid/pom.xml", None)),
+            ),
+        ];
+        for (index, (root_parent, listed, poms, refused)) in layouts.into_iter().enumerate() {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let root = temp.path();
+            let write = |path: &str, text: &str| {
+                let file = root.join(path);
+                fs::create_dir_all(file.parent().expect("a directory")).expect("create directory");
+                fs::write(file, text).expect("write POM");
+            };
+            write("pom.xml", &project(&root_parent, "agg", &modules(listed)));
+            write("sub/pom.xml", &project("", "sub", &modules(&["pub"])));
+            write("local-base/pom.xml", &base);
+            write("base-b/pom.xml", &base);
+            write("via/pom.xml", &project(&remote, "via", ""));
+            for (dir, parent) in poms {
+                let artifact = dir.rsplit('/').next().expect("a name");
+                write(&format!("{dir}/pom.xml"), &project(&parent, artifact, ""));
+            }
+            let discovered = Workspace::discover(root);
+            match refused {
+                Some((module, local, first_module, first_local)) => assert!(
+                    matches!(&discovered, Err(WorkspaceError::ParentReadApart {
+                        parent, module: m, local: l, first_module: f, first_local: fl
+                    }) if parent == "org.test:base:1" && m == module && l == local
+                        && f == first_module && fl.as_deref() == first_local),
+                    "{index}: {:?}",
+                    discovered.map(|_| ())
+                ),
+                None => assert!(discovered.is_ok(), "{index}: {:?}", discovered.map(|_| ())),
+            }
+        }
+    }
+
     /// Outside Windows a trailing dot is part of the name, as it is for Maven.
     #[cfg(not(windows))]
     #[test]
@@ -2515,7 +2828,8 @@ mod tests {
         };
         write(
             &outer.join("pom.xml"),
-            "<groupId>g</groupId><artifactId>outer</artifactId><version>1</version>",
+            "<groupId>g</groupId><artifactId>outer</artifactId><version>1</version>\
+             <packaging>pom</packaging>",
         );
         let root_pom = |profile_module: &str| {
             format!(
@@ -2701,7 +3015,7 @@ mod tests {
                     matches!(error, WorkspaceError::InvalidMavenConfig { .. })
                         && error
                             .to_string()
-                            .contains("Unrecognized maven.config file entries: [  -Drevision=1]")
+                            .contains("Unrecognized maven.config file entries: [  <value>]")
                 },
             ),
         ];

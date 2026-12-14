@@ -689,9 +689,19 @@ fn a_busy_answer_to_a_pom_read_ahead_leaves_the_walk_alone() {
         let what = format!("{status} {retry_after:?} {walk_busy} {busy_sidecar:?}");
         let (files, _first, _log) = profile_shifted(false);
         let poms = Arc::clone(&files);
+        // Measure the gap at the repository. Process startup and committing
+        // files to the local store can each take seconds on a busy disk.
+        let (sent, elapsed) = std::sync::mpsc::channel();
+        let first_busy = std::sync::OnceLock::new();
         let server = answering(&files, move |path, before| {
             let (a, c1) = (file("a", "1", "pom"), file("c", "1", "pom"));
+            if path == file("c", "2", "jar")
+                && let Some(start) = first_busy.get()
+            {
+                sent.send(Instant::elapsed(start)).unwrap();
+            }
             let busy = || {
+                first_busy.get_or_init(Instant::now);
                 let busy = Response::new(status, "").delayed(Duration::from_millis(guess_delay));
                 match retry_after {
                     Some(seconds) => busy.header("Retry-After", seconds),
@@ -733,10 +743,11 @@ fn a_busy_answer_to_a_pom_read_ahead_leaves_the_walk_alone() {
         let url = format!("http://{}/", server.addr());
         let project = project(&url, &["a"]);
         let home = TempDir::new().unwrap();
-        let started = Instant::now();
         let output = run_raeva(project.path(), home.path(), &["sync"]);
-        let took = started.elapsed();
         assert_success(&output, &what);
+        let took = elapsed
+            .try_recv()
+            .expect("no jar request after busy answer");
         let said = String::from_utf8_lossy(&output.stderr);
         let asked: Vec<String> = (server.requests().iter())
             .map(|request| request.path.clone())

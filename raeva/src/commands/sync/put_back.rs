@@ -34,24 +34,65 @@ fn known(known: &Mutex<Known>) -> MutexGuard<'_, Known> {
 }
 
 /// How a put-back left raeva.lock.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Restored {
     /// It held what the sync found.
     Unchanged,
     /// It held what the sync wrote, and holds what it found again.
     Back,
-    /// It holds something else, which stays, or could not be put back.
-    Other,
+    /// It holds bytes neither the sync found nor wrote, which stay.
+    Changed,
+    /// It may still hold what the sync wrote, for the reason given.
+    Left(String),
+}
+
+/// How long a put-back waits for another raeva sync of the project to let
+/// go of raeva.lock: as long as a sync waits to take it.
+const GUARD_WAIT: Duration = Duration::from_secs(60);
+
+/// What a [`PutBack`] shares with the put-back the signal watcher runs.
+struct Shared {
+    known: Mutex<Known>,
+    /// Held while a put-back runs and says how it left raeva.lock, and true
+    /// once one has: the drop and the watcher may both start one, and the
+    /// second waits for the first and does nothing.
+    done: Mutex<bool>,
+    lock_path: PathBuf,
+    cache_dir: PathBuf,
+    project_root: PathBuf,
+}
+
+impl Shared {
+    /// Put raeva.lock back unless a put-back ran, waiting for the lockfile
+    /// guard at most [`GUARD_WAIT`], and `say` how that left raeva.lock
+    /// before another caller goes on.
+    fn put_back_once(&self, on_wait: impl FnOnce(), say: impl FnOnce(String)) {
+        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        if *done {
+            return;
+        }
+        let (path, cache) = (&self.lock_path, &self.cache_dir);
+        let restored = guarded_put_back(
+            &self.known,
+            path,
+            cache,
+            &self.project_root,
+            GUARD_WAIT,
+            on_wait,
+        );
+        *done = true;
+        let found = known(&self.known).found.clone();
+        if let Some(note) = note(&restored, found.as_ref(), path, cache) {
+            say(note);
+        }
+    }
 }
 
 /// raeva.lock as a sync found it, owed until kept: put back on drop, also
 /// by the signal watcher, over bytes the sync wrote, unless something else
 /// changed it meanwhile.
 pub(super) struct PutBack {
-    known: Arc<Mutex<Known>>,
-    lock_path: PathBuf,
-    cache_dir: PathBuf,
-    project_root: PathBuf,
+    shared: Arc<Shared>,
     output: Output,
     owed: Option<Owed>,
 }
@@ -59,25 +100,23 @@ pub(super) struct PutBack {
 impl PutBack {
     /// Owed from before the sync reads raeva.lock.
     pub(super) fn new(config: &Config, project_root: &Path, output: &Output) -> Self {
-        let known = Arc::new(Mutex::new(Known::default()));
-        let (lock_path, cache_dir) = (config.lock_path.clone(), config.paths.cache_dir.clone());
+        let shared = Arc::new(Shared {
+            known: Mutex::new(Known::default()),
+            done: Mutex::new(false),
+            lock_path: config.lock_path.clone(),
+            cache_dir: config.paths.cache_dir.clone(),
+            project_root: project_root.to_path_buf(),
+        });
         let owed = {
-            let known = known.clone();
-            let (path, cache, root) = (
-                lock_path.clone(),
-                cache_dir.clone(),
-                project_root.to_path_buf(),
-            );
+            let shared = shared.clone();
             crate::restore::owe(move || {
-                let wait = Duration::from_secs(5);
-                note(guarded_put_back(&known, &path, &cache, &root, wait, || {}))
+                let mut said = None;
+                shared.put_back_once(|| {}, |note| said = Some(note));
+                said
             })
         };
         Self {
-            known,
-            lock_path,
-            cache_dir,
-            project_root: project_root.to_path_buf(),
+            shared,
             output: output.clone(),
             owed: Some(owed),
         }
@@ -87,10 +126,10 @@ impl PutBack {
     /// process holds until the result drops.
     pub(super) fn find(&self) -> Guarded<'_> {
         let guarded = self.guarded();
-        let mut known = known(&self.known);
+        let mut known = known(&self.shared.known);
         if known.found.is_none() {
             // One that cannot be read is no state to put back.
-            known.found = read(&self.lock_path).ok();
+            known.found = read(&self.shared.lock_path).ok();
         }
         guarded
     }
@@ -98,28 +137,28 @@ impl PutBack {
     /// Note that this process holds the lockfile guard until the result
     /// drops, which it must do before the guard does.
     pub(super) fn guarded(&self) -> Guarded<'_> {
-        known(&self.known).guarded = true;
-        Guarded(&self.known)
+        known(&self.shared.known).guarded = true;
+        Guarded(&self.shared.known)
     }
 
     /// raeva.lock as the sync found it, if there was one.
     pub(super) fn found(&self) -> Option<Vec<u8>> {
-        known(&self.known).found.clone().flatten()
+        known(&self.shared.known).found.clone().flatten()
     }
 
     /// Write `text` to raeva.lock with `write`, noted first as the sync's
     /// own, so that a put-back meanwhile waits for the write and takes it
     /// back. Once one ran, nothing is written.
-    pub(super) fn write(&self, text: Vec<u8>, write: impl FnOnce() -> Result<()>) -> Result<()> {
-        let mut known = known(&self.known);
+    pub(super) fn write(&self, text: &[u8], write: impl FnOnce() -> Result<()>) -> Result<()> {
+        let mut known = known(&self.shared.known);
         if known.put_back {
             return Err(CliError::Message(
                 "raeva.lock was put back as this sync found it, so the sync writes it no more"
                     .to_string(),
             ));
         }
-        if !known.written.contains(&text) {
-            known.written.push(text);
+        if !known.written.iter().any(|bytes| bytes == text) {
+            known.written.push(text.to_vec());
         }
         write()
     }
@@ -130,10 +169,15 @@ impl PutBack {
         let Some(owed) = self.owed.take() else {
             return Ok(false);
         };
-        known(&self.known).guarded = true;
-        let restored = owed.discharge(|| put_back(&mut known(&self.known), &self.lock_path));
-        known(&self.known).guarded = false;
-        Ok(restored? != Restored::Other)
+        let shared = &self.shared;
+        known(&shared.known).guarded = true;
+        let restored = owed.discharge(|| {
+            let mut done = shared.done.lock().unwrap_or_else(PoisonError::into_inner);
+            *done = true;
+            put_back(&mut known(&shared.known), &shared.lock_path)
+        });
+        known(&shared.known).guarded = false;
+        Ok(matches!(restored?, Restored::Unchanged | Restored::Back))
     }
 
     /// The sync completed: raeva.lock stays as it wrote it, once the debt
@@ -148,21 +192,13 @@ impl Drop for PutBack {
         let Some(owed) = self.owed.take() else {
             return;
         };
-        // As a failed trace waits, before the process exits.
         let output = &self.output;
-        let restored = owed.discharge(|| {
-            guarded_put_back(
-                &self.known,
-                &self.lock_path,
-                &self.cache_dir,
-                &self.project_root,
-                Duration::from_secs(60),
+        owed.discharge(|| {
+            self.shared.put_back_once(
                 || output.step("Waiting for another raeva sync of this project to finish..."),
-            )
+                |note| output.note(&note),
+            );
         });
-        if let Some(note) = note(restored) {
-            output.note(note);
-        }
     }
 }
 
@@ -198,10 +234,21 @@ fn guarded_put_back(
         true => None,
         false => match LockfileGuard::acquire(cache, root, wait, on_wait) {
             Ok(guard) => Some(guard),
-            Err(_) => return Restored::Other,
+            Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+                return Restored::Left(format!(
+                    "another raeva sync of this project held raeva.lock for {} s",
+                    wait.as_secs()
+                ));
+            }
+            Err(err) => {
+                return Restored::Left(format!(
+                    "raeva could not wait for another raeva sync of this project ({err})"
+                ));
+            }
         },
     };
-    let restored = put_back(&mut known(known_), path).unwrap_or(Restored::Other);
+    let restored = (put_back(&mut known(known_), path))
+        .unwrap_or_else(|err| Restored::Left(format!("raeva could not write it ({err})")));
     drop(guard);
     restored
 }
@@ -214,14 +261,15 @@ fn put_back(known: &mut Known, path: &Path) -> Result<Restored> {
     let Some(found) = &known.found else {
         return Ok(Restored::Unchanged);
     };
-    let Ok(now) = read(path) else {
-        return Ok(Restored::Other);
+    let now = match read(path) {
+        Ok(now) => now,
+        Err(err) => return Ok(Restored::Left(format!("raeva could not read it ({err})"))),
     };
     if now == *found {
         return Ok(Restored::Unchanged);
     }
     if !(now.as_ref()).is_some_and(|now| known.written.contains(now)) {
-        return Ok(Restored::Other);
+        return Ok(Restored::Changed);
     }
     match found {
         Some(found) => crate::commands::util::write_atomic(path, found)?,
@@ -252,16 +300,64 @@ fn read(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-/// What a put-back that left raeva.lock `restored` says.
-fn note(restored: Restored) -> Option<&'static str> {
-    match restored {
-        Restored::Unchanged => None,
-        Restored::Back => Some("raeva.lock is as it was before this sync"),
-        Restored::Other => Some(
-            "raeva.lock may not be as this sync found it: something else changed it meanwhile, \
-             or raeva could not put it back",
+/// What a put-back that left raeva.lock at `path` `restored` says, where
+/// the sync `found` it as given. One that could not put it back saves what
+/// the sync found under `cache`, and says how to put that back.
+fn note(
+    restored: &Restored,
+    found: Option<&Option<Vec<u8>>>,
+    path: &Path,
+    cache: &Path,
+) -> Option<String> {
+    let why = match restored {
+        Restored::Unchanged => return None,
+        Restored::Back => return Some("raeva.lock is as it was before this sync".to_string()),
+        Restored::Changed => {
+            return Some(
+                "raeva.lock stays as it is: something other than this sync changed it meanwhile"
+                    .to_string(),
+            );
+        }
+        Restored::Left(why) => why,
+    };
+    let word =
+        |path: &Path| crate::commands::util::path_word(path, crate::commands::util::Shell::HERE);
+    let after = "once no other raeva runs in this project";
+    let how = match found {
+        Some(Some(found)) => match save_found(cache, found) {
+            Ok(saved) => format!(
+                "The raeva.lock it found is saved: {after}, put it back with 'cp {} {}'",
+                word(&saved),
+                word(path)
+            ),
+            Err(_) => format!(
+                "{after}, write it for the project as it is with '{}'",
+                crate::output::command_line("sync")
+            ),
+        },
+        Some(None) => format!(
+            "There was none before it: {after}, remove it with 'rm {}'",
+            word(path)
         ),
-    }
+        None => String::new(),
+    };
+    Some(format!(
+        "{} may still hold what this stopped sync wrote, not what it found: {why}. {how}",
+        path.display()
+    ))
+}
+
+/// Save `found`, raeva.lock as a sync found it, under `cache`, and return
+/// where.
+fn save_found(cache: &Path, found: &[u8]) -> Result<PathBuf> {
+    let dir = cache.join("put-back");
+    std::fs::create_dir_all(&dir).map_err(CliError::io_at(&dir))?;
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let saved = dir.join(format!("raeva.lock-{at}-{}", std::process::id()));
+    crate::commands::util::write_atomic(&saved, found)?;
+    Ok(saved)
 }
 
 #[cfg(test)]
@@ -297,7 +393,7 @@ mod tests {
         let put_back = PutBack::new(config, root, output);
         drop(put_back.find());
         let write = || std::fs::write(path, on_disk).map_err(CliError::io_at(path));
-        put_back.write(b"written".to_vec(), write).unwrap();
+        put_back.write(b"written", write).unwrap();
         put_back
     }
 
@@ -333,11 +429,11 @@ mod tests {
         let guarded = put_back.guarded();
         let wait = Duration::from_secs(5);
         let started = std::time::Instant::now();
-        let restored = guarded_put_back(&put_back.known, path, cache, root, wait, || {});
+        let restored = guarded_put_back(&put_back.shared.known, path, cache, root, wait, || {});
         assert!(restored == Restored::Back && started.elapsed() < Duration::from_secs(1));
         assert_eq!(std::fs::read_to_string(path).unwrap(), "found");
         let write = || std::fs::write(path, "written").map_err(CliError::io_at(path));
-        assert!(put_back.write(b"written".to_vec(), write).is_err());
+        assert!(put_back.write(b"written", write).is_err());
         assert_eq!(std::fs::read_to_string(path).unwrap(), "found");
         drop(guarded);
         drop((guard, put_back));
@@ -363,16 +459,17 @@ mod tests {
         let put_back = written(&config, root, &output, Some("found"), "written");
         let guard = LockfileGuard::acquire(cache, root, Duration::from_secs(1), || {}).unwrap();
         let waiting = {
-            let (known, path) = (put_back.known.clone(), path.clone());
+            let (shared, path) = (put_back.shared.clone(), path.clone());
             let (cache, root) = (cache.clone(), root.to_path_buf());
             std::thread::spawn(move || {
-                guarded_put_back(&known, &path, &cache, &root, Duration::from_secs(3), || {})
+                let wait = Duration::from_secs(3);
+                guarded_put_back(&shared.known, &path, &cache, &root, wait, || {})
             })
         };
         std::thread::sleep(Duration::from_millis(300));
         let started = std::time::Instant::now();
         let write = || std::fs::write(path, "written").map_err(CliError::io_at(path));
-        put_back.write(b"written".to_vec(), write).unwrap();
+        put_back.write(b"written", write).unwrap();
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "{:?}",
@@ -396,11 +493,89 @@ mod tests {
             // Root reads anyway.
             return;
         }
-        let restored = super::put_back(&mut known(&put_back.known), path);
-        let restored = restored.unwrap_or(Restored::Other);
+        let restored = super::put_back(&mut known(&put_back.shared.known), path);
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(restored == Restored::Other);
+        assert!(matches!(restored, Ok(Restored::Left(_))));
         assert!(path.exists());
+    }
+
+    /// A put-back the drop and the signal watcher both start while another
+    /// process holds the lockfile guard runs once, past a second, and says
+    /// how it left raeva.lock once.
+    #[test]
+    fn a_put_back_started_twice_runs_and_says_so_once() {
+        let (project, config, output) = project();
+        let (path, root) = (&config.lock_path, project.path());
+        let cache = &config.paths.cache_dir;
+        let put_back = written(&config, root, &output, Some("found"), "written");
+        let guard = LockfileGuard::acquire(cache, root, Duration::from_secs(1), || {}).unwrap();
+        let said = Arc::new(Mutex::new(Vec::new()));
+        let starts: Vec<_> = (0..2)
+            .map(|_| {
+                let (shared, said) = (put_back.shared.clone(), said.clone());
+                std::thread::spawn(move || {
+                    let say = |note| said.lock().unwrap().push(note);
+                    shared.put_back_once(|| {}, say);
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_millis(1500));
+        drop(guard);
+        for start in starts {
+            start.join().unwrap();
+        }
+        assert_eq!(
+            *said.lock().unwrap(),
+            ["raeva.lock is as it was before this sync"]
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "found");
+    }
+
+    /// A put-back that cannot take the lockfile guard in time leaves what
+    /// the sync wrote, saves what it found, and says which file holds what
+    /// and how to put it back; with no raeva.lock found, how to remove it.
+    #[test]
+    fn a_put_back_that_cannot_wait_longer_says_how_to_put_the_lock_back() {
+        let (project, config, output) = project();
+        let (path, root) = (&config.lock_path, project.path());
+        let cache = &config.paths.cache_dir;
+        for found in [Some("found"), None] {
+            let put_back = written(&config, root, &output, found, "written");
+            let guard = LockfileGuard::acquire(cache, root, Duration::from_secs(1), || {}).unwrap();
+            let wait = Duration::from_secs(1);
+            let state = &put_back.shared.known;
+            let restored = guarded_put_back(state, path, cache, root, wait, || {});
+            assert!(matches!(&restored, Restored::Left(why) if why.contains("held raeva.lock")));
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "written");
+            let found_ = known(state).found.clone();
+            let note = note(&restored, found_.as_ref(), path, cache).unwrap();
+            assert!(
+                note.starts_with(&format!(
+                    "{} may still hold what this stopped sync wrote",
+                    path.display()
+                )),
+                "{note}"
+            );
+            match found {
+                Some(found) => {
+                    let saved = std::fs::read_dir(cache.join("put-back")).unwrap();
+                    let saved = saved.map(|entry| entry.unwrap().path()).collect::<Vec<_>>();
+                    assert_eq!(saved.len(), 1);
+                    assert_eq!(std::fs::read_to_string(&saved[0]).unwrap(), found);
+                    let cp = format!(
+                        "'cp {} {}'",
+                        crate::commands::util::path_word(
+                            &saved[0],
+                            crate::commands::util::Shell::HERE
+                        ),
+                        crate::commands::util::path_word(path, crate::commands::util::Shell::HERE)
+                    );
+                    assert!(note.contains(&cp), "{note}");
+                }
+                None => assert!(note.contains("There was none before it"), "{note}"),
+            }
+            drop((guard, put_back));
+        }
     }
 
     /// A put-back of a sync that wrote nothing returns at once, though
@@ -416,7 +591,7 @@ mod tests {
         let guard = LockfileGuard::acquire(cache, root, Duration::from_secs(1), || {}).unwrap();
         let started = std::time::Instant::now();
         let wait = Duration::from_secs(3);
-        let restored = guarded_put_back(&put_back.known, path, cache, root, wait, || {});
+        let restored = guarded_put_back(&put_back.shared.known, path, cache, root, wait, || {});
         drop(put_back);
         assert!(restored == Restored::Unchanged);
         assert!(

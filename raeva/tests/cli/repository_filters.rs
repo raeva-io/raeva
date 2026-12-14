@@ -324,6 +324,8 @@ fn each_platform_reads_the_filter_rules_its_architecture_names() {
             &[
                 "export-m2",
                 "--with-sources",
+                "--platform",
+                "linux-aarch64",
                 "--m2-path",
                 m2.to_str().unwrap(),
             ],

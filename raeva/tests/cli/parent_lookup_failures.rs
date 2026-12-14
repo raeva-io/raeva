@@ -208,7 +208,7 @@ fn a_parent_in_a_file_repository_a_dependency_declares_is_not_searched() {
     let pom = LIB_POM.replace(
         "<artifactId>lib</artifactId>",
         &format!(
-            "<artifactId>lib</artifactId><repositories><repository><id>local</id>\
+            "<artifactId>lib</artifactId><repositories><repository><id>here</id>\
              <url>file://{}/</url></repository></repositories>",
             local.path().display()
         ),

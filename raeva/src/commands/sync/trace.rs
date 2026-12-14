@@ -397,54 +397,56 @@ enum Failure {
     Plugin,
     Pom,
     Refused,
+    RateLimited,
 }
 
 /// What Maven's line about a file a repository did not give starts with.
 const TRANSFER: &[u8] = b"Could not transfer ";
 
 impl Failure {
-    const ALL: [Self; 4] = [Self::Jvm, Self::Plugin, Self::Pom, Self::Refused];
-
-    fn shown_by(self, line: &[u8]) -> bool {
+    fn collect(line: &[u8], failures: &mut BTreeSet<Self>) {
         let starts = |prefix: &str| line.starts_with(prefix.as_bytes());
         let holds = |text: &str| (line.windows(text.len())).any(|part| part == text.as_bytes());
-        match self {
-            // A JVM the build forks prints the same lines, so it is "a JVM".
-            Self::Jvm => {
-                starts("Error: Could not create the Java Virtual Machine")
-                    || starts("Error occurred during initialization of VM")
+        // A JVM the build forks prints the same lines, so it is "a JVM".
+        if starts("Error: Could not create the Java Virtual Machine")
+            || starts("Error occurred during initialization of VM")
+        {
+            failures.insert(Self::Jvm);
+        }
+        if starts("[ERROR] Plugin ") && holds(" or one of its dependencies could not be resolved") {
+            failures.insert(Self::Plugin);
+        }
+        if (starts("[ERROR] ") || starts("[FATAL] "))
+            && (holds("The build could not read ")
+                || holds("Non-resolvable parent POM")
+                || holds("Non-readable POM"))
+        {
+            failures.insert(Self::Pom);
+        }
+        let Some(at) = line
+            .windows(TRANSFER.len())
+            .position(|part| part == TRANSFER)
+        else {
+            return;
+        };
+        // Maven 3.9, 3.10 and Wagon spell the status differently.
+        let rest = &line[at + TRANSFER.len()..];
+        for spelling in ["status code: ", "HTTP Status: ", "status: "] {
+            let Some(start) = rest
+                .windows(spelling.len())
+                .position(|part| part == spelling.as_bytes())
+            else {
+                continue;
+            };
+            let code = &rest[start + spelling.len()..];
+            if code.get(3).is_some_and(u8::is_ascii_digit) {
+                continue;
             }
-            Self::Plugin => {
-                starts("[ERROR] Plugin ")
-                    && holds(" or one of its dependencies could not be resolved")
-            }
-            Self::Pom => {
-                (starts("[ERROR] ") || starts("[FATAL] "))
-                    && (holds("The build could not read ")
-                        || holds("Non-resolvable parent POM")
-                        || holds("Non-readable POM"))
-            }
-            // Maven's "Could not transfer ..." line ends "status code: 401" on
-            // 3.9's default transport, "HTTP Status: 401" on 3.10's and
-            // "status: 401 Unauthorized" on wagon's.
-            Self::Refused => {
-                let Some(at) = (line.windows(TRANSFER.len())).position(|part| part == TRANSFER)
-                else {
-                    return false;
-                };
-                let rest = &line[at + TRANSFER.len()..];
-                ["status code: ", "HTTP Status: ", "status: "]
-                    .iter()
-                    .any(|spelling| {
-                        ["401", "403"].iter().any(|code| {
-                            let text = [spelling.as_bytes(), code.as_bytes()].concat();
-                            (rest.windows(text.len()).enumerate()).any(|(at, part)| {
-                                part == text.as_slice()
-                                    && !(rest.get(at + text.len())).is_some_and(u8::is_ascii_digit)
-                            })
-                        })
-                    })
-            }
+            match code.get(..3) {
+                Some(b"401" | b"403") => failures.insert(Self::Refused),
+                Some(b"429") => failures.insert(Self::RateLimited),
+                _ => continue,
+            };
         }
     }
 
@@ -454,6 +456,7 @@ impl Failure {
             Self::Plugin => "a plugin could not be resolved",
             Self::Pom => "a POM could not be read or built",
             Self::Refused => "a repository refused access (401 or 403)",
+            Self::RateLimited => "Maven hit a repository rate limit (429)",
         }
     }
 }
@@ -495,11 +498,7 @@ impl Seen {
             self.unknown_hardening |= holds(b"Unrecognized VM option 'UseBASE64Intrinsics'");
             self.no_jvm |= holds(b"Could not create the Java Virtual Machine");
         }
-        for failure in Failure::ALL {
-            if failure.shown_by(line) {
-                self.failures.insert(failure);
-            }
-        }
+        Failure::collect(line, &mut self.failures);
         if self.failed.is_none() {
             self.failed = failed(line, known);
         }
@@ -651,45 +650,35 @@ pub(crate) fn traces_hold(config: &Config, tables: &PluginTables) -> bool {
     }
 }
 
-/// Whether `entries` for this machine's OS and architecture hold one trace,
-/// of the build `config` names: a conflicted lock regenerated may keep a
-/// stale trace beside it on another JDK.
-pub(crate) fn traced_here<'a>(
-    config: &Config,
-    entries: impl IntoIterator<Item = &'a LockPlatform>,
-) -> Result<bool> {
-    let host = rv_lock::Platform::current()?.os_arch();
-    Ok(traced_on(config, entries, &host))
+/// Whether this machine's section among `entries` holds a trace of the
+/// build `config` names; false where none of them is this machine's.
+pub(crate) fn traced_here(config: &Config, entries: &[LockPlatform]) -> Result<bool> {
+    let host_jdk = config.host().named_java_version();
+    let here =
+        crate::commands::util::host_section(entries.iter().map(|entry| &entry.platform), host_jdk)?;
+    Ok(here.is_some_and(|at| traced(config, &entries[at])))
 }
 
-/// [`traced_here`] for the OS and architecture `os_arch`.
-pub(crate) fn traced_on<'a>(
-    config: &Config,
-    entries: impl IntoIterator<Item = &'a LockPlatform>,
-    os_arch: &str,
-) -> bool {
-    let mut traced = (entries.into_iter())
-        .filter(|entry| entry.platform.os_arch() == os_arch)
-        .filter_map(|entry| entry.plugins.as_ref())
-        .flat_map(|tables| {
-            (tables.sets.iter())
-                .filter(|set| set.role == PluginRole::Record)
-                .map(move |set| (tables, set))
-        });
+/// Whether `entry`, one section, holds one trace, of the build `config`
+/// names: the build runs on the section's JDK, so each section has its own.
+pub(crate) fn traced(config: &Config, entry: &LockPlatform) -> bool {
+    let Some(tables) = &entry.plugins else {
+        return false;
+    };
+    let mut traced = (tables.sets.iter()).filter(|set| set.role == PluginRole::Record);
     match (traced.next(), traced.next()) {
-        (Some((tables, set)), None) => trace_key(config, tables).as_deref() == Some(&set.key),
+        (Some(set), None) => trace_key(config, tables).as_deref() == Some(&set.key),
         _ => false,
     }
 }
 
 /// Run the build raeva.toml names and add what it read to the plugin
-/// tables, on the platform of this machine's OS, architecture and JDK, or
-/// its first of this OS and architecture. Only a plain online sync calls
-/// this: the build runs the project's code. A file raeva.lock pins, such as
-/// one of the trace this replaces, keeps its bytes unless `update`. On
-/// failure, raeva.lock gets back the bytes it held before the sync
-/// (`put_back`), unless another write changed it meanwhile. Returns the
-/// lock it wrote, if it wrote one.
+/// tables of this machine's section: its OS, architecture and JDK. Only a
+/// plain online sync calls this: the build runs the project's code. A file
+/// raeva.lock pins, such as one of the trace this replaces, keeps its bytes
+/// unless `update`. On failure, raeva.lock gets back the bytes it held
+/// before the sync (`put_back`), unless another write changed it meanwhile.
+/// Returns the lock it wrote, if it wrote one.
 pub(super) async fn trace(
     session: &Session,
     config: &Config,
@@ -707,36 +696,10 @@ pub(super) async fn trace(
         store,
     } = start;
     let mode = super::Mode::trace(allow_missing_checksums);
-    // The sync with the options of this one: raeva.toml and raeva.lock are
-    // put back without what its `--build` wrote.
+    // The sync with the options of this one, which `command_line` adds:
+    // raeva.toml and raeva.lock are put back without what its `--build`
+    // wrote.
     let mut words = vec!["sync".to_string()];
-    let given = config.command_line();
-    let shell_word = crate::commands::util::shell_word;
-    words.extend(
-        given
-            .profiles
-            .iter()
-            .map(|ids| shell_word(&format!("-P{ids}"))),
-    );
-    // A `-D` is named, not repeated: any value may hold a secret, as a
-    // URL with a token in its query does.
-    let mut defines: Vec<String> = Vec::new();
-    for define in &given.defines {
-        let name = shell_word(&format!(
-            "-D{}",
-            define.split('=').next().unwrap_or_default()
-        ));
-        if !defines.contains(&name) {
-            defines.push(name);
-        }
-    }
-    for settings in &given.settings {
-        words.push("-s".to_string());
-        words.push(crate::commands::util::path_word(
-            Path::new(settings),
-            cfg!(windows),
-        ));
-    }
     if update {
         words.push("--update".to_string());
     }
@@ -749,23 +712,14 @@ pub(super) async fn trace(
     }
     if !build.is_empty() {
         words.push("--build".to_string());
-        words.extend(
-            build
-                .iter()
-                .map(|target| crate::commands::util::shell_word(target)),
-        );
+        words.extend((build.iter()).map(|target| {
+            crate::commands::util::shell_word(&crate::output::shown::shown_argument(target))
+        }));
     }
     if again {
         words.push("--record".to_string());
     }
-    let command = crate::output::command_line(&words.join(" "));
-    let retry = match defines.is_empty() {
-        true => format!("'{command}' again"),
-        false => format!(
-            "'{command}'\nwith your -D options again: {}",
-            defines.join(", ")
-        ),
-    };
+    let retry = format!("'{}' again", crate::output::command_line(&words.join(" ")));
     let traced = trace_build(
         session, config, &store, &models, mode, update, again, &written, &retry, put_back,
     )
@@ -792,11 +746,23 @@ pub(super) async fn trace(
     }
     match traced? {
         Ended::Recorded(written) => Ok(written),
-        Ended::Failed { failure, rerun } => Err(CliError::Message(format!(
-            "the recorded build failed{failure}, so raeva.lock {held}. raeva does not show or keep \
-             the build's output: to see it, {rerun}. Make the build pass in a clean checkout, where \
-             raeva.toml and raeva.lock may be new files to it, then run {retry}"
-        ))),
+        Ended::Failed { failure, rerun } => {
+            let mirror = if config
+                .mirrors()
+                .iter()
+                .any(|m| !config.settings_mirrors().contains(m))
+            {
+                " Maven ignores mirrors in config.toml. If a download failed, configure the mirror \
+                 in settings.xml and pass that file to raeva with -s."
+            } else {
+                ""
+            };
+            Err(CliError::Message(format!(
+                "the recorded build failed{failure}, so raeva.lock {held}.{mirror} raeva does not show or keep \
+                 the build's output: to see it, {rerun}. Make the build pass in a clean checkout, where \
+                 raeva.toml and raeva.lock may be new files to it, then run {retry}"
+            )))
+        }
     }
 }
 
@@ -851,30 +817,37 @@ async fn trace_build(
     if !again && traced_here(config, &lock.platforms)? {
         return Ok(Ended::Recorded(None));
     }
-    let host = rv_lock::Platform::current()?.os_arch();
-    let here: Vec<usize> = (0..lock.platforms.len())
-        .filter(|&at| {
-            let entry = &lock.platforms[at];
-            entry.platform.os_arch() == host && entry.plugins.is_some()
-        })
-        .collect();
     let host_jdk = config.host().named_java_version();
-    let Some(at) = (here.iter().copied())
-        .find(|&at| {
-            (lock.platforms[at].platform.jdk()).is_none_or(|jdk| {
-                host_jdk.is_some_and(|host| rv_config::jdk_matches_target(jdk, host))
-            })
-        })
-        .or(here.first().copied())
-    else {
+    let sections = lock.platforms.iter().map(|entry| &entry.platform);
+    let here = crate::commands::util::host_section(sections, host_jdk)?;
+    let Some(at) = here.filter(|&at| lock.platforms[at].plugins.is_some()) else {
         if again {
+            let host = rv_lock::Platform::current()?;
             return Err(CliError::Usage(format!(
-                "--record records the build on this machine's OS and architecture, {host}, \
-                 which raeva.lock has no platform of; add it with --platforms"
+                "--record records the build in this machine's section of raeva.lock, for \
+                 {host} and JDK {}, which raeva.lock does not record; add the platform with \
+                 --platforms, or the JDK to [lock] jdks",
+                host_jdk.unwrap_or("unknown")
             )));
         }
         return Ok(Ended::Recorded(None));
     };
+    // What the build downloads is that of the JDK Maven runs on, whose
+    // section it goes in.
+    let distribution = crate::commands::mvn::distribution::selected_distribution;
+    if let Some(jdk) = lock.platforms[at].platform.jdk()
+        && let Ok(launcher) = crate::commands::mvn::distribution::project_launcher(config)
+        && let Ok(selected) = distribution(config, launcher).await
+        && let Some(java) = &selected.java
+        && !rv_config::jdk_matches_target(jdk, &java.version)
+    {
+        return Err(CliError::Usage(format!(
+            "the recorded build runs Maven on JDK {} ('{} --version'), and raeva on JDK {jdk}, \
+             whose section of raeva.lock would hold the recording; run raeva on the JDK the \
+             launcher runs Maven on",
+            java.version, selected.launcher.shown
+        )));
+    }
     let mut files = lock.platforms[at]
         .plugin_files()
         .expect("the platform holds plugin tables");
@@ -891,16 +864,14 @@ async fn trace_build(
         m2_path: Some(m2.clone()),
         with_sources: false,
         with_javadocs: false,
+        target: Default::default(),
         plan_json: false,
         private: false,
     };
     // The build runs on the static tables of the platform it traces: a
     // file the trace this replaces pinned, or only another platform pins,
     // is one the build must read for this trace to see it.
-    let mut exported = lock.clone();
-    let read = exported.target_reads().swap_remove(at);
-    exported.platforms = vec![exported.platforms.swap_remove(at)];
-    exported.set_target_reads(&[read])?;
+    let mut exported = lock.sections(&[at])?;
     drop_trace(&mut exported.platforms[0], &lock.repo_ids)?;
     let mut export_config = config.clone();
     export_config.lock_path = work.path().join("raeva.lock");
@@ -1082,10 +1053,19 @@ async fn trace_build(
         }
     }
     let mut row = PluginSet::new(&key, PluginRole::Record);
+    // Another section's trace of another build goes too: only a sync on that
+    // section's JDK records it again, and until then it has none.
+    let stale: Vec<usize> = (0..lock.platforms.len())
+        .filter(|&other| other != at)
+        .filter(|&other| {
+            (lock.platforms[other].plugins.as_ref())
+                .is_some_and(|tables| !traces_hold(config, tables))
+        })
+        .collect();
     // The POMs the lock pins without the traces this one replaces, which
     // the lock it writes no longer holds.
     let mut kept = lock.clone();
-    for &other in &here {
+    for &other in stale.iter().chain([&at]) {
         drop_trace(&mut kept.platforms[other], &lock.repo_ids)?;
     }
     let names: Vec<String> = (kept.platforms.iter())
@@ -1094,11 +1074,10 @@ async fn trace_build(
     record(&mut files, &mut row, traced, &pom_pins(&kept), at, &names)?;
     files.relativize_origins(&origins)?;
     files.tables.sets.push(row);
-    lock.platforms[at].set_plugins(files, &lock.repo_ids)?;
-    // One trace serves every JDK of this OS and architecture.
-    for &other in here.iter().filter(|&&other| other != at) {
+    for &other in &stale {
         drop_trace(&mut lock.platforms[other], &lock.repo_ids)?;
     }
+    lock.platforms[at].set_plugins(files, &lock.repo_ids)?;
     lock.mark_missing_checksums(&client.admissions(), Some(&found));
     let _guard = super::lockfile_guard(config, session.project_root(), session.output()).await?;
     let _guarded = put_back.guarded();
@@ -1108,8 +1087,9 @@ async fn trace_build(
              {retry}"
         )));
     }
-    put_back.write(lock.to_toml()?.into_bytes(), || {
-        lock.write_atomic(path).map_err(CliError::from)
+    let prepared = lock.prepare()?;
+    put_back.write(prepared.as_bytes(), || {
+        prepared.write_atomic(path).map_err(CliError::from)
     })?;
     crate::commands::util::record_use(config, store, &lock, []).await?;
     Ok(Ended::Recorded(Some(lock)))
@@ -2558,7 +2538,7 @@ mod tests {
             let mut put_back = PutBack::new(&config, project.path(), session.output());
             drop(put_back.find());
             let write = || std::fs::write(path, "written").map_err(CliError::io_at(path));
-            put_back.write(b"written".to_vec(), write).unwrap();
+            put_back.write(b"written", write).unwrap();
             std::fs::write(path, on_disk).unwrap();
             let start = Start {
                 again: false,
@@ -2661,7 +2641,7 @@ mod tests {
         };
         // Lines as Maven 3.9.12 (default and wagon transport) and 3.10.0
         // print them, and lines a build's own tools print.
-        let cases: [(&[u8], &[Failure]); 14] = [
+        let cases: [(&[u8], &[Failure]); 16] = [
             (
                 b"Error: Could not create the Java Virtual Machine.\n",
                 &[Failure::Jvm],
@@ -2708,11 +2688,19 @@ mod tests {
                   Unauthorized and 'parent.relativePath' points at wrong local POM\n",
                 &[Failure::Pom, Failure::Refused],
             ),
+            (
+                b"[ERROR] Could not transfer artifact x: HTTP Status: 429\n",
+                &[Failure::RateLimited],
+            ),
+            (
+                b"[WARNING] Could not transfer metadata x: status: 429 Too Many Requests\n",
+                &[Failure::RateLimited],
+            ),
             (b"GET /x returned status code: 403\n", &[]),
             (b"[ERROR] x: HTTP Status: 401\n", &[]),
             (
                 b"[ERROR] Could not transfer artifact t:p:pom:1: HTTP Status: 4010, status code: \
-                  4031, status: 4019\n",
+                  4031, status: 4299\n",
                 &[],
             ),
             (b"[INFO] Non-resolvable parent POM, Plugin x\n", &[]),

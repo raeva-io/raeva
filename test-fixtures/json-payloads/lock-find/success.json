@@ -1,0 +1,132 @@
+{
+  "exit_code": 0,
+  "stdout": {
+    "data": {
+      "locks": [
+        {
+          "path": "raeva.lock",
+          "platforms": [
+            {
+              "modules": [
+                {
+                  "artifact": "single",
+                  "group": "org.golden.app",
+                  "packages": [
+                    {
+                      "artifact": "lib",
+                      "direct": true,
+                      "group": "org.golden",
+                      "kind": "dependency",
+                      "repositories": [
+                        "fixture"
+                      ],
+                      "scope": "compile",
+                      "sha256": "4ffa4d7c06816bb0e0dc7f963d299d53c3a089479ebac9287352a57ba413f533",
+                      "type": "jar",
+                      "version": "1.0"
+                    },
+                    {
+                      "artifact": "lib",
+                      "classifier": "jdk11",
+                      "direct": true,
+                      "group": "org.golden",
+                      "kind": "dependency",
+                      "repositories": [
+                        "fixture"
+                      ],
+                      "scope": "compile",
+                      "sha256": "c07ea2612252ab35fd36eadef62ff684574138f0fe641bb8c22664720ed5db38",
+                      "type": "jar",
+                      "version": "1.0"
+                    },
+                    {
+                      "artifact": "lib",
+                      "classifier": "tests",
+                      "direct": true,
+                      "group": "org.golden",
+                      "kind": "dependency",
+                      "repositories": [
+                        "fixture"
+                      ],
+                      "scope": "test",
+                      "sha256": "6627b325e0b91d1e9634728f5debdafb16454b614b800718a6bb1b560b5d83eb",
+                      "type": "test-jar",
+                      "version": "1.0"
+                    }
+                  ],
+                  "packaging": "jar",
+                  "path": "pom.xml",
+                  "version": "1.0"
+                }
+              ],
+              "platform": "<host-platform>"
+            }
+          ]
+        },
+        {
+          "path": "service/raeva.lock",
+          "platforms": [
+            {
+              "modules": [
+                {
+                  "artifact": "single",
+                  "group": "org.golden.app",
+                  "packages": [
+                    {
+                      "artifact": "lib",
+                      "direct": true,
+                      "group": "org.golden",
+                      "kind": "dependency",
+                      "repositories": [
+                        "fixture"
+                      ],
+                      "scope": "compile",
+                      "sha256": "4ffa4d7c06816bb0e0dc7f963d299d53c3a089479ebac9287352a57ba413f533",
+                      "type": "jar",
+                      "version": "1.0"
+                    },
+                    {
+                      "artifact": "lib",
+                      "classifier": "jdk11",
+                      "direct": true,
+                      "group": "org.golden",
+                      "kind": "dependency",
+                      "repositories": [
+                        "fixture"
+                      ],
+                      "scope": "compile",
+                      "sha256": "c07ea2612252ab35fd36eadef62ff684574138f0fe641bb8c22664720ed5db38",
+                      "type": "jar",
+                      "version": "1.0"
+                    },
+                    {
+                      "artifact": "lib",
+                      "classifier": "tests",
+                      "direct": true,
+                      "group": "org.golden",
+                      "kind": "dependency",
+                      "repositories": [
+                        "fixture"
+                      ],
+                      "scope": "test",
+                      "sha256": "6627b325e0b91d1e9634728f5debdafb16454b614b800718a6bb1b560b5d83eb",
+                      "type": "test-jar",
+                      "version": "1.0"
+                    }
+                  ],
+                  "packaging": "jar",
+                  "path": "pom.xml",
+                  "version": "1.0"
+                }
+              ],
+              "platform": "<host-platform>"
+            }
+          ]
+        }
+      ],
+      "query": "org.golden:lib:1.0",
+      "warnings": []
+    },
+    "success": true
+  }
+}

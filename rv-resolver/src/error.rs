@@ -24,6 +24,9 @@ pub struct RepoSearchStatus {
     /// The URL of the mirror the request went to, when one served
     /// `repo_url`. Not redacted.
     pub served_by: Option<String>,
+    /// The origin, scheme, host and port, of a redirect raeva refused to
+    /// follow from it.
+    pub redirect_refused: Option<String>,
 }
 
 /// The id and endpoint a credential would have to be stored under, and the
@@ -51,11 +54,16 @@ impl RepoSearchStatus {
             status,
             refused_by: None,
             served_by: None,
+            redirect_refused: None,
         }
     }
 
     pub(crate) fn from_error(repo_url: impl Into<String>, err: &rv_repo::RepoError) -> Self {
-        Self::new(repo_url, RepoStatus::from_repo_error(err))
+        let mut status = Self::new(repo_url, RepoStatus::from_repo_error(err));
+        if let rv_repo::RepoError::RedirectRejected { target, .. } = err.cause() {
+            status.redirect_refused.clone_from(target);
+        }
+        status
     }
 
     /// Record a failed fetch from `repo`, naming the mirror the request went
@@ -144,6 +152,9 @@ pub enum RepoStatus {
     Other,
     /// A remote repository filter kept the request from the repository.
     Filtered,
+    /// The 404 an earlier run met, which the metadata cache kept: the
+    /// repository was not asked again.
+    KeptNotFound,
 }
 
 impl std::fmt::Display for RepoStatus {
@@ -159,6 +170,7 @@ impl std::fmt::Display for RepoStatus {
             Self::Io => f.write_str("I/O error"),
             Self::Other => f.write_str("error"),
             Self::Filtered => f.write_str("not allowed by the remote repository filters"),
+            Self::KeptNotFound => f.write_str("404, remembered from an earlier run"),
         }
     }
 }
@@ -167,6 +179,9 @@ impl RepoStatus {
     pub(crate) fn from_repo_error(err: &rv_repo::RepoError) -> Self {
         if err.is_filtered() {
             return RepoStatus::Filtered;
+        }
+        if err.is_kept_miss() {
+            return RepoStatus::KeptNotFound;
         }
         if let Some(code) = err.status_code() {
             return RepoStatus::Http(code);
@@ -211,6 +226,20 @@ pub struct ConflictingPom {
     pub first_sha256: String,
     /// SHA-256 of the second origin's bytes, in the same form.
     pub second_sha256: String,
+}
+
+impl ConflictingPom {
+    /// `coord`'s POM as `first` and `second` observed it: each where it came
+    /// from and the SHA-256 of its bytes.
+    pub fn new(coord: &str, first: (&str, &str), second: (&str, &str)) -> Self {
+        Self {
+            coord: coord.to_string(),
+            first_origin: first.0.to_string(),
+            second_origin: second.0.to_string(),
+            first_sha256: first.1.to_string(),
+            second_sha256: second.1.to_string(),
+        }
+    }
 }
 
 /// Why a resolution, or assembling resolutions into lock rows, failed.
@@ -409,10 +438,6 @@ pub enum ResolveError {
         /// this machine.
         classifier_like: Option<String>,
     },
-    /// An external artifact has to be fetched and the module has no
-    /// repositories at all.
-    #[error("no repositories configured")]
-    NoRepositories,
     /// A dependency declares no `<version>` and neither dependency
     /// management nor a platform constraint supplies one.
     #[error(
@@ -467,6 +492,21 @@ pub enum ResolveError {
         /// `group:artifact` of the dependency.
         coord: String,
         /// The requirement nothing matched.
+        requirement: String,
+    },
+    /// A frozen replay offers each use of a range, `RELEASE`, `LATEST` or
+    /// a plugin without a version only the choice raeva.lock records for
+    /// it, and it records none for this one.
+    #[error(
+        "raeva.lock records no version of {} for {}",
+        bounded(coord),
+        bounded(requirement)
+    )]
+    UnrecordedChoice {
+        /// `group:artifact` of the dependency, parent or plugin.
+        coord: String,
+        /// The use: `the range [2,3)`, `the parent range [1,3)`, `RELEASE`,
+        /// or a plugin or build extension declared without a version.
         requirement: String,
     },
     /// The dependency graph reached one of the solver's fixed bounds, which
@@ -654,6 +694,9 @@ pub enum ResolveError {
         via: Vec<String>,
         /// The failure itself.
         error: Box<ResolveError>,
+        /// The platform whose resolution failed, named when a run resolves
+        /// several.
+        platform: Option<String>,
     },
     /// A plugin set's class path holds a SNAPSHOT build, which the plugin
     /// tables do not pin.
@@ -898,6 +941,7 @@ impl ResolveError {
                 module: String::new(),
                 via,
                 error: Box::new(error),
+                platform: None,
             },
         }
     }
@@ -912,9 +956,15 @@ impl ResolveError {
                 module,
                 mut via,
                 error,
+                platform,
             } if module.is_empty() => {
                 via.insert(0, coord);
-                Self::Declared { module, via, error }
+                Self::Declared {
+                    module,
+                    via,
+                    error,
+                    platform,
+                }
             }
             Self::Pom(_) => self.declared_via(vec![coord]),
             other => other,
@@ -932,10 +982,16 @@ impl ResolveError {
         search: &impl Fn((&str, &str, &str)) -> Option<std::sync::Arc<[RepoSearchStatus]>>,
     ) -> Self {
         match self {
-            Self::Declared { module, via, error } => Self::Declared {
+            Self::Declared {
+                module,
+                via,
+                error,
+                platform,
+            } => Self::Declared {
                 module,
                 via,
                 error: Box::new(error.naming_model_searches(search)),
+                platform,
             },
             Self::Plugin {
                 plugin,
@@ -990,10 +1046,12 @@ impl ResolveError {
                 module: named,
                 via,
                 error,
+                platform,
             } if named.is_empty() => Self::Declared {
                 module: module.to_string(),
                 via,
                 error,
+                platform,
             },
             Self::MultipleArtifactErrors { first, rest } => Self::MultipleArtifactErrors {
                 first: Box::new(first.in_module(module)),
@@ -1006,14 +1064,48 @@ impl ResolveError {
             | Self::Io(_)
             | Self::InternalError(_)
             | Self::MissingRepoClient
-            | Self::NoRepositories
             | Self::WorkspaceStalled { .. }
             | Self::WorkspaceDependencyCycle { .. } => self,
             error => Self::Declared {
                 module: module.to_string(),
                 via: Vec::new(),
                 error: Box::new(error),
+                platform: None,
             },
+        }
+    }
+
+    /// This failure, raised while resolving `platform` in a run that
+    /// resolves several: each failure of a module's dependencies names it.
+    pub fn on_platform(self, platform: &str) -> Self {
+        match self {
+            Self::Declared {
+                module,
+                via,
+                error,
+                platform: None,
+            } => Self::Declared {
+                module,
+                via,
+                error,
+                platform: Some(platform.to_string()),
+            },
+            Self::MultipleArtifactErrors { first, rest } => Self::MultipleArtifactErrors {
+                first: Box::new(first.on_platform(platform)),
+                rest: (rest.into_iter())
+                    .map(|error| error.on_platform(platform))
+                    .collect(),
+            },
+            Self::Plugin {
+                plugin,
+                searched,
+                error,
+            } => Self::Plugin {
+                plugin,
+                searched,
+                error: Box::new(error.on_platform(platform)),
+            },
+            other => other,
         }
     }
 }

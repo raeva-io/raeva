@@ -770,11 +770,25 @@ fn a_sync_says_it_downloads_the_locked_artifacts_only_when_it_does() {
         let said = String::from_utf8_lossy(&output.stderr);
         assert!(!said.contains(STEP), "{}: {said}", args.join(" "));
     }
+    fs::remove_file(blob(
+        home.path(),
+        &served_sha256("one", "t/lib-q/1/lib-q-1.jar"),
+    ))
+    .unwrap();
+    let output = run_raeva(&root, home.path(), &["sync"]);
+    assert_success(&output, "sync without the jar");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains(STEP), "{said}");
+    // A home that has not checked the lock resolves it, which downloads
+    // them.
     let fresh = raeva_home(&repos);
     let output = run_raeva(&root, fresh.path(), &["sync"]);
     assert_success(&output, "sync in a new home");
     let said = String::from_utf8_lossy(&output.stderr);
-    assert!(said.contains(STEP), "{said}");
+    assert!(
+        said.contains("Resolving dependencies") && !said.contains(STEP),
+        "{said}"
+    );
 }
 
 /// A start of the record of lock uses that no date shows is a damaged

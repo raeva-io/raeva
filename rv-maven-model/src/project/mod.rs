@@ -226,9 +226,18 @@ impl Project {
             let Err(PomError::InvalidModel(problem)) = check_repository_id(field, &id) else {
                 continue;
             };
-            // Maven 3.9 warns and builds; the export it reads works.
+            // Maven 3.9 warns and builds. The export of a repository the
+            // build resolves from could not list its versions apart.
+            let resolves = !field.starts_with("distributionManagement.");
             match mode {
                 MavenMode::Maven310 => return Err(PomError::InvalidModel(problem)),
+                MavenMode::Maven39 if resolves => {
+                    return Err(PomError::InvalidModel(format!(
+                        "{problem} Maven 3.9 warns of it and builds, and raeva refuses it: \
+                         an export could not write the version lists Maven reads under that \
+                         id apart from the others"
+                    )));
+                }
                 MavenMode::Maven39 => tracing::warn!(
                     sec_code = "POM_PROBLEM",
                     "{}:{}:{}: {problem}",
@@ -270,15 +279,10 @@ fn repository_id(repository: &Repository) -> String {
 /// `\/:"<>|?*` and is not `local`, which the local repository's own files
 /// are named by. The messages are Maven's.
 fn check_repository_id(field: &str, id: &str) -> Result<(), PomError> {
-    reject_banned_characters(field, id, "\\/:\"<>|?*")?;
-    if id == "local" {
-        return Err(PomError::InvalidModel(format!(
-            "'{field}' must not be 'local', this identifier is reserved for the local \
-             repository, using it for other repositories will corrupt your repository \
-             metadata."
-        )));
+    match rv_maven_types::layout::repository_id_problem(field, id) {
+        Some(problem) => Err(PomError::InvalidModel(problem)),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Maven's check that `value`, the field `field`, holds none of `banned`;

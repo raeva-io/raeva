@@ -157,10 +157,27 @@ pub fn preservation(fresh: &Lockfile, previous: &Lockfile, config_hash: &str) ->
         .map(|(gav, pin)| (gav.clone(), pin.clone()))
         .collect();
     let fresh_support = fresh.support_poms();
+    // A POM only a losing node read drops no platform: of two pins of it
+    // that disagree, [`settle_lost_poms`] drops one.
+    let strict = |pins: &BTreeMap<String, SupportPom>| -> BTreeMap<String, SupportPom> {
+        let strict = pins.iter().filter(|(_, pin)| !pin.lost);
+        strict
+            .map(|(coord, pin)| (coord.clone(), pin.clone()))
+            .collect()
+    };
+    let fresh_strict = strict(&fresh_support);
     // The support POMs the previous lock pinned as this run does, from the
     // same repository: its rows without a POM already read beside them.
     let previous_support: BTreeMap<String, SupportPom> = (previous.support_poms().into_iter())
-        .filter(|(coord, pin)| fresh_support.get(coord) == Some(pin))
+        .filter(|(coord, pin)| {
+            // Whether a POM only a losing node read is held strictly depends
+            // on the rows of every platform, which this run may not resolve.
+            let unmarked = |pin: &SupportPom| SupportPom {
+                lost: false,
+                ..pin.clone()
+            };
+            (fresh_support.get(coord)).is_some_and(|fresh| unmarked(fresh) == unmarked(pin))
+        })
         .collect();
     let fresh_pom_builds: PomBuilds = fresh
         .platforms
@@ -180,9 +197,10 @@ pub fn preservation(fresh: &Lockfile, previous: &Lockfile, config_hash: &str) ->
         let dropped = if !resolution_inputs_unchanged {
             Some(DropReason::Reconfigured)
         } else if let Some(coord) =
-            conflicting_support_pom(&prev_platform.support_poms, &fresh_support)
+            conflicting_support_pom(&strict(&prev_platform.support_poms), &fresh_strict)
                 .or_else(|| {
-                    conflicting_support_companion_pin(&prev_platform.support_poms, &fresh_pinned)
+                    let kept = strict(&prev_platform.support_poms);
+                    conflicting_support_companion_pin(&kept, &fresh_pinned)
                 })
                 .or_else(|| conflicting_snapshot_pom(&prev_platform.support_poms, &fresh.platforms))
                 .or_else(|| conflicting_snapshot_pom(&fresh_support, [prev_platform]))
@@ -214,7 +232,7 @@ pub fn preservation(fresh: &Lockfile, previous: &Lockfile, config_hash: &str) ->
             // previous lock pinned as a support POM too, on any platform:
             // that lock already held the two side by side.
             conflicting_support_companion_pin(
-                &fresh_support,
+                &fresh_strict,
                 &companion_pom_pins_beside(prev_platform, &previous_support),
             )
             .map(|coord| DropReason::ConflictingPom { coord })
@@ -258,6 +276,65 @@ pub fn carry_forward(
     // kept row keeps what its own resolution read.
     adopt_into(&mut fresh.platforms, |platform| resolved.contains(platform));
     fresh.set_target_reads(&reads)
+}
+
+/// Clear [`SupportPom::lost`] on each POM an artifact row of any platform
+/// takes: a dependency's, a plugin's or an extension's jar row.
+pub(crate) fn hold_taken_poms(platforms: &mut [LockPlatform]) {
+    let rows: BTreeSet<String> = (platforms.iter())
+        .flat_map(|platform| &platform.artifacts)
+        .map(|row| row.coordinate.gav.to_string())
+        .collect();
+    for platform in platforms.iter_mut() {
+        for (coord, pin) in &mut platform.support_poms {
+            pin.lost &= !rows.contains(coord);
+        }
+    }
+}
+
+/// Settle the pins of POMs only a losing node read
+/// ([`SupportPom::lost`]). One at the path of a file an artifact row pins
+/// is held as strictly as that row: `mvn -o` takes it for the row too. Each
+/// other one that another pin of the same file, on any platform, gives
+/// other bytes is dropped: `mvn -o` finds one file at a path, and this one
+/// decides nothing. Of two such pins the first platform's stays.
+pub fn settle_lost_poms(platforms: &mut [LockPlatform]) {
+    hold_taken_poms(platforms);
+    let mut kept: HashMap<String, Sha256> = HashMap::new();
+    for platform in platforms.iter() {
+        for file in platform.pinned_files() {
+            let lost = matches!(file.row, crate::PinnedRow::Support(_, pin) if pin.lost);
+            if !lost {
+                kept.insert(file.path(), file.pin);
+            }
+        }
+    }
+    for platform in platforms.iter_mut() {
+        let mut gone: BTreeSet<String> = BTreeSet::new();
+        for file in platform.pinned_files() {
+            let crate::PinnedRow::Support(coord, pin) = file.row else {
+                continue;
+            };
+            if !pin.lost {
+                continue;
+            }
+            match kept.entry(file.path()) {
+                std::collections::hash_map::Entry::Occupied(held) if *held.get() != file.pin => {
+                    gone.insert(coord.to_string());
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {}
+                std::collections::hash_map::Entry::Vacant(free) => {
+                    free.insert(file.pin);
+                }
+            }
+        }
+        platform
+            .support_poms
+            .retain(|coord, _| !gone.contains(coord));
+        for module in &mut platform.modules {
+            module.support_poms.retain(|coord| !gone.contains(coord));
+        }
+    }
 }
 
 /// Pins, on a row read without its POM, the POM another row of the

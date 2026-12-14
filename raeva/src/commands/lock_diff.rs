@@ -1,11 +1,13 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 use clap::Args;
+use foldhash::{HashMap, HashMapExt};
 use rv_lock::{
-    LockArtifact, LockModule, LockPlatform, Lockfile, Platform, PluginRole, Scope, SupportPom,
+    LockArtifact, LockModule, LockModulePackage, LockPlatform, Lockfile, Platform, PluginRole,
+    Scope, SupportPom,
 };
 use rv_maven_types::{ManagedKind, ManagedSource};
 use serde::Serialize;
@@ -59,131 +61,86 @@ pub(super) fn run(args: &LockDiffArgs, session: &Session) -> Result<Report> {
     if args.new.is_none() && !root.exists() {
         return Err(rv_config::ConfigError::ProjectRootMissing(root.to_path_buf()).into());
     }
+    let result = compare(args, session);
+    if args.check {
+        result.map_err(|err| CliError::LockCheck(Box::new(err)))
+    } else {
+        result
+    }
+}
+
+fn compare(args: &LockDiffArgs, session: &Session) -> Result<Report> {
+    let root = session.project_root();
     let new = (args.new.clone()).unwrap_or_else(|| root.join("raeva.lock"));
     // The project's own raeva.lock, however NEW names it, is the one
     // 'raeva sync' creates and repairs.
     let project_new =
         (args.new.as_deref()).is_none_or(|named| same_file(named, &root.join("raeva.lock")));
-    let read = |path: &PathBuf, project: bool| {
-        super::util::read_lockfile_at(path).map_err(|err| match err {
-            CliError::LockfileMissing {
-                path,
-                sync_creates,
-                reactor,
-            } => CliError::LockfileMissing {
-                path,
-                sync_creates: project && sync_creates,
-                reactor,
-            },
-            CliError::LockfileIncompatible { reason, .. }
-            | CliError::LockfileUnreplaced { reason, .. }
-            | CliError::LockfileDefect { details: reason }
-                if !project =>
-            {
-                CliError::LockDiffInput {
-                    path: path.clone(),
-                    reason,
-                }
-            }
-            CliError::LockfileTooNew {
-                found, expected, ..
-            } if !project => CliError::LockfileTooNew {
-                found,
-                expected,
-                path: Some(path.clone()),
-            },
-            err => err,
-        })
+    let not_written = |old_lock: &Lockfile, new_lock: &Lockfile, version: u32| -> Vec<String> {
+        // Check both paths even when the locks are equal. The current
+        // writer cannot judge the formatting of an older schema.
+        let prepared = new_lock.prepare();
+        let new_written = prepared.as_ref().is_ok_and(|text| text.is_written_at(&new));
+        let old_written = version != rv_lock::LOCKFILE_SCHEMA_VERSION
+            || if old_lock == new_lock {
+                prepared.is_ok_and(|text| text.is_written_at(&args.old))
+            } else {
+                old_lock.is_written_at(&args.old).unwrap_or(false)
+            };
+        [(&args.old, old_written), (&new, new_written)]
+            .into_iter()
+            .filter(|(_, written)| !written)
+            .map(|(path, _)| path_to_forward_slashes(path))
+            .collect()
     };
-    if !args.check {
-        let old_lock = read(&args.old, false)?;
-        let new_lock = read(&new, project_new)?;
-        return Ok(Report::data(LockDiffReport::between(
-            path_to_forward_slashes(&args.old),
-            path_to_forward_slashes(&new),
-            &old_lock,
-            &new_lock,
-            session.output().is_verbose(),
-        )?));
+    let policy = match &args.policy {
+        Some(path) => rv_config::load_policy(path)?,
+        None => rv_config::LockPolicy::default(),
+    };
+    let (old_lock, version) = super::util::read_baseline(&args.old, session, args.check)?;
+    let new_lock = super::util::read_lock_input(&new, project_new)?;
+    // Every sync records a platform, with its modules, for a project
+    // without dependencies too: a lock without one pins nothing to
+    // check, which must not read as a pass.
+    for (path, lock, base) in [(&args.old, &old_lock, true), (&new, &new_lock, false)] {
+        if args.check && lock.platforms.is_empty() {
+            return Err(CliError::CheckLockWithoutPlatform {
+                lock: path_to_forward_slashes(path),
+                base,
+                project: !base && project_new,
+            });
+        }
     }
-    let checked = || -> Result<Report> {
-        let policy = match &args.policy {
-            Some(path) => rv_config::load_policy(path)?,
-            None => rv_config::LockPolicy::default(),
-        };
-        // A base lock of another schema is no lock this raeva can compare
-        // with, which a reader must not take for a pass or a first lock.
-        // The checks of a missing path or one that is no regular file.
-        if !args.old.is_file() {
-            read(&args.old, false)?;
-        }
-        let base = path_to_forward_slashes(&args.old);
-        let old_lock = match rv_lock::Lockfile::read(&args.old) {
-            Ok(lock) => lock,
-            Err(rv_lock::LockError::UnsupportedSchema { found, expected }) => {
-                return Err(CliError::BaseLockSchema {
-                    lock: base,
-                    found,
-                    expected,
-                });
-            }
-            // Read again for the message the other commands give. A file
-            // that reads now was replaced, and the first error stands.
-            Err(err) => match read(&args.old, false) {
-                Err(CliError::LockfileTooNew {
-                    found, expected, ..
-                }) => {
-                    return Err(CliError::BaseLockSchema {
-                        lock: base,
-                        found,
-                        expected,
-                    });
-                }
-                Err(mapped) => return Err(mapped),
-                Ok(_) => return Err(CliError::Lock(err)),
-            },
-        };
-        let new_lock = read(&new, project_new)?;
-        // Every sync records a platform, with its modules, for a project
-        // without dependencies too: a lock without one pins nothing to
-        // check, which must not read as a pass.
-        for (path, lock, base) in [(&args.old, &old_lock, true), (&new, &new_lock, false)] {
-            if lock.platforms.is_empty() {
-                return Err(CliError::CheckLockWithoutPlatform {
-                    lock: path_to_forward_slashes(path),
-                    base,
-                    project: !base && project_new,
-                });
-            }
-        }
-        let mut report = LockDiffReport::between(
-            path_to_forward_slashes(&args.old),
-            path_to_forward_slashes(&new),
-            &old_lock,
-            &new_lock,
-            session.output().is_verbose(),
-        )?;
-        let found = check::check(
-            &old_lock,
-            &new_lock,
-            &policy,
-            args.policy.as_deref().map(path_to_forward_slashes),
-            &report,
-        );
-        let violations = found.failed();
-        report.check = Some(found);
-        let report = Report::data(report);
-        Ok(match violations {
-            0 => report,
-            // The hint names the file as the shell does; the JSON report
-            // keeps forward slashes.
-            violations => report.failed(CliError::LockCheckFailed {
-                violations,
-                policy: (args.policy.as_deref()).map(|path| path.display().to_string()),
-            }),
-        })
-    };
-    checked().map_err(|err| CliError::LockCheck(Box::new(err)))
+    let mut report = LockDiffReport::between(
+        path_to_forward_slashes(&args.old),
+        path_to_forward_slashes(&new),
+        &old_lock,
+        &new_lock,
+        session.output().is_verbose(),
+    )?;
+    report.not_written = not_written(&old_lock, &new_lock, version);
+    if !args.check {
+        return Ok(Report::data(report));
+    }
+    let found = check::check(
+        &old_lock,
+        &new_lock,
+        &policy,
+        args.policy.as_deref().map(path_to_forward_slashes),
+        &report,
+    );
+    let violations = found.failed();
+    report.check = Some(found);
+    let report = Report::data(report).finding_exits_one();
+    Ok(match violations {
+        0 => report,
+        // The hint names the file as the shell does; the JSON report
+        // keeps forward slashes.
+        violations => report.failed(CliError::LockCheckFailed {
+            violations,
+            policy: (args.policy.as_deref()).map(|path| path.display().to_string()),
+        }),
+    })
 }
 
 #[derive(Serialize)]
@@ -200,10 +157,15 @@ struct LockDiffReport {
     edge_changes: Vec<EdgeChange>,
     pom_changes: Vec<PomChange>,
     plugin_changes: Vec<PluginChange>,
+    repo_id_changes: Vec<RepoIdChange>,
     checksum_markers: Vec<ChecksumMarker>,
     maven_release: Option<MavenReleaseChange>,
+    maven_mode: Option<MavenModeChange>,
     changed_inputs: Vec<String>,
     via_limited: bool,
+    /// The locks, as `old` and `new` name them, whose text is not what raeva
+    /// writes for what they hold, which the comparison does not show.
+    not_written: Vec<String>,
     /// The rules of `--check` and what broke them.
     #[serde(skip_serializing_if = "Option::is_none")]
     check: Option<check::CheckReport>,
@@ -213,6 +175,48 @@ struct LockDiffReport {
     /// stands for.
     #[serde(skip)]
     lines: Vec<(String, Vec<usize>)>,
+}
+
+/// An id one lock records for a repository and the other does not, from
+/// its `[metadata] repo_ids`.
+#[derive(Serialize)]
+struct RepoIdChange {
+    origin: String,
+    id: String,
+    change: &'static str,
+}
+
+impl RepoIdChange {
+    fn between(old: &Lockfile, new: &Lockfile) -> Vec<Self> {
+        if old.repo_ids == new.repo_ids {
+            return Vec::new();
+        }
+        let lines = |lock: &Lockfile| -> BTreeSet<(String, String)> {
+            (lock.repo_ids.iter())
+                .flat_map(|(origin, ids)| ids.iter().map(move |id| (origin.clone(), id.clone())))
+                .collect()
+        };
+        let (before, after) = (lines(old), lines(new));
+        let side = |change, one: &BTreeSet<(String, String)>, other| -> Vec<Self> {
+            (one.difference(other))
+                .map(|(origin, id)| Self {
+                    origin: rv_lock::redact_origin(origin),
+                    id: id.clone(),
+                    change,
+                })
+                .collect()
+        };
+        let mut changes = side("removed", &before, &after);
+        changes.extend(side("added", &after, &before));
+        changes
+    }
+
+    fn line(&self) -> String {
+        format!(
+            "  repository id {} {} for {}",
+            self.id, self.change, self.origin
+        )
+    }
 }
 
 #[derive(Serialize)]
@@ -232,6 +236,20 @@ impl ModuleChange {
         match self.change {
             "added" => format!("  module {} added: {}", self.module, side(&self.new)),
             "removed" => format!("  module {} removed: {}", self.module, side(&self.old)),
+            "support_poms" => {
+                let read = [("no longer reads", &self.old), ("now reads", &self.new)]
+                    .into_iter()
+                    .filter_map(|(verb, coords)| Some(format!("{verb} {}", coords.as_deref()?)))
+                    .collect::<Vec<_>>()
+                    .join(" and ");
+                format!("  module {} {read}", self.module)
+            }
+            "parents" => format!(
+                "  module {} parents: {} -> {}",
+                self.module,
+                side(&self.old),
+                side(&self.new)
+            ),
             _ => {
                 let packaging = if self.old_packaging == self.new_packaging {
                     String::new()
@@ -251,6 +269,28 @@ impl ModuleChange {
             }
         }
     }
+}
+
+/// `old` and `new` as text shows a digest: its first `width` characters, or
+/// as many more as tell two that differ apart. `none` for a side without
+/// one.
+fn short_pair(old: Option<&str>, new: Option<&str>, width: usize) -> (String, String) {
+    let width = match (old, new) {
+        (Some(old), Some(new)) if old != new => {
+            let same = (old.chars().zip(new.chars()))
+                .take_while(|(a, b)| a == b)
+                .count();
+            width.max(same + 1)
+        }
+        _ => width,
+    };
+    let cut = |digest: Option<&str>| {
+        digest.map_or_else(
+            || "none".to_string(),
+            |digest| digest.get(..width).unwrap_or(digest).to_string(),
+        )
+    };
+    (cut(old), cut(new))
 }
 
 /// The `[maven_release]` the plugin tables were resolved for, where the
@@ -284,17 +324,20 @@ impl MavenReleaseChange {
     }
 
     fn line(&self) -> String {
-        let short = |sha256: &str| sha256.get(..12).unwrap_or(sha256).to_string();
         match (&self.old, &self.new) {
-            (Some(old), Some(new)) if old.version == new.version => format!(
-                "  Maven release {}: other jars, maven-core sha256 {} -> {}, \
-                 maven-model-builder sha256 {} -> {}",
-                new.version,
-                short(&old.maven_core_sha256),
-                short(&new.maven_core_sha256),
-                short(&old.maven_model_builder_sha256),
-                short(&new.maven_model_builder_sha256)
-            ),
+            (Some(old), Some(new)) if old.version == new.version => {
+                let pair = |old: &str, new: &str| short_pair(Some(old), Some(new), 12);
+                let core = pair(&old.maven_core_sha256, &new.maven_core_sha256);
+                let builder = pair(
+                    &old.maven_model_builder_sha256,
+                    &new.maven_model_builder_sha256,
+                );
+                format!(
+                    "  Maven release {}: other jars, maven-core sha256 {} -> {}, \
+                     maven-model-builder sha256 {} -> {}",
+                    new.version, core.0, core.1, builder.0, builder.1
+                )
+            }
             (Some(old), Some(new)) => {
                 format!("  Maven release: {} -> {}", old.version, new.version)
             }
@@ -302,6 +345,27 @@ impl MavenReleaseChange {
             (Some(old), None) => format!("  Maven release {} no longer recorded", old.version),
             (None, None) => String::new(),
         }
+    }
+}
+
+/// The `maven` mode, `[lock] maven`'s line, each lock was resolved in,
+/// where they differ.
+#[derive(Serialize)]
+struct MavenModeChange {
+    old: String,
+    new: String,
+}
+
+impl MavenModeChange {
+    fn between(old: &Lockfile, new: &Lockfile) -> Option<Self> {
+        (old.maven != new.maven).then(|| Self {
+            old: old.maven.to_string(),
+            new: new.maven.to_string(),
+        })
+    }
+
+    fn line(&self) -> String {
+        format!("  Maven mode: {} -> {}", self.old, self.new)
     }
 }
 
@@ -461,8 +525,8 @@ impl Cause {
         old: &Lockfile,
         new: &Lockfile,
         changes: &[(DepKey, Change)],
-        old_map: &HashMap<DepKey, DepEntry>,
-        new_map: &HashMap<DepKey, DepEntry>,
+        old_map: &HashMap<DepKey, DepEntry<'_>>,
+        new_map: &HashMap<DepKey, DepEntry<'_>>,
     ) -> Vec<Self> {
         let (before, after) = (SupportPoms::of(old), SupportPoms::of(new));
         let reactor = (ReactorPoms::of(old), ReactorPoms::of(new));
@@ -477,7 +541,10 @@ impl Cause {
             };
             let place = (key.platform.as_str(), key.module_path.as_str());
             let mut sources: Vec<(CauseSource, Vec<Option<String>>)> = Vec::new();
-            for managed in [&was.managed, &now.managed].into_iter().flatten() {
+            for managed in [&was.package.managed, &now.package.managed]
+                .into_iter()
+                .flatten()
+            {
                 let kind = managed.kind.as_str();
                 let (old_versions, new_versions) = (
                     before.versions(place, managed),
@@ -579,7 +646,7 @@ impl Cause {
             let (Some(was), Some(now)) = (old_map.get(key), new_map.get(key)) else {
                 continue;
             };
-            let (Some(a), Some(b)) = (&was.managed, &now.managed) else {
+            let (Some(a), Some(b)) = (&was.package.managed, &now.package.managed) else {
                 continue;
             };
             if a != b || a.kind != ManagedKind::Pom {
@@ -653,16 +720,19 @@ impl<'a> ReactorPoms<'a> {
         (before, after): &(Self, Self),
         (platform, path): (&str, &str),
         managed: &ManagedSource,
-        was: &DepEntry,
-        now: &DepEntry,
+        was: &DepEntry<'_>,
+        now: &DepEntry<'_>,
     ) -> Option<CauseSource> {
         let (old, new) = (
             before.module(platform, managed)?,
             after.module(platform, managed)?,
         );
-        let kept = [&was.managed, &now.managed].iter().all(|source| {
-            (source.as_deref()).is_some_and(|s| (s.kind, &s.pom) == (managed.kind, &managed.pom))
-        });
+        let kept = [&was.package.managed, &now.package.managed]
+            .iter()
+            .all(|source| {
+                (source.as_deref())
+                    .is_some_and(|s| (s.kind, &s.pom) == (managed.kind, &managed.pom))
+            });
         if old.path == path || new.path == path || !kept {
             return None;
         }
@@ -760,6 +830,9 @@ impl LockDiffReport {
                 }
                 Change::Origin { old, new, .. } => ("origin", Some(old.clone()), Some(new.clone())),
                 Change::Scope { old, new, .. } => ("scope", Some(old.clone()), Some(new.clone())),
+                Change::Managed { old, new, .. } => {
+                    ("managed", Some(old.clone()), Some(new.clone()))
+                }
             };
             let mut row = PackageChange {
                 platform: key.platform.clone(),
@@ -770,8 +843,9 @@ impl LockDiffReport {
                     DepKind::Workspace => "workspace",
                     DepKind::System => "system",
                 },
-                purl: (diff.new_map.get(key).or_else(|| diff.old_map.get(key)))
-                    .and_then(|entry| entry.purl.clone()),
+                purl: (diff.new_map.get(key).or_else(|| diff.old_map.get(key))).and_then(|entry| {
+                    crate::commands::lock_adapter::vulnerability_purl(entry.package)
+                }),
                 change: name,
                 old_version: diff.old_map.get(key).map(DepEntry::version),
                 new_version: diff.new_map.get(key).map(DepEntry::version),
@@ -853,10 +927,14 @@ impl LockDiffReport {
             .cloned()
             .collect();
         let mut lines = diff.lines(detail);
+        let repo_id_changes = RepoIdChange::between(old_lock, new_lock);
+        lines.extend((repo_id_changes.iter()).map(|change| (change.line(), vec![])));
         let checksum_markers = ChecksumMarker::between(old_lock, new_lock);
         lines.extend((checksum_markers.iter()).map(|marker| (marker.line(), vec![])));
         let maven_release = MavenReleaseChange::between(old_lock, new_lock);
         lines.extend((maven_release.iter()).map(|change| (change.line(), vec![])));
+        let maven_mode = MavenModeChange::between(old_lock, new_lock);
+        lines.extend((maven_mode.iter()).map(|change| (change.line(), vec![])));
         Ok(Self {
             old,
             new,
@@ -871,11 +949,14 @@ impl LockDiffReport {
             edge_changes: diff.edge_changes,
             pom_changes: diff.pom_changes,
             plugin_changes: diff.plugin_changes,
+            repo_id_changes,
             checksum_markers,
             maven_release,
+            maven_mode,
             changed_inputs: diff.changed_inputs,
             host_inputs: diff.host_inputs,
             lines,
+            not_written: Vec::new(),
             check: None,
         })
     }
@@ -898,6 +979,12 @@ impl CommandOutput for LockDiffReport {
 impl LockDiffReport {
     fn render_diff(&self, human: &mut Human<'_>) -> io::Result<()> {
         human.heading("Lockfile diff")?;
+        for path in &self.not_written {
+            human.line(format!(
+                "  {path} is not the text raeva writes for what it holds: a hand edit or \
+                 another tool changed it, and this comparison shows what it holds, not its text"
+            ))?;
+        }
         if !self.changed {
             return human.line(match inputs_line(&self.changed_inputs, &self.host_inputs) {
                 Some(inputs) => format!("  no dependency changes;{}", &inputs[1..]),
@@ -937,7 +1024,18 @@ fn inputs_line(inputs: &[String], host: &[String]) -> Option<String> {
         poms.into_iter().cloned().collect()
     };
     let config = config.then(|| "the configuration (config_hash)".to_string());
-    let host = match host {
+    // A command line option's name is spelled as written, `-D` or `-P` first.
+    let (options, host): (Vec<String>, Vec<String>) =
+        host.iter().cloned().partition(|name| name.starts_with('-'));
+    let options = match &options[..] {
+        [] => None,
+        [one] => Some(format!("the command line option {one}")),
+        many => Some(format!(
+            "the command line options {}",
+            join_and(many.iter().cloned())
+        )),
+    };
+    let host = match &host[..] {
         [] => None,
         [one] => Some(format!("the host input {one}")),
         many if many.len() <= LISTED_POMS => Some(format!(
@@ -946,7 +1044,11 @@ fn inputs_line(inputs: &[String], host: &[String]) -> Option<String> {
         )),
         many => Some(format!("{} host inputs", many.len())),
     };
-    let names: Vec<String> = config.into_iter().chain(poms).chain(host).collect();
+    let names: Vec<String> = (config.into_iter())
+        .chain(poms)
+        .chain(host)
+        .chain(options)
+        .collect();
     (!names.is_empty()).then(|| format!("  changed inputs: {}", join_and(names.into_iter())))
 }
 
@@ -979,11 +1081,17 @@ fn changed_inputs(
 }
 
 /// The `[resolution] ambient_inputs` names only one of the locks records,
-/// as the lock writes them.
+/// as the lock writes them, then the command line's option names only one
+/// records.
 fn host_inputs(old: &Lockfile, new: &Lockfile) -> Vec<String> {
     (old.resolution.ambient_inputs)
         .symmetric_difference(&new.resolution.ambient_inputs)
         .map(ToString::to_string)
+        .chain(
+            (old.resolution.command_line)
+                .symmetric_difference(&new.resolution.command_line)
+                .cloned(),
+        )
         .collect()
 }
 
@@ -1086,15 +1194,12 @@ struct PackageKey {
 /// or a synthetic row with a workspace module's path or a system package's
 /// path and checksum.
 #[derive(Debug, Clone)]
-struct DepEntry {
-    artifact: LockArtifact,
-    direct_scope: Option<Scope>,
-    scope: Scope,
-    managed: Option<Arc<ManagedSource>>,
-    purl: Option<String>,
+struct DepEntry<'a> {
+    artifact: Cow<'a, LockArtifact>,
+    package: &'a LockModulePackage,
 }
 
-impl DepEntry {
+impl DepEntry<'_> {
     fn version(&self) -> String {
         self.artifact.file_version()
     }
@@ -1104,17 +1209,18 @@ impl DepEntry {
     }
 
     fn scope(&self) -> String {
-        match self.direct_scope {
-            Some(direct) if direct == self.scope => direct.to_string(),
-            Some(direct) => format!("{direct} resolving to {}", self.scope),
-            None => format!("transitive {}", self.scope),
+        match self.package.direct_scope {
+            Some(direct) if direct == self.package.scope => direct.to_string(),
+            Some(direct) => format!("{direct} resolving to {}", self.package.scope),
+            None => format!("transitive {}", self.package.scope),
         }
     }
 }
 
-struct LockChanges {
-    old_map: HashMap<DepKey, DepEntry>,
-    new_map: HashMap<DepKey, DepEntry>,
+#[derive(Default)]
+struct LockChanges<'a> {
+    old_map: HashMap<DepKey, DepEntry<'a>>,
+    new_map: HashMap<DepKey, DepEntry<'a>>,
     old_platforms: BTreeSet<String>,
     new_platforms: BTreeSet<String>,
     changes: Vec<(DepKey, Change)>,
@@ -1129,40 +1235,64 @@ struct LockChanges {
     host_inputs: Vec<String>,
 }
 
-impl LockChanges {
-    fn between(old: &Lockfile, new: &Lockfile, allowed: Option<&HashSet<String>>) -> Self {
+impl<'a> LockChanges<'a> {
+    fn between(old: &'a Lockfile, new: &'a Lockfile, allowed: Option<&HashSet<String>>) -> Self {
+        if old.platforms == new.platforms {
+            // The global configuration and host inputs can change independently.
+            let platforms = platform_ids(old, allowed);
+            return Self {
+                old_platforms: platforms.clone(),
+                new_platforms: platforms,
+                changed_inputs: changed_inputs(old, new, allowed),
+                host_inputs: host_inputs(old, new),
+                ..Self::default()
+            };
+        }
         let plugin_changes = plugin_changes(old, new, allowed);
-        let plugin_ranges = pom_pin_changes(old, new, allowed);
-        let plugin_ranges = plugin_ranges.into_iter().filter(|change| {
-            change.change == "range_listing" && change.module.as_deref() == Some(PLUGINS)
-        });
-        // The plugin tables' rows are compared as their sets.
+        let plugin_ranges = [old, new]
+            .iter()
+            .flat_map(|lock| &lock.platforms)
+            .filter_map(|platform| platform.plugins.as_ref())
+            .any(|plugins| !plugins.range_versions.is_empty())
+            .then(|| pom_pin_changes(old, new, allowed))
+            .into_iter()
+            .flatten()
+            .filter(|change| {
+                change.change == "range_listing" && change.module.as_deref() == Some(PLUGINS)
+            });
+        // Only module packages enter these maps. Borrow their original rows
+        // before removing plugin-only pins from the POM and model comparison.
+        let mut old_map = dep_map(old, allowed);
+        let mut new_map = dep_map(new, allowed);
         let (old, new) = (&old.without_plugins(), &new.without_plugins());
-        let old_map = dep_map(old, allowed);
-        let new_map = dep_map(new, allowed);
-        let mut versions = HashMap::<DepKey, [usize; 2]>::new();
-        for (side, map) in [&old_map, &new_map].into_iter().enumerate() {
+        // Only one version on each side makes a pair. Keep the first
+        // entry unversioned unless another version or a missing peer
+        // requires us to distinguish entries by version.
+        let mut separate = HashSet::new();
+        for (map, peer) in [(&old_map, &new_map), (&new_map, &old_map)] {
             for key in map.keys() {
-                let mut key = key.clone();
-                key.version = None;
-                versions.entry(key).or_default()[side] += 1;
+                if key.version.is_some() || !peer.contains_key(key) {
+                    let mut base = key.clone();
+                    base.version = None;
+                    separate.insert(base);
+                }
             }
         }
-        // Pair versions only when each module has one on both sides.
-        let pair = |(mut key, entry): (DepKey, DepEntry)| {
-            let version = key.version.take();
-            if versions[&key] != [1, 1] {
-                key.version = version;
+        for base in separate {
+            for map in [&mut old_map, &mut new_map] {
+                if let Some((mut key, entry)) = map.remove_entry(&base) {
+                    key.version = Some(entry.artifact.coordinate.version().to_string());
+                    map.insert(key, entry);
+                }
             }
-            (key, entry)
-        };
-        let old_map: HashMap<_, _> = old_map.into_iter().map(pair).collect();
-        let new_map: HashMap<_, _> = new_map.into_iter().map(pair).collect();
+        }
         let old_platforms = platform_ids(old, allowed);
         let new_platforms = platform_ids(new, allowed);
-        let keys: BTreeSet<&DepKey> = old_map.keys().chain(new_map.keys()).collect();
-        let changes: Vec<(DepKey, Change)> = keys
-            .into_iter()
+        // A dependency normally stays put. Only sort the rows we report.
+        let added = new_map.keys().filter(|key| !old_map.contains_key(*key));
+        let mut changes: Vec<_> = old_map
+            .keys()
+            .chain(added)
             .filter(|key| {
                 old_platforms.contains(&key.platform) && new_platforms.contains(&key.platform)
             })
@@ -1171,9 +1301,11 @@ impl LockChanges {
                     .map(|change| (key.clone(), change))
             })
             .collect();
-        let (module_changes, profile_changes) = model_changes(old, new, allowed);
-        let edge_changes = edge_changes(old, new, allowed, &old_map, &new_map);
+        changes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let causes = Cause::of(old, new, &changes, &old_map, &new_map);
+        let (module_changes, profile_changes) =
+            model_changes(old, new, allowed, &named_versions(&causes));
+        let edge_changes = edge_changes(old, new, allowed, &old_map, &new_map);
         Self {
             old_map,
             new_map,
@@ -1284,15 +1416,7 @@ impl LockChanges {
                 .map(|change| (change.line(), &change.platform))
                 .collect(),
         ));
-        // A cause line already names the versions of its parents and BOMs.
-        let named: HashSet<String> = (self.causes.iter())
-            .flat_map(|cause| &cause.sources)
-            .flat_map(|source| {
-                (source.old_versions.iter())
-                    .chain(&source.new_versions)
-                    .map(|version| format!("{}:{version}", source.pom))
-            })
-            .collect();
+        let named = named_versions(&self.causes);
         let mut added = BTreeSet::new();
         let mut removed = BTreeSet::new();
         for change in (self.pom_changes.iter())
@@ -1314,7 +1438,7 @@ impl LockChanges {
         if !counts.is_empty() {
             lines.push((
                 format!(
-                    "  support POMs (parents and BOMs): {}; -v lists them",
+                    "  support POMs (parents, BOMs and versions not taken): {}; -v lists them",
                     counts.join(", ")
                 ),
                 Vec::new(),
@@ -1324,22 +1448,10 @@ impl LockChanges {
     }
 }
 
-fn lock_change_lines(
-    old: &Lockfile,
-    new: &Lockfile,
-    allowed: Option<&HashSet<String>>,
-) -> Vec<String> {
-    LockChanges::between(old, new, allowed)
-        .lines(true)
-        .into_iter()
-        .map(|(line, _)| line)
-        .collect()
-}
-
 /// The changed entries for a `--frozen` mismatch, one per line, at most
 /// [`FROZEN_DIFF_DISPLAY_CAP`] of them; empty when nothing changed.
 pub(super) fn format_frozen_diff(old: &Lockfile, new: &Lockfile) -> String {
-    let lines = lock_change_lines(old, new, None);
+    let lines = change_list(old, new, None, true);
     if lines.is_empty() {
         return String::new();
     }
@@ -1363,8 +1475,8 @@ pub(super) fn format_frozen_diff(old: &Lockfile, new: &Lockfile) -> String {
 
 fn matching_platforms<'a>(
     lock: &'a Lockfile,
-    allowed: Option<&'a HashSet<String>>,
-) -> impl Iterator<Item = &'a LockPlatform> + 'a {
+    allowed: Option<&HashSet<String>>,
+) -> impl Iterator<Item = &'a LockPlatform> {
     lock.platforms.iter().filter(move |platform| {
         allowed.is_none_or(|allowed| allowed.contains(&platform.platform.to_string()))
     })
@@ -1376,8 +1488,11 @@ fn platform_ids(lock: &Lockfile, allowed: Option<&HashSet<String>>) -> BTreeSet<
         .collect()
 }
 
-fn dep_map(lock: &Lockfile, allowed: Option<&HashSet<String>>) -> HashMap<DepKey, DepEntry> {
-    let mut map = HashMap::new();
+fn dep_map<'a>(
+    lock: &'a Lockfile,
+    allowed: Option<&HashSet<String>>,
+) -> HashMap<DepKey, DepEntry<'a>> {
+    let mut map = HashMap::<DepKey, DepEntry<'_>>::new();
     for platform in matching_platforms(lock, allowed) {
         let platform_id = platform.platform.to_string();
 
@@ -1389,7 +1504,10 @@ fn dep_map(lock: &Lockfile, allowed: Option<&HashSet<String>>) -> HashMap<DepKey
         for module in &platform.modules {
             for package in &module.packages {
                 let artifact = if let Some(workspace) = package.workspace_module.as_ref() {
-                    LockArtifact::new(package.coordinate.clone(), workspace.clone())
+                    Cow::Owned(LockArtifact::new(
+                        package.coordinate.clone(),
+                        workspace.clone(),
+                    ))
                 } else if let Some(path) = &package.system_path {
                     let mut artifact = LockArtifact::new(package.coordinate.clone(), path.clone());
                     artifact.checksums = package
@@ -1398,27 +1516,24 @@ fn dep_map(lock: &Lockfile, allowed: Option<&HashSet<String>>) -> HashMap<DepKey
                         .into_iter()
                         .map(Into::into)
                         .collect();
-                    artifact
+                    Cow::Owned(artifact)
+                } else if let Some(row) = artifacts.get(&package.coordinate) {
+                    Cow::Borrowed(*row)
                 } else {
-                    artifacts.get(&package.coordinate).map_or_else(
-                        || LockArtifact::new(package.coordinate.clone(), ""),
-                        |artifact| (*artifact).clone(),
-                    )
+                    Cow::Owned(LockArtifact::new(package.coordinate.clone(), ""))
                 };
-                let key = DepKey {
+                let mut key = DepKey {
                     platform: platform_id.clone(),
                     module_path: module.path.clone(),
                     package: PackageKey::of(package),
-                    version: Some(package.coordinate.version().to_string()),
+                    version: None,
                 };
-                let entry = DepEntry {
-                    artifact,
-                    direct_scope: package.direct_scope,
-                    scope: package.scope,
-                    managed: package.managed.clone(),
-                    purl: crate::commands::lock_adapter::vulnerability_purl(package),
-                };
-                map.insert(key, entry);
+                if let Some(first) = map.get(&key)
+                    && first.artifact.coordinate.version() != package.coordinate.version()
+                {
+                    key.version = Some(package.coordinate.version().to_string());
+                }
+                map.insert(key, DepEntry { artifact, package });
             }
         }
     }
@@ -1455,10 +1570,15 @@ enum Change {
         old: String,
         new: String,
     },
+    Managed {
+        version: String,
+        old: String,
+        new: String,
+    },
 }
 
 impl Change {
-    fn of(key: &DepKey, old: Option<&DepEntry>, new: Option<&DepEntry>) -> Option<Self> {
+    fn of(key: &DepKey, old: Option<&DepEntry<'_>>, new: Option<&DepEntry<'_>>) -> Option<Self> {
         let (old, new) = match (old, new) {
             (None, Some(new)) => {
                 return Some(Self::Added {
@@ -1517,11 +1637,23 @@ impl Change {
                 old: origin(&old.artifact),
                 new: origin(&new.artifact),
             })
-        } else if (old.direct_scope, old.scope) != (new.direct_scope, new.scope) {
+        } else if (old.package.direct_scope, old.package.scope)
+            != (new.package.direct_scope, new.package.scope)
+        {
             Some(Self::Scope {
                 version,
                 old: old.scope(),
                 new: new.scope(),
+            })
+        } else if old.package.managed != new.package.managed {
+            let source = |entry: &DepEntry<'_>| {
+                (entry.package.managed.as_ref())
+                    .map_or_else(|| "none".to_string(), ToString::to_string)
+            };
+            Some(Self::Managed {
+                version,
+                old: source(old),
+                new: source(new),
             })
         } else {
             None
@@ -1541,6 +1673,9 @@ impl Change {
                 (format!("{version}, origin {old} -> {new}"), None)
             }
             Self::Scope { version, old, new } => (format!("{version}, scope {old} -> {new}"), None),
+            Self::Managed { version, old, new } => {
+                (format!("{version}, managed by {old} -> {new}"), None)
+            }
         }
     }
 }
@@ -1568,7 +1703,7 @@ fn origins_differ(kind: DepKind, old: &LockArtifact, new: &LockArtifact) -> bool
 }
 
 fn change_lines(
-    diff: &LockChanges,
+    diff: &LockChanges<'_>,
     indexes: &[usize],
     indent: &str,
     via: bool,
@@ -1659,7 +1794,7 @@ fn change_lines(
 
 /// A platform that only one side records, as one line with its dependency
 /// count.
-fn platform_lines(diff: &LockChanges) -> Vec<(String, Vec<usize>)> {
+fn platform_lines(diff: &LockChanges<'_>) -> Vec<(String, Vec<usize>)> {
     let LockChanges {
         old_map,
         new_map,
@@ -1742,6 +1877,25 @@ impl EdgeChange {
     }
 }
 
+/// Walk both sorted maps once, including keys that occur only on one side.
+fn align<'a, K: Ord, V>(
+    before: &'a BTreeMap<K, V>,
+    after: &'a BTreeMap<K, V>,
+) -> impl Iterator<Item = (&'a K, Option<&'a V>, Option<&'a V>)> {
+    let mut left = before.iter().peekable();
+    let mut right = after.iter().peekable();
+    std::iter::from_fn(move || {
+        let key = match (left.peek(), right.peek()) {
+            (Some(&(a, _)), Some(&(b, _))) => a.min(b),
+            (Some(&(key, _)), None) | (None, Some(&(key, _))) => key,
+            (None, None) => return None,
+        };
+        let old = left.next_if(|(k, _)| *k == key).map(|(_, v)| v);
+        let new = right.next_if(|(k, _)| *k == key).map(|(_, v)| v);
+        Some((key, old, new))
+    })
+}
+
 type EdgeState = (Scope, bool);
 type EdgeMap = BTreeMap<(DepKey, DepKey), BTreeSet<EdgeState>>;
 
@@ -1751,8 +1905,8 @@ fn edge_map(
     lock: &Lockfile,
     other: &Lockfile,
     allowed: Option<&HashSet<String>>,
-    old_map: &HashMap<DepKey, DepEntry>,
-    new_map: &HashMap<DepKey, DepEntry>,
+    old_map: &HashMap<DepKey, DepEntry<'_>>,
+    new_map: &HashMap<DepKey, DepEntry<'_>>,
 ) -> EdgeMap {
     let mut edges: EdgeMap = BTreeMap::new();
     for platform in matching_platforms(lock, allowed) {
@@ -1802,8 +1956,8 @@ fn edge_changes(
     old: &Lockfile,
     new: &Lockfile,
     allowed: Option<&HashSet<String>>,
-    old_map: &HashMap<DepKey, DepEntry>,
-    new_map: &HashMap<DepKey, DepEntry>,
+    old_map: &HashMap<DepKey, DepEntry<'_>>,
+    new_map: &HashMap<DepKey, DepEntry<'_>>,
 ) -> Vec<EdgeChange> {
     let before = edge_map(old, new, allowed, old_map, new_map);
     let after = edge_map(new, old, allowed, old_map, new_map);
@@ -1814,10 +1968,9 @@ fn edge_changes(
         Some(version) => format!("{}:{version}", key.package.name()),
         None => key.package.name(),
     };
-    for (from, to) in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
-        let key = (from.clone(), to.clone());
-        let old = before.get(&key).unwrap_or(&empty);
-        let new = after.get(&key).unwrap_or(&empty);
+    for ((from, to), old, new) in align(&before, &after) {
+        let old = old.unwrap_or(&empty);
+        let new = new.unwrap_or(&empty);
         let mut added: Vec<_> = new.difference(old).collect();
         let others = |change| match change {
             "added" => !old.is_empty(),
@@ -1889,24 +2042,28 @@ struct PomChange {
     new: Option<String>,
     old_snapshot: Option<String>,
     new_snapshot: Option<String>,
+    /// The support POM pin is marked `lost`, on the new side or, when
+    /// removed, on the old.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    lost: bool,
 }
 
 impl PomChange {
     /// The line without its platform. Text shows a digest by its first 12
     /// hex digits; JSON keeps the whole digest.
     fn line(&self) -> String {
-        let short = |digest: &Option<String>| {
-            digest
-                .as_deref()
-                .map_or("none", |digest| digest.get(..12).unwrap_or(digest))
-                .to_string()
-        };
+        let (old_short, new_short) = short_pair(self.old.as_deref(), self.new.as_deref(), 12);
         let snapshot = |stamp: &Option<String>| {
             stamp
                 .as_ref()
                 .map_or_else(String::new, |stamp| format!(" (snapshot {stamp})"))
         };
         let coordinate = &self.coordinate;
+        let lost = if self.lost {
+            " (lost, not in the build)"
+        } else {
+            ""
+        };
         match (self.change, &self.old) {
             ("parent_range", _) => format!(
                 "  parent range {coordinate} for {} in {}: {} -> {}",
@@ -1921,33 +2078,50 @@ impl PomChange {
                 self.old.as_deref().unwrap_or("none"),
                 self.new.as_deref().unwrap_or("none"),
             ),
+            ("metadata_version", _) => format!(
+                "  version metadata for {coordinate} in {}: {} -> {}",
+                self.module.as_deref().unwrap_or_default(),
+                self.old.as_deref().unwrap_or("none"),
+                self.new.as_deref().unwrap_or("none"),
+            ),
+            ("extension_jar" | "core_extension_jar", _) => format!(
+                "  {} extension jar {coordinate} read in {}: {} -> {}",
+                if self.change == "extension_jar" {
+                    "build"
+                } else {
+                    "core"
+                },
+                self.module.as_deref().unwrap_or_default(),
+                old_short,
+                new_short,
+            ),
             ("pom", _) => format!(
                 "  POM changed for {coordinate}: {}{} -> {}{}",
-                short(&self.old),
+                old_short,
                 snapshot(&self.old_snapshot),
-                short(&self.new),
+                new_short,
                 snapshot(&self.new_snapshot)
             ),
             ("support_pom", None) => format!(
-                "  support POM added for {coordinate}{}",
+                "  support POM added for {coordinate}{}{lost}",
                 snapshot(&self.new_snapshot)
             ),
             ("support_pom", Some(_)) => {
                 format!(
-                    "  support POM changed for {coordinate}: {}{} -> {}{}",
-                    short(&self.old),
+                    "  support POM changed for {coordinate}: {}{} -> {}{}{lost}",
+                    old_short,
                     snapshot(&self.old_snapshot),
-                    short(&self.new),
+                    new_short,
                     snapshot(&self.new_snapshot)
                 )
             }
             ("support_pom_origin", _) => format!(
-                "  support POM origin changed for {coordinate}: {} -> {}",
+                "  support POM origin changed for {coordinate}: {} -> {}{lost}",
                 self.old.as_deref().unwrap_or("none"),
                 self.new.as_deref().unwrap_or("none")
             ),
             _ => format!(
-                "  support POM removed for {coordinate}{}",
+                "  support POM removed for {coordinate}{}{lost}",
                 snapshot(&self.old_snapshot)
             ),
         }
@@ -2001,6 +2175,7 @@ fn pom_pin_changes(
                     new: artifact.pom_sha256.as_ref().map(ToString::to_string),
                     old_snapshot: old_snapshot.map(ToString::to_string),
                     new_snapshot: new_snapshot.map(ToString::to_string),
+                    lost: false,
                 });
             }
         }
@@ -2046,6 +2221,7 @@ fn pom_pin_changes(
                         .and_then(|line| line.snapshot.as_ref())
                         .map(ToString::to_string),
                     new_snapshot: new_line.snapshot.as_ref().map(ToString::to_string),
+                    lost: new_line.lost,
                 });
             }
         }
@@ -2061,32 +2237,43 @@ fn pom_pin_changes(
                     new: None,
                     old_snapshot: pin.snapshot.as_ref().map(ToString::to_string),
                     new_snapshot: None,
+                    lost: pin.lost,
                 });
             }
         }
-        let (before, after) = (range_listings(previous), range_listings(platform));
-        for key in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
-            let (old, new) = (before.get(key), after.get(key));
-            if old == new {
-                continue;
+        let listings: [(&str, Listing); 4] = [
+            ("range_listing", range_listings),
+            ("metadata_version", metadata_versions),
+            ("extension_jar", |p| {
+                extension_jars(p, rv_lock::ExtensionRole::is_build)
+            }),
+            ("core_extension_jar", |p| {
+                extension_jars(p, rv_lock::ExtensionRole::is_core)
+            }),
+        ];
+        for (change, listed) in listings {
+            let (before, after) = (listed(previous), listed(platform));
+            for (key, old, new) in align(&before, &after) {
+                if old == new {
+                    continue;
+                }
+                changes.push(PomChange {
+                    platform: platform.platform.to_string(),
+                    coordinate: key.1.clone(),
+                    module: Some(key.0.to_string()),
+                    model: None,
+                    change,
+                    old: old.map(|lines| lines.join(", ")),
+                    new: new.map(|lines| lines.join(", ")),
+                    old_snapshot: None,
+                    new_snapshot: None,
+                    lost: false,
+                });
             }
-            changes.push(PomChange {
-                platform: platform.platform.to_string(),
-                coordinate: key.1.clone(),
-                module: Some(key.0.to_string()),
-                model: None,
-                change: "range_listing",
-                old: old.map(|lines| lines.join(", ")),
-                new: new.map(|lines| lines.join(", ")),
-                old_snapshot: None,
-                new_snapshot: None,
-            });
         }
         let before = parent_range_selections(previous);
         let after = parent_range_selections(platform);
-        for key in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
-            let old = before.get(key);
-            let new = after.get(key);
+        for (key, old, new) in align(&before, &after) {
             if old.map(|s| &s.selected) == new.map(|s| &s.selected) {
                 continue;
             }
@@ -2100,6 +2287,7 @@ fn pom_pin_changes(
                 new: new.map(|s| s.selected.clone()),
                 old_snapshot: None,
                 new_snapshot: None,
+                lost: false,
             });
         }
     }
@@ -2157,10 +2345,7 @@ impl PluginFileChange {
     /// version and what changed.
     fn line(&self) -> String {
         let shown = |value: &Option<String>| value.clone().unwrap_or_else(|| "none".to_string());
-        let short = |value: &Option<String>| {
-            let value = shown(value);
-            value.get(..8).map_or(value.clone(), str::to_string)
-        };
+        let (old_short, new_short) = short_pair(self.old.as_deref(), self.new.as_deref(), 8);
         let version = shown(&self.new_version.clone().or(self.old_version.clone()));
         // A parent or BOM by its `group:artifact:version`, as the support
         // POM lines name one.
@@ -2182,16 +2367,8 @@ impl PluginFileChange {
                 shown(&self.old_version),
                 shown(&self.new_version)
             ),
-            "checksum" => format!(
-                "{name}{version}, sha256 {} -> {}",
-                short(&self.old),
-                short(&self.new)
-            ),
-            "pom_checksum" => format!(
-                "{name}{version}, POM sha256 {} -> {}",
-                short(&self.old),
-                short(&self.new)
-            ),
+            "checksum" => format!("{name}{version}, sha256 {} -> {}", old_short, new_short),
+            "pom_checksum" => format!("{name}{version}, POM sha256 {} -> {}", old_short, new_short),
             "snapshot" => format!(
                 "{name}{version}, build {} -> {}",
                 shown(&self.old),
@@ -2216,6 +2393,12 @@ impl PluginChange {
         match self.change {
             "added" => format!("  {role} {} added", self.name),
             "removed" => format!("  {role} {} removed", self.name),
+            "repositories" => format!(
+                "  {role} {} resolves from: {} -> {}",
+                self.name,
+                side(&self.old),
+                side(&self.new)
+            ),
             "version" => format!(
                 "  {role} {}: {} -> {}",
                 self.name,
@@ -2304,6 +2487,30 @@ impl PluginFile {
     }
 }
 
+/// A plugin set's name in text and JSON: its coordinates, or its key.
+fn set_name(set: &rv_lock::PluginSet) -> String {
+    match set.coordinates.is_empty() {
+        true => set.key.clone(),
+        false => set.coordinates.join(", "),
+    }
+}
+
+/// The repositories each copy of each plugin set resolves from, in Maven's
+/// order and redacted, by role and name.
+fn plugin_repositories(entry: &LockPlatform) -> BTreeMap<(PluginRole, String), Vec<String>> {
+    let mut repositories: BTreeMap<(PluginRole, String), Vec<String>> = BTreeMap::new();
+    for set in (entry.plugins.iter()).flat_map(|tables| &tables.sets) {
+        let urls: Vec<String> = (set.repo_urls.iter())
+            .map(|url| rv_lock::redact_origin(url))
+            .collect();
+        (repositories.entry((set.role, set_name(set))).or_default()).push(urls.join(", "));
+    }
+    for copies in repositories.values_mut() {
+        copies.sort();
+    }
+    repositories
+}
+
 fn plugin_sets(entry: &LockPlatform) -> BTreeMap<(PluginRole, String), Vec<Vec<PluginFile>>> {
     let mut sets: BTreeMap<(PluginRole, String), Vec<Vec<PluginFile>>> = BTreeMap::new();
     let Some(files) = entry.plugin_files() else {
@@ -2313,10 +2520,7 @@ fn plugin_sets(entry: &LockPlatform) -> BTreeMap<(PluginRole, String), Vec<Vec<P
         .map(|artifact| (&artifact.coordinate, artifact))
         .collect();
     for set in &files.tables.sets {
-        let name = match set.coordinates.is_empty() {
-            true => set.key.clone(),
-            false => set.coordinates.join(", "),
-        };
+        let name = set_name(set);
         let mut pinned: Vec<PluginFile> = (set.artifacts.iter())
             .map(|coordinate| {
                 let artifact = pins.get(coordinate);
@@ -2347,7 +2551,14 @@ fn plugin_sets(entry: &LockPlatform) -> BTreeMap<(PluginRole, String), Vec<Vec<P
                         (artifact.and_then(|row| row.snapshot.as_ref()))
                             .map(|build| build.to_string()),
                     ),
-                    origins: Vec::new(),
+                    origins: (artifact.into_iter())
+                        .flat_map(|row| {
+                            (row.file_origins()).chain(row.pom_repo_urls.iter().map(String::as_str))
+                        })
+                        .map(rv_lock::recorded_key)
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect(),
                 }
             })
             .chain(set.poms.iter().map(|pom| {
@@ -2410,10 +2621,17 @@ fn plugin_changes(
             new,
             files: Vec::new(),
         };
+        let (was, is) = (plugin_repositories(previous), plugin_repositories(entry));
+        for (key, old) in &was {
+            if let Some(new) = is.get(key).filter(|new| *new != old) {
+                let shown = |copies: &Vec<String>| Some(copies.join("; "));
+                changes.push(change(key, "repositories", shown(old), shown(new)));
+            }
+        }
         let mut added = Vec::new();
         let mut removed = Vec::new();
-        for key in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
-            match (before.get(key), after.get(key)) {
+        for (key, old, new) in align(&before, &after) {
+            match (old, new) {
                 (Some(a), Some(b)) if a != b => {
                     let mut files = change(key, "files", None, None);
                     files.files = plugin_file_changes(a, b);
@@ -2492,11 +2710,8 @@ fn plugin_file_changes(
     let (old, new) = (index(before), index(after));
     let empty = BTreeMap::new();
     let mut changes = Vec::new();
-    for key in old.keys().chain(new.keys()).collect::<BTreeSet<_>>() {
-        let (was, is) = (
-            old.get(key).unwrap_or(&empty),
-            new.get(key).unwrap_or(&empty),
-        );
+    for (key, was, is) in align(&old, &new) {
+        let (was, is) = (was.unwrap_or(&empty), is.unwrap_or(&empty));
         let entry = |change,
                      old_version: Option<&String>,
                      new_version: Option<&String>,
@@ -2563,6 +2778,9 @@ fn plugin_file_changes(
 /// The `module` a `range_listing` change of the plugin tables names.
 const PLUGINS: &str = "plugins";
 
+/// What a module of a platform records for each key, as [`range_listings`].
+type Listing = for<'a> fn(&'a LockPlatform) -> BTreeMap<(&'a str, String), Vec<String>>;
+
 fn range_listings(platform: &LockPlatform) -> BTreeMap<(&str, String), Vec<String>> {
     let mut listings: BTreeMap<(&str, String), Vec<String>> = BTreeMap::new();
     for taken in (platform.plugins.iter()).flat_map(|tables| &tables.range_versions) {
@@ -2599,6 +2817,39 @@ fn range_listings(platform: &LockPlatform) -> BTreeMap<(&str, String), Vec<Strin
     listings
 }
 
+/// The versions each module took from repository metadata that the pins
+/// alone do not give `mvn -o`, by module and `group:artifact`, as `release
+/// 2`, `latest 3` or `range 1.0`.
+fn metadata_versions(platform: &LockPlatform) -> BTreeMap<(&str, String), Vec<String>> {
+    let mut versions: BTreeMap<(&str, String), Vec<String>> = BTreeMap::new();
+    for module in &platform.modules {
+        for taken in &module.metadata_versions {
+            let key = (
+                module.path.as_str(),
+                format!("{}:{}", taken.group, taken.artifact),
+            );
+            let line = format!("{} {}", taken.kind.as_str(), taken.version);
+            versions.entry(key).or_default().push(line);
+        }
+    }
+    versions
+}
+
+/// The handler jars read in this role, keyed by module and coordinates.
+fn extension_jars(
+    platform: &LockPlatform,
+    used: fn(rv_lock::ExtensionRole) -> bool,
+) -> BTreeMap<(&str, String), Vec<String>> {
+    let mut jars: BTreeMap<(&str, String), Vec<String>> = BTreeMap::new();
+    for module in &platform.modules {
+        for jar in module.extensions.iter().filter(|jar| used(jar.role)) {
+            let key = (module.path.as_str(), jar.to_string());
+            jars.entry(key).or_default().push(jar.sha256.to_string());
+        }
+    }
+    jars
+}
+
 fn parent_range_selections(
     platform: &LockPlatform,
 ) -> BTreeMap<(&str, String, &str), &rv_lock::ParentRange> {
@@ -2629,6 +2880,7 @@ fn model_changes(
     old: &Lockfile,
     new: &Lockfile,
     allowed: Option<&HashSet<String>>,
+    named: &HashSet<String>,
 ) -> (Vec<ModuleChange>, Vec<ProfileChange>) {
     let mut modules = Vec::new();
     let mut profiles = Vec::new();
@@ -2651,12 +2903,26 @@ fn model_changes(
             .iter()
             .map(|module| (module.path.as_str(), module))
             .collect();
-        for path in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
-            let (change, old_module, new_module) = match (before.get(path), after.get(path)) {
+        // A support POM the platform gains or loses has a line of its own,
+        // and so does one a cause names.
+        let shown: BTreeSet<&String> = (previous.support_poms.keys())
+            .chain(platform.support_poms.keys())
+            .filter(|coord| {
+                named.contains(*coord)
+                    || previous.support_poms.contains_key(*coord)
+                        != platform.support_poms.contains_key(*coord)
+            })
+            .collect();
+        for (path, old, new) in align(&before, &after) {
+            let (change, old_module, new_module) = match (old, new) {
                 (None, Some(module)) => ("added", None, Some(module)),
                 (Some(module), None) => ("removed", Some(module), None),
                 (Some(a), Some(b)) if a.gav != b.gav || a.packaging != b.packaging => {
                     ("coordinate", Some(a), Some(b))
+                }
+                (Some(a), Some(b)) => {
+                    modules.extend(module_reads(&platform_id, path, a, b, &shown));
+                    continue;
                 }
                 _ => continue,
             };
@@ -2685,6 +2951,64 @@ fn model_changes(
     (modules, profiles)
 }
 
+/// The parents and BOMs `causes` name, as `group:artifact:version`: a
+/// cause line already names their versions.
+fn named_versions(causes: &[Cause]) -> HashSet<String> {
+    (causes.iter())
+        .flat_map(|cause| &cause.sources)
+        .flat_map(|source| {
+            (source.old_versions.iter())
+                .chain(&source.new_versions)
+                .map(|version| format!("{}:{version}", source.pom))
+        })
+        .collect()
+}
+
+/// The changes of the support POMs and the parents module `path` reads
+/// from `a` to `b` that no other line shows: none for a support POM in
+/// `shown`, which the platform gained or lost or a cause names.
+fn module_reads(
+    platform: &str,
+    path: &str,
+    a: &rv_lock::LockModule,
+    b: &rv_lock::LockModule,
+    shown: &BTreeSet<&String>,
+) -> Vec<ModuleChange> {
+    let only = |one: &[String], other: &[String]| -> Vec<String> {
+        (one.iter())
+            .filter(|coord| !other.contains(coord) && !shown.contains(coord))
+            .cloned()
+            .collect()
+    };
+    let listed = |coords: Vec<String>| (!coords.is_empty()).then(|| coords.join(", "));
+    let change = |change, old, new| ModuleChange {
+        platform: platform.to_string(),
+        module: path.to_string(),
+        change,
+        old,
+        new,
+        old_packaging: Some(a.packaging.clone()),
+        new_packaging: Some(b.packaging.clone()),
+    };
+    let mut changes = Vec::new();
+    let (left, came) = (
+        only(&a.support_poms, &b.support_poms),
+        only(&b.support_poms, &a.support_poms),
+    );
+    if !left.is_empty() || !came.is_empty() {
+        changes.push(change("support_poms", listed(left), listed(came)));
+    }
+    // The parents are a lineage, nearest first, so their order counts.
+    let sorted = |parents: &[String]| parents.iter().cloned().collect::<BTreeSet<String>>();
+    let moved = a.parents != b.parents && sorted(&a.parents) == sorted(&b.parents);
+    if moved || !only(&a.parents, &b.parents).is_empty() || !only(&b.parents, &a.parents).is_empty()
+    {
+        let lineage = |parents: &[String]| listed(parents.to_vec());
+        changes.push(change("parents", lineage(&a.parents), lineage(&b.parents)));
+    }
+    changes
+}
+
 /// The lines that list what a sync changed in raeva.lock, on the platforms it
 /// resolved; empty when nothing changed.
 pub(super) fn lock_diff(
@@ -2694,13 +3018,28 @@ pub(super) fn lock_diff(
     detail: bool,
 ) -> Vec<String> {
     let allowed: HashSet<String> = platforms.iter().map(ToString::to_string).collect();
-    let diff = LockChanges::between(old, new, Some(&allowed));
+    change_list(old, new, Some(&allowed), detail)
+}
+
+/// The lines of [`lock_diff`], on the platforms `allowed` names, else on
+/// every one.
+fn change_list(
+    old: &Lockfile,
+    new: &Lockfile,
+    allowed: Option<&HashSet<String>>,
+    detail: bool,
+) -> Vec<String> {
+    let diff = LockChanges::between(old, new, allowed);
     let markers = ChecksumMarker::between(old, new);
     let release = MavenReleaseChange::between(old, new);
+    let mode = MavenModeChange::between(old, new);
+    let ids = RepoIdChange::between(old, new);
     let lines: Vec<String> = (diff.lines(detail).into_iter())
         .map(|(line, _)| line)
+        .chain(ids.iter().map(RepoIdChange::line))
         .chain(markers.iter().map(ChecksumMarker::line))
         .chain(release.iter().map(MavenReleaseChange::line))
+        .chain(mode.iter().map(MavenModeChange::line))
         .collect();
     if lines.is_empty() {
         inputs_line(&diff.changed_inputs, &diff.host_inputs)
@@ -2727,6 +3066,8 @@ fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use rv_lock::{LockArtifact, LockPlatform, Lockfile, Platform};
     use rv_maven_types::{ArtifactCoord, Gav};
 
@@ -2762,9 +3103,9 @@ mod tests {
                 "old": "old.lock", "new": "new.lock", "changed": false, "causes": [],
                 "platforms_added": [], "platforms_removed": [], "module_changes": [], "profile_changes": [],
                 "changes": [], "edge_changes": [], "pom_changes": [], "plugin_changes": [],
-                "checksum_markers": [], "maven_release": null,
+                "repo_id_changes": [], "checksum_markers": [], "maven_release": null, "maven_mode": null,
                 "changed_inputs": [],
-                "via_limited": false,
+                "via_limited": false, "not_written": [],
             })
         );
         let (stdout, stderr) = render(false, |human| report.render_human(human));
@@ -2834,6 +3175,61 @@ mod tests {
         assert_eq!(
             super::format_frozen_diff(&old, &new),
             "  lib  1.0, scope compile resolving to system -> test resolving to system (system)\n"
+        );
+    }
+
+    #[test]
+    fn only_single_versions_on_both_sides_pair_up() {
+        let old = lock_from("https://repo.example/");
+        let mut new = old.clone();
+        let platform = &mut new.platforms[0];
+        let second = ArtifactCoord::new("com.example", "lib", "2.0", "jar", None);
+        let mut module = platform.modules[0].clone();
+        module.path = "other/pom.xml".into();
+        module.packages[0].coordinate = second.clone();
+        platform.modules.push(module);
+        platform.artifacts.push(LockArtifact::new(
+            second,
+            "https://repo.example/".to_string(),
+        ));
+        let lines = super::format_frozen_diff(&Lockfile::new(), &new);
+        assert!(lines.contains("added (2 dependencies)"), "{lines}");
+        let platform = &mut new.platforms[0];
+        let second = platform.modules.pop().unwrap().packages.remove(0);
+        platform.modules[0].packages.push(second);
+        platform.modules[0].packages.reverse();
+        for (a, b, action) in [(&old, &new, "added"), (&new, &old, "removed")] {
+            let data = report(a, b).to_json().unwrap();
+            let rows = data["changes"].as_array().unwrap();
+            assert_eq!(rows.len(), 1, "{data}");
+            assert_eq!(rows[0]["change"], action);
+        }
+    }
+
+    #[test]
+    fn a_shared_extension_adds_one_role_without_changing_the_digest() {
+        let mut old = lock_from("https://repo.example/");
+        let hash = "b".repeat(64);
+        old.platforms[0].modules[0]
+            .extensions
+            .push(rv_lock::ExtensionJar {
+                gav: rv_maven_types::Gav::new("org.example", "ext", "1"),
+                classifier: None,
+                sha256: hash.parse().unwrap(),
+                role: rv_lock::ExtensionRole::Build,
+            });
+        let mut new = old.clone();
+        new.platforms[0].modules[0].extensions[0].role = rv_lock::ExtensionRole::Both;
+        let changes = report(&old, &new).pom_changes;
+        assert_eq!(changes.len(), 1);
+        let added = &changes[0];
+        assert_eq!(added.change, "core_extension_jar");
+        assert!(added.old.is_none());
+        assert_eq!(added.new.as_ref(), Some(&hash));
+        assert!(
+            added
+                .line()
+                .contains("core extension jar org.example:ext:1")
         );
     }
 
@@ -3198,6 +3594,48 @@ mod tests {
         assert_eq!(
             added.pom_changes[0].line(),
             "  support POM added for g:parent:1-SNAPSHOT (snapshot 20240101.010101-1)"
+        );
+    }
+
+    #[test]
+    fn a_lost_support_pom_says_it_is_not_in_the_build() {
+        let mut old = lock_from("https://repo.example/");
+        let mut pin = SupportPom::new("https://repo.example/", "a".repeat(64).parse().unwrap());
+        pin.lost = true;
+        old.platforms[0].support_poms.insert("g:lib:1".into(), pin);
+        let mut flipped = old.clone();
+        flipped.platforms[0]
+            .support_poms
+            .get_mut("g:lib:1")
+            .unwrap()
+            .lost = false;
+        assert!(report(&old, &flipped).pom_changes.is_empty());
+        let mut new = old.clone();
+        new.platforms[0]
+            .support_poms
+            .get_mut("g:lib:1")
+            .unwrap()
+            .sha256 = "b".repeat(64).parse().unwrap();
+        let changed = report(&old, &new);
+        assert_eq!(
+            changed.pom_changes[0].line(),
+            "  support POM changed for g:lib:1: aaaaaaaaaaaa -> bbbbbbbbbbbb (lost, not in the build)"
+        );
+        assert_eq!(changed.to_json().unwrap()["pom_changes"][0]["lost"], true);
+        new.platforms[0].support_poms.clear();
+        assert_eq!(
+            report(&old, &new).pom_changes[0].line(),
+            "  support POM removed for g:lib:1 (lost, not in the build)"
+        );
+        let held = report(&flipped, &new);
+        assert_eq!(
+            held.pom_changes[0].line(),
+            "  support POM removed for g:lib:1"
+        );
+        assert!(
+            held.to_json().unwrap()["pom_changes"][0]
+                .get("lost")
+                .is_none()
         );
     }
 
@@ -4041,6 +4479,119 @@ mod tests {
         assert!(!joined.contains("other.example"), "{joined}");
     }
 
+    /// Each difference of a kind a frozen check refuses shows in `lock diff`
+    /// and in the frozen check's list of what changed.
+    #[test]
+    fn every_difference_a_frozen_check_refuses_shows() {
+        use rv_maven_types::{ManagedKind, ManagedSource};
+        let sha: rv_maven_types::Sha256 = "a".repeat(64).parse().unwrap();
+        let base = || {
+            let mut lock = with_plugins(&[("plugin", "org.p:plug:1", b"plug")]);
+            let entry = &mut lock.platforms[0];
+            entry.support_poms.insert(
+                "com.example:parent:1".into(),
+                SupportPom::new("https://repo.example/", sha.clone()),
+            );
+            let module = &mut entry.modules[0];
+            module.support_poms = vec!["com.example:parent:1".into()];
+            module.parents = vec!["com.example:parent:1".into()];
+            lock
+        };
+        type Edit = fn(&mut Lockfile);
+        let edits: [(&str, Edit); 9] = [
+            ("a plugin set's repositories", |lock| {
+                let tables = lock.platforms[0].plugins.as_mut().unwrap();
+                tables.sets[0]
+                    .repo_urls
+                    .push("https://other.example/".into());
+            }),
+            ("a version taken from metadata", |lock| {
+                let taken = rv_lock::MetadataVersion {
+                    group: "com.example".into(),
+                    artifact: "lib".into(),
+                    kind: rv_lock::MetadataVersionKind::Release,
+                    version: "1.0".into(),
+                };
+                lock.platforms[0].modules[0].metadata_versions.push(taken);
+            }),
+            ("a build extension jar", |lock| {
+                let jar = rv_lock::ExtensionJar {
+                    gav: Gav::new("com.example", "ext", "1"),
+                    classifier: None,
+                    sha256: "b".repeat(64).parse().unwrap(),
+                    role: rv_lock::ExtensionRole::Build,
+                };
+                lock.platforms[0].modules[0].extensions.push(jar);
+            }),
+            ("a repository id", |lock| {
+                let ids = ["central".to_string()].into_iter().collect();
+                lock.repo_ids.insert("https://repo.example/".into(), ids);
+            }),
+            ("a module's support POMs", |lock| {
+                lock.platforms[0].modules[0].support_poms.clear();
+                lock.platforms[0].modules[0].parents.clear();
+            }),
+            ("a module's parents", |lock| {
+                lock.platforms[0].modules[0].parents.clear();
+            }),
+            ("a package's managed source", |lock| {
+                let source = ManagedSource::new(ManagedKind::Import, "com.example", "bom", None);
+                lock.platforms[0].modules[0].packages[0].managed = source.map(Arc::new);
+            }),
+            ("a command line option", |lock| {
+                lock.resolution.command_line.insert("-Dfoo".into());
+            }),
+            ("a plugin file's origin", |lock| {
+                let mut files = lock.platforms[0].plugin_files().unwrap();
+                files.artifacts[0].repo_url = "https://other.example/".into();
+                lock.platforms[0]
+                    .set_plugins(files, &rv_lock::RepoIds::new())
+                    .unwrap();
+            }),
+        ];
+        for (what, edit) in edits {
+            let old = base();
+            let mut new = base();
+            edit(&mut new);
+            assert_ne!(old, new, "{what}");
+            let report = report(&old, &new);
+            let (stdout, _) = render(false, |human| report.render_human(human));
+            assert_ne!(stdout, "Lockfile diff\n  no dependency changes\n", "{what}");
+            let frozen = super::format_frozen_diff(&old, &new);
+            assert!(!frozen.is_empty(), "{what}");
+        }
+    }
+
+    /// Two digests that share the digits text shows by default show as many
+    /// more as tell them apart.
+    #[test]
+    fn digests_that_differ_after_the_shown_digits_show_where_they_differ() {
+        use rv_lock::SupportPom;
+        let platform = Platform::new("linux", "x86_64").unwrap();
+        let lock = |sha: String| {
+            let mut entry = LockPlatform::single_module(
+                platform.clone(),
+                Gav::new("com.example", "root", "1"),
+                "pom",
+                vec![],
+            );
+            entry.support_poms.insert(
+                "com.example:parent:1".into(),
+                SupportPom::new("https://repo.example/", sha.parse().unwrap()),
+            );
+            let mut lock = Lockfile::new();
+            lock.platforms.push(entry);
+            lock
+        };
+        let old = lock("a".repeat(64));
+        let new = lock(format!("{}{}", "a".repeat(20), "b".repeat(44)));
+        let lines = super::lock_diff(&old, &new, std::slice::from_ref(&platform), true).join("\n");
+        assert!(
+            lines.contains(&format!("{} -> {}b", "a".repeat(21), "a".repeat(20))),
+            "{lines}"
+        );
+    }
+
     #[test]
     fn lock_diff_lists_removed_support_poms_on_resolved_platforms_only() {
         use rv_lock::SupportPom;
@@ -4221,7 +4772,7 @@ mod tests {
                 "  platform windows-x86_64 added (1 dependency)",
                 "  support POM changed for com.example:parent:1: aaaaaaaaaaaa -> bbbbbbbbbbbb (on linux-x86_64)",
                 "  support POM changed for com.example:parent:1: aaaaaaaaaaaa -> cccccccccccc (on darwin-aarch64)",
-                "  support POMs (parents and BOMs): 1 added; -v lists them",
+                "  support POMs (parents, BOMs and versions not taken): 1 added; -v lists them",
             ]
         );
     }

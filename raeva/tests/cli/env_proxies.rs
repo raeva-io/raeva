@@ -621,3 +621,54 @@ fn each_form_of_a_proxy_variable_reaches_the_proxy() {
         );
     }
 }
+
+/// doctor names on each repository's row the proxy its requests go
+/// through, the variable that set it and whether it answers, never the
+/// proxy's credentials.
+#[test]
+fn doctor_names_the_proxy_of_each_repository() {
+    let (project, home) = project();
+    let proxy = library_proxy();
+    let closed = {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("address").port()
+    };
+    let live = proxy.addr().port();
+    for (port, credentials, answers) in [
+        (live, "proxy-user:proxy-secret@", "answers"),
+        (closed, "", "does not answer"),
+    ] {
+        let mut command = raeva_command(project.path(), home.path());
+        command.env(
+            named("HTTP_PROXY"),
+            format!("http://{credentials}127.0.0.1:{port}"),
+        );
+        let output = command
+            .args(["--json", "doctor"])
+            .output()
+            .expect("run raeva");
+        let printed = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!printed.contains("proxy-secret"), "{printed}");
+        let checks = envelope(&output)["data"]["checks"].clone();
+        let corp = (checks.as_array().expect("checks").iter())
+            .find(|check| {
+                check["check"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("corp"))
+            })
+            .unwrap_or_else(|| panic!("no corp row: {printed}"))
+            .clone();
+        let note = format!(
+            "through the proxy 127.0.0.1:{port} from {}, which {answers}",
+            named("HTTP_PROXY")
+        );
+        assert!(
+            corp["check"].as_str().expect("check").contains(&note),
+            "{answers}: {printed}"
+        );
+    }
+}

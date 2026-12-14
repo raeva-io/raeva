@@ -112,6 +112,7 @@ pub fn assemble(
     let mut support_poms: BTreeMap<String, AggregateSupportPom> = BTreeMap::new();
     let mut companion_poms: BTreeMap<Gav, AggregateCompanionPom> = BTreeMap::new();
     let mut order = RepoOrder::new(config);
+    let mut files = rv_lock::SystemFiles::new(&config.project_root);
     // What aggregation leaves over is freed with the graphs, off this thread.
     let mut graphs = Vec::new();
     let mut leftovers = Vec::new();
@@ -157,25 +158,35 @@ pub fn assemble(
                 repo_ids.entry(url.clone()).or_default().insert(id.clone());
             }
             for (coord, provenance) in &resolution.support_pom_provenance {
-                merge_support_pom(&mut support_poms, coord, provenance, &module.pom_path)?;
-                merge_support_pom(&mut platform_support, coord, provenance, &module.pom_path)?;
+                let read = (
+                    provenance,
+                    &*module.pom_path,
+                    resolution.lost_poms.contains(coord),
+                );
+                merge_support_pom(&mut support_poms, coord, read)?;
+                merge_support_pom(&mut platform_support, coord, read)?;
             }
             let mut duplicates = Vec::new();
 
             let mut packages = Vec::with_capacity(resolution.packages.len());
-            for package in resolution.packages {
+            for mut package in resolution.packages {
+                let artifact = package
+                    .artifact
+                    .take()
+                    .map(|artifact| (package.coordinate.clone(), artifact));
                 packages.push(module_package(
+                    &mut files,
                     &config.project_root,
                     &module.pom_path,
-                    &package,
+                    package,
                     &platform,
                 )?);
-                let Some(resolved) = package.artifact else {
+                let Some((coordinate, resolved)) = artifact else {
                     continue;
                 };
                 merge_companion_pom(
                     &mut companion_poms,
-                    &package.coordinate,
+                    &coordinate,
                     &resolved,
                     &platform,
                     &module.pom_path,
@@ -185,10 +196,10 @@ pub fn assemble(
                 // a read from repositories that lack it served none.
                 let pom_origin = (resolved.companion_pom.is_some())
                     .then(|| (resolved.pom_repo_url.as_ref()).unwrap_or(&resolved.repo_url));
-                if let Some(existing) = artifacts.get_mut(&package.coordinate) {
+                if let Some(existing) = artifacts.get_mut(&coordinate) {
                     if existing.blob != resolved.blob {
                         return Err(ResolveError::ConflictingArtifactBytes {
-                            coord: package.coordinate.to_string(),
+                            coord: coordinate.to_string(),
                             first_origin: existing.first_reader.clone(),
                             second_origin: format!(
                                 "{} from {}",
@@ -208,16 +219,16 @@ pub fn assemble(
                         (rank, &resolved.repo_url),
                         (existing.repo_rank, &existing.artifact.repo_url),
                     ) {
-                        let read = lock_artifact(package.coordinate, resolved);
+                        let read = lock_artifact(coordinate, resolved);
                         let other = std::mem::replace(&mut existing.artifact, read);
                         carry_pom(&mut existing.artifact, &other);
                         existing.repo_rank = rank;
                     } else {
                         carry_pom(
                             &mut existing.artifact,
-                            &lock_artifact(package.coordinate.clone(), resolved.clone()),
+                            &lock_artifact(coordinate.clone(), resolved.clone()),
                         );
-                        duplicates.push((package.coordinate, resolved));
+                        duplicates.push((coordinate, resolved));
                     }
                     continue;
                 }
@@ -233,9 +244,9 @@ pub fn assemble(
                     redact_repository_url(&resolved.repo_url)
                 );
                 artifacts.insert(
-                    package.coordinate.clone(),
+                    coordinate.clone(),
                     AggregateArtifact {
-                        artifact: lock_artifact(package.coordinate, resolved),
+                        artifact: lock_artifact(coordinate, resolved),
                         blob,
                         first_reader,
                         repo_rank: rank,
@@ -318,6 +329,7 @@ pub fn assemble(
             let mut pin = SupportPom::new(provenance.repo_url, sha256);
             pin.other_repo_urls = other_repo_urls;
             pin.snapshot = provenance.snapshot;
+            pin.lost = aggregate.lost;
             entry.support_poms.insert(coord, pin);
         }
         entry.repo_ids = Some(repo_ids);
@@ -333,9 +345,9 @@ pub fn assemble(
     }
 
     crate::util::drop_in_background((graphs, leftovers));
-    lock.platforms
-        .sort_by(|a, b| a.platform.os_arch().cmp(&b.platform.os_arch()));
+    lock.platforms.sort_by_key(|p| p.platform.os_arch());
     rv_lock::merge::adopt_served_poms(&mut lock.platforms);
+    rv_lock::merge::settle_lost_poms(&mut lock.platforms);
     refuse_support_companion_conflict(&lock, &companion_poms)?;
 
     // Each platform holds every id it used until the lock splits them.
@@ -356,43 +368,36 @@ pub fn assemble(
 }
 
 fn module_package(
+    files: &mut rv_lock::SystemFiles<'_>,
     project_root: &Path,
     pom_path: &str,
-    package: &ResolvedPackage,
+    package: ResolvedPackage,
     platform: &Platform,
 ) -> Result<LockModulePackage, AssembleError> {
-    let system_file = package
-        .system_path
-        .as_deref()
-        .map(|path| {
-            rv_lock::SystemFile::record(project_root, Path::new(path)).map_err(|err| {
-                AssembleError::SystemFile {
-                    path: crate::workspace::lexically_normal(&project_root.join(pom_path)),
-                    reason: format!(
-                        "system-scoped dependency {} for the locked platform {}: {err}{}",
-                        rv_maven_types::bounded(&package.coordinate.to_string()),
-                        platform.os_arch(),
-                        unexpanded(path),
-                    ),
-                }
-            })
-        })
-        .transpose()?;
-    Ok({
-        let mut lock_package =
-            LockModulePackage::new(package.coordinate.clone(), package.direct_scope);
-        lock_package.scope = package.scope;
-        lock_package.optional = package.optional;
-        // A type raeva.lock cannot spell is left out, the row naming the
-        // extension.
-        lock_package.type_ =
-            (package.type_.clone()).filter(|type_| rv_maven_types::lock_text_recordable(type_));
-        lock_package.workspace_module = package.workspace_module.clone();
-        lock_package.system_path = system_file.as_ref().map(|file| file.path.clone());
-        lock_package.system_sha256 = system_file.map(|file| file.sha256);
-        lock_package.managed = package.managed.clone();
-        lock_package
-    })
+    let mut row = LockModulePackage::new(package.coordinate, package.direct_scope);
+    row.scope = package.scope;
+    row.optional = package.optional;
+    row.type_ = package
+        .type_
+        .filter(|ty| rv_maven_types::lock_text_recordable(ty));
+    row.workspace_module = package.workspace_module;
+    row.managed = package.managed;
+    if let Some(path) = &package.system_path {
+        let file = files
+            .record(Path::new(path))
+            .map_err(|err| AssembleError::SystemFile {
+                path: crate::workspace::lexically_normal(&project_root.join(pom_path)),
+                reason: format!(
+                    "system-scoped dependency {} for the locked platform {}: {err}{}",
+                    rv_maven_types::bounded(&row.coordinate.to_string()),
+                    platform.os_arch(),
+                    unexpanded(path),
+                ),
+            })?;
+        row.system_path = Some(file.path);
+        row.system_sha256 = Some(file.sha256);
+    }
+    Ok(row)
 }
 
 /// Why a system path still holds `${...}`: a model takes no host path,
@@ -484,6 +489,9 @@ struct AggregateArtifact {
 struct AggregateSupportPom {
     provenance: SupportPomProvenance,
     module_path: String,
+    /// Whether every module that read it read it only below a node that
+    /// lost mediation.
+    lost: bool,
 }
 
 /// One GAV's companion-POM pin, plus where it was first seen.
@@ -603,12 +611,13 @@ fn merge_companion_pom(
 /// without an id, and different bytes are an error naming both modules. This
 /// is the cross-module backstop, where the two sides are separate
 /// resolutions. An id the lock cannot record is recorded as empty, as
-/// `_remote.repositories` then names no repository.
+/// `_remote.repositories` then names no repository. A POM only a losing
+/// node read (`lost`) decides nothing: other bytes keep the record of a
+/// parent or BOM, else the first.
 fn merge_support_pom(
     aggregate: &mut BTreeMap<String, AggregateSupportPom>,
     coord: &str,
-    provenance: &SupportPomProvenance,
-    module_path: &str,
+    (provenance, module_path, lost): (&SupportPomProvenance, &str, bool),
 ) -> Result<(), ResolveError> {
     let recordable = is_recordable_repo_id(&provenance.repo_id);
     let recorded = || {
@@ -619,6 +628,15 @@ fn merge_support_pom(
         provenance
     };
     match aggregate.get_mut(coord) {
+        Some(existing) if lost && existing.provenance.sha256 != provenance.sha256 => Ok(()),
+        Some(existing) if existing.lost && existing.provenance.sha256 != provenance.sha256 => {
+            *existing = AggregateSupportPom {
+                provenance: recorded(),
+                module_path: module_path.to_string(),
+                lost,
+            };
+            Ok(())
+        }
         Some(existing) if existing.provenance.sha256 != provenance.sha256 => Err(
             ResolveError::ConflictingSupportPomBytes(Box::new(ConflictingPom {
                 coord: coord.to_string(),
@@ -636,6 +654,7 @@ fn merge_support_pom(
             })),
         ),
         Some(existing) => {
+            existing.lost &= lost;
             let keep_module = !(existing.provenance.repo_id.is_empty()
                 && recordable
                 && !provenance.repo_id.is_empty());
@@ -651,6 +670,7 @@ fn merge_support_pom(
                 AggregateSupportPom {
                     provenance: recorded(),
                     module_path: module_path.to_string(),
+                    lost,
                 },
             );
             Ok(())

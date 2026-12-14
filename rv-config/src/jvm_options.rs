@@ -49,6 +49,20 @@ pub(crate) struct Define {
     pub(crate) value: Vec<u8>,
     /// The channel it came from, such as `MAVEN_OPTS`.
     pub(crate) channel: &'static str,
+    /// The option file of the channel it came from, such as `argument file
+    /// /x/args.txt`.
+    pub(crate) file: Option<String>,
+}
+
+impl Define {
+    /// Where the JVM read it: the channel, or the option file of the
+    /// channel.
+    pub(crate) fn place(&self) -> String {
+        match &self.file {
+            Some(file) => format!("{}'s {file}", self.channel),
+            None => self.channel.to_string(),
+        }
+    }
 }
 
 /// What Maven's JVM takes from its option channels.
@@ -92,14 +106,17 @@ impl JvmOptions {
         self.unread.keys().map(String::as_str).chain(not_utf8)
     }
 
-    fn take(&mut self, token: &[u8], channel: &'static str) {
+    fn take(&mut self, token: &[u8], channel: &'static str, file: Option<&str>) {
         let Some((name, value)) = define_parts(token) else {
             return;
         };
         self.unread.remove(name);
-        let value = value.to_vec();
-        self.defines
-            .insert(name.to_string(), Define { value, channel });
+        let define = Define {
+            value: value.to_vec(),
+            channel,
+            file: file.map(str::to_string),
+        };
+        self.defines.insert(name.to_string(), define);
     }
 
     /// Mark the names `text` may set as unread, for `channel` and `why`.
@@ -181,6 +198,15 @@ impl JvmOptions {
 /// read, which the JVM refuses too, or one that names a VM options file.
 pub(crate) fn read(jvm_config: Option<&str>, host: &Host<'_>) -> Result<JvmOptions, ConfigError> {
     crate::user_home::refuse_changed_ifs(&host.shell)?;
+    if jvm_config.is_some_and(|text| text.starts_with('\u{feff}')) {
+        return Err(ConfigError::Invalid {
+            origin: crate::error::ConfigOrigin::MavenConfig(JVM_CONFIG.into()),
+            message: "it starts with a UTF-8 byte-order mark, which mvn passes on to java with \
+                      the first option, so java reads that word as its main class and Maven \
+                      does not start; save the file without the mark"
+                .to_string(),
+        });
+    }
     let mut options = JvmOptions::default();
     let shell = |name| host.shell.shell_value(name);
     let exported = |name| host.shell.exported(name);
@@ -292,7 +318,7 @@ fn read_channel(
             Some((file, vm)) => {
                 read_file(options, channel, &String::from_utf8_lossy(file), vm, host)?;
             }
-            None => options.take(word, channel),
+            None => options.take(word, channel, None),
         }
     }
     Ok(())
@@ -505,6 +531,11 @@ fn read_file(
         return Err(unread_option(&what, "cannot be read"));
     };
     record_option_file(channel, &path, Some(&text));
+    let kind = match vm {
+        true => "VM options file",
+        false => "argument file",
+    };
+    let place = format!("{kind} {}", rv_maven_types::bounded(file));
     let words = match vm {
         true => jvm_words(&text).ok_or_else(|| {
             unread_option(
@@ -524,7 +555,7 @@ fn read_file(
                 ));
             }
             Some(file) => read_file(options, channel, &String::from_utf8_lossy(file), true, host)?,
-            None => options.take(word, channel),
+            None => options.take(word, channel, Some(&place)),
         }
     }
     Ok(())

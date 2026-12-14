@@ -17,7 +17,7 @@ fn write(root: &Path, path: &str, text: &str) {
 
 /// The project checks of `root`, with a Raeva home and `HOME` inside it.
 fn preflight(root: &Path) -> Preflight {
-    check(&load(root), true)
+    check(&load(root), true, None)
 }
 
 /// The configuration of `root`, with a Raeva home and `HOME` inside it.
@@ -83,7 +83,23 @@ fn a_plain_project_gets_the_mode_and_the_plugin_statement() {
     );
     let plugins = &row(&found, "plugins").details;
     assert!(
-        plugins.contains("pins no Maven plugins, and build extensions only for a module that")
+        plugins.starts_with(
+            "there is no raeva.lock yet: run 'raeva sync --build test' to lock the \
+             dependencies and the build's plugins, which writes"
+        ),
+        "{plugins}"
+    );
+
+    // A lock without plugin tables.
+    let lock = fs::read_to_string(rv_test_support::fixtures::path(
+        "lock-golden/snapshot/raeva.lock",
+    ))
+    .expect("lock fixture");
+    write(root.path(), "raeva.lock", &lock);
+    let found = preflight(root.path());
+    let plugins = &row(&found, "plugins").details;
+    assert!(
+        plugins.starts_with("raeva.lock holds no plugin tables, so it pins no Maven plugins")
             && plugins.contains("run 'raeva sync --build test' to lock them"),
         "{plugins}"
     );
@@ -291,6 +307,12 @@ fn a_lock_of_the_host_platform_only_warns() {
         "{}",
         platforms.details
     );
+    // The platform it names really differs from this one.
+    let such_as = match host.as_str() {
+        "linux-x86_64" => "such as a developer's Mac;",
+        _ => "such as an x86_64 Linux CI runner;",
+    };
+    assert!(platforms.details.contains(such_as), "{}", platforms.details);
 
     let other = if host == "linux-x86_64" {
         "windows-x86_64"
@@ -328,7 +350,7 @@ fn a_lock_of_the_host_platform_only_warns() {
         ),
         (
             &*conflicted,
-            "Run 'raeva sync' without --frozen to regenerate it",
+            "Run 'raeva sync', which keeps the pins of both sides of the merge conflict",
         ),
         (
             "schema_version = 99\n",
@@ -429,7 +451,7 @@ fn a_lock_without_the_host_platform_warns() {
     write(root.path(), "pom.xml", POM);
     for (text, records) in [
         (lock.as_str(), format!("only {other}")),
-        ("schema_version = 11\n", "no platform".to_string()),
+        ("schema_version = 12\n", "no platform".to_string()),
     ] {
         write(root.path(), "raeva.lock", text);
         let found = preflight(root.path());
@@ -801,7 +823,7 @@ fn the_plugin_row_follows_the_lock_and_raeva_toml() {
     assert_eq!(status(true), "info");
     let mut lock = Lockfile::new();
     // A lock of no platform pins no plugin.
-    fs::write(&path, "schema_version = 11\n").expect("write");
+    fs::write(&path, "schema_version = 12\n").expect("write");
     assert_eq!(status(true), "warn PLUGIN_TABLES_STALE");
     lock.platforms.push(LockPlatform::single_module(
         Platform::new("linux", "x86_64").expect("platform"),

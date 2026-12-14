@@ -163,6 +163,25 @@ fn a_skipped_option_file_refuses() {
     assert_eq!(value(&options, "n").as_deref(), Some("1 from MAVEN_OPTS"));
 }
 
+/// `mvn` passes a byte-order mark at the start of `.mvn/jvm.config` on to
+/// java with the first option, and java reads that word as its main class.
+#[test]
+fn a_jvm_config_with_a_byte_order_mark_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = Host {
+        shell: crate::user_home::Shell::for_testing(&[], &[], &[], &[]),
+        jdk: JDK_21,
+        working_dir: dir.path(),
+    };
+    let error = (read(Some("\u{feff}-Dlib.version=1.1\n-Xmx256m\n"), &host))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains(".mvn/jvm.config") && error.contains("byte-order mark"),
+        "{error}"
+    );
+}
+
 /// The words of an argument file and of a JVM variable, as measured with
 /// `java @file` and the variables on JDK 17, 21 and 27.
 #[test]
@@ -233,7 +252,7 @@ fn jvm_config_values_give_way_to_a_later_channel() {
     );
 }
 
-/// A2: the shell splits `mvn`'s unquoted `$MAVEN_OPTS` at space, tab and
+/// The shell splits `mvn`'s unquoted `$MAVEN_OPTS` at space, tab and
 /// newline only, so a no-break space, an ideographic space, a vertical tab
 /// or a form feed stays in a `.mvn/jvm.config` value.
 #[test]

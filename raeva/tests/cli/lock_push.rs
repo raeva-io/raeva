@@ -163,11 +163,11 @@ fn a_token_given_as_an_argument_is_hidden_from_the_usage_error() {
             .output()
             .unwrap();
         assert_status(&output, 2, "the token as an argument");
-        assert!(
-            stderr(&output).contains("unexpected argument"),
-            "{}",
-            stderr(&output)
-        );
+        let said = match json {
+            [] => stderr(&output),
+            _ => envelope(&output)["error"].as_str().unwrap().to_string(),
+        };
+        assert!(said.contains("unexpected argument"), "{said}");
         assert_no_token(&output);
     }
     // Help quotes nothing typed, and shows a token's text as it is.
@@ -750,10 +750,14 @@ fn a_token_the_server_echoes_is_hidden_whatever_its_shape() {
     assert!(!text.contains("abcdefghijklmnopqr"), "{text}");
 }
 
+/// raeva.toml names the org, and the URL only where the user named its
+/// origin outside the checkout: a cloned project never chooses where the
+/// token goes.
 #[test]
 fn the_cloud_table_of_raeva_toml_names_the_url_and_org() {
     let (project, home) = project();
     let server = answer(201, created());
+    let other = answer(201, created());
     fs::write(
         project.path().join("raeva.toml"),
         format!(
@@ -762,15 +766,72 @@ fn the_cloud_table_of_raeva_toml_names_the_url_and_org() {
         ),
     )
     .unwrap();
-    let output = push(project.path(), home.path(), &[])
-        .env("RAEVA_CLOUD_TOKEN", TOKEN)
-        .output()
-        .unwrap();
-    assert_success(&output, "lock push with [cloud]");
+    let user_config = home.path().join("config.toml");
+    let run = || {
+        push(project.path(), home.path(), &[])
+            .env("RAEVA_CLOUD_TOKEN", TOKEN)
+            .output()
+            .unwrap()
+    };
+    let refused = |output: &Output, named: &str| {
+        assert_status(output, 3, "a URL only raeva.toml names");
+        let said = stderr(output);
+        assert!(
+            said.contains(&format!("http://{}", server.addr())),
+            "{said}"
+        );
+        assert!(said.contains(named), "{said}");
+        assert!(said.contains("RAEVA_CLOUD_URL"), "{said}");
+        assert_no_token(output);
+        assert!(server.requests().is_empty() && other.requests().is_empty());
+    };
+    refused(&run(), "nor the user config names one");
+    // Another origin in the user config: another port, or the same port by
+    // another host name.
+    for user in [
+        format!("http://{}/", other.addr()),
+        format!("http://localhost:{}/", server.addr().port()),
+    ] {
+        fs::write(&user_config, format!("[cloud]\nurl = \"{user}\"\n")).unwrap();
+        refused(&run(), user.trim_end_matches('/'));
+    }
+    // The same origin, by another path and the explicit default case.
+    fs::write(
+        &user_config,
+        format!("[cloud]\nurl = \"HTTP://{}/elsewhere\"\n", server.addr()),
+    )
+    .unwrap();
+    assert_success(&run(), "lock push to the origin the user config names");
+    assert_eq!(server.requests().len(), 1);
     assert_eq!(
         server.requests()[0].path,
         "/orgs/from-toml/inventory/pushes"
     );
+    assert!(server.requests()[0].header("authorization").is_some());
+    // RAEVA_CLOUD_URL or --url chooses the origin themselves.
+    fs::remove_file(&user_config).unwrap();
+    let output = push(project.path(), home.path(), &[])
+        .env("RAEVA_CLOUD_TOKEN", TOKEN)
+        .env("RAEVA_CLOUD_URL", format!("http://{}", other.addr()))
+        .output()
+        .unwrap();
+    assert_success(&output, "lock push to RAEVA_CLOUD_URL");
+    let url = format!("http://{}", other.addr());
+    let output = push(project.path(), home.path(), &["--url", &url])
+        .env("RAEVA_CLOUD_TOKEN", TOKEN)
+        .output()
+        .unwrap();
+    assert_success(&output, "lock push to --url");
+    assert_eq!((server.requests().len(), other.requests().len()), (1, 2));
+    // A token never goes over plain http to another machine, wherever the
+    // URL comes from.
+    fs::write(&user_config, "[cloud]\nurl = \"http://cloud.example/\"\n").unwrap();
+    fs::write(
+        project.path().join("raeva.toml"),
+        "[cloud]\nurl = \"http://cloud.example/\"\norg = \"from-toml\"\n",
+    )
+    .unwrap();
+    assert_status(&run(), 3, "must use https");
     // Another key in the table is refused, as in every table.
     fs::write(
         project.path().join("raeva.toml"),
@@ -1101,4 +1162,238 @@ fn without_committed_at_the_time_comes_from_git() {
     let text = stderr(&output);
     assert!(text.contains(&head), "{text}");
     assert!(output.stdout.is_empty());
+}
+
+fn cloud(server: &StubServer, args: &[&str]) -> Output {
+    let (project, home) = temp_project();
+    let mut command = raeva_command(project.path(), home.path());
+    command.env("RAEVA_RETRIES", "0").arg("cloud").args(args);
+    let output = to_server(server, command);
+    assert_no_token(&output);
+    output
+}
+
+fn hit(version: &str, id: &str) -> Value {
+    json!({"project":"payments", "branch":"main", "commit":COMMIT, "push_id":id,
+           "current":true, "committed_at":"2026-11-20T09:14:03Z", "platform":"linux-x86_64",
+           "module":{"path":"service/pom.xml", "group":"org.example", "artifact":"service", "version":"1"},
+           "group":"org.example", "artifact":"lib", "version":version, "type":"jar", "kind":"dependency",
+           "scope":"runtime", "direct":false})
+}
+
+#[test]
+fn cloud_versions_counts_projects_once_across_versions() {
+    let server = StubServer::start(|request| {
+        assert!(request.path.contains("/inventory/versions?"));
+        assert!(request.path.contains("group=g&artifact=a"));
+        let row = |project, version| {
+            json!({"project":project, "version":version,
+            "modules":3, "kinds":["dependency"], "direct":false, "push_id":"id"})
+        };
+        let data = json!({"matches":[row("jobs","1"), row("jobs","2"), row("api","3")]});
+        Response::new(200, data.to_string())
+    });
+    let out = cloud(&server, &["versions", "g:a", "--target", "3", "--json"]);
+    assert_success(&out, "versions");
+    let data: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(data["data"]["remaining_on_page"], 1);
+    assert_eq!(data["data"]["matches"].as_array().unwrap().len(), 3);
+    let out = cloud(&server, &["versions", "g:a", "--json"]);
+    assert_success(&out, "versions without a target");
+    let data: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(data["data"]["remaining_on_page"].is_null());
+    let bad = cloud(&server, &["versions", "g:a:3"]);
+    assert!(!bad.status.success());
+}
+
+#[test]
+fn cloud_name_search_identifies_the_package_and_reports_file_details() {
+    let server = StubServer::start(|request| {
+        let data = if request.path.ends_with("/projects") {
+            json!({"projects":[]})
+        } else {
+            let mut row = hit("1", "a");
+            row["sha256"] = json!("ab".repeat(32));
+            row["repository_ids"] = json!(["central"]);
+            json!({"matches":[row]})
+        };
+        Response::new(200, data.to_string())
+    });
+    let out = cloud(&server, &["find", "lib"]);
+    assert_success(&out, "find by name");
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("org.example:lib:1")
+    );
+    assert!(
+        server
+            .requests()
+            .iter()
+            .any(|request| request.path.contains("q=lib"))
+    );
+    let out = cloud(&server, &["find", "lib", "--json"]);
+    let data = &envelope(&out)["data"]["matches"][0];
+    assert_eq!(data["sha256"], "ab".repeat(32));
+    assert_eq!(data["repository_ids"], json!(["central"]));
+}
+
+#[test]
+fn cloud_find_filters_prefixes_and_reports_missing_heads_even_outside_a_project() {
+    let server = StubServer::start(|request| {
+        let data = if request.path.ends_with("/projects") {
+            json!({"projects":[
+              {"name":"payments","branches":["main"],"default_branch":"main","created_at":"2026-11-19T12:00:00Z",
+               "current":{"commit":COMMIT,"push_id":"b","committed_at":"2026-11-20T09:14:03Z"}},
+              {"name":"webhooks","branches":["feature"],"created_at":"2026-11-19T12:00:00Z","current":null}
+            ]})
+        } else if request.path.contains("cursor=next") {
+            json!({"matches":[hit("1","b")],"truncated":false})
+        } else {
+            json!({"matches":[hit("10","a")],"truncated":true,"next_cursor":"next"})
+        };
+        Response::new(200, data.to_string())
+    });
+    let out = cloud(&server, &["find", "org.example:lib:1", "--json"]);
+    assert_success(&out, "find");
+    let data = &envelope(&out)["data"];
+    assert_eq!(data["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(data["matches"][0]["push_id"], "b");
+    assert_eq!(data["coverage"]["known_projects"], 2);
+    assert_eq!(data["coverage"]["missing"], json!(["webhooks"]));
+    for req in server.requests() {
+        if req.path.contains("/search?") {
+            assert!(req.path.contains("&exact_version=1&"), "{}", req.path);
+        }
+        assert_eq!(req.method, "GET");
+        assert_eq!(
+            req.header("authorization"),
+            Some(format!("Bearer {TOKEN}").as_str())
+        );
+    }
+    let human = cloud(&server, &["find", "org.example:lib:2"]);
+    assert_success(&human, "no exact match");
+    let text = String::from_utf8(human.stdout).unwrap();
+    assert!(
+        text.contains("No matches") && text.contains("webhooks"),
+        "{text}"
+    );
+}
+
+#[test]
+fn cloud_find_bounds_pages_when_an_older_server_ignores_exact_version() {
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let server = StubServer::start(move |_| {
+        let n = calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let page = if n == 20 {
+            json!({"matches":[hit("1","b")],"truncated":false})
+        } else {
+            json!({"matches":[hit("10","a")],"next_cursor":n.to_string(),"truncated":true})
+        };
+        Response::new(200, page.to_string())
+    });
+    let out = cloud(
+        &server,
+        &[
+            "find",
+            "org.example:lib:1",
+            "--history",
+            "--limit",
+            "1",
+            "--json",
+        ],
+    );
+    assert_success(&out, "bounded search");
+    let data = &envelope(&out)["data"];
+    assert_eq!(data["matches"], json!([]));
+    assert_eq!(data["truncated"], true);
+    assert_eq!(data["next_cursor"], server.requests().len().to_string());
+}
+
+#[test]
+fn cloud_find_never_hides_extra_results_or_pagination_errors() {
+    let server = StubServer::start(|r| {
+        let data = if r.path.contains("limit=1&") || r.path.ends_with("limit=1") {
+            json!({"matches":[hit("1","a")],"truncated":true,"next_cursor":"next"})
+        } else {
+            json!({"matches":[hit("1","a"),hit("2","b")],"truncated":false})
+        };
+        Response::new(200, data.to_string())
+    });
+    let out = cloud(
+        &server,
+        &[
+            "find",
+            "org.example:lib",
+            "--history",
+            "--limit",
+            "1",
+            "--json",
+        ],
+    );
+    assert_success(&out, "limited result");
+    let data = &envelope(&out)["data"];
+    assert_eq!(data["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(data["truncated"], true);
+    assert_eq!(data["next_cursor"], "next");
+    assert_eq!(data["limit"], 1);
+    for body in [
+        json!({"matches":[],"truncated":true,"next_cursor":"same"}),
+        json!({"matches":[],"truncated":true}),
+        json!({}),
+    ] {
+        let output = cloud(
+            &answer(200, body),
+            &["find", "org.example:lib", "--history"],
+        );
+        assert!(!output.status.success());
+    }
+}
+
+#[test]
+fn cloud_reads_honor_offline_and_explain_missing_permissions() {
+    let server = answer(403, json!({"error":"forbidden"}));
+    for args in [&["projects"][..], &["find", "org.example:lib"]] {
+        let mut offline = args.to_vec();
+        offline.push("--offline");
+        let out = cloud(&server, &offline);
+        assert_status(&out, 2, "cloud offline");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--offline"));
+    }
+    assert!(server.requests().is_empty());
+    let out = cloud(&server, &["projects"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("read:inventory"));
+}
+
+#[test]
+fn cloud_find_distinguishes_builds_and_unknown_projects() {
+    let server = StubServer::start(|req| {
+        if req.path.ends_with("/projects") {
+            return Response::new(200, r#"{"projects":[]}"#);
+        }
+        let mut other = hit("1", "a");
+        other["jdk"] = "21".into();
+        other["platform"] = "macos-aarch64".into();
+        let rows = if req.path.contains("project=") {
+            vec![]
+        } else {
+            vec![hit("1", "a"), other]
+        };
+        Response::new(200, json!({"matches":rows}).to_string())
+    });
+    let out = cloud(&server, &["find", "org.example:lib", "--history"]);
+    assert_success(&out, "builds");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("linux-x86_64") && text.contains("macos-aarch64") && text.contains("JDK 21"),
+        "{text}"
+    );
+    let out = cloud(&server, &["find", "org.example:lib", "--project", "typo"]);
+    assert_success(&out, "unknown project");
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.contains("typo") && text.contains("raeva cloud projects"),
+        "{text}"
+    );
 }

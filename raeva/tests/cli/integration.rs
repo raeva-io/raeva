@@ -268,6 +268,48 @@ fn a_read_only_lockfile_fails_the_sync_that_writes_it() {
     );
 }
 
+/// A finished command exits even while a blocking task it left behind,
+/// such as a read on a hung network file system, still runs: raeva waits
+/// two seconds for it, not until it ends.
+#[test]
+fn a_sync_exits_without_waiting_out_a_blocking_task_it_left() {
+    let (project, home) = temp_project();
+    write_empty_pom(&project.path().join("pom.xml"));
+    let sync = |left: Option<&str>| {
+        let mut command = raeva_command(project.path(), home.path());
+        command.args(["--json", "sync", "--offline"]);
+        if let Some(secs) = left {
+            command.env(rv_config::LEFT_BLOCKING_TEST_ENV, secs);
+        }
+        let mut child = (command.stdout(Stdio::piped()).stderr(Stdio::piped()))
+            .spawn()
+            .expect("spawn sync");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("poll sync") {
+                break status;
+            }
+            if Instant::now() > deadline {
+                child.kill().expect("kill sync");
+                panic!("the sync waited out the blocking task it left");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        collect_output(child, status)
+    };
+    let plain = sync(None);
+    assert_success(&plain, "sync");
+    let left = sync(Some("120"));
+    assert_success(&left, "sync leaving a blocking task");
+    let envelope = |output: &Output| {
+        let mut envelope: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("JSON envelope");
+        envelope["data"]["duration_ms"] = serde_json::Value::Null;
+        envelope
+    };
+    assert_eq!(envelope(&left), envelope(&plain));
+}
+
 /// SIGTERM, which CI runners send to cancel a job, stops a sync the way
 /// Ctrl-C does: its cleanup runs and it exits 143 rather than dying.
 #[cfg(unix)]

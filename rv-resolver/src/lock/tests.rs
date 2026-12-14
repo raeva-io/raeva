@@ -66,6 +66,7 @@ fn module(pom_path: &str, packages: Vec<ResolvedPackage>) -> WorkspaceModuleReso
         optional: false,
         repo_url: None,
         build_repo: None,
+        listed_repo: None,
         snapshot: None,
         checksum: None,
         workspace_module: None,
@@ -90,9 +91,11 @@ fn module(pom_path: &str, packages: Vec<ResolvedPackage>) -> WorkspaceModuleReso
             parent_ranges: Vec::new(),
             parents: Vec::new(),
             support_pom_provenance: Vec::new(),
+            lost_poms: Default::default(),
             evicted_ranges: Vec::new(),
             metadata_versions: Vec::new(),
             range_versions: Vec::new(),
+            ranged: false,
             extensions: Vec::new(),
             host_reads: Default::default(),
             pom_reads: Default::default(),
@@ -280,8 +283,12 @@ fn aggregated_support_poms_keep_one_pin_per_coordinate() {
     ] {
         let mut aggregate = BTreeMap::new();
         for (repo_id, module) in order.into_iter().zip(["a/pom.xml", "b/pom.xml"]) {
-            merge_support_pom(&mut aggregate, "g:a:1.0", &provenance(repo_id, 'a'), module)
-                .expect("agreeing bytes merge");
+            merge_support_pom(
+                &mut aggregate,
+                "g:a:1.0",
+                (&provenance(repo_id, 'a'), module, false),
+            )
+            .expect("agreeing bytes merge");
         }
         let merged = &aggregate["g:a:1.0"].provenance;
         let other = order.into_iter().find(|id| *id != "corp").unwrap();
@@ -299,13 +306,12 @@ fn aggregated_support_poms_keep_one_pin_per_coordinate() {
     merge_support_pom(
         &mut aggregate,
         "g:a:1.0",
-        &provenance("corp", 'a'),
-        "a/pom.xml",
+        (&provenance("corp", 'a'), "a/pom.xml", false),
     )
     .expect("first module");
     let mut other = provenance("corp", 'b');
     other.repo_url = "https://[hostsentinel/".to_string();
-    let message = merge_support_pom(&mut aggregate, "g:a:1.0", &other, "b/pom.xml")
+    let message = merge_support_pom(&mut aggregate, "g:a:1.0", (&other, "b/pom.xml", false))
         .expect_err("different bytes must not be collapsed")
         .to_string();
     for part in ["g:a:1.0", "a/pom.xml", "b/pom.xml"] {
@@ -448,15 +454,13 @@ fn support_pom_conflict_names_both_repositories() {
     merge_support_pom(
         &mut aggregate,
         coord,
-        &provenance(url, b"first"),
-        "a/pom.xml",
+        (&provenance(url, b"first"), "a/pom.xml", false),
     )
     .expect("first observation");
     let message = merge_support_pom(
         &mut aggregate,
         coord,
-        &provenance(other, b"second"),
-        "b/pom.xml",
+        (&provenance(other, b"second"), "b/pom.xml", false),
     )
     .expect_err("differing bytes must fail the sync")
     .to_string();

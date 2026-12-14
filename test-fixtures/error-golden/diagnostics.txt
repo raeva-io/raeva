@@ -449,12 +449,12 @@ missing version for dependency g:a
   In app/pom.xml
 
 ----
-NO_REPOSITORIES Config
+ARTIFACT_NOT_FOUND Resolution
 13 artifact fetch error(s); the first:
 
-No repositories configured
+Dependency not found: g:a:first
 
-  Dependency resolution requires at least one repository.
+  This artifact was not found in any configured repository.
 
   Also failed:
     artifact not found: g:a:0
@@ -470,13 +470,6 @@ No repositories configured
     ... and 2 more
 
   Suggestions:
-    - Add a repository to raeva.toml:
-
-      [[repositories]]
-      id = "central"
-      url = "https://repo1.maven.org/maven2/"
-
-    - Run 'raeva doctor' to verify configuration
     - Check the group, artifact and version, and that this version is published
     - If the artifact is in a private repository, add that repository to [[repositories]] in raeva.toml or to settings.xml
     - Run 'raeva doctor' to diagnose repository connectivity
@@ -512,6 +505,20 @@ t:p:1-SNAPSHOT:jar is a SNAPSHOT build, which plugin locking does not pin
 ----
 RESOLUTION Resolution
 two plugin sets read different bytes for t:p:1:jar
+----
+RESOLUTION Resolution
+POM t:pp:1 was fetched more than once during resolution and returned different bytes (f98c from https://ra.example/, 91dc from https://rb.example/); one lockfile cannot pin both
+
+  Suggestions:
+    - Make one repository serve this POM to all that read it: remove or restrict the <repository> that serves the other bytes in the POM that declares it, or take it off [security] transitive_repository_allowlist, or point a mirror at the repository you trust (a settings.xml <mirror>, or [[mirrors]] in config.toml, whose mirror_of is the other repository's id)
+
+----
+RESOLUTION Resolution
+support POM t:pp:1 (parent or imported BOM) resolved to different bytes in reactor modules a/pom.xml from https://ra.example/ (f98c) and b/pom.xml from https://rb.example/ (91dc); one lockfile cannot pin both
+
+  Suggestions:
+    - Make one repository serve this POM to every module: remove or restrict the <repository> that serves the other bytes in the POM that declares it, or take it off [security] transitive_repository_allowlist, or point a mirror at the repository you trust (a settings.xml <mirror>, or [[mirrors]] in config.toml, whose mirror_of is the other repository's id)
+
 ----
 INTERNAL Failure
 reactor resolution stalled: no progress for 9s while resolving app
@@ -580,7 +587,7 @@ LOCAL_REPOSITORY Config
 export error: path traversal attempt detected: x
 ----
 LOCAL_REPOSITORY Config
-export error: A and a differ only in letter case or Unicode normalization, and the file system holding "x" treats such names as one, so both would be written to the same file
+export error: A and a differ only in letter case or Unicode normalization, and the file system holding x treats such names as one, so both would be written to the same file
 
   Suggestions:
     - Export with --m2-path to a volume that keeps the names apart: a case-sensitive one, though APFS treats names that differ only in Unicode normalization as one either way
@@ -594,7 +601,7 @@ export error: A and a differ only in letter case or Unicode normalization, which
 
 ----
 EXPORT Failure
-export error: destination "x" already exists with different bytes than raeva.lock pins for k (expected sha256 1, found 2)
+export error: destination x already exists with different bytes than raeva.lock pins for k (expected sha256 1, found 2)
 
   Suggestions:
     - Rerun with --overwrite to replace it
@@ -785,6 +792,13 @@ plain
 ----
 USAGE Usage
 x
+----
+UNREPLAYED_LOCK Resolution
+raeva cannot write raeva.lock: resolved again, pom.xml differs
+
+  Suggestions:
+    - raeva.lock is as it was. This is a limit of raeva, not an error in the project: please report it with the lines above. One version in place of a range, LATEST or RELEASE they name lets the sync write the lock
+
 ----
 REPOSITORY_ORIGIN_ALIAS Config
 repositories a and b name different directories, which raeva.lock would record as the one origin ./repo/; declare each directory with a path of its own

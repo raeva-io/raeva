@@ -136,9 +136,6 @@ mod tests {
 
         drop(held);
         assert!(path.exists(), "the guard file is never removed");
-        // The timed-out acquire left a thread blocked on the lock, which takes
-        // it after the drop and lets go at once, so this acquire may wait for
-        // it.
         acquire(Duration::from_secs(10)).expect("free after drop");
     }
 }

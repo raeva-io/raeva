@@ -25,6 +25,7 @@ mod fetch;
 mod metadata;
 mod mirror;
 mod move_on;
+mod ordered;
 mod policy;
 mod proxy;
 mod repository;
@@ -49,6 +50,7 @@ pub use fetch::{
 pub use metadata::{Metadata, MetadataReader, Snapshot, SnapshotCandidate, SnapshotVersion};
 pub use mirror::{HTTP_BLOCKER_ID, listing_mirror};
 pub use move_on::{MoveOn, Repeats, moved_on, unrepeated, unrepeated_moves};
+pub use ordered::in_order;
 pub use policy::{
     Admission, Declaration, Provenance, RepositoryPolicy, expression_id_refusal, layout_refusal,
     matched_mirror, mirror_serves, secret_id_refusal, secret_part_refusal, secret_url_refusal,
@@ -61,10 +63,11 @@ pub use restore::{
     DownloadResult, LockRepositorySelector, Rerouted, RestoreContext, admitted_routes,
     cache_pinned_pom, count_missing, ensure_artifacts, ensure_support_pom, index_restored,
     repository_for_package, rerouted, restore_complete, restore_needs_discovery, restore_pinned,
-    select_lock_repository,
+    seed_support_poms, select_lock_repository,
 };
 pub use routing::{
     RouteInfo, cache_scope_repository, cache_scope_update_policy, map_scope_urls,
-    mirrored_repository, mirrored_route, same_route, shareable_cache_scope,
+    maven_mirrored_repository, mirrored_repository, mirrored_route, same_route,
+    shareable_cache_scope,
 };
 pub use unlike::Unlike;

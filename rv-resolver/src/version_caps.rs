@@ -1,15 +1,16 @@
-//! The versions raeva.lock records for each `groupId:artifactId`, which a
-//! frozen check of an unchanged project can replay its version listings
-//! against: a version published after the lock was written does not move a
-//! range, `LATEST` or `RELEASE` the lock already chose.
+//! What raeva.lock records for each use of a version choice, which a
+//! frozen check replays: each range, `LATEST`, `RELEASE` and plugin
+//! without a version takes the choice its module recorded and reads no
+//! listing or marker, so no version published, delisted or recorded for
+//! another use since moves it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use indexmap::IndexSet;
 use rv_lock::{
-    LockPlatform, MetadataVersion, MetadataVersionKind, PluginRole, split_support_pom_coord,
+    CENTRAL_ORIGINS, LockOrigins, LockPlatform, MetadataVersion, MetadataVersionKind, PluginRole,
+    RangeVersion, is_central_origin, recorded_key, split_support_pom_coord,
 };
 use rv_maven_types::{MavenMode, Version, VersionReq, snapshot_base_version};
 
@@ -34,20 +35,138 @@ pub(crate) struct VersionCaps {
     /// at, by module POM path, whether a build extension, and
     /// `groupId:artifactId`.
     pub(crate) held: BTreeMap<(String, bool, String), Vec<String>>,
+    /// The plugin prefixes the plugin tables record: the group, the key of
+    /// the origin whose group metadata named it, the prefix and the
+    /// plugin's `artifactId`.
+    prefixes: Vec<(String, String, String, String)>,
     /// The `(groupId, artifactId, version)` of each artifact row, a
     /// SNAPSHOT build under its base version.
     rows: HashSet<(String, String, String)>,
-    /// Whether a cap left out a listed version or replaced a marked one.
-    applied: AtomicBool,
+    /// The pin of each POM only nodes that lost mediation read, by
+    /// `groupId:artifactId:version`.
+    lost_poms: HashMap<String, rv_maven_types::Sha256>,
+    /// The `groupId:artifactId:version` of each support POM pinned and not
+    /// marked lost.
+    pinned_poms: HashSet<String>,
     /// The caps of the build extensions' realms, which only the jars the
     /// modules' extensions lines pin give, and which cap no other range.
     realms: Option<Arc<VersionCaps>>,
+    /// The caps of launcher/core extension realms, kept apart from build
+    /// extension ranges because Maven resolves the two collections with
+    /// separate model caches.
+    core_realms: Option<Arc<VersionCaps>>,
+    /// What each use of a range recorded, by module POM path; the plugin
+    /// tables record theirs under the empty path. `None` for the caps of a
+    /// realm, which records no use.
+    choices: Option<HashMap<String, Choices>>,
+    /// What the ranges of every module recorded of each `(groupId,
+    /// artifactId)`: the version and the key of the origin whose list named
+    /// it. The exported repository holds one list per repository, which
+    /// every module that reads the repository reads.
+    listed: HashMap<(String, String), Vec<(String, String)>>,
+    /// What the platform's other resolution recorded for ranges, as
+    /// [`Self::listed`] holds it: the plugin tables' for the modules' caps,
+    /// the modules' for the tables'. The exported repository lists both in
+    /// one list, under one name for Maven Central.
+    others: HashMap<(String, String), Vec<(String, String)>>,
+    /// The ranges of each `(groupId, artifactId)` that lost, over every
+    /// module, for the listings the exported repository shares.
+    lost: HashMap<(String, String), Vec<rv_lock::EvictedListing>>,
+    /// The project's origins, which turn a repository's URL into the key
+    /// of the origin the lock records for it.
+    origins: Option<LockOrigins>,
+}
+
+/// What one module's ranges recorded: the version each took, as its list
+/// spelled it, and the whole listing of each range that lost; each by the
+/// key of the origin whose list named it ([`recorded_key`]).
+/// Versions, each with the keys of the origins that named it.
+type Listed = Vec<(String, Vec<String>)>;
+
+#[derive(Debug, Default)]
+struct Choices {
+    taken: HashMap<(String, String), Vec<(String, String)>>,
+    lost: HashMap<(String, String, String), Listed>,
+    markers: HashMap<(String, String, MetadataVersionKind), Vec<Version>>,
+    /// The versions the module pins a POM of, as a node or not marked lost,
+    /// with the keys of the origins that served it.
+    read: HashMap<(String, String), Listed>,
+}
+
+impl Choices {
+    fn take(&mut self, read: &RangeVersion) {
+        let key = (read.group.clone(), read.artifact.clone());
+        let entry = (read.version.clone(), recorded_key(&read.origin));
+        self.taken.entry(key).or_default().push(entry);
+    }
+
+    fn read<'a>(
+        &mut self,
+        coordinates: impl IntoIterator<Item = ((&'a str, &'a str, &'a str), Vec<&'a str>)>,
+    ) {
+        for ((group, artifact, version), origins) in coordinates {
+            let key = (group.to_string(), artifact.to_string());
+            let origins = origins.into_iter().map(recorded_key).collect();
+            (self.read.entry(key).or_default()).push((version.to_string(), origins));
+        }
+    }
+
+    fn mark(&mut self, marker: &MetadataVersion) {
+        if let Ok(version) = Version::parse(&marker.version) {
+            let key = (marker.group.clone(), marker.artifact.clone(), marker.kind);
+            self.markers.entry(key).or_default().push(version);
+        }
+    }
 }
 
 impl VersionCaps {
-    /// The caps of `platform`'s dependency resolution.
-    pub(crate) fn of(platform: &LockPlatform) -> Self {
-        let mut caps = Self::default();
+    /// The caps of `platform`'s dependency resolution, whose origins are
+    /// `origins`'.
+    pub(crate) fn of(platform: &LockPlatform, origins: LockOrigins) -> Self {
+        let mut caps = Self {
+            origins: Some(origins),
+            ..Self::default()
+        };
+        let mut choices: HashMap<String, Choices> = HashMap::new();
+        for module in &platform.modules {
+            let own = choices.entry(module.path.clone()).or_default();
+            module.range_versions.iter().for_each(|read| own.take(read));
+            module
+                .metadata_versions
+                .iter()
+                .for_each(|marker| own.mark(marker));
+            for read in &module.range_versions {
+                let key = (read.group.clone(), read.artifact.clone());
+                let listed = (read.version.clone(), recorded_key(&read.origin));
+                caps.listed.entry(key).or_default().push(listed);
+            }
+            for range in &module.evicted_ranges {
+                let key = (
+                    range.group.clone(),
+                    range.artifact.clone(),
+                    range.range.clone(),
+                );
+                let listed = (recorded_key(&range.origin), range.versions.clone());
+                own.lost.entry(key).or_default().push(listed);
+            }
+        }
+        for listing in
+            rv_lock::EvictedListing::collect(std::slice::from_ref(platform), recorded_key)
+        {
+            caps.lost
+                .entry((listing.group.clone(), listing.artifact.clone()))
+                .or_default()
+                .push(listing);
+        }
+        caps.choices = Some(choices);
+        caps.pinned_poms = (platform.support_poms.iter())
+            .filter(|(_, pin)| !pin.lost)
+            .map(|(coordinate, _)| coordinate.clone())
+            .collect();
+        caps.lost_poms = (platform.support_poms.iter())
+            .filter(|(_, pin)| pin.lost)
+            .map(|(coordinate, pin)| (coordinate.clone(), pin.sha256.clone()))
+            .collect();
         let coordinates = (platform
             .artifacts
             .iter()
@@ -71,11 +190,21 @@ impl VersionCaps {
         // A range that lost still lists the versions it listed then.
         for range in (platform.modules.iter()).flat_map(|module| &module.evicted_ranges) {
             for version in &range.versions {
-                caps.record(&range.group, &range.artifact, version);
+                caps.record_listed(&range.group, &range.artifact, version);
             }
         }
         for read in (platform.modules.iter()).flat_map(|module| &module.range_versions) {
-            caps.record(&read.group, &read.artifact, &read.version);
+            caps.record_listed(&read.group, &read.artifact, &read.version);
+        }
+        // A listing may name the build of a SNAPSHOT a range read below the
+        // version it took.
+        for (coordinate, pom) in &platform.support_poms {
+            if let (Some(stamp), Some((group, artifact, version))) =
+                (&pom.snapshot, split_support_pom_coord(coordinate))
+                && let Some(build) = stamp.resolved_version(version)
+            {
+                caps.record_listed(group, artifact, &build);
+            }
         }
         let selections = (platform.modules.iter())
             .flat_map(|module| &module.parent_ranges)
@@ -97,25 +226,57 @@ impl VersionCaps {
             }
         }
         for module in &platform.modules {
+            // A SNAPSHOT's build is listed as its base version.
+            let base = |version: &str| {
+                snapshot_base_version(version).unwrap_or_else(|| version.to_string())
+            };
+            // Another extension's realm may hold another version of an
+            // extension declared without one, whose marker names its own.
+            let own = |jar: &&rv_lock::ExtensionJar| {
+                (module.metadata_versions.iter()).any(|marker| {
+                    marker.kind == MetadataVersionKind::Release
+                        && (marker.group.as_str(), marker.artifact.as_str())
+                            == (jar.gav.group.as_str(), jar.gav.artifact.as_str())
+                        && base(&marker.version) == base(jar.gav.version())
+                })
+            };
             for jar in &module.extensions {
+                if !jar.role.is_build() {
+                    continue;
+                }
+                let same = |other: &&rv_lock::ExtensionJar| {
+                    other.role.is_build()
+                        && (&other.gav.group, &other.gav.artifact)
+                            == (&jar.gav.group, &jar.gav.artifact)
+                };
+                if !own(&jar)
+                    && module
+                        .extensions
+                        .iter()
+                        .filter(same)
+                        .any(|other| own(&other))
+                {
+                    continue;
+                }
                 let key = format!("{}:{}", jar.gav.group, jar.gav.artifact);
-                // A SNAPSHOT's build is listed as its base version.
-                let version = jar.gav.version();
-                let version = snapshot_base_version(version).unwrap_or_else(|| version.to_string());
                 let held = caps.held.entry((module.path.clone(), true, key));
-                held.or_default().push(version);
+                held.or_default().push(base(jar.gav.version()));
             }
         }
-        caps.realms = Some(Self::of_realms(platform));
+        caps.realms = Some(Self::of_realms(platform, false));
+        caps.core_realms = Some(Self::of_realms(platform, true));
         caps
     }
 
-    /// The caps of the realms of `platform`'s build extensions: the
-    /// versions of the jars the modules' extensions lines pin. A reactor's
-    /// modules share a realm, so they are the platform's.
-    fn of_realms(platform: &LockPlatform) -> Arc<Self> {
+    /// The caps of one extension role's realms: the versions of the jars the
+    /// modules' extensions lines pin. A reactor's modules share a realm, so
+    /// they are the platform's.
+    fn of_realms(platform: &LockPlatform, core: bool) -> Arc<Self> {
         let mut caps = Self::default();
         for jar in (platform.modules.iter()).flat_map(|module| &module.extensions) {
+            if (core && !jar.role.is_core()) || (!core && !jar.role.is_build()) {
+                continue;
+            }
             let gav = &jar.gav;
             caps.record(gav.group.as_str(), gav.artifact.as_str(), gav.version());
         }
@@ -127,19 +288,64 @@ impl VersionCaps {
         self.realms.clone()
     }
 
+    /// The caps of a launcher/core extension's realm.
+    pub(crate) fn core_realms(&self) -> Option<Arc<Self>> {
+        self.core_realms.clone()
+    }
+
     /// The caps of `platform`'s plugin resolution, from its plugin tables:
     /// the rows and POMs their sets read, the versions their ranges took
     /// and the markers they read, and each plugin and build extension
     /// without a version held, for each module that builds with it, at the
     /// version it took.
-    pub(crate) fn of_plugins(platform: &LockPlatform) -> Self {
+    pub(crate) fn of_plugins(platform: &LockPlatform, origins: LockOrigins) -> Self {
         let mut caps = Self {
-            realms: Some(Self::of_realms(platform)),
+            realms: Some(Self::of_realms(platform, false)),
+            core_realms: Some(Self::of_realms(platform, true)),
+            origins: Some(origins),
             ..Self::default()
         };
         let Some(tables) = &platform.plugins else {
             return caps;
         };
+        // A plugin's resolution reads the modules' models too, whose parent
+        // ranges the modules record.
+        let mut choices = Choices::default();
+        let parents = (platform.modules.iter()).flat_map(|module| {
+            let selected: Vec<&str> = (module.parent_ranges.iter())
+                .map(|range| range.selected.as_str())
+                .collect();
+            (module.range_versions.iter()).filter(move |read| {
+                let coordinate = format!("{}:{}:{}", read.group, read.artifact, read.version);
+                selected.contains(&coordinate.as_str())
+            })
+        });
+        (tables.range_versions.iter().chain(parents)).for_each(|read| choices.take(read));
+        tables
+            .metadata_versions
+            .iter()
+            .for_each(|marker| choices.mark(marker));
+        let rows: HashMap<&rv_maven_types::ArtifactCoord, &rv_lock::LockArtifact> = (platform
+            .artifacts)
+            .iter()
+            .map(|row| (&row.coordinate, row))
+            .collect();
+        for set in &tables.sets {
+            choices.read((set.poms.iter()).filter_map(|coordinate| {
+                let pin = platform.support_poms.get(coordinate)?;
+                Some((
+                    split_support_pom_coord(coordinate)?,
+                    pin.origins().collect(),
+                ))
+            }));
+            choices.read((set.artifacts.iter()).filter_map(|coordinate| {
+                let gav = &coordinate.gav;
+                let row = rows.get(coordinate)?;
+                let coordinate = (gav.group.as_str(), gav.artifact.as_str(), gav.version());
+                Some((coordinate, row.pom_origins().collect()))
+            }));
+        }
+        caps.choices = Some(HashMap::from([(String::new(), choices)]));
         let sets = (tables.sets.iter()).filter(|set| set.role != PluginRole::Record);
         for set in sets.clone() {
             for coordinate in &set.artifacts {
@@ -155,8 +361,11 @@ impl VersionCaps {
             }
         }
         for read in &tables.range_versions {
-            caps.record(&read.group, &read.artifact, &read.version);
+            caps.record_listed(&read.group, &read.artifact, &read.version);
         }
+        (platform.modules.iter())
+            .flat_map(|module| &module.range_versions)
+            .for_each(|read| caps.list_range(read));
         // The tables keep no parent range selections: a range that took a
         // POM a set reads as a parent or import took a parent's spelling.
         let poms: std::collections::BTreeSet<&str> = (sets.clone())
@@ -175,6 +384,13 @@ impl VersionCaps {
             }
         }
         caps.record_markers(&tables.metadata_versions);
+        caps.prefixes = (tables.prefixes.iter())
+            .map(|named| {
+                let origin = recorded_key(&named.repo_url);
+                let (group, prefix) = (named.group.clone(), named.prefix.clone());
+                (group, origin, prefix, named.artifact.clone())
+            })
+            .collect();
         let taken: std::collections::BTreeSet<String> = (tables.metadata_versions.iter())
             .filter(|read| read.kind == MetadataVersionKind::Release)
             .map(|read| format!("{}:{}:{}", read.group, read.artifact, read.version))
@@ -230,10 +446,54 @@ impl VersionCaps {
         self.markers.get(&key).map_or(&[], Vec::as_slice)
     }
 
+    /// Records `read`, a range row of the platform's other resolution.
+    pub(crate) fn list_range(&mut self, read: &RangeVersion) {
+        let origins = match is_central_origin(&read.origin) {
+            true => CENTRAL_ORIGINS.map(str::to_string).to_vec(),
+            false => vec![recorded_key(&read.origin)],
+        };
+        let key = (read.group.clone(), read.artifact.clone());
+        let others = self.others.entry(key).or_default();
+        others.extend(
+            origins
+                .into_iter()
+                .map(|origin| (read.version.clone(), origin)),
+        );
+        self.record_listed(&read.group, &read.artifact, &read.version);
+    }
+
+    /// Whether the lock records `version` of `group:artifact` for a range
+    /// of the platform's other resolution and for none of this one, read
+    /// by the module at `module`.
+    pub(crate) fn of_the_other_resolution(
+        &self,
+        module: Option<&str>,
+        (group, artifact): (&str, &str),
+        version: &str,
+    ) -> bool {
+        let key = (group.to_string(), artifact.to_string());
+        let names = |rows: Option<&Vec<(String, String)>>| {
+            (rows.into_iter().flatten()).any(|(listed, _)| listed == version)
+        };
+        let own = (self.choices.as_ref()).and_then(|choices| {
+            choices
+                .get(Self::chooser(choices, module)?)?
+                .taken
+                .get(&key)
+        });
+        names(self.others.get(&key)) && !names(self.listed.get(&key)) && !names(own)
+    }
+
     fn record(&mut self, group: &str, artifact: &str, version: &str) {
         // A SNAPSHOT build is listed under its base version.
         let base = snapshot_base_version(version);
-        let Ok(version) = Version::parse(base.as_deref().unwrap_or(version)) else {
+        self.record_listed(group, artifact, base.as_deref().unwrap_or(version));
+    }
+
+    /// [`Self::record`] of a version as a listing spells it, which may be a
+    /// SNAPSHOT's timestamped build.
+    fn record_listed(&mut self, group: &str, artifact: &str, version: &str) {
+        let Ok(version) = Version::parse(version) else {
             return;
         };
         let key = (group.to_string(), artifact.to_string());
@@ -244,6 +504,202 @@ impl VersionCaps {
         {
             versions.push(version);
         }
+    }
+
+    /// The versions a replay offers a range `req` of `group:artifact` that
+    /// the module at `module` declares or reads, by the key of the origin
+    /// whose list named them: its own listing where it lost, else the
+    /// versions in it that the ranges of any module or plugin recorded, as
+    /// the exported repository lists them for every module and plugin that
+    /// reads the repository. `None` for caps that keep no such record, as a realm's,
+    /// where listings are read and capped. `Some` and empty where the lock
+    /// records nothing for this use.
+    pub(crate) fn recorded_lists(
+        &self,
+        module: Option<&str>,
+        (group, artifact): (&str, &str),
+        (req, reactor): (&VersionReq, Option<&Version>),
+        mode: MavenMode,
+    ) -> Option<BTreeMap<String, Vec<String>>> {
+        let choices = self.choices.as_ref()?;
+        let module = Self::chooser(choices, module)?;
+        let mut lists: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let Some(own) = choices.get(module) else {
+            return Some(lists);
+        };
+        let key = (group.to_string(), artifact.to_string());
+        let lost = (key.0.clone(), key.1.clone(), req.to_string());
+        for (origin, versions) in own.lost.get(&lost).into_iter().flatten() {
+            lists
+                .entry(origin.clone())
+                .or_default()
+                .extend(versions.iter().cloned());
+        }
+        let mut top: Option<Version> = reactor.cloned();
+        let listed = (self.listed.get(&key).into_iter().flatten())
+            .chain(own.taken.get(&key).into_iter().flatten())
+            .chain(self.others.get(&key).into_iter().flatten());
+        for (version, origin) in listed {
+            let Ok(parsed) = Version::parse(version) else {
+                continue;
+            };
+            if req.matches_in(&parsed, mode) {
+                lists
+                    .entry(origin.clone())
+                    .or_default()
+                    .push(version.clone());
+                if top
+                    .as_ref()
+                    .is_none_or(|top| parsed.cmp_in(top, mode).is_gt())
+                {
+                    top = Some(parsed);
+                }
+            }
+        }
+        for lost in self.lost.get(&key).into_iter().flatten() {
+            let Ok(range) = VersionReq::parse_in(&lost.range, mode) else {
+                continue;
+            };
+            let pinned = |version: &str| {
+                let coordinate = format!("{group}:{artifact}:{version}");
+                self.has_row(group, artifact, version)
+                    || self.pinned_poms.contains(&coordinate)
+                    || self.lost_poms.contains_key(&coordinate)
+            };
+            for version in lost.selected(&range, mode, pinned) {
+                if Version::parse(version).is_ok_and(|v| req.matches_in(&v, mode)) {
+                    lists
+                        .entry(lost.origin.clone())
+                        .or_default()
+                        .push(version.to_string());
+                }
+            }
+        }
+        // For the plugin tables, whose ranges record the version taken
+        // alone: the versions below it, or below the one the reactor gave,
+        // that they pin and do not mark lost, by the origins that served
+        // them.
+        let lost_range = own.lost.contains_key(&lost);
+        for (version, origins) in (own.read.get(&key).into_iter().flatten()).filter(|_| !lost_range)
+        {
+            let below = Version::parse(version).is_ok_and(|parsed| {
+                req.matches_in(&parsed, mode)
+                    && top
+                        .as_ref()
+                        .is_some_and(|top| parsed.cmp_in(top, mode).is_lt())
+            });
+            if below {
+                for origin in origins {
+                    lists
+                        .entry(origin.clone())
+                        .or_default()
+                        .push(version.clone());
+                }
+            }
+        }
+        for versions in lists.values_mut() {
+            versions.sort();
+            versions.dedup();
+        }
+        Some(lists)
+    }
+
+    /// The version a replay takes for the `kind` marker of `group:artifact`
+    /// that the module at `module` reads: the one it recorded, the highest
+    /// in `mode`'s order where it recorded several. As
+    /// [`Self::recorded_lists`], `None` for caps that keep no such record and
+    /// `Some(None)` where the lock records none for this use.
+    pub(crate) fn recorded_marker(
+        &self,
+        module: Option<&str>,
+        (group, artifact): (&str, &str),
+        kind: MetadataVersionKind,
+        mode: MavenMode,
+    ) -> Option<Option<&Version>> {
+        let choices = self.choices.as_ref()?;
+        let module = Self::chooser(choices, module)?;
+        let key = (group.to_string(), artifact.to_string(), kind);
+        Some(
+            (choices.get(module))
+                .and_then(|own| own.markers.get(&key))
+                .and_then(|versions| versions.iter().max_by(|a, b| a.cmp_in(b, mode))),
+        )
+    }
+
+    /// The key of `choices` that holds the choices of a use the module at
+    /// `module` reads: the plugin tables' one for every module.
+    /// The plugins the lock records the group metadata of `group` at the
+    /// repository `url` as naming `prefix`.
+    pub(crate) fn prefixed<'a>(
+        &'a self,
+        group: &'a str,
+        url: &str,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = &'a str> {
+        let origin = self.origin_key(url);
+        (self.prefixes.iter())
+            .filter(move |(of_group, of_origin, named, _)| {
+                of_group == group && Some(of_origin) == origin.as_ref() && named == prefix
+            })
+            .map(|(.., artifact)| artifact.as_str())
+    }
+
+    /// The keys of the origins whose lists the lock records as naming
+    /// `version` of `group:artifact` for a range of the module at `module`:
+    /// `None` for caps that keep no such record.
+    pub(crate) fn taken_origins(
+        &self,
+        module: Option<&str>,
+        (group, artifact): (&str, &str),
+        version: &str,
+    ) -> Option<Vec<String>> {
+        let choices = self.choices.as_ref()?;
+        let own = choices.get(Self::chooser(choices, module)?);
+        let taken = own.and_then(|own| own.taken.get(&(group.to_string(), artifact.to_string())));
+        let origins = (taken.into_iter().flatten()).filter(|(taken, _)| taken == version);
+        Some(origins.map(|(_, origin)| origin.clone()).collect())
+    }
+
+    fn chooser<'a>(choices: &HashMap<String, Choices>, module: Option<&'a str>) -> Option<&'a str> {
+        match module {
+            _ if choices.contains_key("") => Some(""),
+            module => module,
+        }
+    }
+
+    /// The key of the origin the lock records for a repository at `url`.
+    pub(crate) fn origin_key(&self, url: &str) -> Option<String> {
+        self.origins.as_ref()?.key(url)
+    }
+
+    /// Whether a replay offers each use of a range the choice the lock
+    /// records for it, rather than capping a listing.
+    pub(crate) fn replays_choices(&self) -> bool {
+        self.choices.is_some()
+    }
+
+    /// The versions the caps of a realm offer the range `req` of
+    /// `group:artifact`: those of the jars the lock records for the realm.
+    /// Empty for caps that record each use, and for a range that took no
+    /// jar into the realm, which reads its listing.
+    pub(crate) fn realm_versions(
+        &self,
+        (group, artifact): (&str, &str),
+        req: &VersionReq,
+        mode: MavenMode,
+    ) -> Vec<String> {
+        let recorded = (self.versions).get(&(group.to_string(), artifact.to_string()));
+        (recorded.into_iter().flatten())
+            .filter(|locked| self.choices.is_none() && req.matches_in(locked, mode))
+            .map(|locked| locked.as_str().to_string())
+            .collect()
+    }
+
+    /// Whether a replay offers a range every version the lock's modules
+    /// record that a list named for it. The plugin tables record the
+    /// version a range took alone.
+    pub(crate) fn replays_lists(&self) -> bool {
+        (self.choices.as_ref()).is_some_and(|choices| !choices.contains_key(""))
     }
 
     /// Whether the lock has an artifact row of `version` of
@@ -266,15 +722,19 @@ impl VersionCaps {
         (versions.iter().filter(|version| admits(version))).max_by(|a, b| a.cmp_in(b, mode))
     }
 
-    /// Note that a cap changed what a listing offers.
-    pub(crate) fn applied(&self) {
-        self.applied.store(true, Ordering::Relaxed);
+    /// Whether raeva.lock pins the support POM of `coordinate`,
+    /// `groupId:artifactId:version`, and does not mark it lost. A replay
+    /// marks no such POM lost: where a version a range read below the one
+    /// it took decides the graph, the sync that wrote the lock pinned what
+    /// the module read, for the replay to read it again.
+    pub(crate) fn pins_pom(&self, coordinate: &str) -> bool {
+        self.pinned_poms.contains(coordinate)
     }
 
-    /// Whether a cap changed what a listing offered, a realm's included.
-    pub(crate) fn was_applied(&self) -> bool {
-        self.applied.load(Ordering::Relaxed)
-            || self.realms.as_deref().is_some_and(Self::was_applied)
+    /// The pin of the POM of `coordinate`, `groupId:artifactId:version`,
+    /// where raeva.lock records that only nodes that lost mediation read it.
+    pub(crate) fn lost_pom(&self, coordinate: &str) -> Option<&rv_maven_types::Sha256> {
+        self.lost_poms.get(coordinate)
     }
 
     /// Whether a listed `version` of `group:artifact` may be chosen for
@@ -296,13 +756,9 @@ impl VersionCaps {
         if !recorded.iter().any(|locked| req.matches_in(locked, mode)) {
             return true;
         }
-        let admitted = recorded
+        recorded
             .iter()
-            .any(|other| other.as_str() == version.as_str());
-        if !admitted {
-            self.applied();
-        }
-        admitted
+            .any(|other| other.as_str() == version.as_str())
     }
 
     /// Move the spelling of `group:artifact` a range took, as the lock
@@ -375,7 +831,6 @@ impl VersionCaps {
                     true => listing[start..=at].rotate_right(1),
                     false => listing[at..end].rotate_left(1),
                 }
-                self.applied();
             }
         }
     }
@@ -393,10 +848,12 @@ impl VersionCaps {
     ) -> bool {
         let taken = self.markers_of(group, artifact, MetadataVersionKind::Range);
         taken.iter().any(|taken| taken.as_str() == version.as_str())
-            && (listed.iter()).any(|other| {
-                other != version.as_str()
-                    && Version::parse(other).is_ok_and(|other| other.cmp_in(version, mode).is_eq())
-            })
+            && (self.replays_choices()
+                || (listed.iter()).any(|other| {
+                    other != version.as_str()
+                        && Version::parse(other)
+                            .is_ok_and(|other| other.cmp_in(version, mode).is_eq())
+                }))
     }
 }
 
@@ -444,12 +901,10 @@ mod tests {
             )
         };
         assert!(admits("[1,2)", "1.2") && admits("[2,3)", "2.0"));
-        assert!(!caps.was_applied());
         // Neither a version above nor one below a locked one is offered,
         // nor another spelling of one.
         assert!(!admits("[1,2)", "1.3") && !admits("[1,2)", "1.1"));
         assert!(!admits("[1,2)", "1.2-ga"));
-        assert!(caps.was_applied());
         assert!(admits("[1,)", "3.1-SNAPSHOT") && !admits("[1,)", "3.2"));
         // A range that matches no locked version, or a coordinate the lock
         // lacks, is offered every listed version.
@@ -474,19 +929,115 @@ mod tests {
             gav: rv_maven_types::Gav::new("g", "a", "1"),
             classifier: None,
             sha256: rv_maven_types::Sha256::from_bytes(b"a"),
+            role: rv_lock::ExtensionRole::Build,
         });
         let mut platform = LockPlatform::new("linux-x86_64".parse().unwrap(), String::new());
         platform.modules.push(module);
         let req = VersionReq::parse("[1,)").unwrap();
         let two = Version::parse("2").unwrap();
         for caps in [
-            VersionCaps::of(&platform),
-            VersionCaps::of_plugins(&platform),
+            VersionCaps::of(&platform, LockOrigins::for_root(std::path::Path::new("/"))),
+            VersionCaps::of_plugins(&platform, LockOrigins::for_root(std::path::Path::new("/"))),
         ] {
             assert!(caps.admits("g", "a", &req, &two, MavenMode::Maven39));
             let realms = caps.realms().unwrap();
             assert!(!realms.admits("g", "a", &req, &two, MavenMode::Maven39));
-            assert!(caps.was_applied());
+        }
+    }
+
+    #[test]
+    fn another_module_reads_the_exported_versions_of_a_losing_range() {
+        let module = |name: &str| {
+            rv_lock::LockModule::new(name, rv_maven_types::Gav::new("g", name, "1"), "jar")
+        };
+        let mut app = module("app");
+        app.packages.push(rv_lock::LockModulePackage::new(
+            rv_maven_types::ArtifactCoord::new("g", "x", "2", "jar", None),
+            None,
+        ));
+        app.evicted_ranges.push(rv_lock::EvictedRange {
+            group: "g".into(),
+            artifact: "x".into(),
+            range: "[2,5)".into(),
+            origin: CENTRAL_ORIGINS[0].into(),
+            versions: vec!["2".into(), "3".into(), "4".into()],
+        });
+        let mut platform = LockPlatform::new("linux-x86_64".parse().unwrap(), String::new());
+        platform.modules = vec![app, module("other")];
+        let mut caps = VersionCaps::of(&platform, LockOrigins::for_root(std::path::Path::new("/")));
+        caps.pinned_poms.insert("g:x:3".into());
+        let versions = |mode, range| {
+            let req = VersionReq::parse(range).unwrap();
+            caps.recorded_lists(Some("other"), ("g", "x"), (&req, None), mode)
+                .unwrap()
+        };
+        let origin = CENTRAL_ORIGINS[0];
+        assert_eq!(versions(MavenMode::Maven39, "[1,5)")[origin], ["2", "3"]);
+        assert_eq!(
+            versions(MavenMode::Maven310, "[1,5)")[origin],
+            ["2", "3", "4"]
+        );
+        assert_eq!(versions(MavenMode::Maven310, "[2,3)")[origin], ["2"]);
+
+        // A second module saw the same range but kept x:1, outside it.
+        // Its listing must keep both pinned candidates even without a winner.
+        let mut second = module("second");
+        second.evicted_ranges = platform.modules[0].evicted_ranges.clone();
+        second.packages.push(rv_lock::LockModulePackage::new(
+            rv_maven_types::ArtifactCoord::new("g", "x", "1", "jar", None),
+            None,
+        ));
+        platform.modules = vec![second, module("other")];
+        let mut caps = VersionCaps::of(&platform, LockOrigins::for_root(std::path::Path::new("/")));
+        caps.pinned_poms.insert("g:x:2".into());
+        caps.pinned_poms.insert("g:x:3".into());
+        let req = VersionReq::parse("[2,5)").unwrap();
+        let lists = caps
+            .recorded_lists(Some("other"), ("g", "x"), (&req, None), MavenMode::Maven39)
+            .unwrap();
+        assert_eq!(lists[origin], ["2", "3"]);
+    }
+
+    /// A module's caps hold what the plugin tables' ranges recorded and the
+    /// tables' caps what the modules' did, under either name of Maven
+    /// Central: the export writes one list.
+    #[test]
+    fn the_caps_hold_the_range_rows_of_the_other_resolution() {
+        let read = |version: &str, origin: &str| RangeVersion {
+            group: "t".to_string(),
+            artifact: "lib".to_string(),
+            version: version.to_string(),
+            origin: origin.to_string(),
+        };
+        let mut module =
+            rv_lock::LockModule::new("pom.xml", rv_maven_types::Gav::new("t", "app", "1"), "jar");
+        module.range_versions = vec![read("1", CENTRAL_ORIGINS[0])];
+        let mut tables =
+            rv_lock::PluginFiles::new(rv_maven_types::Sha256::from_bytes(b"inputs")).tables;
+        tables.range_versions = vec![read("2", CENTRAL_ORIGINS[1])];
+        let mut platform = LockPlatform::new("linux-x86_64".parse().unwrap(), String::new());
+        platform.modules.push(module);
+        let origins = || LockOrigins::for_root(std::path::Path::new("/"));
+        let mut of_modules = VersionCaps::of(&platform, origins());
+        of_modules.list_range(&tables.range_versions[0]);
+        platform.plugins = Some(tables);
+        let of_tables = VersionCaps::of_plugins(&platform, origins());
+        let req = VersionReq::parse("[1,3)").unwrap();
+        for (caps, module, own) in [(of_modules, "pom.xml", 0), (of_tables, "", 1)] {
+            let lists = |req| {
+                caps.recorded_lists(Some(module), ("t", "lib"), (&req, None), MavenMode::Maven39)
+                    .unwrap()
+            };
+            let both = lists(req.clone());
+            for (index, origin) in CENTRAL_ORIGINS.iter().enumerate() {
+                let held: &[&str] = if index == own {
+                    &["1", "2"]
+                } else {
+                    &[["2"], ["1"]][own]
+                };
+                assert_eq!(both[*origin], held, "{origin}");
+            }
+            assert!(lists(VersionReq::parse("[3,4)").unwrap()).is_empty());
         }
     }
 

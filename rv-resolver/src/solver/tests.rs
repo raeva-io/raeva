@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::{Backend, Management, ResolvedProject, ResolvedVersion, Solver, SolverRoot};
+use super::{
+    Backend, BfExpansion, Management, ResolvedProject, ResolvedVersion, Solver, SolverRoot,
+};
 use crate::context::RepoContext;
 use crate::error::ResolveError;
 use crate::graph::Graph;
@@ -23,8 +25,7 @@ struct MockBackend {
     /// Names a newer build than the fetched one in metadata asked again.
     metadata_moves: bool,
     metadata_reads: std::sync::Mutex<HashMap<String, usize>>,
-    /// Collects as Maven 3.10.1 and later do.
-    expands_ranges: bool,
+    expansion: BfExpansion,
 }
 
 impl MockBackend {
@@ -71,8 +72,8 @@ impl Backend for MockBackend {
         self.mode
     }
 
-    fn expands_range_candidates(&self) -> bool {
-        self.expands_ranges
+    fn bf_expansion(&self) -> BfExpansion {
+        self.expansion
     }
 
     fn prefetch_project(&self, coord: &Coord, _repos: &RepoContext) {
@@ -111,6 +112,7 @@ impl Backend for MockBackend {
                 return Ok(ResolvedVersion {
                     version: Version::parse(&format!("{base}20991231.235959-9")).unwrap(),
                     repo: None,
+                    listed_by: None,
                 });
             }
             let build = coord
@@ -139,6 +141,7 @@ impl Backend for MockBackend {
             Ok(ResolvedVersion {
                 version: build.map_or_else(|| coord.version.clone(), |build| build.version),
                 repo,
+                listed_by: None,
             })
         })
     }
@@ -182,6 +185,7 @@ impl Backend for MockBackend {
             Ok(ResolvedVersion {
                 version,
                 repo: None,
+                listed_by: None,
             })
         })
     }
@@ -202,6 +206,7 @@ impl Backend for MockBackend {
                 .map(|version| ResolvedVersion {
                     version: version.clone(),
                     repo: None,
+                    listed_by: None,
                 })
                 .collect();
             Version::sort_by_key_in(&mut versions, self.mode, |resolved| &resolved.version);

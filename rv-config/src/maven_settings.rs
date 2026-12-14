@@ -459,6 +459,7 @@ impl MavenSettings {
         refuse_entries_without_id(&xml_struct, inputs.mode)?;
         interpolate_xml(&mut xml_struct, inputs)?;
         register_credentials(&xml_struct, security);
+        refuse_unlistable_ids(&xml_struct)?;
         if inputs.mode == MavenMode::Maven310 {
             // Maven 3.10 expands the text before it reads `<activeByDefault>`.
             let raw: ByDefaultXml =
@@ -915,6 +916,47 @@ fn refuse_entries_without_id(settings: &SettingsXml, mode: MavenMode) -> Result<
     Ok(())
 }
 
+/// Refuse a mirror's id, or that of any profile's repository or plugin
+/// repository, which Maven warns of and an export cannot write a version
+/// list under apart from the others ([`rv_maven_types::layout::repository_id_problem`]).
+fn refuse_unlistable_ids(settings: &SettingsXml) -> Result<(), ConfigError> {
+    let mirrors = (settings.mirrors.iter())
+        .flat_map(|mirrors| &mirrors.mirror)
+        .map(|mirror| ("mirrors.mirror.id".to_string(), mirror.id.as_str()));
+    let profiles = (settings.profiles.iter()).flat_map(|profiles| &profiles.profile);
+    let repositories = profiles.flat_map(|profile| {
+        let id = rv_maven_types::bounded(&profile.id);
+        let repositories = (profile.repositories.iter())
+            .flat_map(|list| &list.repository)
+            .map(move |repo| {
+                (
+                    format!("profiles.profile[{id}].repositories.repository.id"),
+                    repo,
+                )
+            });
+        let id = rv_maven_types::bounded(&profile.id);
+        let plugin_repositories = (profile.plugin_repositories.iter())
+            .flat_map(|list| &list.plugin_repository)
+            .map(move |repo| {
+                let field =
+                    format!("profiles.profile[{id}].pluginRepositories.pluginRepository.id");
+                (field, repo)
+            });
+        repositories.chain(plugin_repositories)
+    });
+    let repositories = repositories.filter_map(|(field, repo)| Some((field, repo.id.as_deref()?)));
+    for (field, id) in mirrors.chain(repositories) {
+        if let Some(problem) = rv_maven_types::layout::repository_id_problem(&field, id) {
+            return Err(ConfigError::RefusedSettings(format!(
+                "{problem} Maven warns of it and builds, and raeva refuses it: an export could \
+                 not write the version lists Maven reads under that id apart from the others; \
+                 give it another id"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Refuse a repository URL that takes a variable or property named like a
 /// secret, or one that takes a value from one, anywhere: in its path, where
 /// services such as Cloudsmith take a token, its query or fragment, or its
@@ -1101,6 +1143,153 @@ fn entry_password(
             None
         }
     }
+}
+
+/// What the `conf/settings.xml` of the Maven home `maven_home` sets beyond
+/// the stock file, one entry each, by kind and id, never a value: Maven
+/// reads it as the global settings, which raeva does not. A file that does
+/// not parse is one entry saying so; one that is not there, or sets only
+/// the stock HTTP blocker mirror, none.
+pub fn global_settings_additions(maven_home: &Path) -> Vec<String> {
+    let path = maven_home.join("conf").join("settings.xml");
+    let text = match read_capped(&path, MAX_SETTINGS_SIZE) {
+        Ok(bytes) => match rv_maven_model::decode_pom(&bytes) {
+            Ok(text) => text.into_owned(),
+            Err(_) => return vec!["text raeva cannot read".to_string()],
+        },
+        Err(CappedReadError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Vec::new();
+        }
+        Err(_) => return vec!["text raeva cannot read".to_string()],
+    };
+    let read = harden_xml(&text)
+        .ok()
+        .and_then(|(xml, _)| from_xml::<GlobalSettingsXml>(xml).ok());
+    let Some(read) = read else {
+        return vec!["text raeva cannot read".to_string()];
+    };
+    let named = |kind: &str, id: &Option<String>| match id.as_deref().map(str::trim) {
+        Some(id) if !id.is_empty() => format!("{kind} '{}'", rv_maven_types::bounded(id)),
+        _ => format!("a {kind} without an id"),
+    };
+    let mut additions = Vec::new();
+    if read
+        .local_repository
+        .is_some_and(|path| !path.trim().is_empty())
+    {
+        additions.push("a local repository".to_string());
+    }
+    if read.offline.is_some_and(|offline| offline.trim() == "true") {
+        additions.push("offline mode".to_string());
+    }
+    fn field(value: &Option<String>) -> &str {
+        value.as_deref().map(str::trim).unwrap_or("")
+    }
+    let stock_blocker = |mirror: &GlobalMirrorXml| {
+        field(&mirror.id) == "maven-default-http-blocker"
+            && field(&mirror.mirror_of) == "external:http:*"
+            && field(&mirror.url) == "http://0.0.0.0/"
+            && field(&mirror.blocked) == "true"
+    };
+    let mirrors = (read.mirrors.into_iter().flat_map(|mirrors| mirrors.mirror))
+        .filter(|mirror| !stock_blocker(mirror))
+        .map(|mirror| named("mirror", &mirror.id));
+    let servers = (read.servers.into_iter().flat_map(|servers| servers.server))
+        .map(|server| named("server", &server.id));
+    let proxies = (read.proxies.into_iter().flat_map(|proxies| proxies.proxy))
+        .map(|proxy| named("proxy", &proxy.id));
+    let profiles = (read
+        .profiles
+        .into_iter()
+        .flat_map(|profiles| profiles.profile))
+    .map(|profile| named("profile", &profile.id));
+    let active = (read.active_profiles.into_iter())
+        .flat_map(|active| active.active_profile)
+        .map(|id| named("active profile", &Some(id)));
+    additions.extend(
+        mirrors
+            .chain(servers)
+            .chain(proxies)
+            .chain(profiles)
+            .chain(active),
+    );
+    let groups = (read.plugin_groups.into_iter())
+        .flat_map(|groups| groups.plugin_group)
+        .count();
+    if groups > 0 {
+        additions.push(match groups {
+            1 => "a plugin group".to_string(),
+            n => format!("{n} plugin groups"),
+        });
+    }
+    additions
+}
+
+/// The parts of a global settings file [`global_settings_additions`] names.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GlobalSettingsXml {
+    local_repository: Option<String>,
+    offline: Option<String>,
+    mirrors: Option<GlobalMirrorsXml>,
+    servers: Option<GlobalServersXml>,
+    proxies: Option<GlobalProxiesXml>,
+    profiles: Option<GlobalProfilesXml>,
+    active_profiles: Option<GlobalActiveProfilesXml>,
+    plugin_groups: Option<GlobalPluginGroupsXml>,
+}
+
+#[derive(Deserialize)]
+struct GlobalMirrorsXml {
+    #[serde(default)]
+    mirror: Vec<GlobalMirrorXml>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GlobalMirrorXml {
+    id: Option<String>,
+    url: Option<String>,
+    mirror_of: Option<String>,
+    blocked: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GlobalServersXml {
+    #[serde(default)]
+    server: Vec<GlobalIdXml>,
+}
+
+/// A `<server>`, `<proxy>` or `<profile>`, by its id alone.
+#[derive(Deserialize)]
+struct GlobalIdXml {
+    id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GlobalProxiesXml {
+    #[serde(default)]
+    proxy: Vec<GlobalIdXml>,
+}
+
+#[derive(Deserialize)]
+struct GlobalProfilesXml {
+    #[serde(default)]
+    profile: Vec<GlobalIdXml>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GlobalActiveProfilesXml {
+    #[serde(default)]
+    active_profile: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GlobalPluginGroupsXml {
+    #[serde(default)]
+    plugin_group: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -1673,7 +1862,9 @@ fn parse_bearer_token(value: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MavenSettings, SettingsInputs, expand_local_repository};
+    use super::{
+        MavenSettings, SettingsInputs, expand_local_repository, global_settings_additions,
+    };
     use crate::encryption::{SecuritySettings, encrypt_for_tests};
     use crate::error::ConfigError;
     use crate::settings::{ChecksumPolicy, UpdatePolicy};
@@ -1682,6 +1873,65 @@ mod tests {
 
     fn parse(xml: &str) -> MavenSettings {
         MavenSettings::parse_with_security(xml, None).unwrap()
+    }
+
+    /// The stock 3.9 `conf/settings.xml` adds nothing; anything else in it
+    /// is named by kind and id, never by value.
+    #[test]
+    fn a_global_settings_file_is_named_by_what_it_adds_to_the_stock_one() {
+        let home = tempfile::tempdir().unwrap();
+        assert!(global_settings_additions(home.path()).is_empty(), "no file");
+        std::fs::create_dir_all(home.path().join("conf")).unwrap();
+        let stock = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<settings>\n  <!-- \
+                     <localRepository>/path/to/local/repo</localRepository> -->\n  \
+                     <pluginGroups>\n  </pluginGroups>\n  <proxies>\n  </proxies>\n  \
+                     <servers>\n  </servers>\n  <mirrors>\n    <mirror>\n      \
+                     <id>maven-default-http-blocker</id>\n      \
+                     <mirrorOf>external:http:*</mirrorOf>\n      <name>Pseudo repository to \
+                     mirror external repositories initially using HTTP.</name>\n      \
+                     <url>http://0.0.0.0/</url>\n      <blocked>true</blocked>\n    \
+                     </mirror>\n  </mirrors>\n  <profiles>\n  </profiles>\n</settings>\n";
+        let settings = home.path().join("conf/settings.xml");
+        std::fs::write(&settings, stock).unwrap();
+        assert!(global_settings_additions(home.path()).is_empty(), "stock");
+        let added = stock
+            .replace(
+                "<pluginGroups>",
+                "<offline>true</offline><localRepository>/srv/m2</localRepository>\
+                 <pluginGroups><pluginGroup>org.example</pluginGroup>",
+            )
+            .replace(
+                "<servers>",
+                "<servers><server><id>corp</id><password>s3cret</password></server>",
+            )
+            .replace(
+                "<profiles>\n  </profiles>",
+                "<profiles><profile><id>company</id></profile></profiles>\
+                 <activeProfiles><activeProfile>company</activeProfile></activeProfiles>",
+            )
+            .replace(
+                "<mirrors>",
+                "<mirrors><mirror><id>corp-mirror</id><mirrorOf>*</mirrorOf>\
+                 <url>https://repo.example/</url></mirror>",
+            );
+        std::fs::write(&settings, &added).unwrap();
+        assert_eq!(
+            global_settings_additions(home.path()),
+            [
+                "a local repository",
+                "offline mode",
+                "mirror 'corp-mirror'",
+                "server 'corp'",
+                "profile 'company'",
+                "active profile 'company'",
+                "a plugin group",
+            ]
+        );
+        std::fs::write(&settings, "<settings><mirrors>").unwrap();
+        assert_eq!(
+            global_settings_additions(home.path()),
+            ["text raeva cannot read"]
+        );
     }
 
     fn inputs(mode: MavenMode, user: &[(&str, &str)]) -> SettingsInputs {
@@ -1707,7 +1957,7 @@ mod tests {
             ],
         );
         let xml = "<settings><localRepository>${user.home}/m2</localRepository>
-            <mirrors><mirror><id>local</id><url>file://${user.home}/mirror/</url>
+            <mirrors><mirror><id>here</id><url>file://${user.home}/mirror/</url>
             <mirrorOf>*</mirrorOf></mirror></mirrors>
             <profiles><profile><id>corp</id>
             <properties><both>${both}</both><home>${user.home}</home><other>${unknown}</other></properties>

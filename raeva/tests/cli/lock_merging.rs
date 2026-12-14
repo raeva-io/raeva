@@ -57,7 +57,7 @@ fn reactor_bom_project() -> Project {
         ),
         (
             "b/pom.xml",
-            "<project><modelVersion>4.0.0</modelVersion><groupId>org.test</groupId><artifactId>b</artifactId><version>1</version><repositories><repository><id>local</id><url>file://${project.basedir}/../repository/</url></repository></repositories><dependencyManagement><dependencies><dependency><groupId>org.test</groupId><artifactId>a</artifactId><version>1</version><type>pom</type><scope>import</scope></dependency></dependencies></dependencyManagement><dependencies><dependency><groupId>org.test</groupId><artifactId>lib</artifactId><version>1.0</version></dependency></dependencies></project>",
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.test</groupId><artifactId>b</artifactId><version>1</version><repositories><repository><id>here</id><url>file://${project.basedir}/../repository/</url></repository></repositories><dependencyManagement><dependencies><dependency><groupId>org.test</groupId><artifactId>a</artifactId><version>1</version><type>pom</type><scope>import</scope></dependency></dependencies></dependencyManagement><dependencies><dependency><groupId>org.test</groupId><artifactId>lib</artifactId><version>1.0</version></dependency></dependencies></project>",
         ),
     ])
 }
@@ -343,7 +343,7 @@ fn reactor_dependency_project() -> Project {
     // Another module already pins lib, so the branches touch separate rows.
     let c = module("c").replace(
         "</project>",
-        "<repositories><repository><id>local</id>\
+        "<repositories><repository><id>here</id>\
          <url>file://${project.basedir}/../repository/</url></repository></repositories>\
          <dependencies><dependency><groupId>org.test</groupId><artifactId>lib</artifactId>\
          <version>1.0</version></dependency></dependencies></project>",
@@ -403,7 +403,7 @@ fn assert_reactor_dependency_merge_requires_relock(left_edit: &str, dependency: 
         fs::read_to_string(&b).unwrap().replace(
             "</project>",
             &format!(
-                "<repositories><repository><id>local</id>\
+                "<repositories><repository><id>here</id>\
                  <url>file://${{project.basedir}}/../repository/</url></repository>\
                  </repositories><dependencies><dependency><groupId>org.test</groupId>\
                  <artifactId>{dependency}</artifactId></dependency></dependencies>\
@@ -464,7 +464,7 @@ fn assert_reactor_dependency_merge_requires_relock(left_edit: &str, dependency: 
 fn a_reactor_dependency_and_its_new_dependencies_cannot_merge_into_a_stale_graph() {
     for dependency in ["a", "ext"] {
         assert_reactor_dependency_merge_requires_relock(
-            "<repositories><repository><id>local</id>\
+            "<repositories><repository><id>here</id>\
              <url>file://${project.basedir}/../repository/</url></repository></repositories>\
              <dependencies><dependency><groupId>org.test</groupId><artifactId>lib</artifactId>\
              <version>1.0</version></dependency></dependencies>",
@@ -533,7 +533,7 @@ fn first_module_classifier_likes_cannot_merge_into_a_stale_graph() {
         &b,
         fs::read_to_string(&b).unwrap().replace(
             "</project>",
-            "<repositories><repository><id>local</id>\
+            "<repositories><repository><id>here</id>\
              <url>file://${project.basedir}/../repository/</url></repository></repositories>\
              <dependencies><dependency><groupId>org.test</groupId>\
              <artifactId>native</artifactId><version>1</version>\
@@ -590,7 +590,7 @@ fn a_whole_reactor_record_change_names_no_untouched_module() {
         &b,
         fs::read_to_string(&b).unwrap().replace(
             "</project>",
-            "<repositories><repository><id>local</id>\
+            "<repositories><repository><id>here</id>\
              <url>file://${project.basedir}/../repository/</url></repository></repositories>\
              <dependencies><dependency><groupId>org.test</groupId><artifactId>ext</artifactId>\
              <version>1</version></dependency></dependencies></project>",
@@ -633,7 +633,7 @@ fn a_reactor_module_met_again_below_an_external_pom_covers_the_reactor() {
         // 3.10 reserves the id `local`.
         let c = root.join("c/pom.xml");
         let text = fs::read_to_string(&c).unwrap();
-        fs::write(&c, text.replace("<id>local</id>", "<id>files</id>")).unwrap();
+        fs::write(&c, text.replace("<id>here</id>", "<id>files</id>")).unwrap();
         let ext = "<project><modelVersion>4.0.0</modelVersion><groupId>org.test</groupId>\
             <artifactId>ext</artifactId><version>1</version><dependencies><dependency>\
             <groupId>org.test</groupId><artifactId>a</artifactId><version>1</version>\
@@ -696,7 +696,7 @@ fn assert_loser_merge_requires_relock(first: &str, relocating: bool) {
         )
     };
     let dependencies = |list: &[String]| format!("<dependencies>{}</dependencies>", list.concat());
-    let repository = "<repositories><repository><id>local</id>\
+    let repository = "<repositories><repository><id>here</id>\
         <url>file://${project.basedir}/../repository/</url></repository></repositories>";
     let module = |artifact: &str, list: &[String]| {
         pom(
@@ -896,7 +896,7 @@ fn assert_renamed_module_merge_requires_relock(ext: &str, subset: bool) {
         &b,
         fs::read_to_string(&b).unwrap().replace(
             "</project>",
-            "<repositories><repository><id>local</id>\
+            "<repositories><repository><id>here</id>\
              <url>file://${project.basedir}/../repository/</url></repository></repositories>\
              <dependencies><dependency><groupId>org.test</groupId><artifactId>ext</artifactId>\
              <version>1</version></dependency></dependencies></project>",
@@ -1012,7 +1012,7 @@ fn assert_dependency_model_merge_requires_relock(ext: &str) {
         &b,
         fs::read_to_string(&b).unwrap().replace(
             "</project>",
-            "<repositories><repository><id>local</id>\
+            "<repositories><repository><id>here</id>\
              <url>file://${project.basedir}/../repository/</url></repository></repositories>\
              <dependencies><dependency><groupId>org.test</groupId><artifactId>ext</artifactId>\
              <version>1</version></dependency></dependencies></project>",
@@ -1124,7 +1124,7 @@ fn a_root_import_inheriting_a_reactor_pom_cannot_merge_into_a_stale_graph() {
         &b,
         fs::read_to_string(&b).unwrap().replace(
             "</project>",
-            "<repositories><repository><id>local</id>\
+            "<repositories><repository><id>here</id>\
              <url>file://${project.basedir}/../repository/</url></repository></repositories>\
              <dependencyManagement><dependencies><dependency><groupId>org.test</groupId>\
              <artifactId>m</artifactId><version>1</version><type>pom</type>\
@@ -1199,7 +1199,7 @@ fn assert_range_merge_requires_relock(ext: &str, management: &str) {
              <artifactId>{name}</artifactId><version>{version}</version>{body}</project>"
         )
     };
-    let repository = "<repositories><repository><id>local</id>\
+    let repository = "<repositories><repository><id>here</id>\
         <url>file://${project.basedir}/../repository/</url></repository></repositories>";
     let lib = format!(
         "{repository}<dependencies><dependency><groupId>org.test</groupId>\
@@ -1287,7 +1287,6 @@ fn assert_range_merge_requires_relock(ext: &str, management: &str) {
         "{:?}",
         lock.platforms[0].artifacts
     );
-    assert!(!lock.platforms[0].support_poms.contains_key("org.test:a:1"));
     assert_success(
         &project.raeva(&["sync", "--frozen", "--offline"]),
         "frozen merged range",
@@ -1384,10 +1383,7 @@ fn a_managed_range_after_a_relocation_covers_the_reactor_module_it_reaches() {
 }
 
 fn covers_the_reactor_module_after_a_relocation(mode: &str) {
-    // Maven 3.10 refuses the repository id `local`.
-    let module = |name: &str, body: &str| {
-        update_module(name, body).replace("<id>local</id>", "<id>here</id>")
-    };
+    let module = update_module;
     let a = |body: &str| {
         module("a", body).replace(
             "<version>1</version><repositories>",
@@ -1484,7 +1480,7 @@ fn update_module(name: &str, body: &str) -> String {
     format!(
         "<project><modelVersion>4.0.0</modelVersion><groupId>org.test</groupId>\
          <artifactId>{name}</artifactId><version>1</version><repositories><repository>\
-         <id>local</id><url>file://${{project.basedir}}/../repository/</url></repository>\
+         <id>here</id><url>file://${{project.basedir}}/../repository/</url></repository>\
          </repositories>{body}</project>"
     )
 }
@@ -2195,7 +2191,8 @@ fn assert_ambient_hunk_merge_requires_relock(by_hand: bool, maven_config: bool, 
 /// alone reads `v` only while it discovers the macOS model to keep its
 /// graph. Under unchanged options that keeps it; with `v` set on the
 /// command line and missing from the lock, which the macOS graph lists as
-/// read, `--frozen` fails and a sync that resolves Linux again drops it.
+/// read, `--frozen` fails, of Linux alone too, and a sync of Linux, which
+/// makes that check of a lock this home did not write, drops it.
 #[test]
 fn a_name_only_a_kept_platform_reads_decides_whether_it_is_kept() {
     let project = unlocked(&[
@@ -2284,29 +2281,22 @@ fn a_name_only_a_kept_platform_reads_decides_whether_it_is_kept() {
         .write_atomic(&lock_path)
         .unwrap();
     let lock = fs::read(&lock_path).unwrap();
-    assert_success(
-        &project.raeva(&["sync", "--offline", "--platforms", "linux-x86_64", "-Dv=2"]),
-        "sync Linux with v",
-    );
-    assert_eq!(fs::read(&lock_path).unwrap(), lock);
-    assert_status(
-        &project.raeva(&[
+    for platforms in ["linux-x86_64", "linux-x86_64,macos-aarch64"] {
+        let frozen = [
             "sync",
             "--frozen",
             "--offline",
             "--platforms",
-            "linux-x86_64,macos-aarch64",
+            platforms,
             "-Dv=2",
-        ]),
-        7,
-        "the macOS graph read v, which the lock misses",
-    );
-    let a = fs::read_to_string(root.join("a/pom.xml")).unwrap();
-    fs::write(
-        root.join("a/pom.xml"),
-        a.replace("</project>", "<description>a</description></project>"),
-    )
-    .unwrap();
+        ];
+        assert_status(
+            &project.raeva(&frozen),
+            7,
+            "the macOS graph read v, which the lock misses",
+        );
+        assert_eq!(fs::read(&lock_path).unwrap(), lock);
+    }
     assert_success(
         &project.raeva(&["sync", "--offline", "--platforms", "linux-x86_64", "-Dv=2"]),
         "resolve Linux with v",
@@ -2336,6 +2326,17 @@ fn a_name_only_a_kept_platform_reads_decides_whether_it_is_kept() {
 /// read does not bind the Linux graph.
 #[test]
 fn a_dropped_platforms_discovery_reads_do_not_bind_a_fresh_platform() {
+    dropped_platform_reads_bind_no_fresh_platform(false);
+}
+
+/// As above where only `m` was edited and the home holds no record of the
+/// lock: the sync reads the macOS model to check the lock it was given.
+#[test]
+fn a_dropped_platforms_reads_do_not_bind_a_platform_checked_in_another_home() {
+    dropped_platform_reads_bind_no_fresh_platform(true);
+}
+
+fn dropped_platform_reads_bind_no_fresh_platform(elsewhere: bool) {
     let project = Project::synced_with(&[
         (
             "pom.xml",
@@ -2365,16 +2366,24 @@ fn a_dropped_platforms_discovery_reads_do_not_bind_a_fresh_platform() {
         ]),
         "sync both",
     );
-    for module in ["a", "m"] {
+    let edited: &[&str] = if elsewhere { &["m"] } else { &["a", "m"] };
+    for module in edited {
         let path = root.join(module).join("pom.xml");
         let pom = fs::read_to_string(&path).unwrap();
         let pom = pom.replace("</project>", "<description>edit</description></project>");
         fs::write(path, pom).unwrap();
     }
-    assert_success(
-        &project.raeva(&["sync", "--offline", "--platforms", "linux-x86_64"]),
-        "sync Linux, dropping macOS",
-    );
+    let other = tempfile::TempDir::new().unwrap();
+    let home = if elsewhere {
+        other.path()
+    } else {
+        project.home()
+    };
+    let sync = crate::common::raeva_command(&root, home)
+        .args(["sync", "--offline", "--platforms", "linux-x86_64"])
+        .output()
+        .unwrap();
+    assert_success(&sync, "sync Linux, dropping macOS");
     let lock = fs::read_to_string(root.join("raeva.lock")).unwrap();
     assert!(!lock.contains("macos-aarch64"), "{lock}");
     assert!(!lock.contains("mrepo"), "{lock}");
@@ -2474,7 +2483,7 @@ fn edit_description(root: &Path, module: &str) {
 /// id only a re-resolved platform declared leaves the lock.
 #[test]
 fn a_partial_sync_drops_a_repository_id_only_its_platform_used() {
-    let l = |id: &str| update_module("l", "").replace("<id>local</id>", &format!("<id>{id}</id>"));
+    let l = |id: &str| update_module("l", "").replace("<id>here</id>", &format!("<id>{id}</id>"));
     let project = linux_module_project(&l("old"));
     let root = project.root();
     let lock_path = root.join("raeva.lock");
@@ -2665,10 +2674,12 @@ fn a_partial_sync_keeps_a_shared_condition_a_kept_platform_tests() {
     git(&root, &["add", "."]);
     git(&root, &["commit", "-m", "test: drop the macOS reader"]);
     git(&root, &["merge", "--no-edit", "linux"]);
-    let output = sync("17", &frozen);
-    assert_status(&output, 3, "the merged lock");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("which no target's inputs list"), "{stderr}");
+    for args in [&frozen[..], &["export-checksums"], &["sbom"]] {
+        let output = sync("17", args);
+        assert_status(&output, 3, &format!("{args:?} on the merged lock"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("which no target's inputs list"), "{stderr}");
+    }
     assert_success(&sync("17", &["sync", "--offline"]), "sync the merge");
     let lock = fs::read_to_string(root.join("raeva.lock")).unwrap();
     assert!(!lock.contains("jdk:[99,)"), "{lock}");
@@ -2949,13 +2960,13 @@ fn assert_reactor_bom_merge_requires_relock(parent: Option<&str>, bom: impl Fn(&
 fn independent_adjacent_module_edits_merge_with_git_and_pass_frozen() {
     let root_pom = "<project><modelVersion>4.0.0</modelVersion><groupId>org.test</groupId>\
         <artifactId>root</artifactId><version>1</version><packaging>pom</packaging>\
-        <repositories><repository><id>local</id><url>file://${project.basedir}/repository/</url>\
+        <repositories><repository><id>here</id><url>file://${project.basedir}/repository/</url>\
         </repository></repositories><modules><module>a</module><module>b</module></modules></project>";
     let module = |name| {
         format!(
             "<project><modelVersion>4.0.0</modelVersion><parent>\
         <groupId>org.test</groupId><artifactId>root</artifactId><version>1</version></parent>\
-        <artifactId>{name}</artifactId><repositories><repository><id>local</id>\
+        <artifactId>{name}</artifactId><repositories><repository><id>here</id>\
         <url>file://${{project.basedir}}/../repository/</url></repository></repositories><dependencies><dependency><groupId>org.test</groupId>\
         <artifactId>lib</artifactId><version>1.0</version></dependency></dependencies></project>"
         )
@@ -3064,7 +3075,7 @@ fn a_new_module_and_an_edit_of_another_module_merge_with_git_and_pass_frozen() {
         &b,
         fs::read_to_string(&b).unwrap().replace(
             "</project>",
-            "<repositories><repository><id>local</id>\
+            "<repositories><repository><id>here</id>\
              <url>file://${project.basedir}/../repository/</url></repository></repositories>\
              <dependencies><dependency><groupId>org.test</groupId><artifactId>lib</artifactId>\
              <version>1.0</version></dependency></dependencies></project>",
@@ -3131,7 +3142,7 @@ fn a_new_module_another_branch_depends_on_cannot_merge_into_a_stale_graph() {
         &b,
         fs::read_to_string(&b).unwrap().replace(
             "</project>",
-            "<repositories><repository><id>local</id>\
+            "<repositories><repository><id>here</id>\
              <url>file://${project.basedir}/../repository/</url></repository></repositories>\
              <dependencies><dependency><groupId>org.test</groupId><artifactId>lib</artifactId>\
              <version>[1.0,3.0)</version></dependency></dependencies></project>",
@@ -3189,7 +3200,7 @@ fn parent_child_project() -> Project {
             "<project><modelVersion>4.0.0</modelVersion><parent>\
          <groupId>org.test</groupId><artifactId>a</artifactId><version>1</version>\
          <relativePath>../a/pom.xml</relativePath></parent><artifactId>b</artifactId>\
-         <repositories><repository><id>local</id><url>file://${project.basedir}/../repository/</url>\
+         <repositories><repository><id>here</id><url>file://${project.basedir}/../repository/</url>\
          </repository></repositories><dependencies><dependency><groupId>org.test</groupId>\
          <artifactId>lib</artifactId><version>1.0</version></dependency></dependencies></project>",
         ),
@@ -3568,6 +3579,265 @@ fn user_property_values_only_matter_when_a_model_looks_up_the_name() {
     );
 }
 
+/// A plain sync after `[lock] jdks` only gains, loses or reorders JDKs
+/// keeps what the sections that stay chose, as `--platforms` keeps the
+/// platforms it does not name, and resolves only the JDKs added.
+#[test]
+fn a_sync_after_a_jdks_change_keeps_the_choices_of_the_sections_that_stay() {
+    let project = Project::with(&[
+        (
+            "pom.xml",
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.test</groupId>\
+             <artifactId>root</artifactId><version>1</version><packaging>pom</packaging>\
+             <modules><module>a</module></modules></project>",
+        ),
+        (
+            "a/pom.xml",
+            &update_module(
+                "a",
+                &format!(
+                    "<dependencies>{}</dependencies>",
+                    update_dependency("lib", "[1,)")
+                ),
+            ),
+        ),
+    ]);
+    let root = project.root();
+    let publish = |listed: &[&str]| {
+        for version in listed {
+            release(&root, "lib", version, "", listed);
+        }
+    };
+    let run = |args: &[&str]| project.raeva_with(&[("JAVA_VERSION", "21")], args);
+    let chosen = || {
+        let lock = rv_lock::Lockfile::read(&root.join("raeva.lock")).unwrap();
+        (lock.platforms.iter())
+            .map(|entry| {
+                let lib = (entry.artifacts.iter())
+                    .find(|row| row.coordinate.artifact_id() == "lib")
+                    .expect("lib row");
+                (
+                    entry.platform.jdk().unwrap_or("-").to_string(),
+                    lib.coordinate.version().to_string(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let jdks = |list: &str| {
+        fs::write(
+            root.join("raeva.toml"),
+            format!("[lock]\njdks = [{list}]\n"),
+        )
+        .unwrap();
+    };
+    let frozen = |what: &str| {
+        for args in [
+            &["sync", "--frozen", "--offline"][..],
+            &["sync", "--frozen"],
+        ] {
+            assert_success(&run(args), &format!("{args:?} {what}"));
+        }
+    };
+    publish(&["1", "2"]);
+    jdks("\"17\"");
+    assert_success(&run(&["sync", "--offline"]), "sync JDK 17");
+    assert_eq!(chosen(), [("17".into(), "2".into())]);
+
+    publish(&["1", "2", "3"]);
+    jdks("\"17\", \"21\"");
+    let stale = run(&["sync", "--frozen", "--offline"]);
+    assert_status(&stale, 7, "frozen after adding a JDK");
+    let stderr = String::from_utf8_lossy(&stale.stderr);
+    assert!(
+        stderr.contains(
+            "the configuration changed in [lock] jdks: raeva.toml lists 17, 21, and raeva.lock \
+             has sections for 17"
+        ),
+        "{stderr}"
+    );
+    let added = run(&["sync", "--offline"]);
+    assert_success(&added, "add JDK 21");
+    assert_eq!(
+        chosen(),
+        [("17".into(), "2".into()), ("21".into(), "3".into())]
+    );
+    frozen("after adding a JDK");
+
+    publish(&["1", "2", "3", "4"]);
+    jdks("\"21\", \"17\"");
+    assert_success(&run(&["sync", "--offline"]), "reorder the JDKs");
+    assert_eq!(
+        chosen(),
+        [("17".into(), "2".into()), ("21".into(), "3".into())]
+    );
+    frozen("after reordering the JDKs");
+
+    jdks("\"21\"");
+    let removed = run(&["sync", "--offline"]);
+    assert_success(&removed, "remove JDK 17");
+    assert_eq!(chosen(), [("21".into(), "3".into())]);
+    let said = String::from_utf8_lossy(&removed.stdout).to_string()
+        + &String::from_utf8_lossy(&removed.stderr);
+    assert!(said.contains("Resolved no platform again"), "{said}");
+    assert!(said.contains("(JDK 17) removed"), "{said}");
+    frozen("after removing a JDK");
+
+    // No section stays when the lock gains its first JDK.
+    jdks("");
+    assert_success(&run(&["sync", "--offline"]), "no JDK list");
+    assert_eq!(chosen(), [("-".into(), "4".into())]);
+    frozen("without a JDK list");
+}
+
+/// A sync after a change of `[lock] jdks` alone leaves the files of the
+/// sections it keeps in the store, checked against their pins, as every
+/// plain sync does: on an empty home the export then needs no repository,
+/// and a pin edited to other bytes fails the sync.
+#[test]
+fn a_sync_after_a_jdks_change_restores_the_sections_it_keeps() {
+    for tampered in [false, true] {
+        let project = Project::synced();
+        let root = project.root();
+        let run = |args: &[&str]| project.raeva_with(&[("JAVA_VERSION", "17")], args);
+        fs::write(root.join("raeva.toml"), "[lock]\njdks = [\"17\", \"21\"]\n").unwrap();
+        assert_success(&run(&["sync"]), "sync of two JDKs");
+        fs::remove_dir_all(project.home()).unwrap();
+        fs::create_dir_all(project.home()).unwrap();
+        fs::write(root.join("raeva.toml"), "[lock]\njdks = [\"21\", \"17\"]\n").unwrap();
+        if tampered {
+            let lock = fs::read_to_string(root.join("raeva.lock")).unwrap();
+            let jar = lock.find("artifact = \"lib\"").unwrap();
+            let digest = jar + lock[jar..].find("digest = \"").unwrap() + "digest = \"".len();
+            let edited = format!(
+                "{}{}{}",
+                &lock[..digest],
+                "0".repeat(64),
+                &lock[digest + 64..]
+            );
+            fs::write(root.join("raeva.lock"), edited).unwrap();
+            assert_status(&run(&["sync"]), 7, "sync of a tampered pin");
+            continue;
+        }
+        assert_success(&run(&["sync"]), "sync after reordering the JDKs");
+        fs::remove_dir_all(root.join("repository")).unwrap();
+        let m2 = project.m2();
+        let export = run(&["export-m2", "--offline", "--m2-path", m2.to_str().unwrap()]);
+        assert_success(&export, "export from the store alone");
+    }
+}
+
+/// A use edited to one the lock records no choice for fails a frozen check,
+/// which names the use, and an edit that drops a recorded choice shows the
+/// choice that goes.
+#[test]
+fn a_frozen_check_names_an_edited_use_the_lock_records_no_choice_for() {
+    let module = |version: &str| {
+        update_module(
+            "a",
+            &format!(
+                "<dependencies>{}</dependencies>",
+                update_dependency("lib", version)
+            ),
+        )
+    };
+    let project = Project::with(&[
+        (
+            "pom.xml",
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.test</groupId>\
+             <artifactId>root</artifactId><version>1</version><packaging>pom</packaging>\
+             <modules><module>a</module></modules></project>",
+        ),
+        ("a/pom.xml", &module("RELEASE")),
+    ]);
+    let root = project.root();
+    for version in ["1", "2"] {
+        release(&root, "lib", version, "", &["1", "2"]);
+    }
+    let metadata = root.join("repository/org/test/lib/maven-metadata.xml");
+    let listing = fs::read_to_string(&metadata).unwrap();
+    fs::write(
+        &metadata,
+        listing.replace("<versions>", "<release>2</release><versions>"),
+    )
+    .unwrap();
+    assert_success(&project.raeva(&["sync", "--offline"]), "lock RELEASE");
+    let frozen = |what: &str| {
+        let output = project.raeva(&["sync", "--frozen", "--offline"]);
+        assert_status(&output, 7, what);
+        String::from_utf8_lossy(&output.stderr).to_string()
+    };
+
+    // The graph stays: only the record of what RELEASE took goes.
+    fs::write(root.join("a/pom.xml"), module("2")).unwrap();
+    let stderr = frozen("RELEASE edited to the version it took");
+    assert!(
+        stderr.contains("version metadata for org.test:lib in a/pom.xml: release 2 -> none"),
+        "{stderr}"
+    );
+
+    fs::write(root.join("a/pom.xml"), module("[1,3)")).unwrap();
+    let stderr = frozen("RELEASE edited to a range");
+    assert!(
+        stderr.contains("raeva.lock records no choice for org.test:lib (a range) in a/pom.xml"),
+        "{stderr}"
+    );
+}
+
+/// A sync over a lock of an older schema resolves anew, and lists the
+/// choices that moved against the versions that lock pins.
+#[test]
+fn a_sync_over_an_older_lock_lists_the_choices_that_moved() {
+    let project = Project::with(&[
+        (
+            "pom.xml",
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.test</groupId>\
+             <artifactId>root</artifactId><version>1</version><packaging>pom</packaging>\
+             <modules><module>a</module></modules></project>",
+        ),
+        (
+            "a/pom.xml",
+            &update_module(
+                "a",
+                &format!(
+                    "<dependencies>{}</dependencies>",
+                    update_dependency("lib", "[1,)")
+                ),
+            ),
+        ),
+    ]);
+    let root = project.root();
+    for version in ["1", "2"] {
+        release(&root, "lib", version, "", &["1", "2"]);
+    }
+    assert_success(&project.raeva(&["sync", "--offline"]), "lock lib 2");
+    let lock_path = root.join("raeva.lock");
+    let schema = rv_lock::LOCKFILE_SCHEMA_VERSION;
+    let current = fs::read_to_string(&lock_path).unwrap();
+    fs::write(
+        &lock_path,
+        current.replace(
+            &format!("schema_version = {schema}\n"),
+            &format!("schema_version = {}\n", schema - 1),
+        ),
+    )
+    .unwrap();
+    for version in ["1", "2", "3"] {
+        release(&root, "lib", version, "", &["1", "2", "3"]);
+    }
+    let output = project.raeva(&["sync", "--offline"]);
+    assert_success(&output, "sync over the older lock");
+    let shown = String::from_utf8_lossy(&output.stdout).to_string()
+        + &String::from_utf8_lossy(&output.stderr);
+    assert!(shown.contains("  org.test:lib 2 -> 3\n"), "{shown}");
+    assert!(
+        shown.contains(
+            "git has no readable raeva.lock at HEAD to list the changes against, so the changes \
+             listed are against the pins kept"
+        ),
+        "{shown}"
+    );
+}
+
 #[test]
 fn conflicted_shared_graphs_recover_every_platform_and_jdk() {
     let project = Project::synced();
@@ -3667,7 +3937,7 @@ fn a_settings_profile_that_sets_a_listed_name_makes_the_lock_stale() {
         format!(
             "<project><modelVersion>4.0.0</modelVersion><parent><groupId>org.test</groupId>\
              <artifactId>p</artifactId><version>1</version><relativePath/></parent>\
-             <artifactId>root</artifactId><repositories><repository><id>local</id>\
+             <artifactId>root</artifactId><repositories><repository><id>here</id>\
              <url>file://${{project.basedir}}/repository/</url></repository></repositories>\
              <dependencies>{}</dependencies></project>",
             update_dependency("t", "${v}")
@@ -3680,7 +3950,7 @@ fn a_settings_profile_that_sets_a_listed_name_makes_the_lock_stale() {
             format!(
                 "<settings><activeProfiles><activeProfile>dev</activeProfile></activeProfiles>\
                  <profiles><profile><id>dev</id>{properties}<repositories><repository>\
-                 <id>local</id><url>file://{}/repository/</url></repository></repositories>\
+                 <id>here</id><url>file://{}/repository/</url></repository></repositories>\
                  </profile></profiles></settings>",
                 root.display()
             ),
@@ -3798,8 +4068,8 @@ fn an_edited_repository_id_is_not_trusted() {
     ]);
     let lock_path = project.root().join("raeva.lock");
     let lock = fs::read_to_string(&lock_path).unwrap();
-    assert!(lock.contains("\\tlocal\n"), "{lock}");
-    fs::write(&lock_path, lock.replace("\\tlocal\n", "\\tother\n")).unwrap();
+    assert!(lock.contains("\\there\n"), "{lock}");
+    fs::write(&lock_path, lock.replace("\\there\n", "\\tother\n")).unwrap();
     let edited = fs::read(&lock_path).unwrap();
     for offline in [true, false] {
         let mut args = vec!["sync", "--frozen"];
@@ -3808,5 +4078,275 @@ fn an_edited_repository_id_is_not_trusted() {
         }
         assert_status(&project.raeva(&args), 7, &format!("{args:?}"));
         assert_eq!(fs::read(&lock_path).unwrap(), edited);
+    }
+}
+
+/// Branch `main` moves `a` to `lib` 2 and branch `feat` adds `d2` to `b`.
+/// Git merges the POMs, and the lock's one conflict cuts the row of `lib`
+/// 2, whose lines outside it git took from `main`. Reading the branches'
+/// locks from git's index, a plain sync keeps both branches' pins and
+/// writes the lock a sync of the merged project writes. Once the file is
+/// added with its markers, the markers cannot say which branch's bytes
+/// that row pins, and the sync stops.
+#[test]
+fn a_merge_whose_conflict_cuts_a_row_syncs_from_the_index_and_stops_at_the_markers() {
+    let modules = |a: &str, b: &str| {
+        [
+            (
+                "a/pom.xml",
+                update_module("a", &format!("<dependencies>{a}</dependencies>")),
+            ),
+            (
+                "b/pom.xml",
+                update_module("b", &format!("<dependencies>{b}</dependencies>")),
+            ),
+        ]
+    };
+    let project = Project::synced_with(&[
+        (
+            "pom.xml",
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.test</groupId>\
+             <artifactId>root</artifactId><version>1</version><packaging>pom</packaging>\
+             <modules><module>a</module><module>b</module></modules></project>",
+        ),
+        ("a/pom.xml", &update_module("a", "")),
+        ("b/pom.xml", &update_module("b", "")),
+    ]);
+    let root = project.root();
+    release(&root, "lib", "1", "", &["1", "2"]);
+    release(&root, "lib", "2", "", &["1", "2"]);
+    release(&root, "other", "1", "", &["1"]);
+    release(&root, "d2", "1", "", &["1"]);
+    let write = |a: &str, b: &str| {
+        for (path, text) in modules(a, b) {
+            fs::write(root.join(path), text).unwrap();
+        }
+    };
+    let (lib1, lib2) = (update_dependency("lib", "1"), update_dependency("lib", "2"));
+    let other = update_dependency("other", "1");
+    let both = format!("{other}{}", update_dependency("d2", "1"));
+    write(&lib1, &other);
+    assert_success(&project.raeva(&["sync", "--offline"]), "sync base");
+    git(&root, &["init", "-b", "main"]);
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-m", "test: record base"]);
+    git(&root, &["switch", "-c", "feat"]);
+    write(&lib1, &both);
+    assert_success(&project.raeva(&["sync", "--offline"]), "sync feat");
+    git(&root, &["commit", "-am", "test: add d2 to b"]);
+    git(&root, &["switch", "main"]);
+    write(&lib2, &other);
+    assert_success(&project.raeva(&["sync", "--offline"]), "sync main");
+    git(&root, &["commit", "-am", "test: move a to lib 2"]);
+    assert!(
+        !git_output(&root, &["merge", "--no-edit", "feat"])
+            .status
+            .success()
+    );
+    let conflicted = fs::read_to_string(root.join("raeva.lock")).unwrap();
+    assert!(conflicted.contains("<<<<<<<"), "{conflicted}");
+
+    let lock = root.join("raeva.lock");
+    fs::remove_file(&lock).unwrap();
+    assert_success(&project.raeva(&["sync", "--offline"]), "clean sync");
+    let clean = fs::read_to_string(&lock).unwrap();
+    fs::write(&lock, &conflicted).unwrap();
+    assert_success(
+        &project.raeva(&["sync", "--offline"]),
+        "sync from the index",
+    );
+    assert_eq!(fs::read_to_string(&lock).unwrap(), clean);
+
+    fs::write(&lock, &conflicted).unwrap();
+    git(&root, &["add", "raeva.lock"]);
+    let markers = project.raeva(&["sync", "--offline"]);
+    assert_status(&markers, 7, "sync from the markers");
+    let said = String::from_utf8_lossy(&markers.stderr);
+    assert!(
+        said.contains("a merge conflict cuts the row of org.test:lib:2 in our side"),
+        "{said}"
+    );
+    assert_eq!(fs::read_to_string(&lock).unwrap(), conflicted);
+}
+
+/// One branch's repository lost the POM of `lib` 1, and a sync over it
+/// records the row with none; the other branch's serves other POM bytes,
+/// which `sync --update` pins. Merged, the lock's one conflict holds the
+/// POM pin on one side alone. Read from git's index or from the markers,
+/// in either order, a plain sync refuses it, and so does `sync --frozen`,
+/// and both leave the text as it is.
+#[test]
+fn a_merge_of_a_lost_pom_and_its_new_bytes_is_refused_either_way() {
+    let project = Project::synced_with(&[
+        (
+            "pom.xml",
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.test</groupId>\
+             <artifactId>root</artifactId><version>1</version><packaging>pom</packaging>\
+             <modules><module>a</module></modules></project>",
+        ),
+        ("a/pom.xml", &update_module("a", "")),
+    ]);
+    let root = project.root();
+    release(&root, "lib", "1", "", &["1"]);
+    let dependency = format!(
+        "<dependencies>{}</dependencies>",
+        update_dependency("lib", "1")
+    );
+    fs::write(root.join("a/pom.xml"), update_module("a", &dependency)).unwrap();
+    let lock = root.join("raeva.lock");
+    let pom = root.join("repository/org/test/lib/1/lib-1.pom");
+    assert_success(&project.raeva(&["sync", "--offline"]), "sync base");
+    fs::write(root.join(".gitignore"), "repository/\n").unwrap();
+    git(&root, &["init", "-b", "main"]);
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-m", "test: record base"]);
+    git(&root, &["switch", "-c", "feat"]);
+    let changed = "<project><modelVersion>4.0.0</modelVersion><groupId>org.test</groupId>\
+                   <artifactId>lib</artifactId><version>1</version><name>changed</name></project>";
+    write_with_sha256(&pom, changed.as_bytes());
+    assert_success(&project.raeva(&["sync", "--update"]), "sync feat");
+    git(&root, &["commit", "-am", "test: pin the new POM bytes"]);
+    git(&root, &["switch", "main"]);
+    fs::remove_file(&pom).unwrap();
+    fs::remove_file(root.join("repository/org/test/lib/1/lib-1.pom.sha256")).unwrap();
+    assert_success(&project.raeva(&["sync", "--update"]), "sync main");
+    git(&root, &["commit", "-am", "test: lose the POM"]);
+    let main = fs::read_to_string(&lock).unwrap();
+    assert!(
+        main.matches("pom_sha256").count()
+            < git_text(&root, "feat:raeva.lock")
+                .matches("pom_sha256")
+                .count(),
+        "{main}"
+    );
+    for (branch, other, read) in [
+        ("main", "feat", "no POM in our side, a POM in their side"),
+        ("feat", "main", "a POM in our side, no POM in their side"),
+    ] {
+        git(&root, &["switch", branch]);
+        assert!(
+            !git_output(&root, &["merge", "--no-edit", other])
+                .status
+                .success()
+        );
+        let conflicted = fs::read_to_string(&lock).unwrap();
+        assert!(conflicted.contains("<<<<<<<"), "{conflicted}");
+        // A frozen check refuses any text with a conflict marker.
+        for (args, status) in [
+            (&["sync", "--offline"][..], 7),
+            (&["sync", "--offline", "--frozen"], 3),
+        ] {
+            let index = project.raeva(args);
+            assert_status(
+                &index,
+                status,
+                &format!("{branch}: {args:?} from the index"),
+            );
+            if status == 7 {
+                let said = String::from_utf8_lossy(&index.stderr);
+                assert!(said.contains(read), "{branch}: {said}");
+            }
+            assert_eq!(fs::read_to_string(&lock).unwrap(), conflicted);
+        }
+        // The same text where no git index holds the branches' versions.
+        fs::rename(root.join(".git"), root.join("git-away")).unwrap();
+        for (args, status) in [
+            (&["sync", "--offline"][..], 7),
+            (&["sync", "--offline", "--frozen"], 3),
+        ] {
+            let markers = project.raeva(args);
+            assert_status(
+                &markers,
+                status,
+                &format!("{branch}: {args:?} from the markers"),
+            );
+            assert_eq!(fs::read_to_string(&lock).unwrap(), conflicted);
+        }
+        fs::rename(root.join("git-away"), root.join(".git")).unwrap();
+        git(&root, &["merge", "--abort"]);
+    }
+}
+
+fn git_text(root: &Path, object: &str) -> String {
+    String::from_utf8(git_output(root, &["show", object]).stdout).unwrap()
+}
+
+/// Branches that pin other bytes for one file conflict where the markers
+/// may cut the rows: a plain sync reads both sides from git's index and
+/// refuses, naming both digests, and every other command that meets the
+/// markers sends the user to resolve the conflict, not to a plain sync.
+#[test]
+fn a_merge_of_branches_that_pin_other_bytes_is_refused_by_every_command() {
+    let project = Project::synced_with(&[
+        (
+            "pom.xml",
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.test</groupId>\
+             <artifactId>root</artifactId><version>1</version><packaging>pom</packaging>\
+             <modules><module>a</module><module>b</module></modules></project>",
+        ),
+        ("a/pom.xml", &update_module("a", "")),
+        ("b/pom.xml", &update_module("b", "")),
+    ]);
+    let root = project.root();
+    release(&root, "lib", "1", "", &["1", "2"]);
+    release(&root, "lib", "2", "", &["1", "2"]);
+    write_with_sha256(&root.join("repository/org/test/lib/2/lib-2.jar"), b"lib 2");
+    let depend = |module: &str, version: &str| {
+        let dependency = update_dependency("lib", version);
+        fs::write(
+            root.join(module).join("pom.xml"),
+            update_module(
+                module,
+                &format!("<dependencies>{dependency}</dependencies>"),
+            ),
+        )
+        .unwrap();
+    };
+    depend("a", "1");
+    assert_success(&project.raeva(&["sync", "--offline"]), "sync base");
+    git(&root, &["init", "-b", "main"]);
+    git(&root, &["add", "."]);
+    git(&root, &["commit", "-m", "test: record base"]);
+    git(&root, &["switch", "-c", "feat"]);
+    depend("a", "2");
+    assert_success(&project.raeva(&["sync", "--offline"]), "sync feat");
+    git(&root, &["commit", "-am", "test: move a to lib 2"]);
+    git(&root, &["switch", "main"]);
+    write_with_sha256(
+        &root.join("repository/org/test/lib/2/lib-2.jar"),
+        b"republished",
+    );
+    depend("a", "2");
+    assert_success(&project.raeva(&["sync", "--offline"]), "sync main");
+    git(
+        &root,
+        &["commit", "-am", "test: move a to the republished lib 2"],
+    );
+    assert!(
+        !git_output(&root, &["merge", "--no-edit", "feat"])
+            .status
+            .success()
+    );
+    let lock = root.join("raeva.lock");
+    let conflicted = fs::read_to_string(&lock).unwrap();
+    assert!(conflicted.contains("<<<<<<<"), "{conflicted}");
+    let sync = project.raeva(&["sync", "--offline"]);
+    assert_status(&sync, 7, "sync of the merge");
+    let said = String::from_utf8_lossy(&sync.stderr);
+    assert!(said.contains("org/test/lib/2/lib-2.jar: sha256 "), "{said}");
+    assert_eq!(fs::read_to_string(&lock).unwrap(), conflicted);
+    for args in [
+        &["sync", "--offline", "--frozen"][..],
+        &["tree"],
+        &["lock", "verify"],
+    ] {
+        let output = project.raeva(args);
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_status(&output, 3, &format!("{args:?}"));
+        assert!(
+            said.contains("Resolve the merge conflict in raeva.lock"),
+            "{args:?}: {said}"
+        );
+        assert!(!said.contains("--update"), "{args:?}: {said}");
     }
 }

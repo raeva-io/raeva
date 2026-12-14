@@ -283,13 +283,24 @@ fn register_toml_secrets(text: &str) {
         match value {
             toml::Value::String(text) => out.push(text.clone()),
             toml::Value::Array(values) => values.iter().for_each(|value| strings(value, out)),
-            toml::Value::Table(table) => table.values().for_each(|value| strings(value, out)),
+            toml::Value::Table(table) => {
+                for (key, value) in table {
+                    // A password or token, as of `[[auth]]`, which an
+                    // error may quote in a URL.
+                    if let ("password" | "token", toml::Value::String(secret)) =
+                        (key.as_str(), value)
+                    {
+                        register_secret(secret);
+                    }
+                    strings(value, out);
+                }
+            }
             _ => {}
         }
     }
     let mut found = Vec::new();
     match text.parse::<toml::Table>() {
-        Ok(table) => table.values().for_each(|value| strings(value, &mut found)),
+        Ok(table) => strings(&toml::Value::Table(table), &mut found),
         Err(_) => {
             let mut rest = text;
             while let Some(at) = rest.find(['"', '\'']) {

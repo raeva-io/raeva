@@ -50,7 +50,7 @@ fn shell_and_jvm_values_stay_apart() {
     assert_eq!(unexported, ["JAVA_HOME"]);
 }
 
-/// What `/bin/sh` leaves, as wave 5 found the old reader got wrong:
+/// What `/bin/sh` leaves:
 /// `export` expands every word first, a default takes `~`, and the shell
 /// sets `PWD` and `OPTIND` itself; an unexported variable stays the
 /// shell's.

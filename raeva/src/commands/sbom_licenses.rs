@@ -9,15 +9,14 @@ use rv_maven_types::{BlobId, MavenMode, Sha256, Version};
 use rv_sbom::License;
 use rv_store::Store;
 
-use crate::commands::lock_adapter::ComponentModel;
+use crate::commands::lock_adapter::{ComponentModel, ModuleModels};
 use crate::error::{CliError, Result};
 
 pub(crate) fn populate(
     config: &Config,
     platform: &LockPlatform,
     workspace: &rv_resolver::Workspace,
-    modules: &[&LockModule],
-    listed: &std::collections::BTreeSet<String>,
+    modules: &[(&LockModule, &ModuleModels)],
     licenses: &mut BTreeMap<String, Vec<License>>,
 ) -> Result<()> {
     let config = &config.for_platforms([(
@@ -60,49 +59,30 @@ pub(crate) fn populate(
     // one that has a Maven descriptor. A component's effective licenses depend
     // only on its model, its coordinates and the parent range selections
     // recorded for them, so modules that share a component build it once.
-    let mut inventories = Vec::with_capacity(modules.len());
+    let mut components = Vec::new();
     let mut keys = Vec::new();
     let mut first_use = HashMap::new();
-    for module in modules {
-        let inventory = match crate::commands::lock_adapter::adapt_sbom_modules_listing(
-            platform,
-            &[*module],
-            listed,
-        ) {
-            Ok(inventory) => inventory,
-            Err(err) => {
-                // Reported in turn, after what the modules before it give.
-                inventories.push(Err(CliError::from(err)));
-                break;
-            }
-        };
-        let mut components = Vec::new();
-        for component in std::iter::once(inventory.root).chain(inventory.components) {
-            let gav = format!(
-                "{}:{}:{}",
-                component.group.as_deref().unwrap_or_default(),
-                component.name,
-                component.version
-            );
-            let reference = component.reference().to_string();
-            let model = match inventory.models.get(&reference) {
-                Some(ComponentModel::Module(path)) => (module_by_path.get_key_value(path.as_str()))
-                    .map(|(path, _)| Model::Module(path)),
+    for &(module, inputs) in modules {
+        for (reference, source) in inputs {
+            let model = match source {
+                ComponentModel::Module(path) => module_by_path
+                    .get_key_value(path.as_str())
+                    .map(|(path, owner)| (Model::Module(path), owner.gav.to_string())),
                 // A locked dependency may legitimately have no Maven descriptor.
-                Some(ComponentModel::Pinned) if evidence.pins.contains_key(&gav) => {
-                    Some(Model::Pinned)
+                ComponentModel::Pinned(gav) if evidence.pins.contains_key(gav) => {
+                    Some((Model::Pinned, gav.clone()))
                 }
-                Some(ComponentModel::OwnPinned) if evidence.pins.contains_key(&gav) => {
-                    Some(Model::OwnPinned)
+                ComponentModel::OwnPinned(gav) if evidence.pins.contains_key(gav) => {
+                    Some((Model::OwnPinned, gav.clone()))
                 }
                 _ => None,
             };
-            let build = model.map(|model| {
+            let build = model.map(|(model, gav)| {
                 // A reactor module's model is its own, whichever module
                 // depends on it.
                 let owner = match model {
                     Model::Module(path) => Some(module_by_path[path]),
-                    Model::Pinned => Some(*module),
+                    Model::Pinned => Some(module),
                     // The module's selections of these coordinates are its
                     // own model's.
                     Model::OwnPinned => None,
@@ -113,7 +93,7 @@ pub(crate) fn populate(
                     .map(|selection| (selection.parent.as_str(), selection.selected.as_str()))
                     .collect();
                 *first_use
-                    .entry((model, gav.clone(), selections))
+                    .entry((model, gav, selections))
                     .or_insert_with_key(|key| {
                         keys.push(key.clone());
                         keys.len() - 1
@@ -121,7 +101,6 @@ pub(crate) fn populate(
             });
             components.push((reference, build));
         }
-        inventories.push(Ok(components));
     }
     let mut built: Vec<_> = rv_maven_model::held::par_map_held(&keys, |key| {
         let reactor = match key.0 {
@@ -134,26 +113,24 @@ pub(crate) fn populate(
     .map(|(mapped, held)| Some((mapped, held)))
     .collect();
     let mut shown = vec![None; keys.len()];
-    for components in inventories {
-        for (reference, build) in components? {
-            let mapped = match build {
-                None => Vec::new(),
-                Some(index) => {
-                    if let Some((mapped, held)) = built[index].take() {
-                        held.show();
-                        shown[index] = Some(mapped?);
-                    }
-                    shown[index].clone().expect("a shown build succeeded")
+    for (reference, build) in components {
+        let mapped = match build {
+            None => Vec::new(),
+            Some(index) => {
+                if let Some((mapped, held)) = built[index].take() {
+                    held.show();
+                    shown[index] = Some(mapped?);
                 }
-            };
-            if let Some(previous) = licenses.insert(reference.clone(), mapped.clone())
-                && (previous.len() != mapped.len()
-                    || previous.iter().any(|license| !mapped.contains(license)))
-            {
-                return Err(CliError::Usage(format!(
-                    "cannot combine the selected SBOM modules or targets: {reference} has different effective licenses; pass --module, --platform and --jdk to select one context"
-                )));
+                shown[index].clone().expect("a shown build succeeded")
             }
+        };
+        if let Some(previous) = licenses.insert(reference.clone(), mapped.clone())
+            && (previous.len() != mapped.len()
+                || previous.iter().any(|license| !mapped.contains(license)))
+        {
+            return Err(CliError::Usage(format!(
+                "cannot combine the selected SBOM modules or targets: {reference} has different effective licenses; pass --module, --platform and --jdk to select one context"
+            )));
         }
     }
     Ok(())

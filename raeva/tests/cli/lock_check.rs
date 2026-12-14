@@ -509,6 +509,57 @@ fn a_plugin_on_a_new_platform_from_a_new_origin_is_reported() {
 }
 
 #[test]
+fn schema_11_is_a_baseline_only_and_still_enforces_release_pins() {
+    let project = base_project("");
+    let root = project.root();
+    let path = root.join("base.lock");
+    let old = fs::read_to_string(&path).unwrap().replacen(
+        "schema_version = 12",
+        "schema_version = 11",
+        1,
+    );
+    fs::write(&path, &old).unwrap();
+    let check = || check_json(&root, project.home(), &["base.lock", "raeva.lock"]);
+    let (output, envelope) = check();
+    assert_success(&output, "compare to the previous release");
+    assert_eq!(envelope["data"]["changed"], false);
+    assert_eq!(envelope["data"]["not_written"], serde_json::json!([]));
+    assert!(
+        envelope["data"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "OLDER_LOCK_BASELINE"),
+        "{envelope}"
+    );
+    let plain = raeva_command(&root, project.home())
+        .current_dir(&root)
+        .args(["lock", "diff", "base.lock"])
+        .output()
+        .unwrap();
+    assert_success(&plain, "show the migration diff");
+    assert!(String::from_utf8_lossy(&plain.stderr).contains("schema 11"));
+    assert!(!String::from_utf8_lossy(&plain.stdout).contains("hand edit"));
+    let reversed = raeva_command(&root, project.home())
+        .current_dir(&root)
+        .args(["lock", "diff", "raeva.lock", "base.lock"])
+        .output()
+        .unwrap();
+    assert_status(&reversed, 3, "the new lock must use the current schema");
+    move_and_republish_a(&project);
+    resync(&project);
+    let (output, envelope) = check();
+    assert_status(&output, 1, "changed bytes and origin against schema 11");
+    for rule in ["changed-release-bytes", "changed-origin"] {
+        assert!(
+            !violations(&envelope, rule).is_empty(),
+            "{rule}: {envelope}"
+        );
+    }
+    assert_eq!(fs::read_to_string(&path).unwrap(), old);
+}
+
+#[test]
 fn errors_are_not_a_pass() {
     let project = base_project("");
     let root = project.root();
@@ -582,7 +633,7 @@ fn errors_are_not_a_pass() {
     );
     fs::write(root.join("raeva.lock"), kept).unwrap();
     for version in [
-        rv_lock::LOCKFILE_SCHEMA_VERSION - 1,
+        10, // 11 is readable as a baseline only.
         rv_lock::LOCKFILE_SCHEMA_VERSION + 1,
     ] {
         fs::write(
@@ -626,6 +677,27 @@ fn errors_are_not_a_pass() {
         &["lock", "diff", "--policy", "base.toml", "base.lock"],
     );
     assert_status(&usage, 2, "--policy without --check");
+}
+
+/// A check that fails for a cause other than a violation, such as a base
+/// lock it cannot read, exits 2, which no finding uses, with the cause's
+/// code.
+#[cfg(unix)]
+#[test]
+fn a_check_that_cannot_read_its_base_exits_2() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = Project::synced();
+    let root = project.root();
+    fs::copy(root.join("raeva.lock"), root.join("base.lock")).unwrap();
+    fs::set_permissions(root.join("base.lock"), fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(root.join("base.lock")).is_ok() {
+        eprintln!("skipped: this user reads a file of mode 000");
+        return;
+    }
+    let (output, envelope) = check_json(&root, project.home(), &["base.lock", "raeva.lock"]);
+    assert_status(&output, 2, "a base lock that is a directory");
+    assert_eq!(envelope["code"], "IO", "{envelope}");
+    assert_eq!(envelope["exit_code"], 2, "{envelope}");
 }
 
 /// `[policy]` is checked where raeva.toml is loaded, and only a project's
@@ -926,7 +998,8 @@ fn the_clojars_pull_request_names_the_origin_to_allow() {
             "  plugin org.apache.maven.plugins:maven-site-plugin:3.12.1: 2 files changed\n",
             &support("org.apache.commons:commons-parent:9"),
             &support("org.apache:apache:4"),
-            "  support POMs (parents and BOMs): 2 added; -v lists them\n",
+            "  support POMs (parents, BOMs and versions not taken): 2 added; -v lists them\n",
+            "  repository id clojars added for https://repo.clojars.org/\n",
             "Lock check\n",
             "  new-origin: hiccup:hiccup:1.0.5:jar\n",
             "    file hiccup/hiccup/1.0.5/hiccup-1.0.5.jar\n",

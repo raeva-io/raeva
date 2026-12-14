@@ -18,7 +18,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # Test on the Apple Silicon image used by dist-workspace.toml.
+        os: [ubuntu-latest, macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
@@ -71,6 +72,54 @@ jobs:
         run: cargo doc --workspace --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
+
+  musl:
+    name: build + test (x86_64 musl)
+    # The release builds this target on ubuntu-22.04 with musl-tools and
+    # these flags, so code only musl compiles is built here first.
+    runs-on: ubuntu-22.04
+    env:
+      RUSTFLAGS: -D warnings -Ctarget-feature=+crt-static -Clink-self-contained=yes
+      # With full debug info the test build and the release build together
+      # fill the runner's disk.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Cache cargo registry and target
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: musl-cargo-${{ hashFiles('rust-toolchain.toml', '**/Cargo.lock') }}
+          restore-keys: musl-cargo-
+
+      - name: Install musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          rustup target add x86_64-unknown-linux-musl
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9.114
+
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --locked --target x86_64-unknown-linux-musl -- -D warnings
+
+      - name: release build
+        run: |
+          cargo build --profile dist --workspace --locked --target x86_64-unknown-linux-musl
+          target/x86_64-unknown-linux-musl/dist/raeva --version
+
+      - name: test
+        run: |
+          sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0 || true
+          cargo fetch --locked
+          exec unshare -rn sh -c 'ip link set lo up && exec cargo nextest run --workspace --locked --offline --profile ci --target x86_64-unknown-linux-musl'
 
   deny:
     name: cargo deny

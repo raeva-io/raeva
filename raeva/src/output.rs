@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use indicatif::MultiProgress;
 
+use crate::commands::util::Shell;
 use crate::error::{CliError, Diagnostic, ExitStatus, HintEnv};
 
 mod escape;
@@ -17,10 +18,11 @@ mod human;
 mod progress;
 mod report;
 pub(crate) mod secrets;
+pub(crate) mod shown;
 mod table;
 mod warnings;
 
-pub(crate) use escape::{inline_text, json_document, terminal_text};
+pub(crate) use escape::{inline_text, is_bidi_control, json_document, terminal_text};
 #[cfg(test)]
 pub(crate) use human::testing;
 pub(crate) use human::{Human, Style};
@@ -40,20 +42,331 @@ pub(crate) fn show_project_dir(dir: &std::path::Path) {
     let _ = PROJECT_DIR.set(dir.to_path_buf());
 }
 
+/// `command`, to run in the project directory, as one to paste where this
+/// run was given `-C`: run there, and back here after.
+pub(crate) fn in_project_dir(command: &str) -> String {
+    let Some(dir) = PROJECT_DIR.get() else {
+        return command.to_string();
+    };
+    let dir = crate::commands::util::path_word(dir, Shell::HERE);
+    match Shell::HERE {
+        // cmd and PowerShell 7 both read this, and Windows PowerShell
+        // refuses the `&&`.
+        Shell::Windows => format!("pushd {dir} && {command} && popd"),
+        Shell::Posix => format!("(cd {dir} && {command})"),
+    }
+}
+
+pub(crate) use rv_config::maven_config::WITHHELD;
+
+/// What this run was given that selects what raeva resolves, which the
+/// commands it prints repeat, so that pasted they act on the same inputs.
+#[derive(Debug, Default)]
+pub(crate) struct Given {
+    /// Its `-P`, `-D` and `-s` options as a command to paste shows them,
+    /// each with the name of the `-D` it sets, if it is one.
+    pub(crate) options: Vec<(Option<String>, String)>,
+    /// The names of the `-D` options whose value those commands show as
+    /// [`WITHHELD`].
+    pub(crate) withheld: Vec<String>,
+    /// The Maven arguments of `raeva mvn`, shown so, which a bare
+    /// `raeva mvn` it prints repeats.
+    pub(crate) maven: Option<Vec<String>>,
+    /// The `--platforms` option of `raeva sync` or `raeva try`.
+    pub(crate) platforms: Option<String>,
+    /// The `--no-build` switch or `--build` with its goals and optional `--record`.
+    pub(crate) build: Vec<String>,
+    /// The command's name, as `sync` or `mvn`.
+    pub(crate) command: String,
+}
+
+impl Given {
+    /// `args`, a raeva command line, with what this run was given that its
+    /// command reads: the `-P`, `-D` and `-s` options after the command's
+    /// name, but a `-D` that `args` sets itself, and for `raeva sync` the
+    /// `--platforms`, unless `args` has its own, and the `--build` last,
+    /// unless `args` has its own or checks with `--frozen`. A bare
+    /// `raeva mvn` repeats the Maven arguments of this `raeva mvn`.
+    fn repeated_in(&self, args: &str) -> String {
+        let words: Vec<&str> = args.split(' ').collect();
+        let mut at = (words.iter())
+            .position(|word| !word.starts_with('-'))
+            .unwrap_or(words.len());
+        let name = words.get(at).copied().unwrap_or_default();
+        at = (at + 1).min(words.len());
+        if ["lock", "seed", "store", "vuln"].contains(&name)
+            && words.get(at).is_some_and(|word| !word.starts_with('-'))
+        {
+            at += 1;
+        }
+        let rest = &words[at..];
+        let has = |prefix: &str| rest.iter().any(|word| word.starts_with(prefix));
+        let mut repeated: Vec<&str> = Vec::new();
+        match &self.maven {
+            Some(maven) if name == "mvn" && rest.is_empty() => {
+                repeated.extend(maven.iter().map(String::as_str));
+            }
+            _ => repeated.extend((self.options.iter()).filter_map(|(define, word)| {
+                let own = define.as_ref().is_some_and(|define| {
+                    has(&format!("-D{define}=")) || rest.contains(&format!("-D{define}").as_str())
+                });
+                (!own).then_some(word.as_str())
+            })),
+        }
+        let mut last: &[String] = &[];
+        if matches!(name, "sync" | "try")
+            && let Some(platforms) = &self.platforms
+            && !has("--platforms")
+        {
+            repeated.push(platforms);
+        }
+        if name == "sync"
+            && !(has("--build") || has("--no-build") || has("--frozen") || rest.contains(&"-f"))
+        {
+            last = &self.build;
+        }
+        (words[..at].iter().chain(&repeated).chain(rest))
+            .copied()
+            .chain(last.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+static GIVEN: std::sync::OnceLock<Given> = std::sync::OnceLock::new();
+
+/// The `-D` names [`withheld_note`] found in what the run printed.
+static SHOWN_WITHHELD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The `-D` names whose [`WITHHELD`] value a command the run printed says
+/// in its own words what to write for ([`command_setting`]).
+static EXPLAINED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether the run printed [`WITHHELD`] for an argument that is no `-D`
+/// of [`Given::withheld`] or [`EXPLAINED`].
+static SHOWN_OTHER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The words written for PowerShell alone ([`written_for_powershell`]), and
+/// whether the run printed each.
+static FOR_POWERSHELL: std::sync::Mutex<Vec<(String, bool)>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes `word`, a word of a command to paste written for PowerShell, as
+/// cmd would read it otherwise: [`powershell_note`] says so where it is
+/// printed.
+pub(crate) fn written_for_powershell(word: &str) {
+    let mut words = FOR_POWERSHELL.lock().unwrap_or_else(|e| e.into_inner());
+    if !words.iter().any(|(known, _)| known == word) {
+        words.push((word.to_string(), false));
+    }
+}
+
+/// The sentence that goes with `text`, which the run prints, when a command
+/// in it has a word written for PowerShell alone.
+fn powershell_note(text: &str) -> Option<String> {
+    let words = FOR_POWERSHELL.lock().unwrap_or_else(|e| e.into_inner());
+    let shown: Vec<&str> = (words.iter())
+        .map(|(word, _)| word.as_str())
+        .filter(|word| text.contains(word))
+        .collect();
+    powershell_sentence(&shown)
+}
+
+fn powershell_sentence(words: &[&str]) -> Option<String> {
+    let has = match words.len() {
+        0 => return None,
+        1 => "it has",
+        _ => "they have",
+    };
+    let them = crate::commands::util::join_and(words.iter().map(|word| word.to_string()));
+    Some(format!(
+        "A command with {them} is written for PowerShell: {has} a character that cmd reads \
+         otherwise, so raeva cannot write it for both shells"
+    ))
+}
+
+/// Repeats `given` in the commands this run prints.
+pub(crate) fn show_given(given: Given) {
+    let _ = GIVEN.set(given);
+}
+
+/// Whether `text` shows the value of the `-D` option `name` as
+/// [`WITHHELD`], quoted or not.
+fn shows_withheld(text: &str, name: &str) -> bool {
+    withheld_forms(name)
+        .iter()
+        .any(|shown| text.contains(shown.as_str()))
+}
+
+fn withheld_forms(name: &str) -> [String; 3] {
+    [
+        format!("{name}={WITHHELD}"),
+        format!("{name}'={WITHHELD}"),
+        format!("{name}\"={WITHHELD}"),
+    ]
+}
+
+/// Whether `text` shows [`WITHHELD`] for an argument other than the `-D`
+/// options of `withheld`.
+fn withholds_other(text: &str, withheld: &[String]) -> bool {
+    let rest = (withheld.iter().flat_map(|name| withheld_forms(name)))
+        .fold(text.to_string(), |rest, form| rest.replace(&form, ""));
+    rest.contains(WITHHELD)
+}
+
+/// The `-D` options this run withholds the value of.
+fn given_withheld() -> &'static [String] {
+    GIVEN.get().map_or(&[], |given| &given.withheld)
+}
+
+/// The `-D` options whose [`WITHHELD`] value a note or the command's own
+/// words say what to write for: [`given_withheld`] and [`EXPLAINED`].
+fn said_of() -> Vec<String> {
+    let explained = EXPLAINED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    [given_withheld(), &explained].concat()
+}
+
+/// The `-D` options of `withheld` whose value `text` shows as [`WITHHELD`].
+fn withheld_in<'a>(text: &str, withheld: &'a [String]) -> Vec<&'a str> {
+    (withheld.iter())
+        .filter(|name| shows_withheld(text, name))
+        .map(String::as_str)
+        .collect()
+}
+
+/// The sentence that goes with a command that shows a `-D` value of this
+/// run, of those `names`, as [`WITHHELD`], and with one that shows an
+/// `other` argument so.
+fn withheld_note(names: &[&str], other: bool) -> Option<String> {
+    let options: Vec<String> = names.iter().map(|name| format!("-D{name}")).collect();
+    let values = match options.len() {
+        0 if !other => return None,
+        0 => {
+            return Some(format!(
+                "Write what this run gave in place of {WITHHELD}: raeva prints no argument that \
+                 may hold a secret"
+            ));
+        }
+        1 => "the value",
+        _ => "the values",
+    };
+    let options = crate::commands::util::join_and(options);
+    Some(match other {
+        false => format!(
+            "Write {values} this run gave {options} in place of {WITHHELD}: raeva prints a -D \
+             value only when it is true or false, as any other may be a secret"
+        ),
+        true => format!(
+            "Write {values} this run gave {options}, and what it gave for each other \
+             {WITHHELD}, in its place: raeva prints a -D value only when it is true or false, \
+             and no other argument that may hold a secret"
+        ),
+    })
+}
+
+/// Notes the `-D` values of this run that `text`, which the run prints,
+/// shows as [`WITHHELD`].
+fn saw(text: &str) {
+    for (word, shown) in FOR_POWERSHELL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter_mut()
+    {
+        *shown |= text.contains(word.as_str());
+    }
+    if withholds_other(text, &said_of()) {
+        SHOWN_OTHER.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let found = withheld_in(text, given_withheld());
+    if found.is_empty() {
+        return;
+    }
+    let mut shown = SHOWN_WITHHELD.lock().unwrap_or_else(|e| e.into_inner());
+    for name in found {
+        if !shown.iter().any(|known| known == name) {
+            shown.push(name.to_string());
+        }
+    }
+}
+
 /// `raeva {args}`, a command printed for the user to run next, with the
-/// `-C` this run was given, so that pasted into the same shell it acts on
-/// the same project.
+/// `-C` this run was given and what else it was given that selects what
+/// raeva resolves ([`Given`]), so that pasted into the same shell it acts on
+/// the same project and inputs.
 pub(crate) fn command_line(args: &str) -> String {
-    command_line_quoted(args, cfg!(windows))
+    command_line_quoted(args, Shell::HERE)
 }
 
-/// [`command_line`] with the `-C` path quoted for PowerShell or, with
-/// `powershell` false, for a POSIX shell, as the rest of `args` is.
-pub(crate) fn command_line_quoted(args: &str, powershell: bool) -> String {
-    raeva_in(PROJECT_DIR.get().map(|dir| dir.as_path()), args, powershell)
+/// Retrying a preview should still leave the checkout alone.
+pub(crate) fn online_retry() -> String {
+    command_line(if GIVEN.get().is_some_and(|given| given.command == "try") {
+        "try"
+    } else {
+        "sync"
+    })
 }
 
-fn raeva_in(dir: Option<&std::path::Path>, args: &str, powershell: bool) -> String {
+/// [`command_line`] with the `-C` path quoted for `shell`, as the rest of
+/// `args` is.
+pub(crate) fn command_line_quoted(args: &str, shell: Shell) -> String {
+    let args = match GIVEN.get() {
+        Some(given) => given.repeated_in(args),
+        None => args.to_string(),
+    };
+    raeva_in(PROJECT_DIR.get().map(|dir| dir.as_path()), &args, shell)
+}
+
+/// [`command_line`] for the project in `dir`, in place of this run's.
+pub(crate) fn command_line_at(dir: &std::path::Path, args: &str) -> String {
+    let args = match GIVEN.get() {
+        Some(given) => given.repeated_in(args),
+        None => args.to_string(),
+    };
+    raeva_in(Some(dir), &args, Shell::HERE)
+}
+
+/// `raeva {args}` as CI runs it, in the project directory: [`command_line`]
+/// without the `-C` of this run.
+pub(crate) fn ci_command_line(args: &str) -> String {
+    match GIVEN.get() {
+        Some(given) => format!("raeva {}", given.repeated_in(args)),
+        None => format!("raeva {args}"),
+    }
+}
+
+/// This run's `raeva sync --frozen` or `raeva mvn`, as [`command_line`]
+/// prints it, with a `-D` of each of `names` set to [`WITHHELD`], whose
+/// value the caller says in words what to write for. `None` where the
+/// command cannot be printed, as `raeva mvn` arguments with a quote.
+pub(crate) fn command_setting(names: &[&str]) -> Option<String> {
+    let given = GIVEN.get()?;
+    let defines: Vec<String> = (names.iter())
+        .map(|name| crate::commands::util::shell_word(&format!("-D{name}={WITHHELD}")))
+        .collect();
+    let command = match (given.command.as_str(), &given.maven) {
+        ("mvn", Some(maven)) => command_line_as_written(
+            &[&["mvn".to_string()][..], &defines, maven]
+                .concat()
+                .join(" "),
+        ),
+        ("sync", _) => command_line(&format!("sync --frozen {}", defines.join(" "))),
+        _ => return None,
+    };
+    (EXPLAINED.lock().unwrap_or_else(|e| e.into_inner()))
+        .extend(names.iter().map(|name| name.to_string()));
+    Some(command)
+}
+
+/// [`command_line`] for `args` that name the options this run was given
+/// themselves: with its `-C` only.
+pub(crate) fn command_line_as_written(args: &str) -> String {
+    raeva_in(
+        PROJECT_DIR.get().map(|dir| dir.as_path()),
+        args,
+        Shell::HERE,
+    )
+}
+
+fn raeva_in(dir: Option<&std::path::Path>, args: &str, shell: Shell) -> String {
     let Some(dir) = dir else {
         return format!("raeva {args}");
     };
@@ -61,8 +374,8 @@ fn raeva_in(dir: Option<&std::path::Path>, args: &str, powershell: bool) -> Stri
     // PowerShell reads one that starts with `@` as splatting.
     let text = dir.to_string_lossy();
     let word = match text.starts_with(['=', '@']) {
-        true => crate::commands::util::quote_word(&format!("./{text}"), powershell),
-        false => crate::commands::util::path_word(dir, powershell),
+        true => crate::commands::util::quote_word(&format!("./{text}"), shell),
+        false => crate::commands::util::path_word(dir, shell),
     };
     format!("raeva -C {word} {args}")
 }
@@ -312,6 +625,7 @@ impl Output {
 
     fn eprint(&self, line: impl std::fmt::Display) {
         let line = line.to_string();
+        saw(&line);
         let line = secrets::redact_secrets(&line);
         // eprintln! panics when stderr is full or closed; the line is lost
         // either way.
@@ -341,7 +655,21 @@ impl Output {
         self.0.activity.clear(self);
         let report = outcome.unwrap_or_else(Report::error);
         let exit = report.exit;
+        let findings_exit_one = report.findings_exit_one;
         let mut failure = report.failure.map(|error| error.diagnose(hints));
+        if let Some(failure) = &mut failure {
+            let text = format!("{}\n{}", failure.message, failure.hints.join("\n"));
+            let withheld = given_withheld();
+            let note = withheld_note(
+                &withheld_in(&text, withheld),
+                withholds_other(&text, &said_of()),
+            );
+            failure.hints.extend(note);
+        }
+        if let Some(failure) = &mut failure {
+            let text = format!("{}\n{}", failure.message, failure.hints.join("\n"));
+            failure.hints.extend(powershell_note(&text));
+        }
         // `raeva vuln` and `raeva vuln triage` exit 1 for findings alone.
         let vuln = self.0.command.split(' ').next() == Some("vuln");
         if let Some(failure) = &mut failure
@@ -380,7 +708,7 @@ impl Output {
             Err(error) => {
                 self.print_error(&format!("cannot write the output: {error}"));
                 if status == ExitStatus::Success {
-                    match vuln {
+                    match vuln || findings_exit_one {
                         true => ExitStatus::Failure.of_failed_scan().into(),
                         false => ExitStatus::Failure.into(),
                     }
@@ -451,6 +779,7 @@ impl Output {
                 for (stderr, bytes) in recorded.into_inner() {
                     let text =
                         secrets::redact_secrets(&String::from_utf8_lossy(&bytes)).into_owned();
+                    saw(&text);
                     if stderr {
                         // A full stderr does not fail the command.
                         drop(out.flush());
@@ -480,6 +809,29 @@ impl Output {
         }
         for line in warnings::summarize(&warnings, &list_all) {
             self.eprint(self.style().warning(&line));
+        }
+        // Said once: in the error's suggestions where they show the value.
+        let shown = std::mem::take(&mut *SHOWN_WITHHELD.lock().unwrap_or_else(|e| e.into_inner()));
+        let noted = (failure.iter())
+            .map(|failure| format!("{}\n{}", failure.message, failure.hints.join("\n")))
+            .collect::<String>();
+        let unnoted: Vec<&str> = (shown.iter())
+            .map(String::as_str)
+            .filter(|name| !shows_withheld(&noted, name))
+            .collect();
+        let other = SHOWN_OTHER.swap(false, std::sync::atomic::Ordering::Relaxed)
+            && !withholds_other(&noted, &said_of());
+        if let Some(note) = withheld_note(&unnoted, other) {
+            self.eprint(note);
+        }
+        let printed: Vec<String> = (FOR_POWERSHELL.lock().unwrap_or_else(|e| e.into_inner()))
+            .iter()
+            .filter(|(word, shown)| *shown && !noted.contains(word.as_str()))
+            .map(|(word, _)| word.clone())
+            .collect();
+        let printed: Vec<&str> = printed.iter().map(String::as_str).collect();
+        if let Some(note) = powershell_sentence(&printed) {
+            self.eprint(note);
         }
         if let Some(failure) = failure {
             self.print_error(&failure.human());
@@ -656,22 +1008,128 @@ mod tests {
     }
 
     #[test]
-    fn a_printed_command_quotes_the_project_directory_for_the_shell() {
-        let raeva = |dir: &str, powershell| {
-            super::raeva_in(Some(std::path::Path::new(dir)), "sync", powershell)
+    fn a_printed_command_repeats_what_selects_the_resolution() {
+        let given = super::Given {
+            options: vec![
+                (None, "-Pci".to_string()),
+                (Some("env".to_string()), "-Denv=<value>".to_string()),
+                (None, "-s s.xml".to_string()),
+            ],
+            withheld: vec!["env".to_string()],
+            maven: None,
+            platforms: Some("--platforms linux-x86_64".to_string()),
+            build: vec!["--build".to_string(), "test".to_string()],
+            command: "sync".to_string(),
         };
-        assert_eq!(super::raeva_in(None, "sync", false), "raeva sync");
-        for powershell in [false, true] {
-            assert_eq!(raeva("../p1", powershell), "raeva -C ../p1 sync");
-            assert_eq!(raeva("../my p1", powershell), "raeva -C '../my p1' sync");
-            assert_eq!(raeva("-p1", powershell), "raeva -C ./-p1 sync");
-            assert_eq!(raeva("-my p1", powershell), "raeva -C './-my p1' sync");
-            assert_eq!(raeva("=p1", powershell), "raeva -C ./=p1 sync");
-            assert_eq!(raeva("@p1", powershell), "raeva -C ./@p1 sync");
+        let shown = |args: &str| given.repeated_in(args);
+        assert_eq!(
+            shown("sync"),
+            "sync -Pci -Denv=<value> -s s.xml --platforms linux-x86_64 --build test"
+        );
+        assert_eq!(
+            shown("sync --frozen"),
+            "sync -Pci -Denv=<value> -s s.xml --platforms linux-x86_64 --frozen"
+        );
+        assert_eq!(
+            shown("sync --platforms macos-aarch64 --update"),
+            "sync -Pci -Denv=<value> -s s.xml --platforms macos-aarch64 --update --build test"
+        );
+        assert_eq!(
+            shown("sync -Denv=<value> --build package"),
+            "sync -Pci -s s.xml --platforms linux-x86_64 -Denv=<value> --build package"
+        );
+        assert_eq!(
+            shown("lock verify --download"),
+            "lock verify -Pci -Denv=<value> -s s.xml --download"
+        );
+        assert_eq!(
+            shown("--json export-m2 --dry-run"),
+            "--json export-m2 -Pci -Denv=<value> -s s.xml --dry-run"
+        );
+        assert_eq!(shown("mvn test"), "mvn -Pci -Denv=<value> -s s.xml test");
+        let mvn = super::Given {
+            maven: Some(vec!["-Pci".to_string(), "verify".to_string()]),
+            ..given
+        };
+        assert_eq!(mvn.repeated_in("mvn"), "mvn -Pci verify");
+        assert_eq!(
+            mvn.repeated_in("mvn test"),
+            "mvn -Pci -Denv=<value> -s s.xml test"
+        );
+    }
+
+    #[test]
+    fn a_withheld_value_comes_with_what_to_write_in_its_place() {
+        let withheld = ["env".to_string(), "my k".to_string(), "unshown".to_string()];
+        let text = "Run 'raeva sync -Denv=<value> '-Dmy k'=<value> -Denvy=true'";
+        let names = super::withheld_in(text, &withheld);
+        assert_eq!(names, ["env", "my k"]);
+        let windows = "Run 'raeva sync \"-Dmy k\"=<value>'";
+        assert_eq!(super::withheld_in(windows, &withheld), ["my k"]);
+        assert_eq!(
+            super::withheld_note(&names, false).as_deref(),
+            Some(
+                "Write the values this run gave -Denv and -Dmy k in place of <value>: raeva \
+                 prints a -D value only when it is true or false, as any other may be a secret"
+            )
+        );
+        assert_eq!(super::withheld_note(&[], false), None);
+        assert!(!super::withholds_other(text, &withheld));
+        let other = "Run 'raeva -Denv=<value> mvn -emp <value>'";
+        assert!(super::withholds_other(other, &withheld));
+        assert_eq!(
+            super::withheld_note(&super::withheld_in(other, &withheld), true).as_deref(),
+            Some(
+                "Write the value this run gave -Denv, and what it gave for each other <value>, \
+                 in its place: raeva prints a -D value only when it is true or false, and no \
+                 other argument that may hold a secret"
+            )
+        );
+        assert_eq!(
+            super::withheld_note(&[], true).as_deref(),
+            Some(
+                "Write what this run gave in place of <value>: raeva prints no argument that may \
+                 hold a secret"
+            )
+        );
+    }
+
+    #[test]
+    fn a_printed_command_quotes_the_project_directory_for_the_shell() {
+        use super::Shell::{Posix, Windows};
+        let raeva =
+            |dir: &str, shell| super::raeva_in(Some(std::path::Path::new(dir)), "sync", shell);
+        assert_eq!(super::raeva_in(None, "sync", Posix), "raeva sync");
+        for shell in [Posix, Windows] {
+            assert_eq!(raeva("../p1", shell), "raeva -C ../p1 sync");
+            assert_eq!(raeva("-p1", shell), "raeva -C ./-p1 sync");
+            assert_eq!(raeva("=p1", shell), "raeva -C ./=p1 sync");
+            assert_eq!(raeva("@p1", shell), "raeva -C ./@p1 sync");
         }
-        assert_eq!(raeva(r"..\p1", false), r"raeva -C '..\p1' sync");
-        assert_eq!(raeva(r"..\p1", true), r"raeva -C ..\p1 sync");
-        assert_eq!(raeva("it's", false), r"raeva -C 'it'\''s' sync");
-        assert_eq!(raeva("it's", true), "raeva -C 'it''s' sync");
+        assert_eq!(raeva("../my p1", Posix), "raeva -C '../my p1' sync");
+        assert_eq!(raeva("../my p1", Windows), "raeva -C \"../my p1\" sync");
+        assert_eq!(raeva("-my p1", Posix), "raeva -C './-my p1' sync");
+        assert_eq!(raeva("-my p1", Windows), "raeva -C \"./-my p1\" sync");
+        assert_eq!(raeva(r"..\p1", Posix), r"raeva -C '..\p1' sync");
+        assert_eq!(raeva(r"..\p1", Windows), r"raeva -C ..\p1 sync");
+        assert_eq!(raeva("it's", Posix), r"raeva -C 'it'\''s' sync");
+        assert_eq!(raeva("it's", Windows), "raeva -C \"it's\" sync");
+    }
+
+    #[test]
+    fn a_word_for_powershell_alone_is_named_where_it_is_printed() {
+        super::written_for_powershell("'C:\\a$b\\p'");
+        let hint = "Run 'raeva -C 'C:\\a$b\\p' sync'";
+        assert_eq!(
+            super::powershell_note(hint).as_deref(),
+            Some(
+                "A command with 'C:\\a$b\\p' is written for PowerShell: it has a character \
+                 that cmd reads otherwise, so raeva cannot write it for both shells"
+            )
+        );
+        assert_eq!(
+            super::powershell_note("Run 'raeva -C \"C:\\a b\\p\" sync'"),
+            None
+        );
     }
 }

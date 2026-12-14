@@ -28,7 +28,7 @@
           "check": "plugins",
           "class": null,
           "code": "PLUGINS_NOT_LOCKED",
-          "details": "raeva.lock holds no plugin tables, so it pins no Maven plugins, and build extensions only for a module that resolves a dependency type Maven's core does not define: run 'raeva sync --build test' to lock them, which writes [plugins] lock = true and the launcher's Maven release into raeva.toml, and add --record to pin what the plugins fetch while they run (https://github.com/raeva-io/raeva/blob/v<raeva-version>/docs/offline-builds.md)",
+          "details": "there is no raeva.lock yet: run 'raeva sync --build test' to lock the dependencies and the build's plugins, which writes [plugins] lock = true and the launcher's Maven release into raeva.toml, and add --record to pin what the plugins fetch while they run (https://github.com/raeva-io/raeva/blob/v<raeva-version>/docs/offline-builds.md)",
           "status": "info"
         },
         {

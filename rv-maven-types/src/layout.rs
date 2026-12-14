@@ -72,6 +72,27 @@ pub fn parse_artifact_path(path: &str) -> Option<ArtifactCoord> {
     (artifact_path(&coordinate, version, version) == path).then_some(coordinate)
 }
 
+/// What Maven's validation says of the repository or mirror id `id`,
+/// `field`, that names no `maven-metadata-<id>.xml` an export can write:
+/// `local`, whose file Maven reads as the local repository's own for every
+/// repository, or one holding a character a file name cannot carry on some
+/// system. Maven names the last such character.
+pub fn repository_id_problem(field: &str, id: &str) -> Option<String> {
+    const BANNED: &str = "\\/:\"<>|?*";
+    if let Some(found) = id.chars().rev().find(|c| BANNED.contains(*c)) {
+        return Some(format!(
+            "'{field}' must not contain any of these characters {BANNED} but found {found}"
+        ));
+    }
+    (id == "local").then(|| {
+        format!(
+            "'{field}' must not be 'local', this identifier is reserved for the local \
+             repository, using it for other repositories will corrupt your repository \
+             metadata."
+        )
+    })
+}
+
 /// `group/as/dirs/artifact[/version]/maven-metadata.xml`.
 pub fn metadata_path(group: &str, artifact: &str, version: Option<&str>) -> String {
     let group_path = group.replace('.', "/");

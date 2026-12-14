@@ -1,0 +1,15 @@
+{
+  "exit_code": 3,
+  "stdout": {
+    "code": "AUTH",
+    "data": {
+      "warnings": []
+    },
+    "error": "could not read raeva Cloud inventory at 127.0.0.1: HTTP 403: forbidden",
+    "exit_code": 3,
+    "hints": [
+      "RAEVA_CLOUD_TOKEN must hold an API token of the org with the read:inventory scope (or read, admin or *)"
+    ],
+    "success": false
+  }
+}

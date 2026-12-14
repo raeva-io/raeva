@@ -310,6 +310,13 @@ pub fn mirrored_repository(config: &rv_config::Config, repo: &Repository) -> Rep
     crate::mirror::resolve_mirror(config.mirrors(), repo).0
 }
 
+/// The repository Maven routes `repo` through under its own settings:
+/// the settings.xml mirrors, without config.toml's, which Maven does not
+/// read.
+pub fn maven_mirrored_repository(config: &rv_config::Config, repo: &Repository) -> Repository {
+    crate::mirror::resolve_mirror(config.settings_mirrors(), repo).0
+}
+
 /// [`crate::RepoClient::served_route`] under `config`'s mirrors, for callers
 /// without a client, with the endpoint URL normalized.
 pub fn mirrored_route(config: &rv_config::Config, repo: &Repository) -> rv_store::ServedRoute {

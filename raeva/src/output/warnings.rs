@@ -38,6 +38,9 @@ pub(crate) enum WarningCode {
     /// raeva used metadata, a POM or an artifact whose `.sha256` did not
     /// match while the `.sha1`, or the `.md5`, which Maven checks, did.
     Sha256FileMismatch,
+    /// A repository let a `.sha256` request time out, so raeva checked its
+    /// files against their `.sha1` for the rest of the run.
+    Sha256Unanswered,
     /// Only a SHA-1 checksum sidecar was available for an artifact.
     WeakHashFallback,
     /// `raeva store gc` could not read a recorded project's raeva.lock and
@@ -123,6 +126,9 @@ pub(crate) enum WarningCode {
     ExportSharedRepository,
     /// `raeva mvn` could not remove the local repository of its run.
     MvnRepositoryLeft,
+    /// The `conf/settings.xml` of the Maven home the launcher runs sets
+    /// more than the stock file, which raeva does not read.
+    GlobalSettingsUnread,
     /// An earlier export-m2 into the local repository did not finish, as
     /// its `.raeva-export-unfinished` file shows.
     ExportUnfinished,
@@ -172,6 +178,8 @@ pub(crate) enum WarningCode {
     /// A POM read a set environment variable outside the
     /// `allow_env_substitution` allowlist, which reads as unset.
     EnvVarHidden,
+    /// A comparison uses the pins recorded by the previous lock format.
+    OlderLockBaseline,
     /// A plain `raeva sync` kept the plugin tables for another Maven
     /// release than the project's Maven Wrapper downloads.
     WrapperMavenNotLocked,

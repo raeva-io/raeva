@@ -47,7 +47,7 @@ pub(super) fn resolve_dependencies(
         environment: project.environment.detached(),
         ..project.clone()
     });
-    let mut resolved = Vec::with_capacity(deps.len());
+    let mut declared = Vec::with_capacity(deps.len());
     for dep in deps {
         let mut dep = interpolate_declared(dep, properties, project, deferred.as_ref())?;
         if let Some(version) = &mut dep.version {
@@ -70,15 +70,25 @@ pub(super) fn resolve_dependencies(
             }
             crate::pom::trim_str(version);
         }
-        if let Some(managed) = find_managed_dependency_indexed(&dep, &index) {
+        let reads = (deferred.as_ref()).map(|deferred| deferred.environment.take_reads());
+        declared.push((dep, reads));
+    }
+    // Maven's `DefaultDependencyManagementInjector` manages, of the
+    // dependencies that share a key once interpolated, only the last.
+    let mut seen = foldhash::HashSet::default();
+    let last: Vec<bool> = (declared.iter().rev())
+        .map(|(dep, _)| seen.insert(dep.maven_key()))
+        .collect();
+    let mut resolved = Vec::with_capacity(declared.len());
+    for ((mut dep, reads), last) in declared.into_iter().zip(last.into_iter().rev()) {
+        if last && let Some(managed) = find_managed_dependency_indexed(&dep, &index) {
             apply_managed_dependency(&mut dep, managed);
         }
-        if let Some(deferred) = &deferred {
-            let reads = deferred.environment.take_reads();
-            if dep.is_followed_transitively() {
-                for input in reads {
-                    project.environment.record(input);
-                }
+        if let Some(reads) = reads
+            && dep.is_followed_transitively()
+        {
+            for input in reads {
+                project.environment.record(input);
             }
         }
         dep.validate_coordinates(false)?;
@@ -96,6 +106,20 @@ pub(super) fn resolve_dependencies(
             warn_unknown_scope(&dep, project.environment.maven_mode(), false);
         }
         resolved.push(dep);
+    }
+    // Maven's `DefaultProjectDependenciesResolver` hands the resolver each
+    // project dependency with the exclusions of the last one declared with
+    // its key.
+    if !transitive {
+        let mut exclusions = foldhash::HashMap::default();
+        for dep in &resolved {
+            exclusions.insert(dep.raw_key(), dep.exclusions.clone());
+        }
+        for dep in &mut resolved {
+            if let Some(last) = exclusions.get(&dep.raw_key()) {
+                dep.exclusions.clone_from(last);
+            }
+        }
     }
     // Maven validates the version after this model's own management, for a
     // dependency's POM too: no outer management supplies one there.

@@ -35,6 +35,10 @@ pub(crate) struct ResolvedVersion {
     pub version: Version,
     /// The repository whose SNAPSHOT metadata named this version.
     pub repo: Option<RepoRef>,
+    /// The first repository whose list named this version for a range.
+    /// Maven asks it alone for the version's files, though any repository
+    /// for its POM.
+    pub listed_by: Option<RepoRef>,
 }
 
 #[derive(Debug, Clone)]
@@ -44,16 +48,26 @@ pub(crate) struct ResolvedProject {
     pub workspace_module: Option<String>,
 }
 
+/// Which versions of a dependency Maven expands during breadth-first collection.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum BfExpansion {
+    /// First version encountered, through Maven 3.10.0.
+    #[default]
+    First,
+    /// Also expand all candidates of a range, from Maven 3.10.1.
+    Ranges,
+    /// Collect each distinct version, from Maven 3.10.3.
+    Versions,
+}
+
 pub(crate) trait Backend {
     /// The Maven line to resolve as.
     fn maven_mode(&self) -> MavenMode {
         MavenMode::Maven39
     }
 
-    /// Whether breadth-first collection expands every node a range asked
-    /// for, as from Maven 3.10.1.
-    fn expands_range_candidates(&self) -> bool {
-        false
+    fn bf_expansion(&self) -> BfExpansion {
+        BfExpansion::First
     }
 
     /// Order `versions`, a range's listing of `groupId:artifactId` sorted
@@ -151,6 +165,7 @@ pub(crate) trait Backend {
             Ok(ResolvedVersion {
                 version: coord.version.clone(),
                 repo: None,
+                listed_by: None,
             })
         })
     }
@@ -261,10 +276,6 @@ pub(crate) trait Backend {
     ) -> Vec<DroppedRepo> {
         Vec::new()
     }
-
-    /// Maven reads `coord`'s POM for a node that lost mediation, offline
-    /// too.
-    fn note_loser(&self, _coord: &Coord) {}
 
     /// `coord` won mediation through a declaration below `path`.
     fn note_winner(&self, _coord: &Coord, _path: &Arc<PathNode>) -> Result<()> {
@@ -545,6 +556,7 @@ async fn resolve_requirement_versions<B: Backend>(
             return Ok(vec![ResolvedVersion {
                 version: version.clone(),
                 repo: None,
+                listed_by: None,
             }]);
         }
         RequestedRequirement::Ranges(req) => {
@@ -577,7 +589,9 @@ async fn resolve_requirement_versions<B: Backend>(
 /// the relocation fetch put below it.
 fn load_error(path: &PathNode, coord: String, err: ResolveError) -> ResolveError {
     let (target, err) = match err {
-        ResolveError::Declared { module, via, error } if module.is_empty() => (via, *error),
+        ResolveError::Declared {
+            module, via, error, ..
+        } if module.is_empty() => (via, *error),
         err => (Vec::new(), err),
     };
     let own = matches!(err.cause(), ResolveError::Pom(_));

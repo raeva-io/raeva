@@ -2,9 +2,50 @@
 
 On GitHub Actions, use [setup-raeva](https://github.com/raeva-io/setup-raeva).
 It installs a pinned raeva, caches the store, and with `check: true` runs
-`raeva sync --frozen`.
+`raeva sync --frozen`, which reads the checkout's Maven settings and
+credentials as a Maven build does
+([Check a pull request](#check-a-pull-request)).
 Its `examples/gitlab-ci.yml` and `examples/Jenkinsfile` show the same check
 on GitLab CI and Jenkins. This page lists what any other CI job needs.
+
+### Start with one GitHub Actions step
+
+Commit `raeva.lock` and `raeva.toml` and set the repository variable
+`RAEVA_VERSION` to the exact published CLI version that wrote your lock.
+Add this step after checkout and JDK setup. Keep your current Maven job.
+
+```yaml
+- uses: raeva-io/setup-raeva@afdd31652c05831b5a105ce8f8ee3d8597e92a94 # v1.0.6
+  with:
+    version: ${{ vars.RAEVA_VERSION }}
+    cache: false
+    check: true
+```
+
+If your runner already has the matching binary, run `raeva sync --frozen`
+instead. Pass the same settings, profiles and properties that your build
+uses. A green check covers the lock. Keep running your tests.
+
+### Preview a Jenkins build
+
+Start at the directory containing the reactor's top-level `pom.xml`.
+If Jenkins supplies a Maven settings file, use the same file and profiles
+as the build. For example, with a settings file bound to `MAVEN_SETTINGS`
+and an active `ci` profile, run this shell step outside `withMaven`.
+
+```sh
+raeva -s "$MAVEN_SETTINGS" -Pci try --platforms linux-x86_64
+```
+
+This previews the project dependencies without running plugins or
+changing project files. Omit `--platforms` to use the agent's platform.
+Once you have reviewed and committed the lock, use the same inputs for
+the check and the build.
+
+```sh
+raeva -s "$MAVEN_SETTINGS" -Pci sync --frozen
+mvn -B -s "$MAVEN_SETTINGS" -Pci verify
+```
 
 ## Install a pinned release
 
@@ -16,7 +57,7 @@ as CI variables; this Linux shell step stops at the first failure:
 
 ```sh
 set -eu
-: "${RAEVA_VERSION:?set RAEVA_VERSION to the pinned release, such as 0.7.0}"
+: "${RAEVA_VERSION:?set RAEVA_VERSION to the exact published release that wrote your lock}"
 : "${RAEVA_SHA256:?set RAEVA_SHA256 to the archive's SHA-256 from sha256.sum}"
 RAEVA_ARCHIVE=raeva-x86_64-unknown-linux-musl.tar.gz
 curl --proto '=https' --tlsv1.2 -fsSL -o raeva.tar.gz \
@@ -78,6 +119,12 @@ Later syncs keep the platforms the lock records. The names are
 `linux-x86_64`, `linux-aarch64`, `macos-x86_64`, `macos-aarch64`,
 `windows-x86_64`, and `windows-aarch64`.
 
+If you add a platform later, its ranges can select releases published
+since the first sync. A frozen check replays each section independently.
+A normal `export-m2` uses the current platform and JDK. To export sections
+with different version lists, give each one a separate `--m2-path` and
+select it with `--platforms` and `--jdk`.
+
 A job that checks one platform on a clean runner, `raeva sync --frozen
 --platforms linux-x86_64`, also fetches a file the lock pins for linux from
 a repository only another platform's POMs declare, as when the linux row
@@ -88,15 +135,15 @@ declares in a Windows profile, is not resolved: the run stops (exit 3,
 without `--platforms`. A plain `raeva sync --platforms` fetches and stops
 the same way.
 
-With `[plugins] record`, the recording is made for the OS and architecture that
-runs the sync. One recording serves all of its JDKs: the build runs on the
-host's JDK, and a file only another JDK's build downloads is not recorded. `--platforms` does not record other
-systems, and `raeva sync --frozen` refuses a lock with no recording for the OS
-and architecture it runs on. Run an online `raeva sync` with the same `-D`
-and `-P` options on each OS and
-architecture that runs `--frozen`, and commit the result. `raeva doctor`
+With `[plugins] record`, the recording is made for the section of the OS,
+architecture and JDK that runs the sync: the build runs on the host's JDK, so
+each JDK `[lock] jdks` lists gets its own, and recording on one keeps the
+others' of the same build. `--platforms` does not record other systems, and `raeva sync
+--frozen` refuses a lock with no recording for the section it runs on. Run an
+online `raeva sync` with the same `-D` and `-P` options on each OS,
+architecture and JDK that runs `--frozen`, and commit the result. `raeva doctor`
 warns when the lock records only the platform it runs on, and, with
-`[plugins] record`, when an OS and architecture the lock records has no recording.
+`[plugins] record`, when a section the lock records has no recording.
 On Jenkins, run raeva outside a `withMaven` block, or unset
 `JAVA_TOOL_OPTIONS` for it: `withMaven` adds `-D` options there that key
 the recording, so `--frozen` inside the block refuses a lock recorded elsewhere.
@@ -259,6 +306,11 @@ Save the cache after an online `raeva sync --frozen`: with `[plugins] lock
 = true`, a plain `raeva sync` that keeps `raeva.lock` does not download
 what the plugin check of `raeva sync --frozen` reads, such as a plugin
 group's `maven-metadata.xml`.
+A plain `raeva sync` in a job resolves the lock once as `--frozen` does
+before it keeps it: the record that lets it skip that names the raeva
+binary as installed, which a job that installs raeva does not share with
+the job that saved the cache
+([Frozen checks](offline-builds.md#frozen-checks)).
 With inputs unchanged, `raeva sync --frozen`, and the check `raeva mvn`
 makes, take a 404 that `metadata.db` kept, however old, so a job with a
 restored cache can pass where a job with a fresh home reaches an earlier
@@ -288,7 +340,9 @@ have no repository there: the frozen check reads them from the store by
 their pins alone, and the seed carries them where the store holds them,
 which it must unless raeva carries that release's data. Where raeva does
 and the store lacks them, no check reads them: the seed leaves them out,
-and `seed save` and `seed restore` say so. It also copies the metadata cache rows a resolution reads:
+and `seed save` and `seed restore` say so. The same holds for a POM
+raeva.lock marks `lost`, which no check compares: a repository may stop
+serving it, and a seed leaves out one the store does not hold. It also copies the metadata cache rows a resolution reads:
 POMs, version listings, and the files repositories answered they lack. It
 checks the configuration and options of the dependencies as `raeva sync
 --frozen` does, but not the `[plugins]` settings, which only `raeva sync
@@ -327,9 +381,12 @@ rows go in for that resolution first, and stay if the seed is refused.
 Such rows only steer later resolutions, as a cache of `metadata.db` would. The files that
 matched their pins stay in the store, which keeps every file by its SHA-256:
 they are the bytes the lock pins, and the download of such a file stores
-nothing new. A restored home then answers `raeva sync --frozen` on the
-unchanged lock, online or with `--offline`, and `raeva export-m2`, with no
-request to a repository.
+nothing new. On the unchanged lock, the restored home can run
+`raeva sync --frozen` and `raeva export-m2` without contacting a remote
+repository. Keep any `file:` repository that supplies POMs available to
+the job. Frozen sync reads those POMs directly, even with `--offline`.
+If the directory is missing, `raeva lock verify` can pass on the restored
+files while frozen sync exits 5.
 
 A version listing, or the POM of a version the resolution rejected, has no
 pin. The restore takes it as the default-branch job that saved the seed
@@ -344,7 +401,7 @@ first local midnight after the job fetched it, in the zone of the run that
 reads it, as Maven decides `daily`. A verified release
 POM's row does not expire. In `raeva sync --frozen`, such a row only
 steers a resolution whose result must still equal `raeva.lock`, with each
-range capped at the version the lock records, so a wrong row that changes
+range offered only the versions the lock records, so a wrong row that changes
 the result fails the check, and one that does not passes it. A later sync of a changed project in
 that home takes the rows as they are, so restore seeds into a
 `RAEVA_HOME` of the job's own. A cache of `metadata.db` carries the same
@@ -366,8 +423,8 @@ seeds the Maven repository too:
    among them, only restore.
 
 Without `[plugins] lock = true`, the lock pins no Maven plugins or their
-dependencies. It pins the build extension jars of a module only when the
-module resolves a dependency type Maven's core does not define. Without `[plugins] record`, it
+dependencies. It pins the module’s core and build extension jars when the
+module needs a custom dependency type. Without `[plugins] record`, it
 pins nothing they download while they run. Keep them in their own cache, `$PLUGINS`
 above, keyed on the build files and saved only from the default branch.
 Nothing checks those files against a pin. With it, the seed carries the
@@ -384,25 +441,40 @@ A POM edit that keeps every pin keeps the key. `raeva sync --frozen` then
 resolves the edited POMs from the restored rows and asks the repositories
 only for what they lack; on Commons IO, a pull request that added a
 property sent no request. Rows expire when they did in
-the job that saved them, so an online check after a repository's update
-policy has passed asks for version listings again. Maven reads
+the job that saved them; `raeva sync --frozen` reads no version listing
+for a dependency's range, so only a plain sync after a repository's update policy has passed asks
+for them again. Maven reads
 `maven-metadata.xml` from the repositories for version ranges and
 SNAPSHOTs; to build such a graph from locked files only, see setup-raeva's
 `examples/enforce.yml`.
 
 ## Merge the lock
 
-Let git merge `raeva.lock` with its default driver. Edits to different
-modules usually merge cleanly, and `raeva sync --frozen` checks the merged
-lock. When the lock conflicts, run `raeva sync` on the merged POMs and add
-the lock. The sync keeps the pins of both sides: a release file whose bytes
-changed fails it (exit 7), and so do two sides that pin other bytes for one
-file. Find out which bytes are right, keep that side's lock (`git checkout
+Use Git's default merge driver. Edits to different modules usually merge
+cleanly. If `raeva.lock` conflicts, resolve the POM and configuration
+conflicts first. Leave the lock conflict in place so Raeva can read both
+sides from Git's index. From the project root, run
+
+```sh
+raeva sync && raeva sync --frozen
+```
+
+Review the changes Raeva prints against `HEAD`. If both commands passed
+and the changes match the merged POMs, run `git add raeva.lock` and
+continue the merge.
+
+Sync keeps the pins from both sides. A release file whose bytes changed
+fails the sync (exit 7), as do two sides that pin different bytes for
+one file. Find out which bytes are right, keep that side's lock (`git checkout
 --ours raeva.lock` or `--theirs`) and sync again, or run `raeva sync
 --update` to lock the bytes the repositories serve now. If a side cannot be
-read, the sync refuses until you resolve the conflict, take one side, run
-`raeva sync --update`, or delete `raeva.lock`. Do not mark `raeva.lock`
-`-merge` or `binary` in `.gitattributes`: git then leaves no conflict to merge.
+read, the sync refuses until you resolve the conflict or take one side.
+Other commands refuse a lock in a merge conflict and say the same. While git
+merges the file, the sync reads both sides whole from git's index. Without
+it, the sync reads them from the markers, and a row a conflict cuts in two
+pins nothing, since git may have taken its lines from both branches. Do not
+mark `raeva.lock` `-merge` or `binary` in `.gitattributes`: git then leaves
+no conflict to merge.
 
 ## Review lock changes in pull requests
 
@@ -415,16 +487,26 @@ repositories and profiles, and its pins. An edit that resolves to the same
 dependencies, such as a bump of the reactor's own version, passes. So a pull
 request that edits only `raeva.lock` fails when it drops a dependency,
 changes a version or a scope, or adds an edge. Every file it downloads must
-match its pin. While the POMs and other inputs match the lock, the check
-keeps the lock's choices: a version range, `LATEST` or `RELEASE` takes no
-version newer than the locked one, and a SNAPSHOT keeps its locked build.
-A range that Maven reads without choosing a version, one that loses to a
-nearer declaration or one in the POM of a version that loses, takes none
-newer than the versions the lock records for it in `evicted_ranges`.
-It also fails, as does `raeva lock verify`, on a lock that reads the same
+match its pin. The check keeps the lock's choices, also after a POM edit:
+each version range takes a version the lock records for its artifact in
+the repositories it reads, and each `LATEST`, `RELEASE` and plugin
+declared without a version the version the lock records for it. None
+reads a version listing, but a range in a build extension's realm that
+none of the realm's jars answers; so a version published since or
+delisted moves nothing, and a SNAPSHOT keeps its locked build.
+That includes a range that Maven reads without choosing a version, one
+that loses to a nearer declaration and one in the POM of a version that
+loses, whose versions the lock records in `evicted_ranges`. A use the lock
+records no choice for fails and names the use. The POMs of nodes that lost
+mediation are pinned as `lost` and never compared
+([Frozen checks](offline-builds.md#frozen-checks) says why, and what a
+build extension's realm reads).
+It also fails, as do `raeva lock verify`, `raeva mvn`, `export-m2`,
+`export-checksums`, `sbom` and `vuln`, on a lock that reads the same
 but is not the text raeva writes for it, such as one with a comment,
 another order or other spacing, so the text a reviewer reads is what
-raeva checked. CRLF line endings pass. `raeva sync` rewrites such a lock.
+raeva checked. CRLF line endings and a leading byte order mark, which a
+Windows editor may add, pass. `raeva sync` rewrites such a lock.
 
 The check proves that the lock's choices agree with what this machine holds
 and that every pinned file has the pinned bytes. It does not ask a
@@ -542,6 +624,56 @@ the check fails on its rules alone ([Check a pull
 request](#check-a-pull-request)), which leave out new bytes of a plain
 SNAPSHOT.
 
+## Check package versions
+
+Choose the exact versions you want every module to use. After checking
+that the lock is current, run a check against the local lock.
+
+```sh
+raeva sync --frozen
+raeva lock check-versions org.slf4j:slf4j-api:2.0.16 org.slf4j:slf4j-simple:2.0.16
+```
+
+Unused packages pass. A module that resolves both the target and another
+version fails. The comparison is exact, so a newer version also counts as a
+mismatch. A locked plugin can fail this check even when the application
+uses the target. Use `raeva lock find slf4j` to see each use or `--base`
+to allow existing mismatches.
+
+During a rollout, compare with the lock from your base branch. Make sure
+that commit is available locally. This example assumes `origin/main`.
+
+```sh
+base=$(mktemp) || exit 2
+trap 'rm -f "$base"' EXIT
+git show origin/main:raeva.lock > "$base" || exit 2
+raeva lock check-versions --base "$base" org.slf4j:slf4j-api:2.0.16
+```
+
+A relative `--base` path starts at the project root (`-C`). Raeva checks
+project dependencies separately from build tools such as plugins. For
+example, if a plugin uses an old version of SLF4J, a pull request that
+moves the application off its target still fails.
+
+Existing mismatches stay visible. Each module can upgrade in stages on
+each platform and JDK. An off-target version can change to another
+off-target version on the same classpath. Once that classpath matches, a
+later departure fails. New modules and platforms are checked from the start.
+
+To manage the list centrally, set a version on a package in the Cloud
+watchlist. Set `RAEVA_CLOUD_URL`, `RAEVA_CLOUD_ORG` and an inventory read
+token in `RAEVA_CLOUD_TOKEN` for the job. Replace the target arguments with
+`--cloud` to read the team's current list. The lock stays on the runner.
+Use explicit version arguments in jobs without Cloud access.
+
+```sh
+raeva lock check-versions --cloud
+```
+
+Exit 1 means at least one target failed. Higher statuses mean the check
+could not run. A team list without version targets is an error. See the
+[JSON result](json-output.md#raeva-lock-check-versions) for automation.
+
 ## Check a pull request
 
 `raeva lock diff --check` catches changed release bytes and repository
@@ -550,7 +682,7 @@ base branch's, reads no network and no store, and edits nothing. It fails
 (exit 1, `LOCK_CHECK_FAILED`) on any of these rules, over every file the new
 lock pins on every platform it records, a platform only the new lock has
 included: dependency files and their POMs, parents and imported BOMs, the
-plugin tables' files, recorded files, build extension jars, and the project's
+plugin tables' files, recorded files, extension jars, and the project's
 system-scoped files.
 
 - `changed-release-bytes`: a release file the base lock pins has another
@@ -793,6 +925,13 @@ out the base commit and read the pull request's lock as data with
 `git show "$HEAD_SHA:raeva.lock" > pr.lock`, and never build or run the
 pull request's code in that job.
 
+`raeva sync --frozen` reads the checkout's Maven configuration as Maven
+does, including a settings file that `-s` in `.mvn/maven.config` names and
+each `${env.NAME}` in that file. It sends the credentials that file gives
+to the repositories the checkout's POMs name. So run a frozen check of a
+checkout you do not trust, such as a pull request from a fork, without
+secrets in its environment, as you would run its Maven build.
+
 With `[plugins] record`, a pull request that changes `raeva.toml` or the
 plugins leaves the lock without a current recording, so the next online
 `raeva sync` of it runs the project's Maven build: the pull request's
@@ -849,8 +988,11 @@ check of a pull request without the finding warns that the statement
 matched nothing (`VEX_STATEMENT_UNUSED`); it still applies, so keep it.
 
 What the check compares is the origins the locks record: the URL each
-repository is declared with, or `./dir/` for one inside the project, never
-a mirror's URL, which `raeva.lock` does not hold, and never a repository
+repository is declared with, or, for a `file:` repository in or beside the
+project, its path from the directory of `raeva.lock`, such as `./repo/` or
+`../shared/`, also when the POM declares it by an absolute `file:` URL
+([Repositories in or beside the project](offline-builds.md#repositories-in-or-beside-the-project));
+never a mirror's URL, which `raeva.lock` does not hold, and never a repository
 id, which is only a label. A mirror that starts to serve other bytes for a
 repository is caught by `changed-release-bytes`, not by an origin rule. A
 mirrored repository whose URL the lock cannot record is recorded as the
@@ -880,14 +1022,51 @@ writes records one, a project without dependencies included: such a base
 or new lock fails with `LOCKFILE_INVALID` (exit 3); against such a base,
 compare with a revision or path whose lock records the platforms. An
 empty `--policy` file, as the recipe writes for a base without
-`raeva.toml`, is the default policy: every rule, no exception. A base lock of
-another schema, as on the pull request that moves raeva across a lock
-schema, fails with `LOCK_CHECK_SCHEMA` (exit 3), since this raeva cannot
-read it, and `raeva lock diff` cannot either. Keep that pull request to
-the raeva version and the lock a plain `raeva sync` rewrote, with no
-dependency change, review its `raeva.lock` change by hand, and merge it
-over the failed check once. Later pull requests are checked against the
-new base.
+`raeva.toml`, is the default policy: every rule, no exception.
+A schema 11 base from Raeva 0.7.0 can be compared with a schema 12
+lock. Other unsupported base schemas fail with `LOCK_CHECK_SCHEMA`
+(exit 3).
+
+## Upgrade from 0.7.0
+
+Upgrade the CLI and the lock in the same pull request. Keep dependency
+updates in a separate change so you can see what the upgrade itself
+moved. Save the old CLI and commit the old lock before starting. Keep
+[CI caches](#cache-the-store) separate by CLI version so you can reuse
+the previous cache if you roll back.
+
+From the directory containing the committed lock, run these commands
+with Raeva 0.8 and the settings, profiles and JDK your build uses.
+
+```sh
+set -eu
+base=$(mktemp)
+trap 'rm -f "$base"' EXIT
+git show HEAD:./raeva.lock > "$base"
+raeva sync
+raeva lock diff "$base"
+raeva sync --frozen
+```
+
+A plain sync keeps the checksums the old lock pins, resolves the graph
+again and writes schema 12. It runs the configured build if you use
+`[plugins] record`. Inspect any version or scope change, especially for
+ranges and SNAPSHOTs. Extra support POMs can be expected even when
+the classpath stays the same. Maven can use a rejected version's POM
+to decide which other dependencies reach the classpath.
+
+Keep the [pull request checks](#check-a-pull-request) enabled.
+`lock diff --check`, `lock check-versions --base` and `vuln --baseline`
+accept schema 11 **only as the base**. The `OLDER_LOCK_BASELINE` warning
+means the comparison covers what 0.7.0 recorded. It cannot establish the
+old contents of a POM missing from that lock or infer a core extension
+role it didn't record. The new lock still has to pass the usual checks.
+
+Run the project's normal build. If the lock includes plugins, also try
+`raeva mvn -B test` or your usual Maven goals. Commit the reviewed lock,
+update the CLI pin in each CI job and rebuild any saved seed. To roll
+back, restore the previous lock, CLI and CI pins together. Neither
+`sync --frozen` nor `raeva mvn` rewrites an old lock.
 
 ## Relock dependency bot pull requests
 
@@ -966,13 +1145,21 @@ a plain `raeva sync` would keep the old release and warn
 `WRAPPER_MAVEN_NOT_LOCKED`. In the group, that update would hold the
 others back until then.
 
-**Self-hosted Renovate** runs `raeva sync` itself after it rewrites the POMs,
-and commits the lock with them. Install raeva on the Renovate host, on its
-`PATH`, and allow the command in the global (admin) configuration:
+**Self-hosted Renovate** can update the POMs and the lock in the same
+commit. Install Raeva 0.8 or newer on the bot's `PATH`. Use
+`raeva sync --no-build` to refresh a lock without launching Maven or the
+project's wrapper. This still reads the project's configuration, can
+probe the JDK and downloads dependencies. Run it on a trusted checkout.
+
+If the project sets `[plugins] record`, the command stops before
+changing the lock. Run `raeva sync` in a job trusted to execute the
+build on each recorded platform and JDK.
+
+Allow this exact command in Renovate's global admin configuration.
 
 ```json
 {
-  "allowedCommands": ["^raeva sync$"]
+  "allowedCommands": ["^raeva sync --no-build$"]
 }
 ```
 
@@ -984,18 +1171,20 @@ In the repository's `renovate.json`:
   "extends": ["config:recommended"],
   "packageRules": [{ "matchManagers": ["maven"], "groupName": "maven" }],
   "postUpgradeTasks": {
-    "commands": ["raeva sync"],
+    "commands": ["raeva sync --no-build"],
     "fileFilters": ["raeva.lock"],
     "executionMode": "branch"
   }
 }
 ```
 
-The `packageRules` line groups the Maven updates into one branch, as
-above; the rest works without it. Renovate updates the Maven Wrapper with
-its `maven-wrapper` manager, which that rule does not group. On the
-wrapper's update, `raeva sync` keeps the old Maven, as for Dependabot
-above, and the branch needs `raeva sync --build test`.
+Run from the directory containing `raeva.lock`. The optional
+`packageRules` entry groups Maven updates into one branch. Renovate
+uses a separate manager for the Maven Wrapper. Handle those updates
+separately. When the Maven version changes, run `raeva sync --build test`
+with your usual build phases on a trusted runner and commit both
+`raeva.toml` and `raeva.lock`. A plain sync keeps the previous Maven
+version and warns `WRAPPER_MAVEN_NOT_LOCKED`.
 
 Renovate gives the command only `HOME`, `PATH`, `LANG`, `LC_ALL` and `CI`. raeva
 then evaluates POM profiles for the `java` on `PATH`, which may not be the JDK
@@ -1024,8 +1213,8 @@ carries it:
 }
 ```
 
-These configurations pass `renovate-config-validator --strict` of Renovate
-44.203.0.
+Check the configuration with `renovate-config-validator --strict` from
+the Renovate release you run.
 
 ## Read from a raeva Cloud registry
 
@@ -1057,7 +1246,7 @@ GitHub Actions, start from setup-raeva's
 
 ## Send the inventory to raeva Cloud
 
-Optional. raeva needs no account, and no other command talks to raeva
+Optional. raeva needs no account, and no other command writes to raeva
 Cloud. `raeva lock push` sends what `raeva.lock` resolved to an org's
 dependency inventory, so the org can ask which projects, modules and
 commits use a package, such as log4j-core 2.x. It checks nothing and
@@ -1081,11 +1270,13 @@ branch only:
 The default branch goes through the environment, not into the script,
 so the shell never reads the name as code.
 
-Raeva Cloud is open by invitation at [raeva.io](https://raeva.io). An
-invited org gets its account by hand, in a message that holds the Cloud
-address and the org id for `RAEVA_CLOUD_URL` and `RAEVA_CLOUD_ORG`. An owner
-of the org makes the `write:inventory` token through the Cloud API, the way
-that message shows for its other tokens.
+Raeva Cloud is open by invitation at [raeva.io](https://raeva.io). Use
+the Cloud address and org id from your invitation for `RAEVA_CLOUD_URL`
+and `RAEVA_CLOUD_ORG`. In the Cloud console, open **Inventory → Connect a
+project** to copy a job for your repository. With write access, choose
+**Create CI token** and save the one-time value as a CI secret. Use
+**Team → My CI tokens** to check its expiry or revoke it. On servers
+without the console, follow the API instructions in your invitation.
 
 The token comes only from `RAEVA_CLOUD_TOKEN`: an API token of the org
 with the `write:inventory` scope, best bound to the org. raeva never
@@ -1093,10 +1284,13 @@ writes it to a file or prints it, and refuses one shorter than 16
 characters or with a character other than visible ASCII. The URL and org
 come from `--url` and `--org`, else `RAEVA_CLOUD_URL` and
 `RAEVA_CLOUD_ORG`, else the `[cloud]` table of `raeva.toml`, else that of
-the user `config.toml` ([Configuration](configuration.md)). Set
-`RAEVA_CLOUD_URL` in CI, as above: it wins over the project's `raeva.toml`, so a change to the
-repository cannot send the token elsewhere. The URL must use `https`;
-`http` only to this machine. A push goes through the proxy raeva's other
+the user `config.toml` ([Configuration](configuration.md)). The token goes
+only where you name raeva Cloud outside the checkout: a URL from
+`raeva.toml` alone, whose origin (scheme, host and port) the user
+`config.toml` does not name, is refused before anything is sent (exit 3),
+so a cloned repository cannot send your token to a host of its choosing.
+Set `RAEVA_CLOUD_URL` beside the token in CI, as above. The URL must use
+`https`; `http` only to this machine. A push goes through the proxy raeva's other
 requests to that URL would use, except to this machine (`localhost` or a
 loopback address), which it reaches without a proxy. `--offline`, or offline mode in
 `settings.xml`, refuses a push (exit 2). A push is safe to repeat:
@@ -1128,7 +1322,9 @@ state in Cloud; Cloud keeps the name from the push with the latest
 committer time and ignores it in a repeat. Both take the same names, and
 an empty one is refused.
 
-`--dry-run` prints the document and sends nothing. It holds exactly:
+`--dry-run` prints the document and sends nothing. It needs no token, URL
+or org, and works offline; it still reads `raeva.lock` and, without
+`--committed-at`, the commit's time from git. The document holds exactly:
 `format`, `project`, `commit`, `committed_at`, `branch`, `default_branch`, the SHA-256 of
 `raeva.lock` (`lock_sha256`), `raeva_version`, and for each platform and
 JDK the lock records, each module's POM path, coordinates and packaging,
@@ -1138,9 +1334,10 @@ scope, whether the module declares it, its SHA-256 as the lock pins it, and
 the ids of the repositories that served it. Module paths are sent as the
 lock records them, so a sibling module outside the reactor directory reads
 `../model/pom.xml`. The plugin tables' files are sent for each module that
-builds with them, and the build extension jars a module records as
-`build-extension`; the files of a recording, which the lock does not tie to a
-module, are not sent. Repository URLs, credentials, POMs and the
+builds with them. A module records extension jars as `build-extension`
+for build plugins and POM extensions and as `core-extension` for
+`.mvn/extensions.xml`. A jar shared between roles appears under both.
+Recorded files have no module and stay local. Repository URLs, credentials, POMs and the
 environment are not sent; a repository id is sent as declared, so an id
 that is spelled like a URL is sent as such. Cloud counts bytes where the
 lock counts characters, so raeva refuses before sending, naming the
@@ -1152,8 +1349,44 @@ scope is sent as the lock spells it, `?`.
 `--json` prints Cloud's answer: the snapshot's `id`, whether it was
 `created`, whether it is `current` on the branch, and its `url`.
 
-A token Cloud refuses exits 3 with `AUTH`; a missing token, or one raeva
-refuses before sending it, exits 3 with `CONFIG`. An unreachable or busy Cloud 4 with
-`NETWORK`, a certificate raeva does not trust 3 with `TLS`, a proxy that asks
-for credentials 3 with `PROXY_AUTH`, and a document or request Cloud refuses 5 with `CLOUD` and the
-server's message ([Error codes](json-output.md#error-codes)).
+## Read the inventory
+
+Use a read-only token with the `read:inventory` scope (or `read`, `admin` or
+`*`) with `raeva cloud projects`, `raeva cloud find` or `raeva cloud versions`.
+The URL, org and token
+use the same `--url`/`--org`, `RAEVA_CLOUD_URL`/`RAEVA_CLOUD_ORG` and user
+configuration rules as `lock push`; the token is still read only from
+`RAEVA_CLOUD_TOKEN` and is never stored. These commands work outside a
+checkout when the URL and org come from the environment or user config, and
+`--offline` refuses before a request is sent.
+
+```sh
+raeva cloud projects
+raeva cloud find log4j
+raeva cloud find org.apache.logging.log4j:log4j-core:2.17.1
+raeva cloud find org.apache.logging.log4j:log4j-core --history --limit 500
+raeva cloud versions org.apache.logging.log4j:log4j-core --target 2.17.1
+```
+
+Start with part of a package name. Cloud searches group and artifact ids
+regardless of case. Use `GROUP:ARTIFACT` for an exact package, add `:VERSION`
+for an exact version or use `--project payments` to narrow the search. By default, `cloud find` checks the most recent lock on
+each project's default branch. It names projects with no such lock.
+Projects that have never pushed a lock do not appear. With an exact
+coordinate, use `--history` to search all snapshots or `--commit` to
+check a particular commit.
+
+To plan an upgrade, run `cloud versions GROUP:ARTIFACT`. It shows one
+row per project and version in the latest default-branch locks. Add
+`--target VERSION` to count projects on this page that still use another
+version, including projects that already use the target in some modules.
+You can compare with a proposed version before any project adopts it.
+For a count across pages, collect distinct project names from all rows
+whose version differs from your target.
+
+A search with no matches succeeds. For an automated check, inspect
+`matches`, `coverage` and `truncated` in the
+[JSON output](json-output.md#raeva-cloud-find). Use `--limit` to show
+fewer results (1 to 1000, default 1000) and `--cursor` to continue.
+On older servers an exact version search can return an empty page with
+a `next_cursor`. Follow it until there is no cursor left.

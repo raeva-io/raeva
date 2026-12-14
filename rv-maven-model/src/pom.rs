@@ -712,17 +712,16 @@ impl Pom {
     /// [`Self::plugins`] and each [`Profile`]'s, once. A POM that
     /// [`Self::parse_with_plugins`] did not make has none to read.
     pub(crate) fn load_plugins(&mut self) -> Result<(), PomError> {
-        let source = match std::mem::replace(&mut self.plugin_source, PluginSource::Read) {
-            PluginSource::Kept(source) => source,
+        let (own, profiles) = match &mut self.plugin_source {
+            PluginSource::Kept(source) => source.load()?,
             PluginSource::Read => return Ok(()),
             PluginSource::Dropped => {
-                self.plugin_source = PluginSource::Dropped;
                 return Err(PomError::InvalidModel(
                     "the POM was read without its plugin sections".to_string(),
                 ));
             }
         };
-        let (own, profiles) = crate::plugin::read_sections(&source)?;
+        self.plugin_source = PluginSource::Read;
         self.plugins = Some(Box::new(own.0));
         self.plugin_repositories = own.1;
         for (profile, (plugins, repositories)) in self.profiles.iter_mut().zip(profiles) {
@@ -774,11 +773,31 @@ impl Pom {
                     .collect(),
             ))),
             PluginSource::Kept(source) => {
-                let (own, profiles) = crate::plugin::read_sections(source)?;
-                let profiles = profiles.into_iter().map(|(_, repositories)| repositories);
-                Ok(Some((own.1, profiles.collect())))
+                let (own, profiles) = source.sections()?;
+                let profiles = profiles
+                    .iter()
+                    .map(|(_, repositories)| repositories.clone());
+                Ok(Some((own.1.clone(), profiles.collect())))
             }
         }
+    }
+
+    fn plugin_sections(&self) -> Result<Option<Vec<&BuildPlugins>>, PomError> {
+        Ok(Some(match &self.plugin_source {
+            PluginSource::Dropped => return Ok(None),
+            PluginSource::Read => self
+                .plugins
+                .as_deref()
+                .into_iter()
+                .chain(self.profiles.iter().filter_map(|p| p.plugins.as_deref()))
+                .collect(),
+            PluginSource::Kept(source) => {
+                let (own, profiles) = source.sections()?;
+                std::iter::once(&own.0)
+                    .chain(profiles.iter().map(|(plugins, _)| plugins))
+                    .collect()
+            }
+        }))
     }
 
     /// The `(groupId, artifactId)`, as written, of each build plugin and
@@ -787,22 +806,8 @@ impl Pom {
     /// lifecycle mapping may bind plugins without one; `None` for a POM
     /// read without its plugin sections.
     pub fn unversioned_plugins(&self) -> Result<Option<UnversionedPlugins>, PomError> {
-        let read;
-        let sections: Vec<&BuildPlugins> = match &self.plugin_source {
-            PluginSource::Dropped => return Ok(None),
-            PluginSource::Read => (self.plugins.iter().map(Box::as_ref))
-                .chain(
-                    self.profiles
-                        .iter()
-                        .flat_map(|profile| profile.plugins.as_deref()),
-                )
-                .collect(),
-            PluginSource::Kept(source) => {
-                read = crate::plugin::read_sections(source)?;
-                std::iter::once(&read.0.0)
-                    .chain(read.1.iter().map(|(plugins, _)| plugins))
-                    .collect()
-            }
+        let Some(sections) = self.plugin_sections()? else {
+            return Ok(None);
         };
         let mut unversioned = Vec::new();
         let mut extensions = false;
@@ -817,6 +822,33 @@ impl Pom {
             unversioned.extend(plugins.chain(extensions));
         }
         Ok(Some((unversioned, extensions)))
+    }
+
+    /// Each `system`-scoped dependency of a build plugin or managed plugin
+    /// this POM or one of its profiles declares, as written: the plugin's
+    /// `groupId:artifactId`, the dependency's and its `systemPath`. Empty
+    /// for a POM read without its plugin sections.
+    pub fn system_plugin_dependencies(&self) -> Result<Vec<(String, String, String)>, PomError> {
+        let Some(sections) = self.plugin_sections()? else {
+            return Ok(Vec::new());
+        };
+        let plugins = (sections.into_iter())
+            .flat_map(|section| section.plugins.iter().chain(&section.plugin_management));
+        Ok(plugins
+            .flat_map(|plugin| {
+                (plugin.dependencies.iter())
+                    .filter(|dependency| {
+                        dependency.scope.as_deref().map(str::trim) == Some("system")
+                    })
+                    .map(move |dependency| {
+                        (
+                            plugin.key(),
+                            format!("{}:{}", dependency.group_id, dependency.artifact_id),
+                            dependency.system_path.clone().unwrap_or_default(),
+                        )
+                    })
+            })
+            .collect())
     }
 
     /// Where this POM was read from, when its loader recorded it.
@@ -935,7 +967,7 @@ impl Pom {
             quick_xml::de::Deserializer::from_str_with_resolver(root, crate::xml::MavenEntities);
         let mut pom = Pom::deserialize(&mut deserializer)?;
         if plugins {
-            pom.plugin_source = PluginSource::Kept(root.into());
+            pom.plugin_source = PluginSource::keep(root);
         }
         pom.trim_text();
         // A coordinate field carrying a NUL byte (or any other ASCII
@@ -1147,6 +1179,40 @@ pub(crate) fn trim_dependencies(deps: &mut [Dependency]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broken_plugin_sections_stay_unread() {
+        let mut pom = Pom::parse_with_plugins(
+            "<project><artifactId>p</artifactId><build><plugins><plugin>\
+             <artifactId>a</artifactId><artifactId>b</artifactId>\
+             </plugin></plugins></build></project>",
+        )
+        .unwrap();
+        let first = pom.load_plugins().unwrap_err();
+        assert_eq!(
+            pom.load_plugins().unwrap_err().to_string(),
+            first.to_string()
+        );
+        assert!(pom.plugin_repository_lists().is_err());
+    }
+
+    #[test]
+    fn loading_plugins_keeps_each_models_changes_local() {
+        let mut pom = Pom::parse_with_plugins(
+            "<project><artifactId>p</artifactId><build><plugins>\
+             <plugin><artifactId>a</artifactId></plugin></plugins></build>\
+             <profiles><profile><id>extra</id><build><plugins>\
+             <plugin><artifactId>b</artifactId></plugin></plugins></build></profile></profiles></project>",
+        ).unwrap();
+        let mut second = pom.clone();
+        let declared = pom.unversioned_plugins().unwrap().unwrap();
+        assert_eq!(declared.0.len(), 2);
+        pom.load_plugins().unwrap();
+        pom.plugins.as_mut().unwrap().plugins.clear();
+        assert_eq!(pom.unversioned_plugins().unwrap().unwrap().0.len(), 1);
+        second.load_plugins().unwrap();
+        assert_eq!(second.unversioned_plugins().unwrap().unwrap(), declared);
+    }
 
     fn invalid_model(xml: &str) -> String {
         match Pom::parse(xml) {

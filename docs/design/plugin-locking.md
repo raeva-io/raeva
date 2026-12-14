@@ -1,6 +1,6 @@
 # Plugin locking
 
-Status: raeva 0.7 writes the plugin tables of [Lock schema 11](#lock-schema-11)
+Status: raeva 0.7 writes the plugin tables, added in [Lock schema 11](#lock-schema-11),
 when `[plugins] lock = true` in `raeva.toml` asks for them.
 
 The goal: `raeva sync` pins every file a Maven 3.9 build of the project reads
@@ -178,9 +178,13 @@ reactor, not a repository.
 Execution-time artifacts come from two sources:
 
 - **A static rule for the test framework provider.** Surefire and
-  Failsafe 3 pick a provider for each execution that runs the tests,
-  from the module's test class path and that execution's configuration,
-  as `AbstractSurefireMojo` does (JUnit Platform when
+  Failsafe pick a provider for each test execution from the module's
+  test class path and the execution's configuration. In 2.22.x, TestNG
+  takes precedence over JUnit Platform, detected by `junit-platform-engine`.
+  The platform provider brings its own launcher. Without either, the
+  plugin uses the JUnit 4.7, 4 or 3 rules below. Each module gets the
+  provider for its own plugin version.
+  In 3.x, follow `AbstractSurefireMojo` (JUnit Platform when
   `junit-platform-commons` is on it, then TestNG, JUnit 4.7 with
   `parallel` or groups, JUnit 4, JUnit 3), and resolve each piece as
   `SurefireDependencyResolver` does: a root-less request at `runtime`, the

@@ -1,5 +1,6 @@
-//! Maven's conflict resolution, ported from maven-resolver 2.0.24 and
-//! 1.9.25, which differ only in the hashes below: ConflictMarker,
+//! Maven's conflict resolution, ported from maven-resolver 2.0.27 and
+//! 1.9.25, which differ only in the hashes below and the 2.0.27 cycle
+//! component ordering: ConflictMarker,
 //! ConflictIdSorter and ClassicConflictResolver with the nearest version
 //! selector, JavaScopeSelector, SimpleOptionalitySelector and
 //! JavaScopeDeriver, over the tree the collector built. Where Java's
@@ -100,10 +101,12 @@ pub(super) fn resolve(
     tree: &mut Tree,
     root_scope: Scope,
     mode: MavenMode,
+    order_components: bool,
 ) -> Result<Resolved, Unsolvable> {
     let ids = mark(tree, mode);
-    let sorted = sort(tree, &ids, mode);
+    let sorted = sort(tree, &ids, mode, order_components);
     let mut state = State::new(tree, &ids, root_scope, mode);
+    let mut frontier = sorted.cycles.is_empty().then(|| Frontier::new(&state));
     let mut cyclic: HashMap<usize, HashSet<usize>> = HashMap::new();
     for cycle in &sorted.cycles {
         for &id in cycle {
@@ -112,9 +115,13 @@ pub(super) fn resolve(
     }
     let mut last_winner = None;
     for &id in &sorted.order {
-        state.prepare(id, cyclic.get(&id));
-        state.gather(ROOT);
-        state.finish();
+        if let Some(frontier) = &mut frontier {
+            frontier.gather(id, &mut state);
+        } else {
+            state.prepare(id, cyclic.get(&id));
+            state.gather(ROOT);
+            state.finish();
+        }
         let mut winner = None;
         if !state.items.is_empty() {
             let won = state.select_version()?;
@@ -125,6 +132,9 @@ pub(super) fn resolve(
             entry.scope = scope;
             entry.optional = optional;
             state.remove_losers(won);
+            if let Some(frontier) = &mut frontier {
+                frontier.enqueue(node, &state);
+            }
             winner = Some(node);
         }
         state.resolved.insert(id, winner);
@@ -142,6 +152,80 @@ pub(super) fn resolve(
         winners,
         unmediated: HashMap::new(),
     })
+}
+
+/// Outside cycles every parent group has already settled when its child
+/// is selected. Only the winner contributes children, even when two nodes
+/// of the same artifact share a child list. Queue those children once
+/// instead of walking from the root again for each conflict id.
+struct Frontier {
+    pending: HashMap<usize, Vec<usize>>,
+    // The surviving parent and depth of each node, after mediation.
+    paths: Vec<(usize, usize)>,
+}
+
+impl Frontier {
+    fn new(state: &State<'_>) -> Self {
+        let mut out = Self {
+            pending: HashMap::new(),
+            paths: vec![(ROOT, 0); state.tree.nodes.len()],
+        };
+        out.enqueue(ROOT, state);
+        out
+    }
+
+    fn enqueue(&mut self, parent: usize, state: &State<'_>) {
+        let depth = self.paths[parent].1 + 1;
+        for &node in &state.tree.lists[state.tree.nodes[parent].children] {
+            let id = state.ids[node].expect("a dependency has a conflict id");
+            // PoolKey includes CoordKey. Parents sharing this list have
+            // the same conflict id, so at most one can enqueue it.
+            debug_assert_eq!(self.paths[node].1, 0, "two surviving paths to a node");
+            self.paths[node] = (parent, depth);
+            self.pending.entry(id).or_default().push(node);
+        }
+    }
+
+    fn gather(&mut self, id: usize, state: &mut State<'_>) {
+        state.items.clear();
+        let Some(mut nodes) = self.pending.remove(&id) else {
+            return;
+        };
+        // Parent groups settle in topological order, but Maven visits
+        // candidates depth first. Compare the first siblings where their
+        // paths differ. add_node assigns node numbers in sibling order.
+        nodes.sort_unstable_by(|&a, &b| {
+            let (mut l, mut r) = (a, b);
+            while self.paths[l].1 > self.paths[r].1 {
+                l = self.paths[l].0;
+            }
+            while self.paths[r].1 > self.paths[l].1 {
+                r = self.paths[r].0;
+            }
+            while self.paths[l].0 != self.paths[r].0 {
+                l = self.paths[l].0;
+                r = self.paths[r].0;
+            }
+            l.cmp(&r)
+        });
+        for node in nodes {
+            let (parent, depth) = self.paths[node];
+            let entry = state.entry(node);
+            let from = state.tree.nodes[parent].entry.as_ref();
+            let scope = if entry.managed_scope {
+                entry.scope
+            } else {
+                derive(from.map_or(state.root_scope, |p| p.scope), entry.scope)
+            };
+            state.items.push(Item {
+                parent: state.tree.nodes[parent].children,
+                node,
+                depth,
+                scopes: vec![scope],
+                optionalities: optionality(entry.optional || from.is_some_and(|p| p.optional)),
+            });
+        }
+    }
 }
 
 /// ConflictMarker's key hash: `Objects.hash(artifactId, groupId, extension,
@@ -288,10 +372,7 @@ struct Sorted {
     cycles: Vec<Vec<usize>>,
 }
 
-/// ConflictIdSorter: the conflict ids in topological order, parents first,
-/// a cycle broken at its nearest id, and the cycles a depth-first walk
-/// finds.
-fn sort(tree: &Tree, ids: &[Option<usize>], mode: MavenMode) -> Sorted {
+fn sort(tree: &Tree, ids: &[Option<usize>], mode: MavenMode, order_components: bool) -> Sorted {
     struct Id {
         id: usize,
         children: Vec<usize>,
@@ -387,10 +468,41 @@ fn sort(tree: &Tree, ids: &[Option<usize>], mode: MavenMode) -> Sorted {
     }
     process(&mut order, &mut roots, &mut all);
     let cyclic = order.len() < all.len();
+    // Resolver 2.0.27 only breaks a cycle once all other components
+    // leading into it have been resolved (maven-resolver#2325). Keep
+    // traversal iterative for deep graphs, like the walks above and below.
+    let components = (cyclic && order_components).then(|| {
+        let graph = petgraph::graphmap::DiGraphMap::<usize, ()>::from_edges(
+            all.iter()
+                .enumerate()
+                .flat_map(|(at, id)| id.children.iter().map(move |&child| (at, child))),
+        );
+        let mut labels = vec![0; all.len()];
+        for component in petgraph::algo::kosaraju_scc(&graph) {
+            for &at in &component {
+                labels[at] = component[0];
+            }
+        }
+        labels
+    });
     while order.len() < all.len() {
+        let mut blocked = HashSet::new();
+        if let Some(labels) = &components {
+            for (at, id) in all.iter().enumerate().filter(|(_, id)| id.in_degree > 0) {
+                for &child in &id.children {
+                    if all[child].in_degree > 0 && labels[at] != labels[child] {
+                        blocked.insert(labels[child]);
+                    }
+                }
+            }
+        }
         let mut nearest: Option<usize> = None;
         for at in 0..all.len() {
-            if all[at].in_degree <= 0 {
+            if all[at].in_degree <= 0
+                || components
+                    .as_ref()
+                    .is_some_and(|components| blocked.contains(&components[at]))
+            {
                 continue;
             }
             if nearest.is_none_or(|n| {
@@ -864,6 +976,69 @@ impl<'t> State<'t> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_children_follow_the_winning_path_in_declaration_order() {
+        fn node(name: &str, v: &str, children: usize) -> TreeNode {
+            TreeNode {
+                children,
+                entry: Some(Entry {
+                    key: CoordKey {
+                        group_id: "g".into(),
+                        artifact_id: name.into(),
+                        packaging: None,
+                        classifier: None,
+                    },
+                    relocations: Vec::new(),
+                    version: Version::parse(v).unwrap(),
+                    hard: None,
+                    scope: Scope::Compile,
+                    optional: false,
+                    managed_scope: false,
+                }),
+            }
+        }
+        for mode in [MavenMode::Maven39, MavenMode::Maven310] {
+            // The last root also leads to x, so y settles first. Maven still
+            // encounters x's leaf first, through the first root.
+            let mut tree = Tree {
+                nodes: vec![
+                    TreeNode {
+                        children: 0,
+                        entry: None,
+                    },
+                    node("left", "1", 1),
+                    node("middle", "1", 2),
+                    node("right", "1", 3),
+                    node("x", "1", 4),
+                    node("y", "1", 5),
+                    node("x", "1", 4),
+                    node("leaf", "2", 6),
+                    node("leaf", "1", 7),
+                ],
+                lists: vec![
+                    vec![1, 2, 3],
+                    vec![4],
+                    vec![5],
+                    vec![6],
+                    vec![8],
+                    vec![7],
+                    vec![],
+                    vec![],
+                ],
+            };
+            let leaf = tree.nodes[8].entry.as_mut().unwrap();
+            leaf.optional = true;
+            leaf.scope = Scope::Runtime;
+            resolve(&mut tree, Scope::Compile, mode, false).unwrap();
+            assert!(tree.lists[3].is_empty());
+            assert_eq!(tree.lists[4], [8]);
+            assert!(tree.lists[5].is_empty());
+            let winner = tree.nodes[8].entry.as_ref().unwrap();
+            assert_eq!(winner.scope, Scope::Compile);
+            assert!(!winner.optional);
+        }
+    }
 
     /// ConflictMarker's key hash, checked against OpenJDK 27.
     #[test]

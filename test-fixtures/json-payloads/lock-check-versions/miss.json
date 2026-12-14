@@ -1,0 +1,33 @@
+{
+  "exit_code": 1,
+  "stdout": {
+    "code": "VERSION_TARGET_MISSED",
+    "data": {
+      "failed": 1,
+      "targets": [
+        {
+          "artifact": "lib",
+          "group": "org.golden",
+          "mismatches": [
+            {
+              "classpath": "project",
+              "module": "pom.xml",
+              "platform": "<host-platform>",
+              "preexisting": false,
+              "versions": [
+                "1.0"
+              ]
+            }
+          ],
+          "uses": 1,
+          "version": "2.0"
+        }
+      ],
+      "warnings": []
+    },
+    "error": "1 package version target missed",
+    "exit_code": 1,
+    "hints": [],
+    "success": false
+  }
+}

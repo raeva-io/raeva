@@ -376,7 +376,7 @@ fn frozen_local_excludes_unchanged_unrequested_repository_declarations() {
     lock.write_atomic(&config.lock_path).unwrap();
     let argv = ["sync", "--frozen", "--platforms", "linux-x86_64"];
     let args = Wrapper::parse_from(argv).args;
-    let checked = check_frozen_local(&config, &args, true, true).unwrap();
+    let checked = check_frozen_local(&config, &args, true, false, true).unwrap();
     assert!(
         checked
             .models
@@ -414,17 +414,18 @@ fn with_origins_of_copies_support_pom_urls() {
 }
 
 #[test]
-fn only_a_missing_listed_version_lets_a_failed_replay_report_drift() {
+fn only_an_unrecorded_choice_lets_a_failed_replay_report_drift() {
     use crate::error::CliError;
     use rv_resolver::ResolveError;
-    let not_listed = || ResolveError::VersionNotFound {
+    let not_listed = || ResolveError::UnrecordedChoice {
         coord: "x:lib".into(),
-        requirement: "[1.0,2.0)".into(),
+        requirement: "the range [1.0,2.0)".into(),
     };
     let declared = || ResolveError::Declared {
         module: String::new(),
         via: Vec::new(),
         error: Box::new(not_listed()),
+        platform: None,
     };
     let plugin = ResolveError::Plugin {
         plugin: "build plugin p:p:1".into(),
@@ -432,12 +433,18 @@ fn only_a_missing_listed_version_lets_a_failed_replay_report_drift() {
         error: Box::new(declared()),
     };
     for err in [not_listed(), declared(), plugin] {
-        assert!(super::resolve::no_locked_version(&CliError::Resolve(err)));
+        assert!(super::resolve::unrecorded_choice(&CliError::Resolve(err)).is_some());
     }
-    let other = ResolveError::InternalError("cancelled".into());
-    assert!(!super::resolve::no_locked_version(&CliError::Resolve(
-        other
-    )));
+    let others = [
+        ResolveError::InternalError("cancelled".into()),
+        ResolveError::VersionNotFound {
+            coord: "x:lib".into(),
+            requirement: "[1.0,2.0)".into(),
+        },
+    ];
+    for other in others {
+        assert!(super::resolve::unrecorded_choice(&CliError::Resolve(other)).is_none());
+    }
 }
 
 /// The lock a sync wrote holds when the file is its text, or that text with
@@ -456,4 +463,101 @@ fn a_written_lock_holds_as_written_or_with_crlf() {
     let reread = format!("{text}# reviewed\n");
     assert_eq!(Lockfile::from_toml(&reread).unwrap(), lock);
     assert!(!super::holds_written(&lock, reread.as_bytes()));
+}
+
+/// A sync over a lock it cannot read lists each `group:artifact` whose
+/// versions moved, once for the platforms that agree, naming them when not
+/// every one moved, and at most ten lines.
+#[test]
+fn moved_choices_name_the_platforms_and_stop_at_ten() {
+    let lock = |versions: &[(&str, &str)], windows: &str| {
+        let mut lock = Lockfile::new();
+        for (os, extra) in [("linux", "1"), ("windows", windows)] {
+            let rows = (versions.iter().chain([&("extra", extra)]))
+                .map(|(artifact, version)| {
+                    LockArtifact::new(
+                        ArtifactCoord::new("g", artifact, version, "jar", None),
+                        "https://repo.example/",
+                    )
+                })
+                .collect();
+            lock.platforms.push(LockPlatform::single_module(
+                Platform::new(os, "x86_64").unwrap(),
+                Gav::new("com.example", "root", "1"),
+                "pom",
+                rows,
+            ));
+        }
+        lock
+    };
+    let names: Vec<String> = (0..12).map(|index| format!("a{index:02}")).collect();
+    let old: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "1")).collect();
+    let new: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "2")).collect();
+    let lines = super::moved_choices(&lock(&old, "1"), &lock(&new, "2"));
+    assert_eq!(lines.len(), 11, "{lines:?}");
+    assert_eq!(lines[0], "  g:a00 1 -> 2");
+    assert_eq!(lines[10], "  and 3 more");
+    let lines = super::moved_choices(&lock(&old[..1], "1"), &lock(&old[..1], "2"));
+    assert_eq!(lines, ["  g:extra 1 -> 2 (on windows-x86_64)"]);
+}
+
+/// A full check's line reads back as the check and the platform it was
+/// written for, with or without a target JDK: every `[lock] jdks` entry
+/// `is_valid_jdk` admits, over platforms of each shape.
+#[test]
+fn a_full_check_line_reads_back_as_written() {
+    let alphabet: Vec<char> = ('0'..='9')
+        .chain('a'..='z')
+        .chain('A'..='Z')
+        .chain(['.', '_', '-', '+'])
+        .collect();
+    // A fixed linear congruential sequence: the same cases on every run.
+    let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = |bound: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) as usize % bound
+    };
+    let bases = [
+        ("linux", "x86_64"),
+        ("windows", "aarch64"),
+        ("macos", "x86"),
+    ];
+    let generation: rv_store::metadata_cache::CacheGeneration = "0a1f.42".parse().unwrap();
+    for case in 0..2000 {
+        let (os, arch) = bases[case % bases.len()];
+        let base = Platform::new(os, arch).unwrap();
+        let platform = match case % 4 {
+            0 => base,
+            _ => {
+                let jdk: String = (0..1 + next(32))
+                    .map(|_| alphabet[next(alphabet.len())])
+                    .collect();
+                assert!(rv_config::is_valid_jdk(&jdk), "{jdk}");
+                base.with_jdk(jdk)
+            }
+        };
+        let full = super::FullLine {
+            stamp: "ab12".to_string(),
+            second: i64::try_from(next(1 << 31)).unwrap() - (1 << 30),
+            generation: generation.clone(),
+        };
+        let line = full.line(&platform);
+        let (read, read_platform) =
+            super::FullLine::parse("ab12", &line).unwrap_or_else(|| panic!("{line}"));
+        assert_eq!(read_platform, platform, "{line}");
+        assert_eq!(
+            (read.stamp, read.second, read.generation),
+            (full.stamp, full.second, full.generation),
+            "{line}"
+        );
+    }
+    // A line no full check wrote reads as none.
+    for line in [
+        "full ab12 1 0a1f.42 linux-x86_64@",
+        "full ab12 1 0a1f.42 linux-x86_64@2 1",
+    ] {
+        assert!(super::FullLine::parse("ab12", line).is_none(), "{line}");
+    }
 }

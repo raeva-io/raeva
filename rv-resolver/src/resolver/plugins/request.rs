@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use rv_lock::ExtensionRole;
 use rv_maven_model::{
     ActivationContext, DEFAULT_PLUGIN_GROUP, Dependency, EffectivePlugins, HostInput,
     LifecycleMapping, Plugin, Project, PropertyMap,
@@ -224,7 +225,12 @@ impl SetRequest {
 
     /// What the set is, for an error.
     pub(super) fn describe(&self) -> String {
-        format!("{} {}", self.role.as_str(), self.coordinates().join(","))
+        let coordinates = self.coordinates().join(",");
+        if self.role == PluginRole::CoreExtension {
+            format!("core extension {coordinates} from .mvn/extensions.xml")
+        } else {
+            format!("{} {coordinates}", self.role.as_str())
+        }
     }
 
     /// `error`, which resolving the set met.
@@ -354,9 +360,6 @@ pub(super) struct Planner<'r> {
     pub(super) versions: HashMap<String, String>,
     /// The version each of them took, as the export's `<release>`.
     pub(super) markers: BTreeSet<rv_lock::MetadataVersion>,
-    /// The versions a frozen check holds each of them at, by module and
-    /// `g:a`.
-    pub(super) held: BTreeMap<(String, bool, String), Vec<String>>,
     /// The `g:a:v` the module being planned names itself: its plugins' and
     /// build extensions' own versions and its goals'.
     pub(super) named: BTreeSet<String>,
@@ -420,11 +423,6 @@ impl<'r> Planner<'r> {
             metadata: BTreeSet::new(),
             versions: HashMap::new(),
             markers: BTreeSet::new(),
-            // A frozen check holds a plugin or build extension without a
-            // version at the version the lock took for the module.
-            held: (resolver.ctx.version_caps.as_deref())
-                .map(|caps| caps.held.clone())
-                .unwrap_or_default(),
             named: BTreeSet::new(),
             prefixes: HashMap::new(),
             idle: BTreeMap::new(),
@@ -453,7 +451,12 @@ impl<'r> Planner<'r> {
     /// repository, as does the version of a plugin that names none. Build
     /// extensions load before the reactor reader exists, so they always
     /// come from a repository.
-    fn built_in_reactor(&self, group_id: &str, artifact_id: &str, version: Option<&str>) -> bool {
+    pub(super) fn built_in_reactor(
+        &self,
+        group_id: &str,
+        artifact_id: &str,
+        version: Option<&str>,
+    ) -> bool {
         (self.workspace.modules().iter()).any(|module| {
             let gav = module.gav();
             gav.group_id == group_id
@@ -647,9 +650,15 @@ impl<'r> Planner<'r> {
             };
             let key = request.key(&self.resolver().ctx.config.project_root);
             *self.idle.entry(key.clone()).or_insert(true) &= idle;
-            let providers = self
-                .test_providers(pom_path, &project.dependencies, &request, &project_repos)
-                .await?;
+            // A plugin that does not run, such as Surefire in a module whose
+            // packaging binds no test goal, loads no provider.
+            let providers = match idle {
+                true => Vec::new(),
+                false => {
+                    self.test_providers(pom_path, &project.dependencies, &request, &project_repos)
+                        .await?
+                }
+            };
             self.requests.entry(key.clone()).or_insert(request);
             planned.keys.push(key);
             planned.keys.extend(providers);
@@ -695,21 +704,28 @@ impl<'r> Planner<'r> {
         Ok((planned, host_reads))
     }
 
-    /// The jar and artifact handlers of each build extension of `model`,
+    /// The jar and artifact handlers of each launcher and build extension,
     /// in Maven's order, and the SNAPSHOT parents and BOMs their realms
     /// read.
     pub(super) async fn extension_handlers(
         &mut self,
         pom_path: &str,
         model: &EffectivePlugins,
+        activation: &ActivationContext,
     ) -> Result<(Vec<ExtensionHandlers>, Vec<(String, SupportPomProvenance)>)> {
         let repos = self.plugin_repos(&model.plugin_repositories);
         self.named = own_versions(model);
-        let mut found = Vec::new();
-        let mut poms = Vec::new();
+        // The launcher reads core extensions from its configured repositories
+        // before the project can add plugin repositories of its own.
+        let mut requests = Vec::new();
+        for key in self.core_extensions(pom_path, activation).await? {
+            if let Some(request) = self.requests.remove(&key) {
+                requests.push(request);
+            }
+        }
         for extension in model.build_extensions() {
             let extension = self.extension_version(pom_path, extension, &repos).await?;
-            let request = SetRequest {
+            requests.push(SetRequest {
                 module: pom_path.to_string(),
                 role: PluginRole::BuildExtension,
                 plugin: extension,
@@ -718,12 +734,32 @@ impl<'r> Planner<'r> {
                 filtered: Vec::new(),
                 handlers: Vec::new(),
                 paths_by: PathResolution::default(),
-            };
-            let own = self.resolver().extension_jar(&request).await?;
+            });
+        }
+        let mut found = Vec::new();
+        let mut poms = Vec::new();
+        for request in requests {
+            let own = self
+                .resolver()
+                .extension_jar(&request)
+                .await
+                .map_err(|error| {
+                    if request.role == PluginRole::CoreExtension {
+                        request.failed(error)
+                    } else {
+                        error
+                    }
+                })?;
             let closure = self.extension_closure(&request, &own).await?;
             let describe = request.describe();
             let jars = closure.jars.iter();
-            found.push((self.resolver()).realm_handlers(&own, jars, &describe)?);
+            let mut handlers = (self.resolver()).realm_handlers(&own, jars, &describe)?;
+            if request.role == PluginRole::CoreExtension {
+                for jar in &mut handlers.0 {
+                    jar.role = ExtensionRole::Core;
+                }
+            }
+            found.push(handlers);
             poms.extend(closure.snapshot_poms.iter().cloned());
         }
         Ok((found, poms))
@@ -753,10 +789,19 @@ impl<'r> Planner<'r> {
             return Ok(closure.clone());
         }
         let mut ctx = resolver.ctx.apart();
-        ctx.version_caps = (resolver.ctx.version_caps.as_deref())
-            .and_then(crate::version_caps::VersionCaps::realms);
+        ctx.version_caps = (resolver.ctx.version_caps.as_deref()).and_then(|caps| {
+            if request.role == PluginRole::CoreExtension {
+                caps.core_realms()
+            } else {
+                caps.realms()
+            }
+        });
         let apart = PlatformResolver::new(ctx);
-        let models = lock(&self.models).clone();
+        let models = if request.role == PluginRole::CoreExtension {
+            Default::default()
+        } else {
+            lock(&self.models).clone()
+        };
         let support_poms = self.support_poms.as_ref();
         // Boxed: resolving a set reads its types, which may read the
         // extensions of a module.
@@ -1256,6 +1301,7 @@ mod tests {
             gav: rv_maven_types::Gav::new("g", "ext", "1"),
             classifier: None,
             sha256: rv_maven_types::Sha256::from_bytes(b"ext"),
+            role: rv_lock::ExtensionRole::Build,
         };
         let defines = |extension: &str| {
             let handler = rv_maven_model::ArtifactHandler::plain(extension);

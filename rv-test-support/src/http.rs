@@ -74,6 +74,9 @@ pub struct Response {
     pub unanswered: bool,
     /// Whether the server resets the connection instead of answering.
     pub reset: bool,
+    /// The pieces the body is sent in, and the wait before each piece
+    /// after the first, as a slow server sends it.
+    pub trickle: Option<(usize, std::time::Duration)>,
 }
 
 impl Response {
@@ -85,6 +88,7 @@ impl Response {
             delay: None,
             unanswered: false,
             reset: false,
+            trickle: None,
         }
     }
 
@@ -110,6 +114,12 @@ impl Response {
 
     pub fn delayed(mut self, delay: std::time::Duration) -> Self {
         self.delay = Some(delay);
+        self
+    }
+
+    /// This response with its body sent in `pieces` pieces, `gap` apart.
+    pub fn trickled(mut self, pieces: usize, gap: std::time::Duration) -> Self {
+        self.trickle = Some((pieces, gap));
         self
     }
 
@@ -342,7 +352,19 @@ async fn serve(
         state.answered.fetch_add(1, Ordering::SeqCst);
         socket.get_mut().write_all(head.as_bytes()).await?;
         if request.method != "HEAD" {
-            socket.get_mut().write_all(&response.body).await?;
+            match response.trickle {
+                Some((pieces, gap)) => {
+                    let size = response.body.len().div_ceil(pieces.max(1)).max(1);
+                    for (at, piece) in response.body.chunks(size).enumerate() {
+                        if at > 0 {
+                            tokio::time::sleep(gap).await;
+                        }
+                        socket.get_mut().write_all(piece).await?;
+                        socket.get_mut().flush().await?;
+                    }
+                }
+                None => socket.get_mut().write_all(&response.body).await?,
+            }
         }
         if !keep_alive {
             return socket.get_mut().shutdown().await;

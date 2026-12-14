@@ -305,6 +305,11 @@ pub(crate) fn render_repo_error(
         _ => format!("Repository error: {err}\n"),
     });
     append_searched_section(&mut out.message, searched);
+    if err.is_kept_miss()
+        || (searched.into_iter().flatten()).any(|entry| entry.status == RepoStatus::KeptNotFound)
+    {
+        out.hint(kept_miss_hint());
+    }
     if unpinned {
         out.hint(format!(
             "Run '{}' to resolve again and write a lock that pins every artifact",
@@ -350,7 +355,7 @@ pub(crate) fn render_repo_error(
             "--offline reads only what raeva already downloaded through the mirrors and \
              repository ids these settings use; run '{}' without --offline once with them to \
              download it",
-            crate::output::command_line("sync")
+            crate::output::online_retry()
         ));
     }
     let served = match unshared {
@@ -781,6 +786,16 @@ fn append_dropped_repo_hint(out: &mut String, dropped: &[DroppedRepo], central_r
     );
 }
 
+/// What to do about a 404 an earlier run met, which raeva did not ask for
+/// again.
+fn kept_miss_hint() -> String {
+    format!(
+        "raeva did not ask again for what a repository answered 404 for in an earlier run, \
+         until its update policy expires: run '{}' to ask now",
+        crate::output::command_line("sync --update")
+    )
+}
+
 /// What to do about a repository a remote repository filter kept out.
 pub(crate) const FILTERED_HINT: &str = "A repository marked as not allowed was not asked: if it \
      serves this artifact, list its groupId or path prefix in that repository's file of the \
@@ -821,6 +836,9 @@ pub(crate) fn render_dependency_not_found(
             crate::output::command_line(&format!("sync -Dos.detected.classifier={bare}"))
         ));
     }
+    if (searched.iter()).any(|entry| entry.status == RepoStatus::KeptNotFound) {
+        out.hint(kept_miss_hint());
+    }
     out.hint("Check the group, artifact and version, and that this version is published");
     let filtered = |entry: &RepoSearchStatus| entry.status == RepoStatus::Filtered;
     if searched.iter().any(filtered) {
@@ -855,21 +873,6 @@ pub(crate) fn render_dependency_not_found(
         );
     }
     out.doctor_hint();
-    out
-}
-
-pub(crate) fn render_no_repositories() -> Rendered {
-    let mut out = Rendered::plain(
-        "No repositories configured\n\n  Dependency resolution requires at least one repository.\n",
-    );
-    out.hint(
-        "Add a repository to raeva.toml:\n\n      [[repositories]]\n      id = \"central\"\n      \
-         url = \"https://repo1.maven.org/maven2/\"\n",
-    );
-    out.hint(format!(
-        "Run '{}' to verify configuration",
-        crate::output::command_line("doctor")
-    ));
     out
 }
 
@@ -1435,7 +1438,14 @@ pub(crate) fn append_searched_section(out: &mut String, searched: Option<&[RepoS
             );
             continue;
         }
-        let _ = writeln!(out, "    - {url}{mirror} ({})", entry.status);
+        match &entry.redirect_refused {
+            Some(origin) => {
+                let _ = writeln!(out, "    - {url}{mirror} (redirect to {origin} refused)");
+            }
+            None => {
+                let _ = writeln!(out, "    - {url}{mirror} ({})", entry.status);
+            }
+        }
     }
 }
 

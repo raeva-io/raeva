@@ -52,7 +52,7 @@ mod tests {
     use crate::{ActivationContext, MemorySource, ModelPolicy, Pom, ready};
 
     fn build(extra: &str) -> EffectiveMetadata {
-        let parent = Pom::parse("<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version><properties><kind>Parent</kind></properties><licenses><license><name> ${kind} ${project.artifactId} </name><url> https://example.org/${kind} </url></license><license><name>Second</name></license></licenses></project>").unwrap();
+        let parent = Pom::parse("<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version><packaging>pom</packaging><properties><kind>Parent</kind></properties><licenses><license><name> ${kind} ${project.artifactId} </name><url> https://example.org/${kind} </url></license><license><name>Second</name></license></licenses></project>").unwrap();
         let child = Pom::parse(&format!("<project><parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version></parent><artifactId>child</artifactId><properties><kind>Child</kind></properties>{extra}<dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>missing-bom</artifactId><version>1</version><type>pom</type><scope>import</scope></dependency></dependencies></dependencyManagement></project>")).unwrap();
         let source = MemorySource::new().with_parent("g", "parent", "1", parent);
         let result = ready(EffectiveMetadata::build(
@@ -96,7 +96,7 @@ mod tests {
     fn a_license_cycle_is_blamed_on_the_parent_that_holds_it() {
         let parent = Pom::parse(
             "<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version>\
-             <properties><loop>${loop}</loop></properties><licenses><license>\
+             <packaging>pom</packaging><properties><loop>${loop}</loop></properties><licenses><license>\
              <name>${loop}</name></license></licenses></project>",
         )
         .unwrap();

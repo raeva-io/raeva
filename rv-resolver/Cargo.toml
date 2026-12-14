@@ -33,7 +33,6 @@ indexmap.workspace = true
 lru.workspace = true
 miniz_oxide.workspace = true
 petgraph.workspace = true
-strum.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
 tracing.workspace = true

@@ -830,16 +830,13 @@ mod tests {
     /// does, then resolves every name to `addr`.
     struct FlakyResolver {
         addr: std::net::SocketAddr,
-        fails: AtomicUsize,
+        fails: usize,
         lookups: AtomicUsize,
     }
 
     impl reqwest::dns::Resolve for FlakyResolver {
         fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
-            self.lookups.fetch_add(1, Ordering::SeqCst);
-            let fail = (self.fails)
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok();
+            let fail = self.lookups.fetch_add(1, Ordering::SeqCst) < self.fails;
             let addr = self.addr;
             Box::pin(async move {
                 if fail {
@@ -860,7 +857,7 @@ mod tests {
         for fails in [1, 2] {
             let resolver = Arc::new(FlakyResolver {
                 addr: server.addr(),
-                fails: AtomicUsize::new(fails),
+                fails,
                 lookups: AtomicUsize::new(0),
             });
             let base = format!("http://osv.example:{}/v1", server.addr().port());

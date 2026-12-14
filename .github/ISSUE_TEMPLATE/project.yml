@@ -1,0 +1,32 @@
+name: A project raeva does not lock or build
+description: raeva sync, raeva sync --build or raeva mvn fails on a public project that Maven builds.
+body:
+  - type: input
+    id: repository
+    attributes:
+      label: Repository URL
+      placeholder: https://github.com/org/project
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Commit
+      description: The full commit hash, from `git rev-parse HEAD`.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: raeva version
+      description: What `raeva --version` prints.
+    validations:
+      required: true
+  - type: textarea
+    id: commands
+    attributes:
+      label: Commands and output
+      description: The raeva commands you ran and everything they printed, and the Maven command that builds the project, if not `mvn test`.
+      render: text
+    validations:
+      required: true

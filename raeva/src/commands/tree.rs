@@ -1,4 +1,3 @@
-use std::collections::{HashMap, HashSet};
 use std::io;
 
 use clap::Args;
@@ -102,6 +101,7 @@ const JSON_DEPTH_LIMIT: usize = 256;
 pub(crate) fn run(args: &TreeArgs, session: &Session) -> Result<Report> {
     let config = session.lock_config()?;
     let lock = crate::commands::read_lockfile(&config)?;
+    let written = crate::commands::util::check_written(&lock, &config.lock_path);
     let platform = args
         .target
         .select(&lock, config.host().named_java_version())?;
@@ -126,6 +126,7 @@ pub(crate) fn run(args: &TreeArgs, session: &Session) -> Result<Report> {
     } else {
         Vec::new()
     };
+    crate::commands::util::not_written(written)?;
     Ok(Report::data(TreeReport {
         project: session.project_name(),
         platform: platform.platform.os_arch(),
@@ -335,8 +336,12 @@ fn render_tree(module: &ModuleTree, max_depth: Option<usize>) -> Vec<String> {
 struct Walk<'a> {
     tree: &'a TreeData,
     max_depth: Option<usize>,
-    path: HashSet<usize>,
-    expanded: HashMap<usize, usize>,
+    /// The active DFS path, indexed by package number. A flat vector avoids
+    /// hashing every edge while rendering a graph.
+    path: Vec<bool>,
+    /// The greatest remaining depth at which each package was expanded. An
+    /// `Option` keeps `usize::MAX` available for an unbounded walk.
+    expanded: Vec<Option<usize>>,
     lines: Vec<String>,
 }
 
@@ -352,8 +357,8 @@ impl<'a> Walk<'a> {
         Self {
             tree,
             max_depth,
-            path: HashSet::new(),
-            expanded: HashMap::new(),
+            path: vec![false; tree.nodes.len()],
+            expanded: vec![None; tree.nodes.len()],
             lines: Vec::new(),
         }
     }
@@ -361,7 +366,7 @@ impl<'a> Walk<'a> {
     /// What to do with `node` at `depth`, where the roots are at depth 1,
     /// and record an expansion.
     fn visit(&mut self, node: usize, depth: usize) -> Visit {
-        if self.path.contains(&node) {
+        if self.path[node] {
             return Visit::Cycle;
         }
         if self.tree.children[node].is_empty() {
@@ -370,17 +375,13 @@ impl<'a> Walk<'a> {
         let levels = self
             .max_depth
             .map_or(usize::MAX, |max| max.saturating_sub(depth));
-        if self
-            .expanded
-            .get(&node)
-            .is_some_and(|&shown| shown >= levels)
-        {
+        if self.expanded[node].is_some_and(|shown| shown >= levels) {
             return Visit::Repeated;
         }
         if levels == 0 {
             return Visit::Cut;
         }
-        self.expanded.insert(node, levels);
+        self.expanded[node] = Some(levels);
         Visit::Expand
     }
 
@@ -392,7 +393,7 @@ impl<'a> Walk<'a> {
             let Some((index, edge)) = top.edges.next() else {
                 let done = stack.pop().expect("a frame");
                 if done.expanded {
-                    self.path.remove(&done.node);
+                    self.path[done.node] = false;
                 }
                 continue;
             };
@@ -443,7 +444,7 @@ impl<'a> Walk<'a> {
         };
         let expanded = matches!(visit, Visit::Expand);
         let children: &'a [EdgeInfo] = if expanded {
-            self.path.insert(node);
+            self.path[node] = true;
             &tree.children[node]
         } else {
             &[]
@@ -476,7 +477,7 @@ impl<'a> Walk<'a> {
             }
             let done = stack.pop().expect("a frame");
             if done.expanded {
-                self.path.remove(&done.index);
+                self.path[done.index] = false;
             }
             match stack.last_mut() {
                 Some(parent) => parent.node.children.push(done.node),
@@ -493,7 +494,7 @@ impl<'a> Walk<'a> {
         let visit = self.visit(node, depth);
         let expanded = matches!(visit, Visit::Expand);
         let children: &'a [EdgeInfo] = if expanded {
-            self.path.insert(node);
+            self.path[node] = true;
             &tree.children[node]
         } else {
             &[]

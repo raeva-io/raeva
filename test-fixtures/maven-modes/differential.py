@@ -4,10 +4,11 @@ Each case is a dependency graph. The script writes its POMs, empty jars and
 version metadata into a scratch file:// repository, runs
 `mvn dependency:list` on the root with each distribution, and compares the
 resolved set with the case's `expect 3.9:` and `expect 3.10:` lines, or
-for a mode that names a release, such as 3.10.2, the `expect` line of the
-newest release of its line up to it (`expect 3.10.1:` before `expect
-3.10:`). The
-Rust tests in rv-resolver/src/solver/tests/modes.rs solve the same cases
+for a mode that names a release, such as 3.10.2 or 3.10.3, the `expect` line
+of the newest release of its line up to it (`expect 3.10.1:` before `expect
+3.10:`). A case can pin a release's changed result with an exact line such as
+`expect 3.10.3:`; this keeps Resolver 2.0.27 evidence separate from 3.10.2.
+The Rust tests in rv-resolver/src/solver/tests/modes.rs solve the same cases
 in each mode and compare with the same lines.
 
 Run from the repository root, with a JDK installed:
@@ -15,9 +16,10 @@ Run from the repository root, with a JDK installed:
     python3 -I test-fixtures/maven-modes/differential.py <scratch-directory> \\
         --maven 3.9=<apache-maven-3.9.x>/bin/mvn \\
         --maven 3.10=<apache-maven-3.10.x>/bin/mvn \\
+        [--maven 3.10.3=<apache-maven-3.10.3>/bin/mvn] \\
         [--maven 3.9-bf=<a 3.9.x mvn wrapper adding
                         -Daether.dependencyCollector.impl=bf>] \\
-        [--maven 3.10-df=<a 3.10.x mvn wrapper adding
+        [--maven 3.10.3-df=<a 3.10.3 mvn wrapper adding
                          -Daether.dependencyCollector.impl=df>] \\
         [--tail <local repository holding maven-dependency-plugin>] \\
         [--settings <settings.xml for plugin downloads>] [--case <name>] \\
@@ -42,6 +44,7 @@ Case syntax, one item per line (`#` starts a comment):
                                      collector, where it differs from 3.10)
     expect 3.10-df: <resolved set>   (Maven 3.10 with the depth-first
                                      collector, where it differs from 3.9)
+    expect 3.10.3-df: <resolved set> (depth-first starting with 3.10.3)
     raeva 3.9: <resolved set>        (what raeva's 3.9 mode resolves where it
                                      knowingly differs; this script skips it)
 
@@ -92,15 +95,24 @@ def parse_cases(text):
 
 
 def expected(expect, mode):
-    """The expectation for `mode`: a line, a release, or a line with a
-    collector."""
-    parts = mode.split("-")[0].split(".")
-    if len(parts) != 3 or not all(part.isdigit() for part in parts):
-        return expect.get(mode)
-    line, patch = ".".join(parts[:2]), int(parts[2])
-    releases = [key for key in expect if key.startswith(line + ".") and key[len(line) + 1:].isdigit()]
-    taken = [key for key in releases if int(key[len(line) + 1:]) <= patch]
-    return expect[max(taken, key=lambda key: int(key[len(line) + 1:]))] if taken else expect.get(line)
+    """Pick the latest applicable release, keeping collector overrides separate."""
+    release, _, collector = mode.partition("-")
+    major, minor, *patch = release.split(".")
+    line = f"{major}.{minor}"
+    override = {"3.9-bf": "3.10", "3.10-df": "3.9"}
+    selected = f"{line}-{collector}"
+    fallback = override.get(selected, line)
+    result = expect.get(selected, expect.get(fallback))
+    if len(patch) != 1 or not patch[0].isdigit():
+        return result
+    suffix = collector if selected in override else ""
+    latest = -1
+    for key, value in expect.items():
+        version, _, impl = key.partition("-")
+        prefix, _, number = version.rpartition(".")
+        if prefix == line and impl == suffix and number.isdigit() and latest < int(number) <= int(patch[0]):
+            latest, result = int(number), value
+    return result
 
 
 def ga(text):
@@ -298,10 +310,6 @@ def main():
             (run_dir / "pom.xml").write_text(root_pom(case, repo))
             got = run_maven(mvn, run_dir, args)
             want = expected(case["expect"], mode)
-            if mode == "3.9-bf" and want is None:
-                want = case["expect"].get("3.10")
-            if mode == "3.10-df" and want is None:
-                want = case["expect"].get("3.9")
             ok = want is not None and (got == want or (want.startswith("ERR") and got.startswith("ERR")))
             failures += not ok
             print(f"{'ok  ' if ok else 'FAIL'} {name} [{mode}] {got}" + ("" if ok else f"\n     expected {want}"))

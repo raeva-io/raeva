@@ -30,6 +30,7 @@ pub(crate) struct Launcher {
 }
 
 const WRAPPER: &str = "the Maven Wrapper in the project";
+const NAMED: &str = "[plugins] mvn in raeva.toml";
 
 /// [`Launcher`] for `config`'s project.
 ///
@@ -41,7 +42,7 @@ pub(crate) fn project_launcher(config: &Config) -> Result<Launcher> {
     let mvn = config.plugin_launcher();
     let program = rv_config::project_launcher(root, mvn)?;
     let chosen_by = match (mvn, program.is_absolute()) {
-        (Some(_), _) => "[plugins] mvn in raeva.toml",
+        (Some(_), _) => NAMED,
         (None, true) => WRAPPER,
         (None, false) => "mvn on PATH, as the project has no Maven Wrapper",
     };
@@ -80,6 +81,49 @@ pub(crate) struct SelectedDistribution {
     pub(crate) version: String,
     /// The `Maven home:` directory.
     pub(crate) home: PathBuf,
+    /// The JDK Maven runs on, when `--version` names it.
+    pub(crate) java: Option<LauncherJava>,
+}
+
+/// What the `conf/settings.xml` of `selected`'s Maven home sets beyond the
+/// stock file, which Maven reads as the global settings and raeva does not,
+/// as one clause naming the file; `None` for the stock file or none.
+pub(crate) fn global_settings_unread(selected: &SelectedDistribution) -> Option<String> {
+    let additions = rv_config::global_settings_additions(&selected.home);
+    (!additions.is_empty()).then(|| {
+        format!(
+            "{} sets {}, which Maven reads as the global settings and raeva does not",
+            selected.home.join("conf").join("settings.xml").display(),
+            crate::commands::util::join_and(additions)
+        )
+    })
+}
+
+/// Warns of what [`global_settings_unread`] finds, once a command chose the
+/// distribution.
+pub(crate) fn warn_of_global_settings(
+    selected: &SelectedDistribution,
+    output: &crate::output::Output,
+) {
+    if let Some(unread) = global_settings_unread(selected) {
+        output.warn(crate::output::Warning::new(
+            crate::output::WarningCode::GlobalSettingsUnread,
+            format!(
+                "{unread}: a build that depends on it may fail offline or resolve otherwise \
+                 than raeva.lock; move what the build needs to the settings.xml raeva reads, \
+                 or pass it with -s"
+            ),
+        ));
+    }
+}
+
+/// The JDK a launcher runs Maven on, as its `--version` names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LauncherJava {
+    /// Its `java.version`, such as `21.0.13`.
+    pub(crate) version: String,
+    /// Its home, the `runtime:` Maven prints.
+    pub(crate) home: Option<PathBuf>,
 }
 
 /// The distribution `launcher` starts, from `<launcher> --version` run in
@@ -165,29 +209,33 @@ pub(crate) async fn selected_distribution(
     };
     drop(log);
     if !output.status.success() {
-        let wrapper = match launcher.chosen_by {
-            WRAPPER => {
+        let wrapper = match launcher.chosen_by == WRAPPER
+            && download_failed(&output.stdout, &output.stderr)
+        {
+            true => {
                 "; the Maven Wrapper downloads its Maven on its first run, which needs the network"
             }
-            _ => "",
+            false => "",
         };
         let printed = printed(
             &launcher.shown,
             &output.stdout,
             &output.stderr,
-            &secret_variables(),
+            &withheld_values(),
         );
-        return Err(failed(match printed {
+        let why = match printed {
             None => format!(
                 "'--version' exited with {}; run '{} --version' in the project to see \
                  why{wrapper}",
-                output.status, launcher.shown
+                output.status,
+                crate::commands::util::shell_word(&launcher.shown)
             ),
             Some(printed) => format!(
                 "'--version' exited with {}{wrapper}. {printed}",
                 output.status
             ),
-        }));
+        };
+        return Err(failed(format!("{why}\n{}", java_found(config.host()))));
     }
     let text = String::from_utf8_lossy(&output.stdout);
     let (version, home) = parse_version_output(&text).ok_or_else(|| {
@@ -213,6 +261,159 @@ pub(crate) async fn selected_distribution(
         launcher,
         version,
         home: config.project_root.join(home),
+        java: launcher_java(&text),
+    })
+}
+
+/// The JDK of the `Java version: <version>, vendor: <vendor>, runtime:
+/// <home>` line of `--version`'s output `text`.
+fn launcher_java(text: &str) -> Option<LauncherJava> {
+    let plain = without_escapes(text);
+    let line = (plain.lines())
+        .find_map(|line| line.trim_end_matches('\r').strip_prefix("Java version: "))?;
+    let (version, rest) = line.split_once(", ").unwrap_or((line, ""));
+    let version = version.trim();
+    let plain_version = (version.bytes())
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'));
+    if version.is_empty() || !plain_version {
+        return None;
+    }
+    let home = (rest.split_once("runtime: "))
+        .map(|(_, home)| PathBuf::from(home.trim()))
+        .filter(|home| !home.as_os_str().is_empty());
+    Some(LauncherJava {
+        version: version.to_string(),
+        home,
+    })
+}
+
+/// The first `<jdk>` condition of `inputs`, with whether it held as
+/// recorded, that holds otherwise on the JDK `launcher` and as recorded on
+/// the JDK `raeva` reads.
+fn flipped_jdk_condition<'a>(
+    inputs: impl IntoIterator<Item = &'a rv_lock::AmbientInput>,
+    launcher: &str,
+    raeva: &str,
+) -> Option<(&'a str, bool)> {
+    (inputs.into_iter())
+        .filter_map(|input| match input {
+            rv_lock::AmbientInput::Condition {
+                condition: rv_lock::HostCondition::Jdk(spec),
+                holds,
+            } => Some((spec.as_str(), *holds)),
+            _ => None,
+        })
+        .find(|(spec, holds)| {
+            rv_maven_model::jdk_matches(spec, launcher) != *holds
+                && rv_maven_model::jdk_matches(spec, raeva) == *holds
+        })
+}
+
+/// The first `<jdk>` condition the dependency resolution of this machine's
+/// sections of `lock` read that holds otherwise on the JDK of `java` than
+/// raeva.lock records and than on the JDK raeva reads, with whether it held
+/// as recorded.
+pub(crate) fn launcher_flips_resolution(
+    config: &Config,
+    lock: &rv_lock::Lockfile,
+    java: &LauncherJava,
+) -> Option<(String, bool)> {
+    let here = rv_lock::Platform::current().ok()?.os_arch();
+    let reads = lock.target_reads();
+    let inputs = (lock.platforms.iter().zip(&reads))
+        .filter(|(entry, _)| entry.platform.os_arch() == here)
+        .flat_map(|(_, read)| &read.host_inputs);
+    let raeva_java = config.host().java_version();
+    let (spec, holds) = flipped_jdk_condition(inputs, &java.version, raeva_java)?;
+    Some((spec.to_string(), holds))
+}
+
+/// Where the launcher `shown` runs Maven on `java`, under which a `<jdk>`
+/// condition read by the plugin tables of `lock`, the section the build
+/// read, holds otherwise than raeva.lock records and than under the JDK
+/// raeva reads: the JDKs, the source of each, and the JDK to give raeva,
+/// for a build that missed plugin files offline.
+pub(crate) fn launcher_jdk_advice(
+    config: &Config,
+    lock: &rv_lock::Lockfile,
+    java: &LauncherJava,
+    shown: &str,
+) -> Option<String> {
+    let host = config.host();
+    let raeva_java = host.java_version();
+    let inputs = (lock.platforms.iter())
+        .flat_map(|entry| &entry.plugins)
+        .flat_map(|tables| &tables.host_inputs);
+    let (spec, holds) = flipped_jdk_condition(inputs, &java.version, raeva_java)?;
+    let source = match (host.named_java_version(), host.jdk_release()) {
+        (None, _) => "a stand-in, as raeva found no JDK",
+        (Some(_), None) => "JAVA_VERSION",
+        (Some(_), Some(_)) if host.launcher_variable("JAVA_HOME").is_some() => "JAVA_HOME",
+        (Some(_), Some(_)) => "java on PATH",
+    };
+    let home = (java.home.as_deref())
+        .map_or_else(|| "that JDK".to_string(), |home| home.display().to_string());
+    Some(format!(
+        "Maven runs on JDK {} ('{shown} --version'), where a plugin profile's <jdk>{spec}</jdk> \
+         {}, while raeva locked the plugins on JDK {raeva_java} ({source}), where it {}. Set \
+         JAVA_HOME to {home} where raeva runs, as the launcher does,",
+        java.version,
+        if holds { "does not hold" } else { "holds" },
+        if holds { "holds" } else { "does not" },
+    ))
+}
+
+/// The JDK a Maven launcher runs, as raeva finds it the way the launcher
+/// does: from `JAVA_HOME`, else from `java` on `PATH`, with the version its
+/// `release` file names.
+fn java_found(host: &rv_maven_model::HostSnapshot) -> String {
+    let jdk = (host.java_home())
+        .zip(
+            host.jdk_release()
+                .and_then(|release| release.version.as_deref()),
+        )
+        .map(|(home, version)| format!("the JDK {version} in {home}"));
+    let looked =
+        "raeva looks for the JDK as the launcher does, in JAVA_HOME, else from java on PATH";
+    match (
+        host.launcher_variable("JAVA_HOME")
+            .filter(|home| !home.is_empty()),
+        jdk,
+    ) {
+        (Some(home), Some(jdk)) => format!("{looked}: JAVA_HOME is {home}, {jdk}"),
+        (Some(home), None) => {
+            format!("{looked}: JAVA_HOME is {home}, where it finds no JDK with a release file")
+        }
+        (None, Some(jdk)) => format!("{looked}: JAVA_HOME is not set, and java on PATH is {jdk}"),
+        (None, None) => format!(
+            "{looked}: JAVA_HOME is not set, and it finds no java of a JDK with a release file \
+             on PATH"
+        ),
+    }
+}
+
+/// Whether a launcher's output says that a download or a connection
+/// failed, as the Maven Wrapper's output does: its scripts say what they
+/// failed to fetch or are downloading, its Windows script names the
+/// `DownloadFile` that threw, its jar and the Java downloader of its script
+/// throw a `java.net` exception, and curl and wget say why they failed.
+fn download_failed(stdout: &[u8], stderr: &[u8]) -> bool {
+    const SIGNS: [&str; 11] = [
+        "failed to fetch",
+        "downloadfile",
+        "downloading",
+        "java.net.",
+        "javax.net.ssl.",
+        "could not resolve host",
+        "unable to resolve host",
+        "name resolution",
+        "connection refused",
+        "network is unreachable",
+        "timed out",
+    ];
+    [stdout, stderr].iter().any(|stream| {
+        let text = String::from_utf8_lossy(stream).to_ascii_lowercase();
+        SIGNS.iter().any(|sign| text.contains(sign))
     })
 }
 
@@ -264,35 +465,40 @@ fn parse_version_output(text: &str) -> Option<(String, PathBuf)> {
     Some((version, home.filter(|home| !home.as_os_str().is_empty())?))
 }
 
-/// At most this many of a failed launcher's last lines are shown.
-const PRINTED_LINES: usize = 20;
-/// And at most this many bytes of them.
+/// At most this many bytes of a failed launcher's first line are shown.
 const PRINTED_BYTES: usize = 4096;
 
-/// The values of the variables through which the Maven Wrapper takes the
-/// credentials of its download.
-fn secret_variables() -> Vec<String> {
-    ["MVNW_USERNAME", "MVNW_PASSWORD"]
+/// The values a launcher's output may repeat that raeva does not print:
+/// the credentials the Maven Wrapper downloads with, and every other value
+/// of raeva's environment, which the launcher inherits and raeva cannot
+/// tell from a secret, of eight characters or more and naming no file.
+fn withheld_values() -> Vec<String> {
+    let wrapper = ["MVNW_USERNAME", "MVNW_PASSWORD"]
         .iter()
-        .filter_map(|name| std::env::var(name).ok())
+        .filter_map(|name| std::env::var(name).ok());
+    let other = (std::env::vars_os())
+        .filter_map(|(_, value)| value.into_string().ok())
+        .filter(|value| value.len() >= 8 && !Path::new(value).exists());
+    let mut values: Vec<String> = wrapper
+        .chain(other)
         .filter(|value| !value.is_empty())
-        .collect()
+        .collect();
+    // A value inside a longer one is withheld with it.
+    values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    values
 }
 
-/// What the launcher `who` printed when it failed, its stdout and then its stderr,
-/// where its own failure usually is: the last [`PRINTED_LINES`] lines and
-/// [`PRINTED_BYTES`] bytes, without escape sequences, a URL's credentials
-/// or the values of `secrets`, each line marked as the launcher's. None
-/// where it printed nothing.
+/// What the launcher `who` printed when it failed: the first line of its
+/// stderr, where its own failure usually is, else of its stdout, at most
+/// [`PRINTED_BYTES`] bytes of it, without escape sequences, a URL's
+/// credentials or the values of `secrets`, marked as the launcher's. The
+/// other lines may repeat what the launcher was given, an environment
+/// value included, so where there are any, the command that shows them is
+/// named. None where it printed nothing.
 fn printed(who: &str, stdout: &[u8], stderr: &[u8], secrets: &[String]) -> Option<String> {
     let mut lines: Vec<String> = Vec::new();
-    for stream in [stdout, stderr] {
+    for stream in [stderr, stdout] {
         let text = without_escapes(&String::from_utf8_lossy(stream));
-        let mut text = rv_config::redact_urls_in(&text).into_owned();
-        for secret in secrets {
-            text = text.replace(secret.as_str(), "***");
-        }
-        let text = crate::output::secrets::redact_secrets(&text).into_owned();
         lines.extend(
             (text.lines())
                 .map(|line| line.trim_end().replace(|c: char| c.is_control(), " "))
@@ -300,31 +506,28 @@ fn printed(who: &str, stdout: &[u8], stderr: &[u8], secrets: &[String]) -> Optio
         );
     }
     let total = lines.len();
-    let mut shown: Vec<String> = Vec::new();
-    let mut bytes = 0;
-    for line in lines.iter().rev().take(PRINTED_LINES) {
-        let room = PRINTED_BYTES - bytes;
-        if line.len() > room {
-            if shown.is_empty() {
-                let mut start = line.len() - room;
-                while !line.is_char_boundary(start) {
-                    start += 1;
-                }
-                shown.push(format!("...{}", &line[start..]));
-            }
-            break;
-        }
-        bytes += line.len();
-        shown.push(line.clone());
+    let mut line = rv_config::redact_urls_in(lines.first()?).into_owned();
+    for secret in secrets {
+        line = line.replace(secret.as_str(), "***");
     }
-    shown.reverse();
-    let heading = match (shown.len(), total) {
-        (0, _) => return None,
-        (n, total) if n == total => format!("{who} printed:"),
-        (n, total) => format!("The last {n} of the {total} lines {who} printed:"),
+    let mut line = crate::output::secrets::redact_secrets(&line).into_owned();
+    if line.len() > PRINTED_BYTES {
+        let mut end = PRINTED_BYTES;
+        while !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        line.truncate(end);
+        line.push_str("...");
+    }
+    let heading = match total {
+        1 => format!("{who} printed"),
+        total => format!(
+            "The first of the {total} lines {who} printed (run '{} --version' in the project \
+             to see them all)",
+            crate::commands::util::shell_word(who)
+        ),
     };
-    let body: String = shown.iter().map(|line| format!("\n  | {line}")).collect();
-    Some(format!("{heading}{body}"))
+    Some(format!("{heading}:\n  | {line}"))
 }
 
 /// `text` without ANSI escape sequences, which `-Dstyle.color=always` in
@@ -371,50 +574,60 @@ fn without_escapes(text: &str) -> String {
 /// another release than `--version` reports.
 pub(crate) fn lock_maven_value(distribution: &SelectedDistribution) -> Result<String> {
     let launcher = &distribution.launcher;
-    let refused = |why: String| {
-        CliError::Config(rv_config::ConfigError::Invalid {
-            origin: rv_config::ConfigOrigin::ProjectConfig(PathBuf::from("raeva.toml")),
-            message: format!(
-                "{} ({}) runs Maven {} from {}, {why}",
-                launcher.shown,
-                launcher.chosen_by,
-                distribution.version,
-                distribution.home.display()
+    let runs = format!(
+        "{} ({}) runs Maven {} from {}",
+        launcher.shown,
+        launcher.chosen_by,
+        distribution.version,
+        distribution.home.display()
+    );
+    let newest = MavenMode::Maven39.version();
+    let unlockable = |why: String| CliError::UnlockableMaven {
+        message: format!("{runs}, which raeva cannot lock the build for: {why}"),
+        hint: match launcher.chosen_by {
+            NAMED => format!(
+                "Have {} run Maven {newest} or another release raeva locks the build for, then \
+                 run this again",
+                launcher.shown
             ),
-        })
+            _ => format!(
+                "Run '{}', which writes a Maven Wrapper that runs Maven {newest} into the \
+                 project, then run this again",
+                crate::output::in_project_dir(&format!(
+                    "{}{} wrapper:wrapper -Dmaven={newest}",
+                    match launcher_command(&launcher.program).as_std().get_program() {
+                        program if program == launcher.program => "",
+                        _ => "sh ",
+                    },
+                    crate::commands::util::shell_word(&launcher.shown)
+                ))
+            ),
+        },
     };
     if MavenMode::of_exact_release(&distribution.version).is_none() {
-        return Err(refused(format!(
-            "which raeva cannot lock the build for: it locks the builds of Maven 3.9.x and 3.10.x \
-             releases; to lock this build, have {} run one of them (for the Maven Wrapper, the \
-             version distributionUrl names in .mvn/wrapper/maven-wrapper.properties) and run this \
-             again",
-            launcher.shown
-        )));
+        return Err(unlockable(
+            "it locks the builds of Maven 3.9.x and 3.10.x releases".to_string(),
+        ));
     }
-    let unlockable = rv_maven_model::MavenRelease::of_version(&distribution.version)
+    let unlockable_build = rv_maven_model::MavenRelease::of_version(&distribution.version)
         .and_then(|release| release.unlockable_build());
-    if let Some(why) = unlockable {
-        return Err(refused(format!(
-            "which raeva cannot lock the build for: {why}; have {} run 3.9.1 or later and run \
-             this again",
-            launcher.shown
-        )));
+    if let Some(why) = unlockable_build {
+        return Err(unlockable(why));
     }
     match rv_config::maven_home_jars(&distribution.home) {
         Ok((version, _, _)) if version == distribution.version => Ok(version),
-        Ok((version, _, _)) => Err(refused(format!(
-            "but that home holds the jars of Maven {version}, so raeva cannot tell which Maven \
-             builds"
+        Ok((version, _, _)) => Err(CliError::Launcher(format!(
+            "{runs}, but that home holds the jars of Maven {version}, so raeva cannot tell which \
+             Maven builds"
         ))),
         Err(error) => {
             let reason = match error {
                 rv_config::LauncherMavenError::Unreadable { reason, .. } => reason,
                 other => other.to_string(),
             };
-            Err(refused(format!(
-                "which raeva cannot lock the build for: {reason}; it locks the builds of Maven \
-                 3.9.x and 3.10.x releases"
+            Err(CliError::Launcher(format!(
+                "{runs}, which raeva cannot lock the build for: {reason}; it locks the builds of \
+                 Maven 3.9.x and 3.10.x releases"
             )))
         }
     }
@@ -548,22 +761,20 @@ mod tests {
         assert_eq!(
             shown(
                 "\u{1b}[1mDownloading\u{1b}[m\n",
-                "Error: https://user:pw@repo.example/maven.zip: 429\npass s3cret\n"
+                "Error: https://user:pw@repo.example/maven.zip: s3cret\nbuild.label=echoed\n"
             )
             .unwrap(),
-            "./mvnw printed:\n  | Downloading\n  | Error: https://repo.example/maven.zip: 429\n  | pass ***"
+            "The first of the 3 lines ./mvnw printed (run './mvnw --version' in the project to \
+             see them all):\n  | Error: https://repo.example/maven.zip: ***"
         );
-        let many: String = (1..=50).map(|n| format!("line {n}\n")).collect();
-        let last = shown(&many, "").unwrap();
-        assert!(
-            last.starts_with("The last 20 of the 50 lines ./mvnw printed:\n  | line 31\n"),
-            "{last}"
+        assert_eq!(
+            shown("\u{1b}[1mDownloading\u{1b}[m\n", "").unwrap(),
+            "./mvnw printed:\n  | Downloading"
         );
-        assert!(last.ends_with("  | line 50"), "{last}");
-        let long = format!("{}end\n", "x".repeat(10_000));
+        let long = format!("x{}end\n", "y".repeat(10_000));
         let cut = shown(&long, "").unwrap();
         assert!(
-            cut.len() < PRINTED_BYTES + 100 && cut.ends_with("xend"),
+            cut.len() < PRINTED_BYTES + 100 && cut.ends_with("yyy...") && cut.contains("| xyy"),
             "{cut}"
         );
     }
@@ -587,6 +798,57 @@ mod tests {
         assert_eq!(
             parse_version_output("Apache Maven 3;rm\nMaven home: /m\n"),
             None
+        );
+    }
+
+    #[test]
+    fn reads_the_jdk_maven_runs_on() {
+        let text = "Apache Maven 3.9.16 (abc)\nMaven home: /m\nJava version: 21.0.13.1, vendor: \
+                    Arch Linux, runtime: /usr/lib/jvm/java-21-openjdk\r\nDefault locale: en\n";
+        assert_eq!(
+            super::launcher_java(text),
+            Some(super::LauncherJava {
+                version: "21.0.13.1".to_string(),
+                home: Some(PathBuf::from("/usr/lib/jvm/java-21-openjdk")),
+            })
+        );
+        assert_eq!(
+            super::launcher_java("Java version: 17\n").map(|java| java.version),
+            Some("17".to_string())
+        );
+        assert_eq!(super::launcher_java("Java version: 17;rm -rf\n"), None);
+        assert_eq!(super::launcher_java("Apache Maven 3.9.16\n"), None);
+    }
+
+    /// Only a `<jdk>` condition the launcher's JDK answers otherwise than
+    /// the lock records, and raeva's JDK as it records, is the launcher's.
+    #[test]
+    fn a_jdk_condition_the_launcher_flips_is_found() {
+        let condition = |spec: &str, holds| rv_lock::AmbientInput::Condition {
+            condition: rv_lock::HostCondition::Jdk(spec.to_string()),
+            holds,
+        };
+        let inputs = [
+            rv_lock::AmbientInput::UserProperty("java.version".to_string()),
+            condition("[21,)", false),
+        ];
+        assert_eq!(
+            super::flipped_jdk_condition(&inputs, "21.0.13", "17.0.2"),
+            Some(("[21,)", false))
+        );
+        assert_eq!(
+            super::flipped_jdk_condition(&inputs, "17.0.9", "17.0.2"),
+            None
+        );
+        // raeva's JDK answers it as the launcher's does: a sync here locks it.
+        assert_eq!(
+            super::flipped_jdk_condition(&inputs, "21.0.13", "21.0.1"),
+            None
+        );
+        let held = [condition("1.8", true)];
+        assert_eq!(
+            super::flipped_jdk_condition(&held, "21", "1.8.0_402"),
+            Some(("1.8", true))
         );
     }
 

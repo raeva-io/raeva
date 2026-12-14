@@ -1,8 +1,12 @@
+pub(crate) mod cloud;
 pub(crate) mod doctor;
 pub(crate) mod export_checksums;
 pub(crate) mod export_m2;
+mod inventory;
 pub(crate) mod lock_adapter;
+mod lock_check_versions;
 pub(crate) mod lock_diff;
+mod lock_find;
 pub(crate) mod lock_inputs;
 pub(crate) mod lock_push;
 pub(crate) mod lock_verify;
@@ -33,7 +37,6 @@ pub(crate) use tree::TreeArgs;
 pub(crate) use vuln::VulnArgs;
 pub(crate) use why::WhyArgs;
 
-pub(crate) use lock_inputs::read_fresh_lockfile;
 pub(crate) use util::{
     SUPPORTED_PLATFORMS, parse_platform, parse_scope, path_to_forward_slashes,
     project_declared_repositories, read_lockfile, select_platform, write_atomic,

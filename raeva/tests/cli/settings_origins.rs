@@ -345,27 +345,32 @@ fn an_entry_that_says_nowhere_fails_the_load() {
     for (file, entry, says) in [
         (
             "config.toml",
-            "[[auth]]\ntoken = \"t\"\n",
+            "[[auth]]\ntoken = \"tok-zq\"\n",
             "neither an id nor urls",
         ),
         (
             "raeva.toml",
-            "[[auth]]\ntoken = \"t\"\n",
+            "[[auth]]\ntoken = \"tok-zq\"\n",
             "neither an id nor urls",
         ),
         (
             "config.toml",
-            "[[auth]]\ntoken = \"t\"\nurls = [\"https://nexus.example/${p}/\"]\n",
+            "[[auth]]\ntoken = \"tok-zq\"\nurls = [\"https://nexus.example/${p}/\"]\n",
             "is not an http or https URL",
         ),
         (
             "config.toml",
-            "[[auth]]\ntoken = \"t\"\nurls = [\"https://u:p@nexus.example/maven/\"]\n",
+            "[[auth]]\ntoken = \"tok-zq\"\nurls = [\"https://u:p@nexus.example/maven/\"]\n",
             "username or password",
         ),
         (
             "config.toml",
-            "[[auth]]\ntoken = \"t\"\nurls = [\"https://nexus.example/maven/?a=b\"]\n",
+            "[[auth]]\ntoken = \"tok-zq\"\nurls = [\"https://nexus.example/maven/?a=b\"]\n",
+            "has a query or fragment",
+        ),
+        (
+            "raeva.toml",
+            "[[auth]]\ntoken = \"zqTOKEN7741zq\"\nurls = [\"https://nexus.example/zqTOKEN7741zq/?a=b\"]\n",
             "has a query or fragment",
         ),
     ] {
@@ -380,6 +385,9 @@ fn an_entry_that_says_nowhere_fails_the_load() {
         assert_status(&output, 3, entry);
         let stderr = stderr(&output);
         assert!(stderr.contains(says), "{entry}: {stderr}");
-        assert!(!stderr.contains("u:p@"), "{stderr}");
+        assert!(
+            !stderr.contains("u:p@") && !stderr.contains("zqTOKEN7741zq"),
+            "{stderr}"
+        );
     }
 }

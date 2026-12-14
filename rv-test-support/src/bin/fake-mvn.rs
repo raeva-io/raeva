@@ -54,10 +54,16 @@ fn run(config: &Config, dir: &Path, args: &[OsString]) -> i32 {
         {
             fs::write(dir.join(file), text).unwrap();
         }
-        let report = format!(
+        let mut report = format!(
             "Apache Maven {version} (fake)\nMaven home: {}\n",
             dir.join(format!("maven {version}")).display()
         );
+        if let Some(java) = &config.java {
+            report.push_str(&format!(
+                "Java version: {java}, vendor: Fake, runtime: {}\n",
+                dir.join(format!("jdk {java}")).display()
+            ));
+        }
         // As Maven 3.9.12 does, to the `-l` file of the command line, else
         // of `.mvn/maven.config`.
         match log_file(&args[1..]) {
@@ -314,14 +320,20 @@ fn on_terminate(term: PathBuf) {
         .build()
         .unwrap();
     // Registered before the files that tell the test Maven started.
-    let mut terminate = {
+    let (mut terminate, mut hangup) = {
         let _entered = runtime.enter();
-        signal(SignalKind::terminate()).unwrap()
+        let terminate = signal(SignalKind::terminate()).unwrap();
+        (terminate, signal(SignalKind::hangup()).unwrap())
     };
     std::thread::spawn(move || {
-        runtime.block_on(terminate.recv());
-        fs::write(term, "term\n").unwrap();
-        std::process::exit(143);
+        let (got, code) = runtime.block_on(async {
+            tokio::select! {
+                _ = terminate.recv() => ("term", 143),
+                _ = hangup.recv() => ("hup", 129),
+            }
+        });
+        fs::write(term.with_extension(got), format!("{got}\n")).unwrap();
+        std::process::exit(code);
     });
 }
 

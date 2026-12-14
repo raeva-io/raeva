@@ -10,7 +10,7 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use rv_config::Config;
 use url::Url;
 
-use crate::error::{RedirectRejectionKind, Result};
+use crate::error::{RedirectRejectionKind, RepoError, Result};
 use crate::proxy::ProxySet;
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -18,13 +18,22 @@ use crate::proxy::ProxySet;
 pub(super) struct RedirectPolicyError {
     pub(super) kind: RedirectRejectionKind,
     pub(super) details: String,
+    /// The origin of the redirect refused, `None` for a connection the
+    /// address screen refused.
+    pub(super) target: Option<String>,
 }
 
+/// Refuse the redirect to `target`.
 fn reject(
     kind: RedirectRejectionKind,
+    target: &Url,
     details: String,
 ) -> std::result::Result<(), RedirectPolicyError> {
-    Err(RedirectPolicyError { kind, details })
+    Err(RedirectPolicyError {
+        kind,
+        details,
+        target: target.origin().is_tuple().then(|| shown_target(target)),
+    })
 }
 
 /// The address an IP-literal host names. Literals never reach a resolver,
@@ -289,6 +298,7 @@ impl RedirectGuard {
         if previous.len() > MAX_REDIRECT_HOPS {
             return reject(
                 Kind::ChainLimit,
+                target,
                 format!(
                     "redirect chain followed {MAX_REDIRECT_HOPS} redirects before {}",
                     shown_target(target)
@@ -298,6 +308,7 @@ impl RedirectGuard {
         let Some(issuer) = previous.last() else {
             return reject(
                 Kind::OriginNotConfigured,
+                target,
                 format!(
                     "redirect to {} has no issuing request origin",
                     shown_target(target)
@@ -313,6 +324,7 @@ impl RedirectGuard {
         if !self.origins.contains(&start) && self.root_issuer.as_ref() != Some(&start) {
             return reject(
                 Kind::OriginNotConfigured,
+                target,
                 format!(
                     "redirect issuer {start} is not a configured repository, mirror or root-model \
                      repository"
@@ -323,6 +335,7 @@ impl RedirectGuard {
         if issuer.scheme() != "https" {
             return reject(
                 Kind::InsecureOrigin,
+                target,
                 format!(
                     "plain-http trusted origin {} may redirect only within its own origin, not \
                      to {}; configure the repository or a mirror with the URL it redirects to",
@@ -334,6 +347,7 @@ impl RedirectGuard {
         if target.scheme() != "https" {
             return reject(
                 Kind::HttpsDowngrade,
+                target,
                 format!(
                     "redirect from {} to {} would downgrade transport",
                     issuer_origin,
@@ -354,12 +368,13 @@ impl RedirectGuard {
         let Some(host) = target.host() else {
             return reject(
                 RedirectRejectionKind::NonGlobalTarget,
+                target,
                 format!("redirect target of scheme {} has no host", target.scheme()),
             );
         };
         let url::Host::Domain(domain) = host else {
             return match non_global_literal_target(target, &self.origins) {
-                Some(details) => reject(RedirectRejectionKind::NonGlobalTarget, details),
+                Some(details) => reject(RedirectRejectionKind::NonGlobalTarget, target, details),
                 None => Ok(()),
             };
         };
@@ -376,6 +391,7 @@ impl RedirectGuard {
             }
             return reject(
                 RedirectRejectionKind::ProxiedTargetNotConfigured,
+                target,
                 format!(
                     "a proxy would resolve and connect to {} on raeva's behalf, so {issuer_origin} \
                      may redirect only to a configured repository or mirror origin. To follow \
@@ -396,6 +412,7 @@ impl RedirectGuard {
         if self.exempt_hosts.contains(domain) {
             return reject(
                 RedirectRejectionKind::ExemptHostOriginMismatch,
+                target,
                 format!(
                     "{} is exempt from the address screen because it is configured, but {} is \
                      not a configured origin",
@@ -503,10 +520,11 @@ pub(super) fn screen_resolved_addrs(
         .iter()
         .find(|addr| !exempt && !is_globally_routable(addr.ip()))
     {
-        reject(
-            RedirectRejectionKind::NonGlobalTarget,
-            format!("{} resolves to non-global address {}", host, blocked.ip()),
-        )?;
+        return Err(RedirectPolicyError {
+            kind: RedirectRejectionKind::NonGlobalTarget,
+            details: format!("{} resolves to non-global address {}", host, blocked.ip()),
+            target: None,
+        });
     }
     Ok(addrs)
 }
@@ -620,10 +638,12 @@ pub(super) fn embedded_ipv4(addr: Ipv6Addr) -> Option<Ipv4Addr> {
 }
 
 /// The rule a request broke, when the address screen refused its host.
-pub(crate) fn redirect_rejection_from_reqwest(
-    error: &reqwest::Error,
-) -> Option<(RedirectRejectionKind, String)> {
+pub(crate) fn redirect_rejection_from_reqwest(error: &reqwest::Error) -> Option<RepoError> {
     std::iter::successors(error.source(), |&current| current.source())
         .find_map(|current| current.downcast_ref::<RedirectPolicyError>())
-        .map(|policy_error| (policy_error.kind, policy_error.details.clone()))
+        .map(|policy_error| RepoError::RedirectRejected {
+            kind: policy_error.kind,
+            details: policy_error.details.clone(),
+            target: policy_error.target.clone(),
+        })
 }

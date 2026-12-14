@@ -1,0 +1,15 @@
+{
+  "exit_code": 3,
+  "stdout": {
+    "code": "PROJECT_FILE_MISSING",
+    "data": {
+      "warnings": []
+    },
+    "error": "project file not found: <tmp>/project/pom.xml",
+    "exit_code": 3,
+    "hints": [
+      "Run raeva in the directory of the root pom.xml, or name that directory with -C <dir>"
+    ],
+    "success": false
+  }
+}

@@ -420,6 +420,9 @@ pub enum RepoError {
         /// The hop or host refused. URLs in it are redacted; origins appear
         /// as scheme, host and port only.
         details: String,
+        /// The origin of the redirect refused, as scheme, host and port;
+        /// `None` for a connection the address screen refused.
+        target: Option<String>,
     },
 }
 
@@ -512,12 +515,20 @@ pub enum IntegritySource {
     Header,
     /// The pin raeva.lock records.
     LockPin,
+    /// The repository's `.sha1` sidecar, which decided because the
+    /// repository did not answer a request for the file's `.sha256`.
+    Sha1WithoutSha256,
 }
 
 impl IntegritySource {
     fn describe(self, expected: &Digest) -> String {
         match self {
             Self::Sidecar => format!("the repository's .{} file", expected.algorithm().as_str()),
+            Self::Sha1WithoutSha256 => format!(
+                "the repository's .{} file; the repository did not answer a request for its \
+                 .sha256 file",
+                expected.algorithm().as_str()
+            ),
             Self::Header => "the checksum header the repository sent".to_string(),
             Self::LockPin => "the raeva.lock pin".to_string(),
         }
@@ -555,12 +566,14 @@ impl Served {
     }
 }
 
-/// What a [`RepoError::NotFound`] names, and whether a remote repository
-/// filter, not the repository, answered that it is missing.
+/// What a [`RepoError::NotFound`] names, whether a remote repository
+/// filter, not the repository, answered that it is missing, and whether
+/// the answer is a 404 an earlier run met and the metadata cache kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Missing {
     what: String,
     filtered: bool,
+    kept: bool,
 }
 
 impl Missing {
@@ -569,6 +582,17 @@ impl Missing {
         Self {
             what,
             filtered: true,
+            kept: false,
+        }
+    }
+
+    /// The 404 an earlier run met for `what`, which this one did not ask
+    /// for again.
+    pub(crate) fn kept(what: String) -> Self {
+        Self {
+            what,
+            filtered: false,
+            kept: true,
         }
     }
 }
@@ -578,6 +602,7 @@ impl From<String> for Missing {
         Self {
             what,
             filtered: false,
+            kept: false,
         }
     }
 }
@@ -599,6 +624,12 @@ impl RepoError {
     /// repository, which then counts as not having the file.
     pub fn is_filtered(&self) -> bool {
         matches!(self.cause(), RepoError::NotFound(missing) if missing.filtered)
+    }
+
+    /// Whether this is a 404 an earlier run met and the metadata cache
+    /// kept, which this run did not ask the repository for again.
+    pub fn is_kept_miss(&self) -> bool {
+        matches!(self.cause(), RepoError::NotFound(missing) if missing.kept)
     }
 
     /// The failure without the [`RepoError::Retried`] count around it.
@@ -888,10 +919,10 @@ mod tests {
             (RepoError::NonGlobalAddress { url: url(), addr: std::net::IpAddr::from([10, 0, 0, 5]) }, C::Other, false, true, ""),
             (RepoError::ProxiedUntrustedHost(url()), C::Other, false, true, "NO_PROXY"),
             (RepoError::Internal("task panicked".to_string()), C::Internal, false, false, "internal"),
-            (RepoError::RedirectRejected { kind: RedirectRejectionKind::NonGlobalTarget, details: "nexus.internal".to_string() },
+            (RepoError::RedirectRejected { kind: RedirectRejectionKind::NonGlobalTarget, details: "nexus.internal".to_string(), target: None },
                 C::Other, false, true, ""),
-            (RepoError::RedirectRejected { kind: RedirectRejectionKind::ChainLimit, details: url() }, C::Other, false, true, ""),
-            (RepoError::RedirectRejected { kind: RedirectRejectionKind::HttpsDowngrade, details: url() }, C::Other, false, false, ""),
+            (RepoError::RedirectRejected { kind: RedirectRejectionKind::ChainLimit, details: url(), target: None }, C::Other, false, true, ""),
+            (RepoError::RedirectRejected { kind: RedirectRejectionKind::HttpsDowngrade, details: url(), target: None }, C::Other, false, false, ""),
             (snapshots, C::Config, false, false, "1.0-SNAPSHOT"),
         ];
         for (err, class, transient, moves_on, says) in cases {

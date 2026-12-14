@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use tempfile::{NamedTempFile, PathPersistError, TempPath};
+use tempfile::{PathPersistError, TempPath};
 
 use crate::durability::Durability;
 use crate::error::{IoResultExt, LockHolder, Result, StoreError};
@@ -47,6 +47,11 @@ pub(crate) const INDEX: sqlite::Spec = sqlite::Spec {
 };
 /// Files in `tmp/` older than this are removed when a store opens.
 const STALE_TEMP_AGE: Duration = Duration::from_secs(24 * 3600);
+
+/// The age from which a temp file of the store's own that no writer holds
+/// locked is a dead writer's: it covers the moment between the file's
+/// creation and its lock, and between the two locks a staged file takes.
+const UNHELD_TEMP_AGE: Duration = Duration::from_secs(2);
 /// How long a writer waits for the store lock before giving up.
 const LOCK_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -78,15 +83,23 @@ fn sweep_stale(dir: &Path) {
         if file_type.is_dir() {
             sweep_stale(&path);
             let _ = fs::remove_dir(&path);
-        } else if file_type.is_file()
-            && entry
-                .metadata()
-                .and_then(|meta| meta.modified())
-                .ok()
-                .and_then(|modified| modified.elapsed().ok())
-                .is_some_and(|age| age > STALE_TEMP_AGE)
-        {
-            let _ = fs::remove_file(&path);
+        } else if file_type.is_file() {
+            let modified = entry.metadata().and_then(|meta| meta.modified()).ok();
+            // A time ahead of the clock, which no age reaches, counts as old.
+            let older = |limit: Duration| {
+                modified.is_some_and(|modified| !modified.elapsed().is_ok_and(|age| age <= limit))
+            };
+            // A temp file of the store's own goes once its writer is gone,
+            // such as one killed mid-download, and stays while it lives,
+            // however long a download takes. Another file, or one whose
+            // lock cannot be checked, goes a day after its last write.
+            let stale = match rv_fs::unheld_temp_file(&path) {
+                Some(unheld) => unheld && older(UNHELD_TEMP_AGE),
+                None => older(STALE_TEMP_AGE),
+            };
+            if stale {
+                let _ = fs::remove_file(&path);
+            }
         }
     }
 }
@@ -229,7 +242,7 @@ fn exclusive_rename(temp: TempPath, target: &Path) -> std::result::Result<(), Pa
 
 #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
 fn exclusive_rename(temp: TempPath, target: &Path) -> std::result::Result<(), PathPersistError> {
-    temp.persist_noclobber(target)
+    temp.persist_noclobber(rv_fs::long_path(target))
 }
 
 /// `temp` at `target` unless an entry is there. A file system with neither
@@ -253,7 +266,9 @@ fn persist_unless_there(
             error: std::io::ErrorKind::AlreadyExists.into(),
             path: temp,
         }),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => temp.persist(target),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            temp.persist(rv_fs::long_path(target))
+        }
         Err(error) => Err(PathPersistError { error, path: temp }),
     }
 }
@@ -310,23 +325,46 @@ fn persist_blob(temp: TempPath, target: &Path, id: &BlobId, exclusive: Exclusive
 /// Publish the staged file `temp` as blob `id` of the store at `root` and
 /// queue it for the next sync. Returns the sync ticket and whether this call
 /// published the file.
-pub(crate) fn publish_blob(root: &Path, temp: TempPath, id: &BlobId) -> Result<(u64, bool)> {
+/// A blob file staged in the store's `tmp/`, with the open file that holds
+/// it locked until it is published: the sweep of `tmp/`, which the store
+/// lock keeps from running while a blob is published, knows by the lock
+/// that its writer lives.
+#[derive(Debug)]
+pub(crate) struct TempBlob {
+    pub(crate) path: TempPath,
+    pub(crate) held: File,
+}
+
+impl TempBlob {
+    /// A new file in `tmp_dir`, held.
+    pub(crate) fn new_in(tmp_dir: &Path) -> Result<Self> {
+        let (held, path) = rv_fs::temp_file_in(tmp_dir, rv_fs::NewFileAccess::Private)
+            .io_context(|| "failed to create temp file".to_string())?
+            .into_parts();
+        Ok(Self { path, held })
+    }
+}
+
+pub(crate) fn publish_blob(root: &Path, temp: TempBlob, id: &BlobId) -> Result<(u64, bool)> {
     publish_blob_with(root, temp, id, exclusive_rename)
 }
 
 fn publish_blob_with(
     root: &Path,
-    temp: TempPath,
+    temp: TempBlob,
     id: &BlobId,
     exclusive: Exclusive,
 ) -> Result<(u64, bool)> {
     let target = root.join(paths::blob_path(id));
+    let TempBlob { path, held } = temp;
     let created = {
         let _lock = StoreLock::acquire(root)?;
+        // Closed before it is renamed, which Windows needs.
+        drop(held);
         let parent = target.parent().expect("a blob path has a parent");
         fs::create_dir_all(parent)
             .io_context(|| format!("failed to create blob directory {}", parent.display()))?;
-        persist_blob(temp, &target, id, exclusive)?
+        persist_blob(path, &target, id, exclusive)?
     };
     let durability = &root_shared(root).durability;
     let ticket = durability.register(&paths::blob_root(root), &target, created)?;
@@ -620,13 +658,13 @@ impl Store {
         let tmp_dir = self.root.join(TMP_DIR);
         fs::create_dir_all(&tmp_dir)
             .io_context(|| format!("failed to create temp directory {}", tmp_dir.display()))?;
-        let mut temp = NamedTempFile::new_in(&tmp_dir)
-            .io_context(|| "failed to create temp file".to_string())?;
-        temp.write_all(bytes)
+        let mut temp = TempBlob::new_in(&tmp_dir)?;
+        temp.held
+            .write_all(bytes)
             .io_context(|| "failed to write blob content".to_string())?;
-        sync_before_publish(temp.as_file())?;
-        set_blob_readonly(temp.path());
-        publish_blob(&self.root, temp.into_temp_path(), &id)?;
+        sync_before_publish(&temp.held)?;
+        set_blob_readonly(&temp.path);
+        publish_blob(&self.root, temp, &id)?;
         Ok(id)
     }
 
@@ -819,6 +857,35 @@ impl Store {
         let (key, id) = (key.clone(), id.clone());
         blocking(&self.hold, move || {
             pool.run(|conn| index::served_by(conn, &key, &id))
+        })
+        .await
+    }
+
+    /// For each `(key, id)`, returns the routes that served the blob when its
+    /// regular file is present, or `None` when the file is absent. All rows
+    /// share one blocking task and SQLite connection. This keeps bulk frozen
+    /// checks from scheduling one task and connection checkout per file while
+    /// retaining the same stat-then-index ordering as [`Self::served_by`].
+    pub async fn existing_served_by(
+        &self,
+        rows: Vec<(ArtifactCoord, BlobId)>,
+    ) -> Result<Vec<Option<Vec<ServedRoute>>>> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pool = self.pool.clone();
+        let root = self.root.clone();
+        blocking(&self.hold, move || {
+            pool.run(|conn| {
+                rows.iter()
+                    .map(|(key, id)| {
+                        let path = root.join(paths::blob_path(id));
+                        is_regular_file(&path)
+                            .then(|| index::served_by(conn, key, id))
+                            .transpose()
+                    })
+                    .collect()
+            })
         })
         .await
     }
@@ -1230,6 +1297,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn existing_served_by_keeps_input_order_and_marks_missing_files() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let present = store.put_bytes(b"present").await.unwrap();
+        let missing = BlobId::from_bytes(b"missing");
+        let key = coord("bulk", None);
+        store
+            .record_origins(vec![(
+                key.clone(),
+                present.clone(),
+                crate::Origin {
+                    repo_url: "https://repo.example/".into(),
+                    endpoint_url: "https://repo.example/".into(),
+                    endpoint_id: "repo".into(),
+                    checksum_verified: true,
+                    served: true,
+                },
+            )])
+            .await
+            .unwrap();
+
+        let found = store
+            .existing_served_by(vec![(key.clone(), missing), (key, present)])
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 2);
+        assert!(found[0].is_none());
+        assert_eq!(found[1].as_ref().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn artifact_evidence_requires_the_declared_repository_serving_endpoint_and_id() {
         let dir = tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
@@ -1620,9 +1718,53 @@ mod tests {
             .unwrap();
         let fresh = root.join(TMP_DIR).join("fresh.tmp");
         std::fs::write(&fresh, b"x").unwrap();
+        let ahead = root.join(TMP_DIR).join("ahead.tmp");
+        std::fs::write(&ahead, b"x").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&ahead)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(72 * 3600))
+            .unwrap();
         Store::open(&root).unwrap();
         assert!(!stale.exists() && !stale.parent().unwrap().exists());
+        assert!(!ahead.exists(), "a file dated ahead is swept");
         assert!(fresh.exists());
+    }
+
+    /// The partial download a killed writer left goes at the next open,
+    /// however new, while a file a live download holds stays, however old,
+    /// and is published.
+    #[tokio::test]
+    async fn open_removes_a_dead_writers_temp_file_and_keeps_a_live_ones() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("store");
+        let aged = |path: &std::path::Path, ago: Duration| {
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(std::time::SystemTime::now() - ago)
+                .unwrap();
+        };
+        let store = Store::open(&root).unwrap();
+        let chunks = [Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"lib"))];
+        let live = store
+            .stage_stream(futures_util::stream::iter(chunks), false)
+            .await
+            .unwrap();
+        aged(&live.temp.path, Duration::from_secs(48 * 3600));
+        // Its writer, gone, no longer holds it.
+        let dead = (super::TempBlob::new_in(&root.join(TMP_DIR)).unwrap().path)
+            .keep()
+            .unwrap();
+        aged(&dead, Duration::from_secs(60));
+        Store::open(&root).unwrap();
+        assert!(!dead.exists(), "a dead writer's file stays");
+        assert!(live.temp.path.exists(), "a live writer's file is gone");
+        let id = live.blob().clone();
+        store
+            .publish_staged::<std::io::Error>(live, crate::Expect::default(), None)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(store.get_path(&id)).unwrap(), b"lib");
     }
 
     /// A link in place of `tmp/` is not swept: it could lead the sweep to
@@ -1828,9 +1970,9 @@ mod tests {
         let dir = tempdir().unwrap();
         let root = dir.path();
         let target = root.join("target");
-        super::exclusive_rename(staged(root, b"first"), &target).unwrap();
+        super::exclusive_rename(staged(root, b"first").path, &target).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"first");
-        let err = super::exclusive_rename(staged(root, b"second"), &target).unwrap_err();
+        let err = super::exclusive_rename(staged(root, b"second").path, &target).unwrap_err();
         assert_eq!(err.error.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&err.path).unwrap(), b"second");
         drop(err);
@@ -1860,12 +2002,12 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn staged(root: &std::path::Path, bytes: &[u8]) -> tempfile::TempPath {
+    fn staged(root: &std::path::Path, bytes: &[u8]) -> super::TempBlob {
         use std::io::Write;
         std::fs::create_dir_all(root.join(TMP_DIR)).unwrap();
-        let mut temp = tempfile::NamedTempFile::new_in(root.join(TMP_DIR)).unwrap();
-        temp.write_all(bytes).unwrap();
-        temp.into_temp_path()
+        let mut temp = super::TempBlob::new_in(&root.join(TMP_DIR)).unwrap();
+        temp.held.write_all(bytes).unwrap();
+        temp
     }
 
     /// Without an exclusive rename the store publishes a blob by the store
@@ -2061,9 +2203,6 @@ mod tests {
     }
 
     /// A store opened while a GC holds `gc.lock` says so and waits for it.
-    ///
-    /// Windows: the wait is a blocking `LockFileEx` on a handle `ReOpenFile`
-    /// made, so it does not stall the waiting handle's other reads.
     #[test]
     fn opening_a_store_waits_for_a_gc() {
         static NOTICED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

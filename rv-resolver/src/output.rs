@@ -55,6 +55,9 @@ pub struct ModuleResolution {
     /// write an offline repository that is missing a POM named here. An empty
     /// id says only that there is no repository id to put in the POM's marker.
     pub support_pom_provenance: Vec<(String, SupportPomProvenance)>,
+    /// The coordinates of `support_pom_provenance` that only a node that
+    /// lost mediation, or what it brought in, read.
+    pub lost_poms: std::collections::BTreeSet<String>,
     /// Parent range selections for each model this module built.
     pub parent_ranges: Vec<rv_lock::ParentRange>,
     /// The module's lineage parents from a repository, nearest first.
@@ -68,6 +71,9 @@ pub struct ModuleResolution {
     /// The version each range the graph holds took, by each repository
     /// whose list named it, sorted.
     pub range_versions: Vec<rv_lock::RangeVersion>,
+    /// Whether a dependency range of the module read a list of versions.
+    /// Not locked: a sync replays what it would write where one did.
+    pub ranged: bool,
     /// The jars of the build extensions whose artifact handlers gave this
     /// module's resolution a dependency type.
     pub extensions: Vec<rv_lock::ExtensionJar>,

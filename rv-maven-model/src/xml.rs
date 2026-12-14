@@ -271,9 +271,9 @@ fn declared_encoding(prolog: &str) -> Option<String> {
 /// U+FFFD, and an odd final byte becomes one too unless it follows a final
 /// high surrogate.
 fn utf16(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> String {
-    let pairs = bytes.chunks_exact(2);
-    let odd = !pairs.remainder().is_empty();
-    let mut units = pairs.map(|pair| unit([pair[0], pair[1]]));
+    let (pairs, rest) = bytes.as_chunks::<2>();
+    let odd = !rest.is_empty();
+    let mut units = pairs.iter().copied().map(unit);
     let mut text = String::with_capacity(bytes.len() / 2);
     let mut dangling = false;
     while let Some(first) = units.next() {

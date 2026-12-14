@@ -383,7 +383,8 @@ fn the_maven_line_decides_the_locked_graph() {
 
 /// In the 3.10 mode a sync refuses a plugin declared
 /// twice in the project or its local parent, and a plugin repository named
-/// `local`, as Maven 3.10.0 does. The 3.9 mode keeps them.
+/// `local`, as Maven 3.10.0 does. The 3.9 mode keeps the plugins and
+/// refuses the id, which no export could list versions under apart.
 #[test]
 fn the_maven_310_mode_refuses_duplicate_plugins_and_a_local_plugin_repository() {
     let project = Project::synced();
@@ -448,8 +449,14 @@ fn the_maven_310_mode_refuses_duplicate_plugins_and_a_local_plugin_repository() 
         )
         .expect("toml");
         let output = project.raeva(&["sync", "--offline"]);
-        assert_success(&output, "the 3.9 mode keeps them");
-        fs::remove_file(project.root().join("raeva.lock")).expect("remove lock");
+        if error == reserved {
+            assert_status(&output, 3, "the 3.9 mode refuses the id");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("raeva refuses it"), "{stderr}");
+        } else {
+            assert_success(&output, "the 3.9 mode keeps them");
+            fs::remove_file(project.root().join("raeva.lock")).expect("remove lock");
+        }
         fs::write(
             project.root().join("raeva.toml"),
             "[lock]\nmaven = \"3.10\"\n",
@@ -467,7 +474,9 @@ fn the_maven_310_mode_refuses_duplicate_plugins_and_a_local_plugin_repository() 
 /// 3.9.12 warns, in the same words, and builds. That covers the project's
 /// and its active profiles' repositories, plugin repositories and
 /// `<distributionManagement>`'s, a parent's included, after interpolation; an inactive profile's do not
-/// count.
+/// count. raeva refuses in 3.9 too the ids of repositories the build
+/// resolves from, as no export could list their versions apart, and warns
+/// of a `<distributionManagement>` one.
 #[test]
 fn a_repository_named_local_is_refused_in_3_10_and_warned_of_in_3_9() {
     let project = Project::synced();
@@ -568,8 +577,14 @@ fn a_repository_named_local_is_refused_in_3_10_and_warned_of_in_3_9() {
             .expect("toml");
             let output = project.raeva(&["sync", "--offline"]);
             let stderr = String::from_utf8_lossy(&output.stderr);
+            let deploys = field.is_some_and(|field| field.starts_with("'distribution"));
             match (&error, mode) {
                 (Some(error), "3.10") => assert_status(&output, 3, error),
+                (Some(_), _) if !deploys => {
+                    assert_status(&output, 3, &format!("{field:?} in {mode}"));
+                    assert!(stderr.contains("raeva refuses it"), "{stderr}");
+                    continue;
+                }
                 _ => assert_success(&output, &format!("{field:?} in {mode}")),
             }
             let warned = error
@@ -1976,7 +1991,7 @@ fn another_platforms_settings_urls_are_checked_there() {
         let lock = fs::read_to_string(project.root().join("raeva.lock")).expect("lock");
         ["1.0", "2.0"]
             .into_iter()
-            .find(|version| lock.contains(&format!("org.test:lib:{version}")))
+            .find(|version| lock.contains(&format!("org.test:lib:{version}\\tjar")))
             .unwrap_or("none")
     };
 

@@ -9,10 +9,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use super::RepoClient;
-use crate::error::{RepoError, Result};
+use crate::error::{IntegritySource, RepoError, Result};
 use crate::fetch::{
     FetchConfig, OptionalAnswer, Refusers, admitted, asked, asking, fetch_bytes, fetch_text,
-    optional, parse_checksum, verify_checksum,
+    once_unanswered, optional, parse_checksum, sidecar_unanswered, verify_checksum,
 };
 use crate::routing::Route;
 use rv_store::metadata_cache::CacheTable;
@@ -87,7 +87,11 @@ impl RepoClient {
             let cooldowns = &self.fetch.cooldowns;
             (cooldowns.of(&url), cooldowns.of_optional(&url))
         });
-        let early = self.sidecar_hints.sha256_likely_missing(&origin, path)
+        // A repository that let a `.sha256` request time out is not asked
+        // for one before the `.sha1` for the rest of the run.
+        let unanswered = self.sidecar_hints.sha256_unanswered(&origin);
+        let early = !unanswered
+            && self.sidecar_hints.sha256_likely_missing(&origin, path)
             && match &cooldowns {
                 Some((cooldown, optional_cooldown)) => {
                     cooldown.ready().await.is_ok() && optional_cooldown.is_clear()
@@ -97,9 +101,13 @@ impl RepoClient {
         let mut sha1_early =
             early.then(|| Box::pin(admitted(true, optional(request(HashAlgorithm::Sha1)))));
         let mut sha1_done = None;
+        let hints = || (self.sidecar_hints.clone(), origin.clone());
+        // `None` when the `.sha256` is not asked for, or not waited for.
         let sha256 = match (sha1_early.as_mut(), late) {
+            _ if unanswered => None,
             (Some(early), None) => {
-                let sha256 = Box::pin(admitted(true, sha256(request(HashAlgorithm::Sha256))));
+                let sha256 = sha256(hints(), request(HashAlgorithm::Sha256));
+                let sha256 = Box::pin(admitted(true, sha256));
                 match futures::future::select(sha256, early).await {
                     Either::Left((result, _)) => result,
                     Either::Right((sha1, sha256)) => {
@@ -111,7 +119,8 @@ impl RepoClient {
             // The `.sha256` request moves to its own task, to outlive the
             // read, once the `.sha1` has matched the bytes.
             (Some(early), Some((arrived, late))) => {
-                let mut sha256 = Box::pin(admitted(true, sha256(self.sha256_request(route, path))));
+                let sha256 = sha256(hints(), self.sha256_request(route, path));
+                let mut sha256 = Box::pin(admitted(true, sha256));
                 match futures::future::select(&mut sha256, early).await {
                     Either::Left((result, _)) => result,
                     Either::Right((sha1, _)) => {
@@ -129,7 +138,10 @@ impl RepoClient {
                                         let again = crate::fetch::is_guess().then(|| {
                                             let again = admitted(
                                                 true,
-                                                self::sha256(self.sha256_request(route, path)),
+                                                self::sha256(
+                                                    hints(),
+                                                    self.sha256_request(route, path),
+                                                ),
                                             );
                                             Mutex::new(Box::pin(crate::fetch::guessing(
                                                 false, again,
@@ -143,6 +155,7 @@ impl RepoClient {
                                             origin: origin.clone(),
                                             repository: Arc::new(repo.clone()),
                                             path: path.to_string(),
+                                            timeout: self.fetch.timeout,
                                             sha1: (cooldowns.clone())
                                                 .zip(repo.url_for_path(&sha1_path).ok())
                                                 .map(|((cooldown, _), url)| {
@@ -158,16 +171,18 @@ impl RepoClient {
                     }
                 }
             }
-            (None, _) => sha256(request(HashAlgorithm::Sha256)).await,
+            (None, _) => sha256(hints(), request(HashAlgorithm::Sha256)).await,
         };
-        self.sidecar_hints
-            .note_sha256_answer(&origin, path, &sha256);
         // The first failure other than a 404 is reported when no sidecar
         // is usable, rather than a generic missing checksum.
         let mut first_err = None;
-        let sha256 = checksum_outcome(path, HashAlgorithm::Sha256, sha256, &mut first_err);
-        if let Some(outcome) = sha256 {
-            return outcome;
+        if let Some(sha256) = sha256 {
+            self.sidecar_hints
+                .note_sha256_answer(&origin, path, &sha256);
+            let sha256 = checksum_outcome(path, HashAlgorithm::Sha256, sha256, &mut first_err);
+            if let Some(outcome) = sha256 {
+                return outcome;
+            }
         }
         // Now the `.sha1` is needed, and the early one stands in for one
         // asked for now: a server refused now refuses it unsent.
@@ -185,12 +200,25 @@ impl RepoClient {
             None => request(HashAlgorithm::Sha1).await,
         };
         let mut outcome = checksum_outcome(path, HashAlgorithm::Sha1, sha1, &mut first_err);
+        // At a repository that let a `.sha256` request time out, a file whose
+        // `.sha1` holds no digest has its `.sha256` asked for, with retries,
+        // before its `.md5`, in the order of the other repositories.
+        let unanswered = self.sidecar_hints.sha256_unanswered(&origin);
+        if outcome.is_none() && unanswered {
+            let (sha256, _) = optional(request(HashAlgorithm::Sha256)).await;
+            outcome = checksum_outcome(path, HashAlgorithm::Sha256, sha256, &mut first_err);
+        }
         if outcome.is_none() {
             let md5 = request(HashAlgorithm::Md5).await;
             outcome = checksum_outcome(path, HashAlgorithm::Md5, md5, &mut first_err);
         }
-        if let Some(Ok(Some(checksum))) = &outcome {
+        if let Some(Ok(Some(checksum))) = &outcome
+            && checksum.algorithm() != HashAlgorithm::Sha256
+        {
             warnings.push(weak_hash(path, checksum.algorithm()));
+            if unanswered {
+                warnings.push(unanswered_sha256(repo, self.fetch.timeout));
+            }
         }
         // No usable digest from any algorithm: every sidecar 404ed, or a
         // 200 body held no hex token (HTML "not found"): the caller's
@@ -229,6 +257,27 @@ impl RepoClient {
             }
         }
         Ok(None)
+    }
+
+    /// What decides bytes at `path` that do not match its `.sha1` where the
+    /// repository let a `.sha256` request time out, so the `.sha1` was asked
+    /// for in place of the `.sha256`: the `.sha256`, asked for now with
+    /// retries, as the other repositories ask for it first. `None` at any
+    /// other repository.
+    pub(super) async fn sha256_after_sha1(
+        &self,
+        route: &Route<'_>,
+        path: &str,
+    ) -> Option<Sha256AfterSha1> {
+        if !self.sidecar_hints.sha256_unanswered(&route.endpoint.url) {
+            return None;
+        }
+        Some(match optional(self.sha256_request(route, path)).await.0 {
+            Ok(text) => parse_checksum(&text, HashAlgorithm::Sha256)
+                .map_or(Sha256AfterSha1::Absent, Sha256AfterSha1::Digest),
+            Err(err) if sidecar_unanswered(&err) => Sha256AfterSha1::Unanswered,
+            Err(_) => Sha256AfterSha1::Absent,
+        })
     }
 
     /// What an offline run lacks at `path` through `route`, with a word on a
@@ -312,11 +361,22 @@ impl RepoClient {
     }
 }
 
-/// A `.sha256` request, run as [`optional`]: Maven reads none, so a busy
-/// answer to one holds back only other optional requests to the server.
-/// Boxed, as the probe's future would otherwise outgrow a thread's stack.
-async fn sha256<T>(request: impl Future<Output = T>) -> T {
-    Box::pin(optional(request)).await.0
+/// A `.sha256` request to `origin`, run as [`optional`]: Maven reads none,
+/// so a busy answer to one holds back only other optional requests to the
+/// server, and a timeout waiting for its answer ends it without a retry.
+/// `None`, and the request dropped, once `hints` hold that the origin lets
+/// `.sha256` requests time out. Boxed, as the probe's future would
+/// otherwise outgrow a thread's stack.
+async fn sha256(
+    (hints, origin): (SidecarHints, String),
+    request: impl Future<Output = Result<String>>,
+) -> Option<Result<String>> {
+    let request = Box::pin(optional(once_unanswered(request)));
+    let unanswered = Box::pin(hints.until_sha256_unanswered(&origin));
+    match futures::future::select(request, unanswered).await {
+        Either::Left(((answer, _), _)) => Some(answer),
+        Either::Right(_) => None,
+    }
 }
 
 /// The SHA-1 of a file's bytes, once they have arrived.
@@ -397,7 +457,8 @@ pub(super) fn needed_sha1(
 /// The `.sha256` request a probe left running once the `.sha1` had matched
 /// the bytes.
 pub(super) struct LateSha256 {
-    answer: Spawned<Result<String>>,
+    /// `None` once it is not waited for.
+    answer: Spawned<Option<Result<String>>>,
     /// For a guess, which asks once, the `.sha256` asked for again as a
     /// read asks for it, by the first read that relies on the bytes after a
     /// busy answer or a timeout.
@@ -406,6 +467,8 @@ pub(super) struct LateSha256 {
     origin: String,
     repository: Arc<crate::Repository>,
     path: String,
+    /// How long a `.sha256` request may go unanswered.
+    timeout: std::time::Duration,
     /// The cooldown of the server and the URL of the `.sha1` that vouched,
     /// which stood in for one asked for once the `.sha256` answered.
     sha1: Option<(Arc<rv_http::retry::Cooldown>, Arc<Refusers>, url::Url)>,
@@ -434,13 +497,21 @@ impl LateSha256 {
             origin,
             repository,
             path,
+            timeout,
             sha1,
         } = self;
         let checked: Arc<str> = Arc::from(path.as_str());
-        let vouch = move |bytes: &Bytes, answer: Result<String>| {
-            hints.note_sha256_answer(&origin, &path, &answer);
+        let vouch = move |bytes: &Bytes, answer: Option<Result<String>>| {
             let mut first_err = None;
-            match checksum_outcome(&path, HashAlgorithm::Sha256, answer, &mut first_err) {
+            let sha256 = answer.and_then(|answer| {
+                hints.note_sha256_answer(&origin, &path, &answer);
+                checksum_outcome(&path, HashAlgorithm::Sha256, answer, &mut first_err)
+            });
+            let on_sha1 = || match hints.sha256_unanswered(&origin) {
+                true => Vouched::Sha1Unanswered(timeout),
+                false => Vouched::Sha1,
+            };
+            match sha256 {
                 Some(Ok(Some(sha256))) => match verify_checksum(bytes, &sha256, &path) {
                     Ok(()) => Ok(Vouched::Sha256),
                     Err(_) => Ok(Vouched::Sha1OverWrongSha256),
@@ -460,9 +531,9 @@ impl LateSha256 {
                                 );
                                 refusers.refused(&server, url, status, retry_after)
                             })),
-                        None => Ok(Vouched::Sha1),
+                        None => Ok(on_sha1()),
                     },
-                    None => Ok(Vouched::Sha1),
+                    None => Ok(on_sha1()),
                 },
             }
         };
@@ -473,8 +544,11 @@ impl LateSha256 {
             let (vouch, bytes, guess) = (Arc::clone(&vouch), bytes.clone(), again.is_some());
             tokio::spawn(async move {
                 let (_asked, mut on_failure) = (asked, on_failure);
-                let answer = joined(answer.await);
-                if guess && answer.as_ref().is_err_and(RepoError::is_transient) {
+                let answer = joined(answer.await.map(Option::transpose)).transpose();
+                if guess
+                    && (answer.as_ref())
+                        .is_some_and(|answer| answer.as_ref().is_err_and(RepoError::is_transient))
+                {
                     return Err(on_failure);
                 }
                 let outcome = vouch(&bytes, answer);
@@ -525,7 +599,7 @@ async fn joined_check(task: tokio::task::JoinHandle<LateOutcome>) -> LateOutcome
     })
 }
 
-type Again = std::pin::Pin<Box<dyn Future<Output = Result<String>> + Send>>;
+type Again = std::pin::Pin<Box<dyn Future<Output = Option<Result<String>>> + Send>>;
 
 /// Runs its function when dropped unless taken: when a check fails, or
 /// when its task is cancelled, even before it started.
@@ -561,6 +635,9 @@ pub(super) enum Vouched {
     Sha256,
     /// The `.sha1` alone: the repository has no `.sha256`.
     Sha1,
+    /// The `.sha1` alone, at a repository that let a `.sha256` request
+    /// wait out this timeout.
+    Sha1Unanswered(std::time::Duration),
     /// The `.sha1`, as Maven checks it, while the `.sha256` disagrees.
     Sha1OverWrongSha256,
 }
@@ -623,6 +700,14 @@ impl LateCheck {
         match vouched {
             Vouched::Sha256 => None,
             Vouched::Sha1 => Some(Box::new(weak_hash(&self.path, HashAlgorithm::Sha1))),
+            Vouched::Sha1Unanswered(timeout) => {
+                let weak = weak_hash(&self.path, HashAlgorithm::Sha1);
+                let unanswered = unanswered_sha256(&self.repository, timeout);
+                Some(Box::new(move || {
+                    weak();
+                    unanswered();
+                }))
+            }
             Vouched::Sha1OverWrongSha256 => Some(Box::new(wrong_sha256(
                 &self.repository,
                 &self.path,
@@ -681,6 +766,40 @@ pub(super) fn unshared(err: Arc<RepoError>) -> RepoError {
     }
 }
 
+/// The answer to a `.sha256` asked for after a `.sha1` that does not match
+/// the bytes; see [`RepoClient::sha256_after_sha1`].
+pub(super) enum Sha256AfterSha1 {
+    Digest(Digest),
+    /// No digest: missing, unreadable, or failed otherwise. The `.sha1`
+    /// decides, as where the `.sha256` was asked for first.
+    Absent,
+    /// No answer within the timeout, on any attempt.
+    Unanswered,
+}
+
+/// `err`, the bytes' mismatch with their `.sha1`, as one their `.sha1`
+/// decided because their `.sha256` went unanswered.
+pub(super) fn sha1_without_sha256(err: RepoError) -> RepoError {
+    match err {
+        RepoError::ChecksumMismatch {
+            subject,
+            artifact,
+            expected,
+            actual,
+            check: IntegritySource::Sidecar,
+            served,
+        } => RepoError::ChecksumMismatch {
+            subject,
+            artifact,
+            expected,
+            actual,
+            check: IntegritySource::Sha1WithoutSha256,
+            served,
+        },
+        err => err,
+    }
+}
+
 /// The warning for a file checked against its `.sha1` or `.md5`.
 /// The warning for `path`, whose `.sha256` file at `repo` does not match
 /// the bytes while its `.{algorithm}` file, which Maven checks, does.
@@ -703,6 +822,30 @@ pub(super) fn wrong_sha256(
             path,
             "{path} does not match the .sha256 file of the repository {repository} but \
              matches its .{algorithm} file, which Maven checks; using it"
+        );
+    }
+}
+
+/// The warning for files of `repo` checked against their `.sha1` or `.md5`
+/// once it let a `.sha256` request wait out `timeout`. Its fields do not
+/// name the file, so each file's warning is the same one.
+fn unanswered_sha256(
+    repo: &crate::Repository,
+    timeout: std::time::Duration,
+) -> impl FnOnce() + Send + 'static {
+    let repository_url = rv_config::redact_repository_url(&repo.url);
+    let repository = match repo.id.as_deref().filter(|id| !id.is_empty()) {
+        Some(id) => format!("'{}' ({repository_url})", rv_maven_types::bounded(id)),
+        None => repository_url.clone(),
+    };
+    let secs = timeout.as_secs();
+    move || {
+        warn!(
+            sec_code = "SHA256_UNANSWERED",
+            repository_url = %repository_url,
+            "the repository {repository} did not answer a request for a .sha256 file within \
+             {secs} s, so for the rest of this run raeva checks its files against their .sha1 \
+             files, as Maven does"
         );
     }
 }
@@ -834,16 +977,23 @@ impl DeferredWarnings {
 }
 
 /// What the answers so far say about where sidecars are missing, shared by
-/// a client's clones. They decide only when a sidecar request starts, never
-/// which sidecar is asked for or which one decides, and each origin's answers
-/// count only for that origin.
+/// a client's clones. They decide when a sidecar request starts, and, at an
+/// origin that let a `.sha256` request time out, that the `.sha1` is asked
+/// for and decides first. Each origin's answers count only for that origin.
 #[derive(Clone, Default)]
-pub(super) struct SidecarHints(Arc<Mutex<Hints>>);
+pub(super) struct SidecarHints {
+    hints: Arc<Mutex<Hints>>,
+    /// Woken when an origin is found to let `.sha256` requests time out.
+    unanswered: Arc<tokio::sync::Notify>,
+}
 
 #[derive(Default)]
 struct Hints {
     /// Origins that have answered 404 for a `.sha256` sidecar.
     sha256_gaps: HashSet<String>,
+    /// Origins that let a `.sha256` request time out waiting for its
+    /// answer, which are not asked for one before the `.sha1`.
+    sha256_unanswered: HashSet<String>,
     /// Whether the last `.sha256` asked for under an origin, groupId and
     /// version was served.
     sha256_by_release: HashMap<(String, String), bool>,
@@ -857,7 +1007,7 @@ const MAX_RELEASES: usize = 100_000;
 
 impl SidecarHints {
     fn hints(&self) -> std::sync::MutexGuard<'_, Hints> {
-        self.0
+        self.hints
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -874,12 +1024,35 @@ impl SidecarHints {
         }
     }
 
+    fn sha256_unanswered(&self, origin: &str) -> bool {
+        self.hints().sha256_unanswered.contains(origin)
+    }
+
+    /// Wait until `origin` is found to let `.sha256` requests time out.
+    async fn until_sha256_unanswered(&self, origin: &str) {
+        loop {
+            let mut learnt = std::pin::pin!(self.unanswered.notified());
+            learnt.as_mut().enable();
+            if self.sha256_unanswered(origin) {
+                return;
+            }
+            learnt.await;
+        }
+    }
+
     /// Record the answer of `origin` to a request for the `.sha256` of
     /// `path`.
     fn note_sha256_answer(&self, origin: &str, path: &str, answer: &Result<String>) {
         let served = match answer {
             Ok(text) => parse_checksum(text, HashAlgorithm::Sha256).is_some(),
             Err(err) if sidecar_absent(err) => false,
+            Err(err) if sidecar_unanswered(err) => {
+                let learnt = self.hints().sha256_unanswered.insert(origin.to_string());
+                if learnt {
+                    self.unanswered.notify_waiters();
+                }
+                return;
+            }
             Err(_) => return,
         };
         let mut hints = self.hints();

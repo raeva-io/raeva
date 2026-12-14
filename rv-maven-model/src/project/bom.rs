@@ -40,6 +40,8 @@ type BomImportKey = (String, String, String, String, Option<String>);
 /// [`ModelSource`] may keep for later builds; see
 /// [`ModelSource::reuse_import`].
 pub struct ImportedBom {
+    /// Whether the importer can resolve reactor POMs with project profiles.
+    reactor_profiles: bool,
     user_properties: HashMap<String, String>,
     /// The importer's packaging, which a lookup the build records replays
     /// with where no `-D` sets `packaging`.
@@ -215,7 +217,8 @@ fn merge_imports(
 /// `ctx` is the importer's activation context. Maven builds an imported BOM
 /// with the importer's system and user properties, the importer's
 /// `packaging` user property among them, and without its profile ids or
-/// project directory.
+/// project directory. From Maven 3.10.3 a reactor BOM imported by a
+/// project can activate profiles relative to its own directory.
 pub(super) async fn resolve_bom_imports_blamed<S: ModelSource>(
     management: DependencyManagement,
     properties: &PropertyMap,
@@ -364,8 +367,14 @@ fn resolve_bom_imports_inner<'a, S: ModelSource>(
     Box::pin(async move {
         // Only a project build names the import behind each entry.
         let tag_imports = policy.root;
-        // An imported BOM is built at Maven's minimal validation level, not
-        // as the project.
+        // Maven #14124 passes the reactor POM file only for imports
+        // from a non-external model. This can continue through a chain
+        // of reactor BOMs. All imports still use minimal validation.
+        let reactor_profiles = ctx
+            .environment
+            .maven_release()
+            .has(crate::MavenChange::ReactorBomAsProject)
+            && ((depth == 0 && project_build) || !ctx.repository_model());
         let policy = ModelPolicy {
             root: false,
             plugins: crate::PluginModel::Off,
@@ -470,7 +479,8 @@ fn resolve_bom_imports_inner<'a, S: ModelSource>(
                 classifier: dep.classifier.as_deref(),
             };
             let usable = |kept: &ImportedBom| {
-                kept.rebuilds_alike(ctx, project, stack, (depth, project_build))
+                kept.reactor_profiles == reactor_profiles
+                    && kept.rebuilds_alike(ctx, project, stack, (depth, project_build))
             };
             let fits = |kept: &ImportedBom| depth + kept.height < MAX_BOM_DEPTH;
             let kept = match source.cached_import(coord, &fits).await {
@@ -543,10 +553,23 @@ fn resolve_bom_imports_inner<'a, S: ModelSource>(
                 // What the build reads from the host is kept with it.
                 let activation_reads = ForwardReads::new(&ctx.environment);
                 let project_reads = ForwardReads::new(&project.environment);
-                let bom_ctx = ActivationContext {
+                let mut bom_ctx = ActivationContext {
                     environment: activation_reads.detached.clone(),
                     ..ctx.clone()
                 };
+                if reactor_profiles
+                    && let Some(
+                        crate::Provenance::RootProject { path }
+                        | crate::Provenance::ReactorModule { path },
+                    ) = bom_pom.provenance()
+                {
+                    bom_ctx.property_source = crate::PropertySource::User;
+                    bom_ctx.base_dir = path.parent().map(std::path::Path::to_owned);
+                } else if bom_ctx.property_source == crate::PropertySource::User {
+                    // A repository BOM must not inherit the importing reactor's directory.
+                    bom_ctx.property_source = crate::PropertySource::Import;
+                    bom_ctx.base_dir = None;
+                }
                 let importer = ctx;
                 let ctx = &bom_ctx;
                 observe_lineage_repositories(source, &bom_pom, Some(ctx), false, &[])?;
@@ -577,7 +600,7 @@ fn resolve_bom_imports_inner<'a, S: ModelSource>(
                 let bom_info = crate::model::project_info_in(
                     &bom_effective,
                     &bom_effective.properties,
-                    (None, None),
+                    (ctx.base_dir.clone(), None),
                     project.system_properties.clone(),
                     &match ctx.restricts_interpolation() {
                         true => project_reads.detached.restricted(),
@@ -656,6 +679,7 @@ fn resolve_bom_imports_inner<'a, S: ModelSource>(
                     coord,
                     policy,
                     Arc::new(ImportedBom {
+                        reactor_profiles,
                         user_properties: importer.properties.clone(),
                         default_packaging: importer.default_packaging.clone(),
                         system_properties: importer.system_properties.clone(),
@@ -841,8 +865,8 @@ mod tests {
         let parent = |revision: &str| {
             Pom::parse(&format!(
                 "<project><groupId>com.example</groupId><artifactId>bp</artifactId>\
-                 <version>1</version><properties><revision>{revision}</revision>\
-                 </properties></project>"
+                 <version>1</version><packaging>pom</packaging><properties>\
+                 <revision>{revision}</revision></properties></project>"
             ))
             .unwrap()
         };
@@ -882,8 +906,8 @@ mod tests {
     fn a_bom_inherits_its_version_as_written() {
         let parent = Pom::parse(
             "<project><groupId>com.example</groupId><artifactId>bp</artifactId>\
-             <version>${revision}</version><properties><revision>1</revision></properties>\
-             </project>",
+             <version>${revision}</version><packaging>pom</packaging><properties>\
+             <revision>1</revision></properties></project>",
         )
         .unwrap();
         let root = bom("app", &import("platform", "2", "<type>pom</type>"));
@@ -931,6 +955,72 @@ mod tests {
         let project = build(root, &source, &ctx).unwrap();
         let native = &project.dependency_management.dependencies[0];
         assert_eq!(native.classifier.as_deref(), Some("osx-aarch_64"));
+    }
+
+    #[test]
+    fn a_reactor_bom_keeps_project_profiles_until_an_external_import() {
+        let directory = tempfile::tempdir().unwrap();
+        let dir = directory.path().join("bom");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("enabled"), b"").unwrap();
+        let in_reactor = |mut pom: Pom, local: bool| {
+            if local {
+                pom.set_provenance(crate::Provenance::ReactorModule {
+                    path: dir.join("pom.xml"),
+                });
+            }
+            pom
+        };
+        let platform = Pom::parse(
+            "<project><groupId>com.example</groupId><artifactId>platform</artifactId>\
+             <version>1</version><packaging>pom</packaging><profiles><profile><id>file</id>\
+             <activation><file><exists>enabled</exists></file></activation>\
+             <dependencyManagement><dependencies><dependency><groupId>com.example</groupId>\
+             <artifactId>managed</artifactId><version>1</version></dependency></dependencies>\
+             </dependencyManagement></profile></profiles></project>",
+        )
+        .unwrap();
+        for (version, outer, local, expected) in [
+            ("3.10.2", None, true, false),
+            ("3.10.3", None, true, true),
+            ("3.10.3", None, false, false),
+            ("3.10.3", Some(true), true, true),
+            ("3.10.3", Some(true), false, false),
+            ("3.10.3", Some(false), true, false),
+        ] {
+            let mut source = MemorySource::new().with_import(
+                "com.example",
+                "platform",
+                "1",
+                in_reactor(platform.clone(), local),
+            );
+            let mut entry = import("platform", "1", "<type>pom</type>");
+            if let Some(reactor) = outer {
+                source = source.with_import(
+                    "com.example",
+                    "outer",
+                    "1",
+                    in_reactor(bom("outer", &entry), reactor),
+                );
+                entry = import("outer", "1", "<type>pom</type>");
+            }
+            let release = crate::MavenRelease::of_version(version).unwrap();
+            let mut ctx =
+                ActivationContext::new(ModelEnvironment::default().with_maven_release(release));
+            ctx.base_dir = Some(directory.path().to_path_buf());
+            let project = ready(Project::build(
+                bom("app", &entry),
+                &source,
+                ModelPolicy::PROJECT,
+                &ctx,
+            ))
+            .unwrap();
+            assert_eq!(
+                managed(&project).contains(&"managed"),
+                expected,
+                "Maven {version}, outer {outer:?}, local {local}"
+            );
+        }
     }
 
     /// A source over BOMs that each import the BOMs listed for them and

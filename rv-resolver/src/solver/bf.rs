@@ -1,13 +1,10 @@
-//! Maven's dependency collection, ported from maven-resolver: for Maven
-//! 3.10, 2.0.24's BfDependencyCollector with its
-//! DependencyResolutionSkipper, which reads every version of a range, the
-//! highest first, and reads but does not expand a node the skipper takes
-//! for a loser; for Maven 3.9, 1.9.25's DfDependencyCollector, which
-//! expands every node depth first and reads a range from its lowest
-//! version up, or its BfDependencyCollector where
-//! `aether.dependencyCollector.impl` selects it. [`conflict`] then
-//! resolves the tree it built, and the winners become the solver's
-//! [`Graph`].
+//! Maven 3.10 collects breadth first, reading ranges highest version first.
+//! Before 3.10.3 the collector could skip a version's children because it
+//! had seen a different version first. Resolver 2.0.27 tracks each version
+//! separately. Maven 3.9 defaults to depth-first collection, reading ranges
+//! lowest version first. Both lines can switch collectors with
+//! `aether.dependencyCollector.impl`. [`conflict`] resolves the resulting
+//! tree and the winners become the solver's [`Graph`].
 
 mod conflict;
 
@@ -23,11 +20,11 @@ use super::management::version_origin;
 use super::queue::{QueueItem, check_bounds, extend_exclusions, is_excluded};
 use super::relocation::{self, HopPom, HopRead, RelocationCache};
 use super::{
-    Backend, ExclusionKey, MAX_RELOCATION_MANAGEMENT_PASSES, PathNode, RequestedRequirement,
-    ResolvedProject, ResolvedVersion, Solver, SolverRoot, apply_managed_metadata,
-    attach_dropped_repos, check_system_path, coord_of, declared_below, excludes, fixed_coord,
-    follows, hard_constraint, load_error, manage, manage_child, names_property,
-    parse_requested_requirement, refuse_undefined_property, requested_versions,
+    Backend, BfExpansion, ExclusionKey, MAX_RELOCATION_MANAGEMENT_PASSES, PathNode,
+    RequestedRequirement, ResolvedProject, ResolvedVersion, Solver, SolverRoot,
+    apply_managed_metadata, attach_dropped_repos, check_system_path, coord_of, declared_below,
+    excludes, fixed_coord, follows, hard_constraint, load_error, manage, manage_child,
+    names_property, parse_requested_requirement, refuse_undefined_property, requested_versions,
     resolve_version_str,
 };
 use crate::context::RepoContext;
@@ -216,14 +213,11 @@ struct PoolKey {
     exclusions: Vec<ExclusionKey>,
 }
 
-/// DependencyResolutionSkipper with its default GACE key: the first node
-/// of an artifact expanded is taken to win, a later one at another version
-/// is not expanded, and one at the same version only where it is further
-/// left than the one expanded. From Maven 3.10.1 a node a range asked for
-/// is expanded at any version and taken for no artifact's winner version.
+/// DependencyResolutionSkipper. A duplicate of the same version can
+/// still expand if its path is further left than the path collected first.
 #[derive(Default)]
 struct Skipper {
-    expands_ranges: bool,
+    expansion: BfExpansion,
     coordinates: HashMap<usize, (usize, usize)>,
     sequences: HashMap<usize, usize>,
     forced: HashSet<usize>,
@@ -247,7 +241,12 @@ impl Skipper {
         *sequence += 1;
         let coordinate = (depth, *sequence);
         self.coordinates.insert(node, coordinate);
-        let conflict = !(ranged && self.expands_ranges)
+        let first_only = match self.expansion {
+            BfExpansion::First => true,
+            BfExpansion::Ranges => !ranged,
+            BfExpansion::Versions => false,
+        };
+        let conflict = first_only
             && (self.winner_versions.get(&artifact.key))
                 .is_some_and(|version| *version != artifact.version);
         let resolve = if conflict {
@@ -275,16 +274,23 @@ impl Skipper {
     }
 
     /// Take `artifact`, at the end of `path`, for the winner, unless it is
-    /// below a node expanded only as a duplicate; whether it took it.
+    /// below a node expanded only as a duplicate; whether its version is
+    /// the one expected to win. A range's node expanded at any version is
+    /// not: Maven downloads the file of the version the range takes only.
     fn cache(&mut self, artifact: &ArtifactKey, path: &[usize], ranged: bool) -> bool {
         if path.iter().any(|node| self.forced.contains(node)) {
             return false;
         }
         self.winners.insert(artifact.clone());
-        if !(ranged && self.expands_ranges) {
-            (self.winner_versions).insert(artifact.key.clone(), Arc::clone(&artifact.version));
+        if ranged && self.expansion != BfExpansion::First {
+            return false;
         }
-        true
+        // Even when we expand all versions, start downloading only the
+        // first likely winner. The final pass fetches a different winner.
+        self.winner_versions
+            .entry(artifact.key.clone())
+            .or_insert_with(|| Arc::clone(&artifact.version))
+            == &artifact.version
     }
 }
 
@@ -355,6 +361,7 @@ impl<'s, 'a, B: Backend> Walk<'s, 'a, B> {
                 optional: false,
                 repo_url: None,
                 build_repo: None,
+                listed_repo: None,
                 snapshot: None,
                 repos: RepoContext::default(),
                 checksum: None,
@@ -380,7 +387,7 @@ impl<'s, 'a, B: Backend> Walk<'s, 'a, B> {
             errors: Vec::new(),
             pool: HashMap::new(),
             skipper: Skipper {
-                expands_ranges: solver.backend.expands_range_candidates(),
+                expansion: solver.backend.bf_expansion(),
                 ..Skipper::default()
             },
             next_declared_at: 0,
@@ -618,8 +625,9 @@ impl<'s, 'a, B: Backend> Walk<'s, 'a, B> {
         // for first.
         let maven = system || self.first_system.get(&key) != Some(&true);
         let listing = Arc::new(self.read_listing(&asked, maven).await?);
-        // The breadth-first collector keeps each version of a range it read
-        // for a declaration of that version that has not asked yet.
+        // DescriptorResolutionResult.flatten keeps the range constraint
+        // on each cached version. A later exact request inherits it even
+        // if the parent that requested the range loses mediation.
         if !self.depth_first && listing.versions.len() > 1 {
             for listed in &listing.versions {
                 let version = ReadKey {
@@ -629,7 +637,7 @@ impl<'s, 'a, B: Backend> Walk<'s, 'a, B> {
                 };
                 (self.reads.entry(version)).or_insert_with(|| {
                     Reads::Read(Arc::new(Listing {
-                        hard: None,
+                        hard: listing.hard.clone(),
                         versions: vec![listed.clone()],
                     }))
                 });
@@ -660,6 +668,7 @@ impl<'s, 'a, B: Backend> Walk<'s, 'a, B> {
                     resolved: ResolvedVersion {
                         version: coord.version.clone(),
                         repo: None,
+                        listed_by: None,
                     },
                     read: Some(Ok(Arc::new(Self::empty(coord)))),
                 }],
@@ -1260,7 +1269,7 @@ impl<'s, 'a, B: Backend> Walk<'s, 'a, B> {
         if dep.local || unread || project.workspace_module.is_some() {
             return;
         }
-        let build_repo = dep.resolved.repo.as_ref();
+        let build_repo = (dep.resolved.repo.as_ref()).or(dep.resolved.listed_by.as_ref());
         let repos = &dep.item.path.repos;
         (self.solver.backend).prefetch_artifact(&coord, build_repo, repos);
     }
@@ -1367,7 +1376,12 @@ impl<'s, 'a, B: Backend> Walk<'s, 'a, B> {
 
     fn finish(mut self) -> Result<Graph> {
         let declared = self.tree.lists.clone();
-        let mut resolved = match conflict::resolve(&mut self.tree, self.root.scope, self.mode) {
+        let mut resolved = match conflict::resolve(
+            &mut self.tree,
+            self.root.scope,
+            self.mode,
+            self.skipper.expansion == BfExpansion::Versions,
+        ) {
             Ok(resolved) => resolved,
             Err(unsolvable) => return Err(self.conflict(unsolvable)),
         };
@@ -1518,6 +1532,7 @@ impl<'s, 'a, B: Backend> Walk<'s, 'a, B> {
                 optional: entry.optional,
                 repo_url,
                 build_repo,
+                listed_repo: dep.resolved.listed_by.clone().filter(|_| !local),
                 repos: dep.item.path.repos.clone(),
                 checksum: None,
                 workspace_module: self.reactor_module(dep).map(str::to_string),
@@ -1556,55 +1571,6 @@ impl<'s, 'a, B: Backend> Walk<'s, 'a, B> {
                 };
                 graph.add_edge(source, target, edge);
             }
-        }
-        // Offline, a range lists the versions the lock pins: its winners' and
-        // the POMs of losing nodes pinned here. Maven reads nothing at or below
-        // any other version of a range. A node shares the children of an equal
-        // one, wherever that one was. A version spelled apart from the winner's
-        // loses, however they compare: its POM is another one. A `[1.0]` range
-        // reads no listing, so its loser is pinned as an exact one is.
-        let won: HashMap<CoordKey, &str> = (winners.iter())
-            .filter_map(|&winner| self.deps[winner].as_ref())
-            .map(|dep| (dep.key(), dep.resolved.version.as_str()))
-            .collect();
-        fn pom(dep: &Dep) -> (&str, &str, String) {
-            let coord = &dep.coord;
-            (
-                coord.group_id.as_str(),
-                coord.artifact_id.as_str(),
-                coord.version.to_string(),
-            )
-        }
-        let mut pinned: HashMap<_, &Coord> = HashMap::new();
-        loop {
-            let mut unlisted = Vec::new();
-            let mut seen = vec![false; self.tree.nodes.len()];
-            let mut stack = vec![ROOT];
-            while let Some(node) = stack.pop() {
-                for &child in &declared[self.tree.nodes[node].children] {
-                    let dep = self.deps[child].as_ref().expect("a dependency");
-                    let lost = won.get(&dep.key()) != Some(&dep.resolved.version.as_str());
-                    let ranged = (self.tree.nodes[child].entry.as_ref())
-                        .is_some_and(|entry| matches!(entry.hard, Some(VersionReq::Ranges(_))));
-                    if lost && ranged && !pinned.contains_key(&pom(dep)) {
-                        unlisted.push(dep);
-                        continue;
-                    }
-                    if std::mem::replace(&mut seen[child], true) {
-                        continue;
-                    }
-                    if lost && dep.project.is_some() && !dep.childless && !dep.local {
-                        pinned.insert(pom(dep), &dep.coord);
-                    }
-                    stack.push(child);
-                }
-            }
-            if !unlisted.iter().any(|dep| pinned.contains_key(&pom(dep))) {
-                break;
-            }
-        }
-        for coord in pinned.values() {
-            self.solver.backend.note_loser(coord);
         }
         for &winner in &winners {
             let node = graph.node(at[winner].expect("a winner")).expect("inserted");

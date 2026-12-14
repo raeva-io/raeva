@@ -1704,6 +1704,53 @@ fn a_mirrored_file_is_labelled_with_the_mirror_and_the_declared_id() {
     }
 }
 
+/// Where a config.toml mirror and a settings.xml mirror serve one
+/// repository at one URL, raeva goes through the config.toml one, which
+/// Maven does not read; the export labels the file with the settings.xml
+/// mirror's id as well, the one `mvn -o` reads it under.
+#[test]
+fn a_file_is_labelled_with_the_settings_mirror_a_config_mirror_hides() {
+    let base = TempDir::new().expect("base");
+    let (direct, mirror) = (base.path().join("direct"), base.path().join("mirror"));
+    publish(&direct, "lib", "1");
+    publish(&mirror, "lib", "1");
+    let pom = module_pom(
+        "app",
+        false,
+        &repository("corp", &file_url(&direct), true, false),
+        &dependency("lib", "1"),
+    );
+    let project = write_project(base.path(), &pom);
+    let home = TempDir::new().expect("home");
+    fs::create_dir_all(home.path().join(".m2")).expect("create .m2");
+    fs::write(
+        home.path().join(".m2/settings.xml"),
+        format!(
+            "<settings><mirrors><mirror><id>corp-file</id><mirrorOf>corp</mirrorOf>\
+             <url>{}</url></mirror></mirrors></settings>",
+            file_url(&mirror)
+        ),
+    )
+    .expect("write settings.xml");
+    fs::write(
+        home.path().join("config.toml"),
+        format!(
+            "[[mirrors]]\nid = \"raeva-mirror\"\nurl = \"{}\"\nmirror_of = [\"corp\"]\n",
+            file_url(&mirror)
+        ),
+    )
+    .expect("write config.toml");
+    assert_success(&run_raeva(&project, home.path(), &["sync"]), "sync");
+    let m2 = base.path().join("m2");
+    export(&project, home.path(), &m2);
+
+    let lib = markers(&m2, "lib", "1");
+    for id in ["corp", "raeva-mirror", "corp-file"] {
+        assert!(lib.contains(&format!("lib-1.jar>{id}=")), "{id}: {lib}");
+        assert!(lib.contains(&format!("lib-1.pom>{id}=")), "{id}: {lib}");
+    }
+}
+
 /// A repository that only a settings.xml profile active on another locked
 /// platform declares serves that platform's files through a `*` mirror.
 /// The export trusts it as the freshness check did, and labels the files
@@ -1761,6 +1808,8 @@ fn a_settings_profile_repository_of_another_platform_is_exported() {
     let export = [
         "export-m2",
         "--with-sources",
+        "--platform",
+        &platforms,
         "--m2-path",
         m2.to_str().unwrap(),
     ];
@@ -1858,8 +1907,8 @@ fn a_classifier_jar_comes_through_its_own_platforms_mirror() {
 
 /// One repository id that the settings profiles of two platforms declare at
 /// two URLs, both behind a `*` mirror: each platform's files come from its
-/// own URL, and the export takes both, as the freshness check did, though
-/// the merged configuration keeps one URL for the id.
+/// own URL, and an export of both platforms takes both, as the freshness
+/// check did, though the merged configuration keeps one URL for the id.
 #[test]
 fn one_id_at_each_platforms_own_url_exports_through_a_mirror() {
     let base = TempDir::new().expect("base");
@@ -1926,7 +1975,13 @@ fn one_id_at_each_platforms_own_url_exports_through_a_mirror() {
         );
     }
     let m2 = base.path().join("m2");
-    export(&project, home.path(), &m2);
+    let export = ["export-m2", "--platform", &platforms, "--m2-path"];
+    let output = run_raeva(
+        &project,
+        home.path(),
+        &[&export[..], &[m2.to_str().unwrap()]].concat(),
+    );
+    assert_success(&output, "export");
     for artifact in ["host-native", "other-native"] {
         let labels = markers(&m2, artifact, "1");
         for id in ["all", "corp"] {
@@ -5907,15 +5962,20 @@ fn copy_dir(from: &Path, to: &Path) {
 /// `east` and then `west` are one URL under two ids, each with its own
 /// credential. The SNAPSHOT's metadata and POM answer only `west`, so its
 /// build is `west`'s. With the metadata database kept and the store emptied,
-/// a later sync of the pinned build asks for its jar under each id at that
-/// URL, `west` first: here only `east` serves it now. Each request carries
-/// the credential of its own id. Under `--update` the build is the one the
-/// metadata names in this run, as `mvn -U` takes it, asked under `west`
-/// alone, and the sync fails.
-fn pinned_snapshot_jar_under_every_id(update: bool) {
+/// a later sync of the pinned build after a POM edit first resolves the
+/// lock as `--frozen` does, which asks for a pinned file as a restore
+/// does, under the ids at its URL in the order they are declared: `east`,
+/// which alone serves the jar now. An edit that changes no dependency ends
+/// there. One that `adds` a dependency is resolved anew, and that
+/// resolution asks under `west`, whose build it is, though the store holds
+/// the jar by then. Each request carries the credential of its own id.
+/// Under `--update` the build is the one the metadata names in this run,
+/// as `mvn -U` takes it, asked under `west` alone, and the sync fails.
+fn pinned_snapshot_jar_under_every_id(update: bool, adds: bool) {
     let base = TempDir::new().unwrap();
     let served = base.path().join("served");
     publish(&served, "snap", "1.0-SNAPSHOT");
+    publish(&served, "added", "1.0");
     let moved = Arc::new(AtomicBool::new(false));
     let log = Arc::new(std::sync::Mutex::new(Vec::<(String, &'static str)>::new()));
     let server = {
@@ -5979,7 +6039,14 @@ fn pinned_snapshot_jar_under_every_id(update: bool) {
     let store = home.join("store");
     assert!(store.is_dir());
     fs::remove_dir_all(&store).unwrap();
-    fs::write(project.join("pom.xml"), pom("<description>x</description>")).unwrap();
+    let edited = match adds {
+        true => pom("").replace(
+            "<dependencies>",
+            &format!("<dependencies>{}", dependency("added", "1.0")),
+        ),
+        false => pom("<description>x</description>"),
+    };
+    fs::write(project.join("pom.xml"), edited).unwrap();
     moved.store(true, Ordering::SeqCst);
     log.lock().unwrap().clear();
     let args: &[&str] = match update {
@@ -6000,17 +6067,25 @@ fn pinned_snapshot_jar_under_every_id(update: bool) {
     }
     assert_success(&output, "sync of the pinned build");
     assert!(log.iter().all(|(_, who)| *who != "both"), "{log:?}");
-    assert_eq!(jars, ["west", "east"], "{log:?}");
+    match adds {
+        true => assert_eq!(jars, ["east", "west"], "{log:?}"),
+        false => assert_eq!(jars, ["east"], "{log:?}"),
+    }
 }
 
 #[test]
-fn a_pinned_snapshot_jar_is_asked_under_every_id_at_its_url() {
-    pinned_snapshot_jar_under_every_id(false);
+fn a_pinned_snapshot_jar_is_asked_under_the_ids_at_its_url_in_declared_order() {
+    pinned_snapshot_jar_under_every_id(false, false);
+}
+
+#[test]
+fn a_pinned_snapshot_jar_is_asked_under_every_id_at_its_url_once_resolved_anew() {
+    pinned_snapshot_jar_under_every_id(false, true);
 }
 
 #[test]
 fn an_update_takes_a_pinned_snapshot_jar_only_from_the_id_that_named_it() {
-    pinned_snapshot_jar_under_every_id(true);
+    pinned_snapshot_jar_under_every_id(true, false);
 }
 
 /// How [`pinned_snapshot_under_every_id`] syncs again.
@@ -6524,5 +6599,104 @@ fn a_reuse_that_resolves_again_keeps_the_pinned_snapshot_build() {
         assert_success(&output, &format!("store emptied: {store}"));
         let now = fs::read_to_string(app.join("raeva.lock")).unwrap();
         assert_eq!(now, lock, "store emptied: {store}: {}", stderr(&output));
+    }
+}
+
+/// A repository or mirror whose id is `local`, or holds a character such as
+/// `:` that a file name cannot carry on some system, names a version list
+/// Maven reads (`maven-metadata-<id>.xml`) that an export cannot write apart
+/// from the others: `maven-metadata-local.xml` is the local repository's
+/// own, which Maven reads for every repository. Maven 3.9 warns of each and
+/// builds; the sync refuses it in the POM, a settings.xml mirror or profile,
+/// and raeva.toml, before it writes raeva.lock, and so do the frozen check
+/// and the export of a lock written before.
+#[test]
+fn a_repository_id_no_version_list_can_carry_is_refused() {
+    let pom = |id: &str| {
+        format!(
+            "<project><modelVersion>4.0.0</modelVersion><groupId>org.test</groupId>\
+             <artifactId>root</artifactId><version>1</version><repositories><repository>\
+             <id>{id}</id><url>file://${{project.basedir}}/repository/</url></repository>\
+             </repositories><dependencies><dependency><groupId>org.test</groupId>\
+             <artifactId>lib</artifactId><version>1.0</version></dependency>\
+             </dependencies></project>"
+        )
+    };
+    let mirror = |id: &str| {
+        format!(
+            "<settings><mirrors><mirror><id>{id}</id><url>file:///unused/</url>\
+             <mirrorOf>nothing-here</mirrorOf></mirror></mirrors></settings>"
+        )
+    };
+    let profile = |id: &str| {
+        format!(
+            "<settings><profiles><profile><id>p</id><repositories><repository><id>{id}</id>\
+             <url>file:///unused/</url></repository></repositories></profile></profiles>\
+             </settings>"
+        )
+    };
+    let toml = |id: &str| {
+        format!(
+            "[lock]\nmaven = \"3.9\"\n\n[[repositories]]\nid = \"{id}\"\nurl = \"file:///unused/\"\n"
+        )
+    };
+    let plain = "[lock]\nmaven = \"3.9\"\n".to_string();
+    let local = "must not be 'local', this identifier is reserved for the local repository";
+    let colon = "must not contain any of these characters \\/:\"<>|?* but found :";
+    for id in ["local", "high:mirror"] {
+        let said = if id == "local" { local } else { colon };
+        let cases = [
+            ("the POM", pom(id), None, plain.clone()),
+            (
+                "a settings.xml mirror",
+                pom("project-local"),
+                Some(mirror(id)),
+                plain.clone(),
+            ),
+            (
+                "a settings.xml profile",
+                pom("project-local"),
+                Some(profile(id)),
+                plain.clone(),
+            ),
+            ("raeva.toml", pom("project-local"), None, toml(id)),
+        ];
+        for (place, pom_text, settings, raeva_toml) in cases {
+            let case = format!("id {id} in {place}");
+            let project = crate::offline_project::Project::with(&[
+                ("pom.xml", &pom("project-local")),
+                ("raeva.toml", &plain),
+            ]);
+            assert_success(
+                &project.raeva(&["sync", "--offline"]),
+                &format!("{case}: first sync"),
+            );
+            fs::write(project.root().join("pom.xml"), &pom_text).unwrap();
+            fs::write(project.root().join("raeva.toml"), &raeva_toml).unwrap();
+            if let Some(settings) = &settings {
+                fs::write(project.m2_settings(), settings).unwrap();
+            }
+            let lock = fs::read(project.root().join("raeva.lock")).unwrap();
+            let m2 = project.m2();
+            for args in [
+                &["sync", "--offline"][..],
+                &["sync", "--frozen", "--offline"],
+                &["export-m2", "--offline", "--m2-path", m2.to_str().unwrap()],
+            ] {
+                let output = project.raeva(args);
+                let error = stderr(&output);
+                assert_ne!(output.status.code(), Some(0), "{case} {args:?}: {error}");
+                assert!(
+                    error.contains(said) && error.contains("apart from the others"),
+                    "{case} {args:?}: {error}"
+                );
+            }
+            assert_eq!(
+                fs::read(project.root().join("raeva.lock")).unwrap(),
+                lock,
+                "{case}"
+            );
+            assert!(!m2.exists(), "{case}");
+        }
     }
 }

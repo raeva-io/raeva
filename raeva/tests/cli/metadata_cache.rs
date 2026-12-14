@@ -338,8 +338,9 @@ fn a_dependency_whose_pom_the_lock_lists_apart_passes_anywhere() {
 /// serves other bytes for it since. This home's kept 404, two days old,
 /// passes the frozen check. A fresh home downloads the first's jar, which
 /// does not match the pin (exit 7), and names `raeva sync --update`, which
-/// moves the lock here: a plain sync keeps it, in this home or a new one,
-/// since its inputs match.
+/// moves the lock here: a plain sync keeps it in this home, since its
+/// inputs match, and in a new one makes the frozen check and fails as it
+/// does.
 #[test]
 fn a_dependency_a_repository_serves_since_with_other_bytes_names_the_command_that_moves_it() {
     let home = TempDir::new().unwrap();
@@ -360,26 +361,32 @@ fn a_dependency_a_repository_serves_since_with_other_bytes_names_the_command_tha
     let told = String::from_utf8_lossy(&cold.stderr);
     assert!(told.contains("(the raeva.lock pin)"), "{told}");
     assert!(told.contains("run 'raeva sync --update'"), "{told}");
-    for home in [home.path(), fresh.path()] {
-        assert_success(&run_raeva(root, home, &["sync"]), "sync");
-        assert_eq!(lib_origin(root), held, "a plain sync keeps the lock");
-    }
+    assert_success(&run_raeva(root, home.path(), &["sync"]), "sync");
+    let cold = run_raeva(root, fresh.path(), &["sync"]);
+    assert_eq!(cold.status.code(), Some(7));
+    let told = String::from_utf8_lossy(&cold.stderr);
+    assert!(told.contains("(the raeva.lock pin)"), "{told}");
+    assert!(told.contains("run 'raeva sync --update'"), "{told}");
+    assert_eq!(lib_origin(root), held, "a plain sync keeps the lock");
     assert_success(
-        &run_raeva(root, home.path(), &["sync", "--update"]),
+        &run_raeva(root, fresh.path(), &["sync", "--update"]),
         "sync --update",
     );
     let moved = lib_origin(root);
     assert_eq!((&moved.0, &moved.1), (&urls[0], &Vec::new()));
     assert_ne!(moved.2, held.2);
+    assert_success(
+        &run_raeva(root, fresh.path(), &["sync", "--frozen"]),
+        "frozen after the update",
+    );
 }
 
-/// A range locked at 2, which the repository's listing then drops. This
-/// home's listing, two days old, passes the frozen check; a fresh home
-/// reads the new one, resolves 1 and names `raeva sync --update`, the
-/// command that moves the lock here: a plain sync keeps it, in this home
-/// or a new one, since its inputs match.
+/// A range locked at 2, which the repository's listing then drops, while
+/// it still serves 2's files. The frozen check reads no listing, so this
+/// home and a fresh one both pass; a plain sync keeps the lock in either,
+/// since its inputs match, and only `raeva sync --update` moves it to 1.
 #[test]
-fn a_range_version_the_listing_drops_names_the_command_that_moves_it() {
+fn a_range_version_the_listing_drops_passes_in_a_warm_and_a_fresh_home() {
     use crate::plugin_lock::{JAR, serve};
     use rv_test_support::http::Response;
     let dropped = Arc::new(AtomicBool::new(false));
@@ -445,12 +452,9 @@ fn a_range_version_the_listing_drops_names_the_command_that_moves_it() {
         "frozen",
     );
     let fresh = TempDir::new().unwrap();
-    let cold = run_raeva(root, fresh.path(), &["sync", "--frozen"]);
-    assert_eq!(cold.status.code(), Some(7));
-    let told = String::from_utf8_lossy(&cold.stderr);
-    assert!(
-        told.contains("Run 'raeva sync --update' and commit raeva.lock"),
-        "{told}"
+    assert_success(
+        &run_raeva(root, fresh.path(), &["sync", "--frozen"]),
+        "frozen in a fresh home",
     );
     for home in [home.path(), fresh.path()] {
         assert_success(&run_raeva(root, home, &["sync"]), "sync");
@@ -461,4 +465,74 @@ fn a_range_version_the_listing_drops_names_the_command_that_moves_it() {
         "sync --update",
     );
     assert_eq!(version(), "1");
+}
+
+/// A 404 an earlier run kept for a version published since, or for its jar
+/// where the POM was up first, is reported as that run's answer, with the
+/// command that asks again, and no request goes to the repository for it
+/// until then.
+#[test]
+fn a_kept_404_is_named_as_remembered_with_the_command_that_asks_again() {
+    use crate::plugin_lock::serve;
+    use rv_test_support::http::Response;
+    for pom_first in [false, true] {
+        let published = Arc::new(AtomicBool::new(false));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let server = StubServer::start({
+            let (published, requests) = (Arc::clone(&published), Arc::clone(&requests));
+            move |request| {
+                requests.fetch_add(1, Ordering::SeqCst);
+                let pom = pom_first && request.path.contains(".pom");
+                match published.load(Ordering::SeqCst) || pom {
+                    true => serve(request, None, |_| (b"jar", true), |_| false),
+                    false => Response::new(404, ""),
+                }
+            }
+        });
+        let project = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        fs::write(
+            project.path().join("raeva.toml"),
+            format!(
+                "[[repositories]]\nid = \"central\"\nurl = \"http://{}/\"\n",
+                server.addr()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            project.path().join("pom.xml"),
+            pom(
+                "app",
+                "<dependencies><dependency><groupId>t</groupId><artifactId>lib</artifactId>\
+                 <version>1.1</version></dependency></dependencies>",
+            ),
+        )
+        .unwrap();
+        let sync = |args: &[&str]| run_raeva(project.path(), home.path(), args);
+        let first = sync(&["sync"]);
+        assert!(!first.status.success(), "sync before the release");
+        let said = String::from_utf8_lossy(&first.stderr).into_owned();
+        assert!(said.contains("404"), "{said}");
+        assert!(!said.contains("remembered"), "{said}");
+
+        published.store(true, Ordering::SeqCst);
+        requests.store(0, Ordering::SeqCst);
+        let kept = sync(&["sync"]);
+        assert_eq!(kept.status.code(), first.status.code(), "{pom_first}");
+        let said = String::from_utf8_lossy(&kept.stderr).into_owned();
+        assert_eq!(requests.load(Ordering::SeqCst), 0, "{said}");
+        assert!(
+            said.contains("404, remembered from an earlier run)"),
+            "{said}"
+        );
+        assert!(
+            said.contains(
+                "- raeva did not ask again for what a repository answered 404 for in an \
+                 earlier run, until its update policy expires: run 'raeva sync --update' to \
+                 ask now\n"
+            ),
+            "{said}"
+        );
+        assert_success(&sync(&["sync", "--update"]), "sync --update");
+    }
 }

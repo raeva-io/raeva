@@ -18,7 +18,9 @@ use crate::error::{CliError, Result};
 use crate::output::command_line;
 
 /// `plugins` is `previous` with its plugin tables, when a platform is kept
-/// only with tables that hold.
+/// only with tables that hold. `kept_jdks` is the `config_hash` of
+/// `previous` when only `[lock] jdks` changed since.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn merge_previous(
     config: &Config,
     lock: &mut Lockfile,
@@ -27,6 +29,7 @@ pub(super) fn merge_previous(
     models: &[ReactorModel],
     reads: &PlatformReads,
     trusted_repositories: &[Repository],
+    kept_jdks: Option<&str>,
 ) -> Result<()> {
     let resolved: Vec<_> = lock
         .platforms
@@ -40,7 +43,10 @@ pub(super) fn merge_previous(
     let mut ambient = BTreeSet::new();
     if let Some(previous) = previous {
         let previous_ambient = recorded_ambient(previous);
-        let config_hash = resolution_config_hash(config, &previous_ambient)?;
+        let config_hash = match kept_jdks {
+            Some(hash) => hash.to_string(),
+            None => resolution_config_hash(config, &previous_ambient)?,
+        };
         preserve_platforms(
             config,
             lock,
@@ -49,6 +55,7 @@ pub(super) fn merge_previous(
             models,
             trusted_repositories,
             &config_hash,
+            kept_jdks.is_some(),
         )?;
         // A kept platform's graphs read what the previous lock lists, and a
         // property name stays while a kept graph lists it.
@@ -71,6 +78,7 @@ pub(super) fn merge_previous(
     lock.config_hash = Some(resolution_config_hash(config, &ambient)?);
     lock.resolution.command_line = command_line_names(config, &ambient);
     lock.resolution.ambient_inputs = ambient;
+    rv_lock::merge::settle_lost_poms(&mut lock.platforms);
     check_support_companion_agreement(lock)
 }
 
@@ -179,8 +187,11 @@ fn bind_module_reads(
 /// every other platform's pins (data loss for cross-platform CI matrices that
 /// sync each platform from its own runner).
 ///
-/// `config_hash` is this run's, which `lock` was just resolved under.
+/// `config_hash` is this run's, which `lock` was just resolved under, or
+/// with `jdks_changed` the one `previous` holds, when only `[lock] jdks`
+/// changed: then the sections of the JDKs it no longer lists are dropped.
 /// `plugins` is `previous` with its plugin tables, when they must hold.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn preserve_platforms(
     config: &Config,
     lock: &mut Lockfile,
@@ -189,6 +200,7 @@ pub(super) fn preserve_platforms(
     models: &[ReactorModel],
     trusted_repositories: &[Repository],
     config_hash: &str,
+    jdks_changed: bool,
 ) -> Result<()> {
     let mut kept = Vec::new();
     let mut preserved_models = Vec::new();
@@ -199,10 +211,9 @@ pub(super) fn preserve_platforms(
             Some(jdk) => config.lock.jdks.iter().any(|configured| configured == jdk),
         };
         if !current_jdk
-            && lock
-                .platforms
-                .iter()
-                .any(|entry| entry.platform.os_arch() == platform.os_arch())
+            && (jdks_changed
+                || (lock.platforms.iter())
+                    .any(|entry| entry.platform.os_arch() == platform.os_arch()))
         {
             continue;
         }

@@ -100,6 +100,58 @@ fn an_unusable_lockfile_says_where_and_what_fixes_it() {
     );
 }
 
+/// Every command that reads raeva.lock reports one that does not parse as
+/// that, with the parse error and its exit status, `raeva mvn` of a project
+/// that does not lock the plugins too.
+#[test]
+fn every_command_reports_a_lockfile_that_does_not_parse() {
+    let (project, home) = temp_project();
+    write_empty_pom(&project.path().join("pom.xml"));
+    let synced = raeva_command(project.path(), home.path())
+        .args(["--quiet", "sync", "--offline"])
+        .output()
+        .expect("sync");
+    assert_status(&synced, 0, "sync");
+    let lock = project.path().join("raeva.lock");
+    let mut text = fs::read_to_string(&lock).expect("lock");
+    text.push_str("garbage = [\n");
+    fs::write(&lock, text).expect("write lock");
+    let run = |args: &[&str]| {
+        let output = raeva_command(project.path(), home.path())
+            .args([&["--json", "--offline"][..], args].concat())
+            .output()
+            .expect("raeva");
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("JSON envelope");
+        (output.status.code(), envelope)
+    };
+    let (status, frozen) = run(&["sync", "--frozen"]);
+    assert_eq!(
+        (status, &frozen["code"]),
+        (Some(3), &"LOCKFILE_INVALID".into()),
+        "{frozen}"
+    );
+    let out = project.path().join("out");
+    let out = out.to_str().expect("UTF-8");
+    for args in [
+        &["mvn", "test"][..],
+        &["tree"],
+        &["why", "org.test:x"],
+        &["lock", "verify"],
+        &["lock", "info"],
+        &["export-checksums"],
+        &["export-m2", "--dry-run"],
+        &["seed", "save", out],
+    ] {
+        let (status, envelope) = run(args);
+        assert_eq!(
+            (status, &envelope["code"], &envelope["error"]),
+            (Some(3), &frozen["code"], &frozen["error"]),
+            "{args:?}: {envelope}"
+        );
+    }
+}
+
 /// A plain sync refuses a raeva.lock it can neither keep the pins of nor
 /// read whole as an invalid lock, with what fixes it as a hint, as
 /// `sync --frozen` does.
@@ -208,7 +260,7 @@ fn a_missing_lockfile_sync_cannot_create_does_not_ask_for_a_sync() {
         assert_eq!(envelope["hints"], serde_json::json!([]), "{envelope}");
     }
     let old = project.path().join("old.lock");
-    fs::write(&old, "schema_version = 11\n").expect("write old lock");
+    fs::write(&old, "schema_version = 12\n").expect("write old lock");
     let missing = project.path().join("nowhere");
     let envelope = raeva(&missing, &["--json", "lock", "diff", old.to_str().unwrap()]);
     assert_eq!(envelope["code"], "CONFIG", "{envelope}");
@@ -232,7 +284,7 @@ fn a_lock_diff_input_another_project_holds_is_named_without_a_sync() {
     let old = other.path().join("raeva.lock");
     for text in [
         "schema_version = 10\n",
-        "schema_version = 11\n[[platforms]\n",
+        "schema_version = 12\n[[platforms]\n",
     ] {
         fs::write(&old, text).unwrap();
         let output = raeva_command(project.path(), home.path())

@@ -120,6 +120,7 @@ fn every_drop_reason_is_reported_in_previous_order() {
         gav: Gav::new("t", "ext", "1"),
         classifier: None,
         sha256: digest.to_string().repeat(64).parse().unwrap(),
+        role: crate::lock::ExtensionRole::Build,
     };
     let mut fresh_jar = fresh();
     fresh_jar.platforms[0].modules[0].extensions = vec![jar('e')];

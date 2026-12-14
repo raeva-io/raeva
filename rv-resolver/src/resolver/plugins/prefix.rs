@@ -78,11 +78,19 @@ impl Planner<'_> {
                 }
             }
         };
-        let found = found.ok_or_else(|| ResolveError::ArtifactNotFound {
-            dropped_repos: Vec::new(),
-            coord: format!("plugin prefix {prefix}"),
-            searched: Vec::new(),
-            classifier_like: None,
+        let replays = (self.resolver().ctx.version_caps.as_deref())
+            .is_some_and(|caps| caps.replays_choices());
+        let found = found.ok_or_else(|| match replays {
+            true => ResolveError::UnrecordedChoice {
+                coord: format!("the plugin of the prefix {prefix}"),
+                requirement: "a goal".to_string(),
+            },
+            false => ResolveError::ArtifactNotFound {
+                dropped_repos: Vec::new(),
+                coord: format!("plugin prefix {prefix}"),
+                searched: Vec::new(),
+                classifier_like: None,
+            },
         })?;
         self.prefixes.insert(cache_key, found.clone());
         Ok(found)
@@ -95,7 +103,33 @@ impl Planner<'_> {
         candidates: &[(String, Option<BTreeSet<String>>)],
         repos: &[Repository],
     ) -> Result<Option<(String, String)>> {
-        let client = (self.resolver().ctx.client.as_ref()).ok_or(ResolveError::NoRepositories)?;
+        // A replay takes the plugin the lock records the repository's group
+        // metadata named, and reads none.
+        let caps = self.resolver().ctx.version_caps.clone();
+        if let Some(caps) = caps.as_deref().filter(|caps| caps.replays_choices()) {
+            for (group_id, artifacts) in candidates {
+                for repo in repos {
+                    let found = (caps.prefixed(group_id, &repo.url, prefix)).find(|named| {
+                        artifacts
+                            .as_ref()
+                            .is_none_or(|names| names.contains(*named))
+                    });
+                    if let Some(artifact_id) = found {
+                        self.metadata.insert(PluginMetadata {
+                            group_id: group_id.clone(),
+                            repo_url: repo.url.clone(),
+                            repo_id: repo.id.clone().unwrap_or_default(),
+                            prefix: prefix.to_string(),
+                            artifact_id: artifact_id.to_string(),
+                        });
+                        return Ok(Some((group_id.clone(), artifact_id.to_string())));
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        let client =
+            (self.resolver().ctx.client.as_ref()).ok_or(ResolveError::MissingRepoClient)?;
         for (group_id, artifacts) in candidates {
             for repo in repos {
                 let metadata = match client.fetch_group_metadata(repo, group_id).await {

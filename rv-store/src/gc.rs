@@ -149,8 +149,8 @@ pub struct Gc {
     recovered: u64,
     /// The trash files recovery failed to delete.
     left_at_open: u64,
-    /// [`sqlite::recreated_mid_run`] at the open: a damaged index created
-    /// again since holds none of the rows the decisions read.
+    /// The index's recreations at the open: a damaged index created again
+    /// since holds none of the rows the decisions read.
     recreated: u64,
     /// Whether a stored file has another hard link: [`other_links`].
     links: fn(&Path, &fs::Metadata) -> std::io::Result<bool>,
@@ -173,10 +173,10 @@ impl Gc {
         refuse_linked_blobs(path)?;
         let mut gc = Self {
             root: path.to_path_buf(),
+            recreated: store.pool.recreations(),
             db: Db::Held(store),
             recovered: 0,
             left_at_open: 0,
-            recreated: sqlite::recreated_mid_run(),
             links: other_links,
         };
         (gc.recovered, gc.left_at_open) = gc.recover()?;
@@ -253,7 +253,7 @@ impl Gc {
             db,
             recovered: 0,
             left_at_open: 0,
-            recreated: sqlite::recreated_mid_run(),
+            recreated: 0,
             links: other_links,
         }))
     }
@@ -440,7 +440,11 @@ impl Gc {
 
     /// Refuse to go on once the index was created again since the open.
     fn index_unchanged(&self) -> Result<()> {
-        if sqlite::recreated_mid_run() == self.recreated {
+        let recreations = match &self.db {
+            Db::Held(store) => store.pool.recreations(),
+            Db::ReadOnly(..) | Db::Unrecorded => 0,
+        };
+        if recreations == self.recreated {
             return Ok(());
         }
         Err(StoreError::IntegrityError(
@@ -1015,7 +1019,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::fs;
     use std::path::Path;
-    use std::time::{Duration, SystemTime};
+    use std::time::{Duration, Instant, SystemTime};
 
     use rv_maven_types::{ArtifactCoord, BlobId};
     use tempfile::tempdir;
@@ -1025,6 +1029,9 @@ mod tests {
 
     const DAY: u64 = 86_400;
     const WEEK: Duration = Duration::from_secs(7 * DAY);
+    // A subprocess started by a parallel test can briefly inherit
+    // the last store handle between fork and exec.
+    const AFTER_CLOSE: Duration = Duration::from_secs(5);
 
     fn coord(name: &str) -> ArtifactCoord {
         ArtifactCoord::new("org.test", name, "1", "jar", None)
@@ -1083,7 +1090,7 @@ mod tests {
     }
 
     fn open(path: &Path) -> Gc {
-        Gc::open(path, Duration::ZERO, || {}).unwrap().unwrap()
+        Gc::open(path, AFTER_CLOSE, || {}).unwrap().unwrap()
     }
 
     fn rows_of(store: &Store, blob: &BlobId) -> i64 {
@@ -1471,7 +1478,7 @@ mod tests {
         let aside = shard.with_extension("aside");
         fs::rename(&shard, &aside).unwrap();
         std::os::unix::fs::symlink(shard.file_name().unwrap(), &shard).unwrap();
-        let opened = Gc::open(dir.path(), Duration::ZERO, || {});
+        let opened = Gc::open(dir.path(), AFTER_CLOSE, || {});
         fs::remove_file(&shard).unwrap();
         fs::rename(&aside, &shard).unwrap();
         let err = opened.err().expect("recovery refused").to_string();
@@ -1492,7 +1499,7 @@ mod tests {
         drop(Store::open(&one).unwrap());
         fs::create_dir_all(&two).unwrap();
         std::os::unix::fs::symlink(one.join("blobs"), two.join("blobs")).unwrap();
-        assert!(Gc::open(&two, Duration::ZERO, || {}).is_err());
+        assert!(Gc::open(&two, AFTER_CLOSE, || {}).is_err());
         assert!(Gc::inspect(&two).is_err());
 
         fs::create_dir_all(one.join(TRASH_DIR)).unwrap();
@@ -1546,6 +1553,35 @@ mod tests {
         crate::sqlite::damage_past_schema(&dir.path().join(INDEX_DB));
         let err = gc.forget(&refused, plan.cutoff, &std::collections::HashSet::new());
         assert!(err.unwrap_err().to_string().contains("created again"));
+    }
+
+    /// The index of another store this process has open, created again
+    /// while GC runs, leaves this store's GC going.
+    #[tokio::test]
+    async fn another_stores_index_created_anew_leaves_a_removal_going() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let blob = put_old(&store, "lib", b"lib").await;
+        use_at(&store, dir.path(), &[], 0).await;
+        age_registry(&store);
+        drop(store);
+        let other_dir = tempdir().unwrap();
+        let other = Store::open(other_dir.path()).unwrap();
+        let other_blob = other.put_bytes(b"other").await.unwrap();
+        let rows = (0..3000).map(|n| (coord(&format!("a{n}")), other_blob.clone()));
+        other.add_artifacts(rows.collect()).await.unwrap();
+        drop(other);
+
+        let gc = open(dir.path());
+        let plan = gc.plan(&[], Duration::ZERO).unwrap();
+        let (moved, refused) = gc.move_to_trash(plan.unused).unwrap();
+        let moved: Vec<_> = moved.iter().map(|unused| &unused.blob).collect();
+        assert_eq!(moved, [&blob]);
+        crate::sqlite::damage_past_schema(&other_dir.path().join(INDEX_DB));
+        let other = Store::open(other_dir.path()).unwrap();
+        assert_eq!(other.lookup_artifact(&coord("a7")).await.unwrap(), None);
+        gc.forget(&refused, plan.cutoff, &std::collections::HashSet::new())
+            .unwrap();
     }
 
     /// A file whose links cannot be counted stays with its rows, reported
@@ -1629,10 +1665,10 @@ mod tests {
         let gc = Gc::inspect(&root).unwrap().unwrap();
         // A raeva that finds the index damaged replaces it only when no
         // one has it open, a dry run included.
-        let users = fs::File::open(root.join(format!("{INDEX_DB}.users"))).unwrap();
+        let mut users = fs::File::open(root.join(format!("{INDEX_DB}.users"))).unwrap();
         assert!(users.try_lock().is_err());
         let report = gc.collect(&[], Duration::ZERO).unwrap();
-        users.try_lock().unwrap();
+        rv_fs::lock_exclusive_until(&mut users, Instant::now() + AFTER_CLOSE).unwrap();
         users.unlock().unwrap();
         assert_eq!(removed(&report), std::slice::from_ref(&blob));
         assert_eq!(report.removed[0].coords, [coord("lib")].into());
@@ -1672,7 +1708,7 @@ mod tests {
             refused.to_string().contains("not a regular file"),
             "{refused}"
         );
-        assert!(Gc::open(&root, Duration::ZERO, || {}).is_err());
+        assert!(Gc::open(&root, AFTER_CLOSE, || {}).is_err());
         assert!(fs::symlink_metadata(&index).unwrap().is_symlink());
 
         fs::remove_file(&index).unwrap();
@@ -1683,7 +1719,7 @@ mod tests {
         std::os::unix::fs::symlink(&elsewhere, &users).unwrap();
         let refused = Gc::inspect(&root).err().expect("a linked users file");
         assert!(refused.to_string().contains("symbolic link"), "{refused}");
-        assert!(Gc::open(&root, Duration::ZERO, || {}).is_err());
+        assert!(Gc::open(&root, AFTER_CLOSE, || {}).is_err());
         assert!(fs::read(&elsewhere).unwrap().is_empty());
     }
 
@@ -1692,17 +1728,18 @@ mod tests {
     #[tokio::test]
     async fn a_gc_waits_for_an_open_store() {
         let dir = tempdir().unwrap();
+        assert!(
+            Gc::open(dir.path(), Duration::ZERO, || panic!("waited"))
+                .unwrap()
+                .is_some()
+        );
         let store = Store::open(dir.path()).unwrap();
         let mut waited = false;
         let opened = Gc::open(dir.path(), Duration::from_millis(50), || waited = true);
         assert!(matches!(opened, Err(crate::StoreError::LockTimeout { .. })));
         assert!(waited);
         drop(store);
-        assert!(
-            Gc::open(dir.path(), Duration::ZERO, || panic!("waited"))
-                .unwrap()
-                .is_some()
-        );
+        drop(open(dir.path()));
     }
 
     /// A recorded lock name that is not a bare file name names no project,

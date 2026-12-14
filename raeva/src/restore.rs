@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-type Restore = Box<dyn FnOnce() -> Option<&'static str> + Send>;
+type Restore = Box<dyn FnOnce() -> Option<String> + Send>;
 
 struct Debts {
     owed: BTreeMap<u64, Restore>,
@@ -110,7 +110,7 @@ pub(crate) fn kept() -> bool {
 
 /// Owe `restore`, which returns a note to print, until the returned
 /// [`Owed`] is dropped.
-pub(crate) fn owe(restore: impl FnOnce() -> Option<&'static str> + Send + 'static) -> Owed {
+pub(crate) fn owe(restore: impl FnOnce() -> Option<String> + Send + 'static) -> Owed {
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     debts().owed.insert(id, Box::new(restore));
     Owed(id)
@@ -119,7 +119,7 @@ pub(crate) fn owe(restore: impl FnOnce() -> Option<&'static str> + Send + 'stati
 /// For the watcher: unless the command has kept what it wrote, run every
 /// restore still owed, newest first, as the guards would drop, and return
 /// their notes; from then on the watcher alone ends the process.
-pub(crate) fn stop() -> Option<Vec<&'static str>> {
+pub(crate) fn stop() -> Option<Vec<String>> {
     let restores = debts().stop()?;
     let notes = (restores.into_values().rev())
         .filter_map(|restore| restore())
@@ -128,11 +128,12 @@ pub(crate) fn stop() -> Option<Vec<&'static str>> {
 }
 
 /// Wait once the watcher has begun a stop, which ends the process when it
-/// has put back what was owed: for a minute, longer than a put-back waits
-/// for the guard, should the watcher fail before it exits.
+/// has put back what was owed: for two minutes, longer than the watcher's
+/// second and a put-back's minute of waiting for the guard, should the
+/// watcher fail before it exits.
 pub(crate) fn settle() {
     if debts().end == End::Stopping {
-        std::thread::sleep(std::time::Duration::from_secs(60));
+        std::thread::sleep(std::time::Duration::from_secs(120));
     }
 }
 
@@ -167,7 +168,9 @@ mod tests {
     #[test]
     fn a_stop_after_a_keep_puts_nothing_back() {
         let mut debts = Debts::new();
-        debts.owed.insert(0, Box::new(|| Some("put back")));
+        debts
+            .owed
+            .insert(0, Box::new(|| Some("put back".to_string())));
         debts.keep(&[0]);
         assert!(debts.stop().is_none());
         assert_eq!(debts.end, End::Kept);
@@ -176,7 +179,9 @@ mod tests {
     #[test]
     fn a_keep_after_a_stop_began_leaves_the_stop_to_end_the_process() {
         let mut debts = Debts::new();
-        debts.owed.insert(0, Box::new(|| Some("put back")));
+        debts
+            .owed
+            .insert(0, Box::new(|| Some("put back".to_string())));
         let taken = debts.stop().unwrap();
         assert_eq!(taken.len(), 1);
         debts.keep(&[0]);

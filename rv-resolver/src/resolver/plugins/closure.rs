@@ -163,7 +163,7 @@ impl PlatformResolver {
         };
         let mut artifacts: Vec<ResolvedPackage> = own.into_iter().collect();
         let mut kept_poms: HashSet<Gav> = HashSet::new();
-        let mut poms: BTreeMap<String, SupportPomProvenance> = BTreeMap::new();
+        let mut poms: Vec<(String, SupportPomProvenance)> = Vec::new();
         let mut read_poms = Vec::new();
         let mut pom_reads = rv_lock::PomReads::default();
         let mut reactor_later = Vec::new();
@@ -222,7 +222,7 @@ impl PlatformResolver {
             // a held download would wait for.
             self.populate_artifacts(&backend, &mut graph, None, !extension)
                 .await?;
-            read_poms.extend(backend.read_poms(false));
+            read_poms.extend(backend.read_poms());
             pom_reads.extend(backend.pom_reads());
             let resolution = complete_resolution(
                 self.ctx.platform.clone(),
@@ -238,7 +238,7 @@ impl PlatformResolver {
                     root_support_pom_provenance: Vec::new(),
                     root_parent_ranges: Vec::new(),
                     parents: Vec::new(),
-                    losers: false,
+                    pin_read_poms: false,
                 },
             )?;
             range_versions.extend(set_range_versions(&resolution, mode));
@@ -272,11 +272,12 @@ impl PlatformResolver {
         {
             kept_poms.insert(own.coordinate.gav.clone());
         }
-        for (gav, provenance) in read_poms {
-            if !kept_poms.contains(&gav) {
-                poms.entry(gav.to_string()).or_insert(provenance);
-            }
-        }
+        // The collections fold their reads of one POM as modules do.
+        let read = read_poms
+            .into_iter()
+            .filter(|(gav, _)| !kept_poms.contains(gav));
+        poms.extend(read.map(|(gav, provenance)| (gav.to_string(), provenance)));
+        let poms = crate::resolver::merge_support_pom_provenance(poms)?;
         Ok(ResolvedPluginSet {
             key: request.key(&self.ctx.config.project_root),
             role: request.role,
@@ -304,7 +305,7 @@ impl PlatformResolver {
             .ctx
             .client
             .as_ref()
-            .ok_or(ResolveError::NoRepositories)?;
+            .ok_or(ResolveError::MissingRepoClient)?;
         let version = root.version.to_string();
         let jar = ArtifactRequest {
             group_id: root.group_id.to_string(),
@@ -516,6 +517,7 @@ impl PlatformResolver {
                 gav,
                 classifier: coordinate.classifier().map(str::to_string),
                 sha256: artifact.blob.clone(),
+                role: rv_lock::ExtensionRole::Build,
             };
             let named = jar.to_string();
             files.push((self.ctx.store.get_path(&artifact.blob), named.clone()));

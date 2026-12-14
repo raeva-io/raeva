@@ -568,7 +568,7 @@ fn assert_refuses(output: &std::process::Output, case: &str, needle: &str) {
     assert!(stderr.contains(needle), "{case}: {stderr}");
 }
 
-/// A1: a byte that is not UTF-8 elsewhere in a JVM option variable leaves
+/// A byte that is not UTF-8 elsewhere in a JVM option variable leaves
 /// its `-Duser.home` as `mvn` passes it, which Maven 3.9.12 and 3.10.0
 /// read; the variable is not taken as unset.
 #[cfg(unix)]
@@ -595,7 +595,7 @@ fn a_user_home_beside_bytes_that_are_not_utf8_is_read() {
     }
 }
 
-/// A2: `mvn` splits `.mvn/jvm.config` at space, tab and line breaks, so a
+/// `mvn` splits `.mvn/jvm.config` at space, tab and line breaks, so a
 /// no-break space stays in the `-Duser.home` value, as Maven 3.9.12 and
 /// 3.10.0 read it under a UTF-8 locale.
 #[cfg(unix)]
@@ -626,7 +626,7 @@ fn jvm_config_keeps_a_no_break_space_in_the_user_home() {
     }
 }
 
-/// A3: Maven 3.10's `mvn` writes the project directory into
+/// Maven 3.10's `mvn` writes the project directory into
 /// `.mvn/jvm.config` with `sed`, where an `&` stands for the text it
 /// replaces: in `p&q`, `$MAVEN_PROJECTBASEDIR/hh` reads
 /// `p$MAVEN_PROJECTBASEDIRq/hh`.
@@ -796,7 +796,7 @@ fn a_mavenrc_maven_args_user_home_is_the_command_lines() {
     assert_eq!(locked_home(project.path()), ("2.0".into(), "2".into()));
 }
 
-/// A5 and B4: raeva follows the assignments of a `.mavenrc`: one that
+/// raeva follows the assignments of a `.mavenrc`: one that
 /// appends to an inherited `MAVEN_OPTS` keeps its `-Duser.home`, and one
 /// that spells `user.home` with an empty variable sets it.
 #[cfg(unix)]
@@ -848,7 +848,7 @@ fn mavenrc_assignments_set_the_user_home() {
     }
 }
 
-/// A6: the JVM decodes a non-ASCII `user.home` in its native encoding,
+/// The JVM decodes a non-ASCII `user.home` in its native encoding,
 /// which under the C locale is ASCII, so Maven reads `h??` for `hé`;
 /// under a UTF-8 locale it reads `hé`.
 #[cfg(unix)]
@@ -894,7 +894,7 @@ fn a_non_ascii_user_home_needs_a_utf8_locale() {
     }
 }
 
-/// A10: `mvn` passes `.mvn/jvm.config` through its `/bin/sh`'s `echo`,
+/// `mvn` passes `.mvn/jvm.config` through its `/bin/sh`'s `echo`,
 /// which in macOS's shell and dash expands backslash escapes, so
 /// `-Dfoo=a\cb -Duser.home=B` ends at `\c`; raeva asks the shell, here a
 /// bash that expands them, and refuses.
@@ -927,7 +927,7 @@ fn a_backslash_the_launcher_echo_expands_refuses() {
     assert_refuses(&output, "\\c", "has a backslash");
 }
 
-/// B3: Maven 3.9's `mvn` writes nothing into `.mvn/jvm.config`, so
+/// Maven 3.9's `mvn` writes nothing into `.mvn/jvm.config`, so
 /// `-Duser.home=${MAVEN_PROJECTBASEDIR}/hh` is that relative directory as
 /// written; Maven expands it again where a settings.xml there takes
 /// `${user.home}`, which raeva does not, so that one refuses.
@@ -972,7 +972,7 @@ fn a_maven_39_jvm_config_user_home_with_an_expression_is_literal() {
     assert_refuses(&output, "one that takes ${user.home}", "expands again");
 }
 
-/// A9: with a `..`, macOS resolves `CFFIXED_USER_HOME` through symbolic
+/// With a `..`, macOS resolves `CFFIXED_USER_HOME` through symbolic
 /// links, as measured on macOS 27, which raeva does not, so it refuses.
 #[cfg(target_os = "macos")]
 #[test]
@@ -990,7 +990,7 @@ fn a_cffixed_user_home_with_dotdot_through_a_link_refuses() {
     assert_refuses(&output, "x/l/../C", "CFFIXED_USER_HOME");
 }
 
-/// A7, A8 and B1: `mvn.cmd` reads `.mvn/jvm.config` with delayed
+/// `mvn.cmd` reads `.mvn/jvm.config` with delayed
 /// expansion, which drops each `!` and `^`, in the console's code page,
 /// and leaves its quotes to java; cmd drops a `^` of `MAVEN_OPTS`. Each
 /// refuses, as measured with Maven 3.9.12 and 3.10.0 on Windows 11.

@@ -66,8 +66,8 @@ fn wire_url(url: &Url) -> std::borrow::Cow<'_, str> {
 }
 
 fn request_error(error: reqwest::Error, url: &Url) -> RetryError {
-    if let Some((kind, details)) = crate::transport::redirect_rejection_from_reqwest(&error) {
-        return RetryError::permanent(RepoError::RedirectRejected { kind, details });
+    if let Some(rejected) = crate::transport::redirect_rejection_from_reqwest(&error) {
+        return RetryError::permanent(rejected);
     }
 
     // Strip and reattach a redacted URL so the rendered error never exposes
@@ -680,10 +680,6 @@ pub const MAX_METADATA_SIZE: u64 = 20 * 1024 * 1024;
 /// sidecar.
 const MAX_CHECKSUM_SIZE: u64 = 4 * 1024; // 4KB
 
-/// Classifies an HTTP status into permanent/transient; a 401 or 403 names
-/// the credential `sent`. On 429/502/503/504 the
-/// `Retry-After` header (delta-seconds or HTTP-date, per RFC 9110 §10.2.3)
-/// is parsed and attached so the backoff layer sleeps at least that long.
 /// Classify `status`, the answer from `answered` to a request of
 /// `requested`, `left_origin` when a redirect between them left the
 /// origin, though it may have led back to `requested`. The answer is named
@@ -691,7 +687,14 @@ const MAX_CHECKSUM_SIZE: u64 = 4 * 1024; // 4KB
 /// origin that answered too, never the redirected path or query, which may
 /// hold a download ticket no configuration registered as a secret; a
 /// refusal from another origin by that origin alone, the party that
-/// refused.
+/// refused. A 401 or 403 names the credential `sent`. A 429, 502, 503 or
+/// 504 carries the `Retry-After` of `headers` (delta-seconds or HTTP-date,
+/// per RFC 9110 §10.2.3), which the retry layer waits for, or which ends
+/// the retries at once when it is past [`rv_http::retry::MAX_BUSY_WAIT`].
+///
+/// Only a 200 is the file: raeva asks for no range, so any other 2xx, such
+/// as a 206 with part of it or a 204 with none, fails as a status the
+/// request did not ask for.
 fn classify_response_status_with_headers(
     status: StatusCode,
     requested: &Url,
@@ -701,7 +704,7 @@ fn classify_response_status_with_headers(
     sent: Option<&SentCredential>,
     config: &FetchConfig,
 ) -> std::result::Result<(), RetryError> {
-    if status.is_success() {
+    if status == StatusCode::OK {
         return Ok(());
     }
     let origin = answered.origin().ascii_serialization();
@@ -821,6 +824,36 @@ tokio::task_local! {
     static OPTIONAL: Arc<Mutex<OptionalAnswer>>;
     static ASKED: Arc<Asked>;
     static GUESS: bool;
+    static ONCE_UNANSWERED: bool;
+}
+
+/// Run `fetch` as requests that end at their first timeout, waiting for
+/// the response head or its body, without a retry.
+pub(crate) async fn once_unanswered<T>(fetch: impl Future<Output = T>) -> T {
+    ONCE_UNANSWERED.scope(true, fetch).await
+}
+
+/// The path of the request `err` ended, when it timed out waiting for the
+/// response head: raeva's own wait, or reqwest's before the head arrived.
+pub(crate) fn unanswered_path(err: &RepoError) -> Option<&str> {
+    match err.cause() {
+        RepoError::Http(http) if http.is_timeout() && http.is_request() && !http.is_connect() => {
+            http.url().map(Url::path)
+        }
+        RepoError::Transfer(io) => (io.get_ref())
+            .and_then(|io| io.downcast_ref::<NoHeaders>())
+            .map(|timeout| timeout.path.as_str()),
+        _ => None,
+    }
+}
+
+/// Whether `err` ended a request for a checksum file by its timeout, waiting
+/// for the response head, as [`unanswered_path`] sees, or for the body.
+pub(crate) fn sidecar_unanswered(err: &RepoError) -> bool {
+    unanswered_path(err).is_some()
+        || matches!(err.cause(), RepoError::Http(http) if http.is_timeout() && !http.is_connect())
+        || matches!(err.cause(), RepoError::Transfer(io)
+            if io.get_ref().is_some_and(|io| io.is::<NoData>()))
 }
 
 /// Run `fetch`, when `guess`, as requests for a file the caller only
@@ -1148,6 +1181,7 @@ where
     let refused = AtomicBool::new(false);
     let optional = OPTIONAL.try_with(Arc::clone).ok();
     let guess = is_guess();
+    let once_unanswered = ONCE_UNANSWERED.try_with(|once| *once).unwrap_or(false);
     let cooldown = cooldown_of(config, url);
     let on_the_way = Arc::new(Mutex::new(OnTheWay::default()));
     let origin = url.origin().ascii_serialization();
@@ -1194,7 +1228,14 @@ where
                     }
                     Err(down) => Err(down),
                 };
-                let outcome = connect_outcome(outcome, origin, attempts, config);
+                let outcome = match connect_outcome(outcome, origin, attempts, config) {
+                    Err(Outcome::Transient(error))
+                        if once_unanswered && sidecar_unanswered(&error) =>
+                    {
+                        Err(RetryError::permanent(error))
+                    }
+                    outcome => outcome,
+                };
                 if let Err(Outcome::Held { server, .. }) = &outcome {
                     lock(on_the_way).waited.push(Arc::clone(server));
                 }
@@ -1449,10 +1490,7 @@ async fn fetch_bounded(
         return Err(RepoError::NoTransport);
     }
     execute_retry(config, url, || async {
-        let answer = send_for_headers(client, url, auth, config, |request| {
-            request.timeout(config.timeout)
-        })
-        .await?;
+        let answer = send_for_headers(client, url, auth, config, |request| request).await?;
         let response = answer.response;
         let content_length = response.content_length();
         if let Err(error) = classify_response_status_with_headers(
@@ -1469,27 +1507,74 @@ async fn fetch_bounded(
         }
 
         let transfer = Transfer::start(progress, url, content_length);
-        let bytes = read_limited(response, bounded.limit, |len| transfer.chunk(len))
-            .await
-            .map_err(|error| match error {
-                BodyError::Transport(error) => request_error(error, url),
-                BodyError::Truncated { declared, read } => {
-                    let context = download_context(None, url);
-                    RetryError::transient(RepoError::Transfer(truncated(declared, read, &context)))
-                }
-                BodyError::TooLarge { limit, declared } => {
-                    RetryError::permanent(RepoError::TooLarge {
-                        subject: format!("{} at {}", bounded.what, redact_url(url)),
-                        limit,
-                        declared,
-                        setting: None,
-                    })
-                }
-            })?;
+        let activity = Mutex::new(Some(tokio::time::Instant::now()));
+        let read = read_limited(response, bounded.limit, |len| {
+            *lock(&activity) = Some(tokio::time::Instant::now());
+            transfer.chunk(len);
+        });
+        let Some(read) = while_receiving(read, &activity, config.timeout).await else {
+            return Err(RetryError::transient(RepoError::Transfer(
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    NoData {
+                        timeout: config.timeout,
+                        context: download_context(None, url),
+                    },
+                ),
+            )));
+        };
+        let bytes = read.map_err(|error| match error {
+            BodyError::Transport(error) => request_error(error, url),
+            BodyError::Truncated { declared, read } => {
+                let context = download_context(None, url);
+                RetryError::transient(RepoError::Transfer(truncated(declared, read, &context)))
+            }
+            BodyError::TooLarge { limit, declared } => RetryError::permanent(RepoError::TooLarge {
+                subject: format!("{} at {}", bounded.what, redact_url(url)),
+                limit,
+                declared,
+                setting: None,
+            }),
+        })?;
         transfer.finish(bytes.len());
         Ok(bytes)
     })
     .await
+}
+
+/// Run `read` to its end, or `None` once `timeout` passes after the
+/// `activity` it last noted, so a slow body that keeps sending data is
+/// never cut off.
+async fn while_receiving<T>(
+    read: impl Future<Output = T>,
+    activity: &Mutex<Option<tokio::time::Instant>>,
+    timeout: Duration,
+) -> Option<T> {
+    let mut read = std::pin::pin!(read);
+    let mut deadline = std::pin::pin!(tokio::time::sleep(timeout));
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(value) = read.as_mut().poll(cx) {
+            return Poll::Ready(Some(value));
+        }
+        // EOF clears the timer, even if the store is still writing.
+        // A timeout too large to add to an instant never fires.
+        let Some(next) = lock(activity).and_then(|last| last.checked_add(timeout)) else {
+            return Poll::Pending;
+        };
+        if deadline.deadline() != next {
+            deadline.as_mut().reset(next);
+        }
+        deadline.as_mut().poll(cx).map(|()| None)
+    })
+    .await
+}
+
+/// The timeout of a body that sent no data in time.
+#[derive(Debug, thiserror::Error)]
+#[error("timed out: no data received for {timeout:?}{context} (raise RAEVA_TIMEOUT)")]
+struct NoData {
+    timeout: Duration,
+    context: String,
 }
 
 /// Names what was being downloaded, and from where, for a mid-body failure.
@@ -2150,10 +2235,10 @@ async fn send_for_headers<'a>(
 /// The timeout of a request that got no response headers in time.
 #[derive(Debug, thiserror::Error)]
 #[error("timed out after {secs}s waiting for response headers from {shown} (raise RAEVA_TIMEOUT)")]
-pub(crate) struct NoHeaders {
+struct NoHeaders {
     secs: u64,
     shown: String,
-    pub(crate) path: String,
+    path: String,
 }
 
 /// How an artifact body failed before the store had all of it.
@@ -2185,35 +2270,17 @@ impl ArtifactIdleDeadline {
         self,
         operation: impl Future<Output = std::result::Result<T, PutError<BodyFault>>>,
     ) -> std::result::Result<T, PutError<BodyFault>> {
-        let mut operation = std::pin::pin!(operation);
-        let mut deadline = std::pin::pin!(tokio::time::sleep(self.timeout));
-        std::future::poll_fn(|cx| {
-            // Available data or completion takes precedence when the deadline is also ready.
-            if let Poll::Ready(result) = operation.as_mut().poll(cx) {
-                return Poll::Ready(result);
-            }
-            let last_data = *self.activity.lock().unwrap_or_else(|e| e.into_inner());
-            // A timeout too large to add to an instant never fires.
-            let Some(next) = last_data.and_then(|last| last.checked_add(self.timeout)) else {
-                return Poll::Pending;
-            };
-            if deadline.deadline() != next {
-                deadline.as_mut().reset(next);
-            }
-            if deadline.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(Err(PutError::Stream(BodyFault::Transfer(
-                    std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        format!(
-                            "timed out: no data received for {:?}{} (raise RAEVA_TIMEOUT)",
-                            self.timeout, self.context
-                        ),
+        while_receiving(operation, &self.activity, self.timeout)
+            .await
+            .unwrap_or_else(|| {
+                Err(PutError::Stream(BodyFault::Transfer(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!(
+                        "timed out: no data received for {:?}{} (raise RAEVA_TIMEOUT)",
+                        self.timeout, self.context
                     ),
-                ))));
-            }
-            Poll::Pending
-        })
-        .await
+                ))))
+            })
     }
 }
 
@@ -2259,10 +2326,10 @@ impl ArtifactSpeedWindow {
             }
         }
         (self.elapsed >= self.window).then(|| {
+            // From 0.0: the sum of no floats is -0.0, which prints as "-0".
             self.buckets
                 .iter()
-                .map(|(_, _, bytes)| *bytes as f64)
-                .sum::<f64>()
+                .fold(0.0, |sum, (_, _, bytes)| sum + *bytes as f64)
                 / self.window.as_secs_f64()
         })
     }
@@ -2352,8 +2419,7 @@ fn artifact_body_stream(
                     return Some(Err(BodyFault::TooLarge));
                 }
                 if !bytes.is_empty() {
-                    *activity.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(tokio::time::Instant::now());
+                    *lock(&activity) = Some(tokio::time::Instant::now());
                     if let Some(progress) = &progress {
                         progress.on_chunk(bytes.len());
                     }
@@ -2361,7 +2427,7 @@ fn artifact_body_stream(
                 Some(Ok(bytes))
             }
             None => {
-                *activity.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *lock(&activity) = None;
                 let short = total.filter(|total| *total != read);
                 short.map(|total| Err(BodyFault::Transfer(truncated(total, read, &context))))
             }
@@ -2687,6 +2753,17 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
+
+    /// A window in which no byte arrived reads 0 bytes/s, not -0.
+    #[test]
+    fn a_window_without_bytes_reads_zero() {
+        let mut window = super::ArtifactSpeedWindow::new(Duration::from_secs(30));
+        assert_eq!(window.observe(Duration::from_secs(10), 0), None);
+        let rate = window
+            .observe(Duration::from_secs(20), 0)
+            .expect("a full window");
+        assert_eq!(format!("{rate:.0}"), "0");
+    }
 
     use crate::transport::Routed;
 
@@ -3898,20 +3975,67 @@ mod tests {
         assert_eq!(server.connections(), 1);
     }
 
+    /// raeva asks for no range, so a 206 with part of a file, or any other
+    /// 2xx but 200, is no file: an artifact, a POM or listing and a sidecar
+    /// fail on it once, naming the status, and nothing is stored.
+    #[tokio::test]
+    async fn only_a_200_is_a_whole_file() {
+        let whole = b"PK\x03\x04whole-war-bytes".repeat(64);
+        for status in [201, 202, 203, 204, 205, 206] {
+            let part = whole[..128].to_vec();
+            let server = StubServer::start(move |_| {
+                Response::new(status, part.clone())
+                    .header("Content-Range", "bytes 0-127/1216".to_string())
+            });
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = Store::open(dir.path()).expect("open");
+            let cfg = retrying(2);
+            let refused = |result: crate::error::Result<()>| match result {
+                Err(RepoError::HttpStatus { status: got, .. }) => assert_eq!(got.as_u16(), status),
+                other => panic!("{status}: expected its status refused, got {other:?}"),
+            };
+            let url = |name: &str| Url::parse(&format!("http://{}/{name}", server.addr())).unwrap();
+            let key = ArtifactCoord::new("org.ex", "web", "1.0", "war", None);
+            let (war, pom, sha1) = (
+                url("web-1.0.war"),
+                url("web-1.0.pom"),
+                url("web-1.0.war.sha1"),
+            );
+            refused(
+                fetch_into(&war, None, &cfg, &store, Some(&key), None)
+                    .await
+                    .map(drop),
+            );
+            refused(
+                super::fetch_bytes(&client(), &pom, None, None, &cfg, None)
+                    .await
+                    .map(drop),
+            );
+            refused(
+                fetch_text(&client(), &sha1, None, None, &cfg)
+                    .await
+                    .map(drop),
+            );
+            assert_eq!(server.answered(), 3, "{status} is not retried");
+            assert_eq!(store.lookup_artifact(&key).await.unwrap(), None);
+        }
+        let server = StubServer::start(move |_| Response::new(200, whole.clone()));
+        let url = Url::parse(&format!("http://{}/web-1.0.pom", server.addr())).unwrap();
+        let bytes = super::fetch_bytes(&client(), &url, None, None, &retrying(0), None).await;
+        assert_eq!(bytes.unwrap().len(), 1216);
+    }
+
     /// Fails the first `fails` lookups, as a resolver that cannot answer
     /// does, then resolves every name to `addr`.
     struct FlakyResolver {
         addr: std::net::SocketAddr,
-        fails: AtomicUsize,
+        fails: usize,
         lookups: AtomicUsize,
     }
 
     impl reqwest::dns::Resolve for FlakyResolver {
         fn resolve(&self, _: reqwest::dns::Name) -> reqwest::dns::Resolving {
-            self.lookups.fetch_add(1, Ordering::SeqCst);
-            let fail = (self.fails)
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                .is_ok();
+            let fail = self.lookups.fetch_add(1, Ordering::SeqCst) < self.fails;
             let addr = self.addr;
             Box::pin(async move {
                 if fail {
@@ -3934,7 +4058,7 @@ mod tests {
         for fails in [1, 2] {
             let resolver = Arc::new(FlakyResolver {
                 addr: server.addr(),
-                fails: AtomicUsize::new(fails),
+                fails,
                 lookups: AtomicUsize::new(0),
             });
             let client = Routed::same_origin(
@@ -4008,6 +4132,31 @@ mod tests {
         });
         let url = Url::parse(&format!("http://{addr}/org/ex/big/1.0/big-1.0.jar")).unwrap();
         (url, heads)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn body_timeout_covers_stalled_writes_but_ends_at_eof() {
+        use super::{ArtifactIdleDeadline, BodyFault, Mutex, PutError, lock};
+        let timeout = Duration::from_secs(1);
+        let deadline = || ArtifactIdleDeadline {
+            activity: Arc::new(Mutex::new(Some(tokio::time::Instant::now()))),
+            timeout,
+            context: String::new(),
+        };
+        let stalled = deadline().run::<()>(std::future::pending()).await;
+        assert!(matches!(
+            stalled,
+            Err(PutError::Stream(BodyFault::Transfer(err))) if err.kind() == std::io::ErrorKind::TimedOut
+        ));
+        let idle = deadline();
+        let activity = idle.activity.clone();
+        idle.run(async {
+            *lock(&activity) = None;
+            tokio::time::sleep(timeout * 2).await;
+            Ok(())
+        })
+        .await
+        .expect("a finished transfer can still be waiting on the store");
     }
 
     #[tokio::test]
@@ -4104,6 +4253,45 @@ mod tests {
                 0
             );
         }
+    }
+
+    /// A POM, a listing or a sidecar is bounded as an artifact is: by the
+    /// wait between chunks, not by the whole body. A sidecar that stalls
+    /// counts as unanswered, as one that sends no headers does.
+    #[tokio::test]
+    async fn bounded_idle_timeout_applies_between_chunks() {
+        let (url, _) =
+            spawn_chunked_server(move |_| (10, 1024, Duration::from_millis(250)), false).await;
+        let cfg = config(0, Duration::from_millis(800));
+        let started = std::time::Instant::now();
+        let bytes = super::fetch_bytes(&client(), &url, None, None, &cfg, None)
+            .await
+            .expect("slow but steady body must succeed");
+        assert!(started.elapsed() > cfg.timeout);
+        assert_eq!(bytes.len(), 10 * 1024);
+
+        let (url, hits) = spawn_chunked_server(move |_| (1, 16, Duration::ZERO), true).await;
+        let cfg = config(2, Duration::from_millis(100));
+        for sidecar in [false, true] {
+            let fetched = async {
+                match sidecar {
+                    true => fetch_text(&client(), &url, None, None, &cfg)
+                        .await
+                        .map(drop),
+                    false => (super::fetch_bytes(&client(), &url, None, None, &cfg, None).await)
+                        .map(drop),
+                }
+            };
+            let error = tokio::time::timeout(Duration::from_secs(10), fetched)
+                .await
+                .expect("a stalled body must not hang")
+                .expect_err("every attempt stalls");
+            let message = error.to_string();
+            assert!(message.contains("timed out: no data received"), "{message}");
+            assert!(message.contains(url.as_str()), "{message}");
+            assert!(super::sidecar_unanswered(&error), "{error:?}");
+        }
+        assert_eq!(hits.lock().unwrap().len(), 2 * (1 + cfg.retries));
     }
 
     #[tokio::test]

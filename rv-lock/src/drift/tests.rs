@@ -1,5 +1,7 @@
 use super::*;
-use crate::test_lock::{linux_lock, platform, set_support_pom};
+use crate::test_lock::{
+    linux_lock, lock as test_lock, locked_platform, package, platform, set_support_pom,
+};
 use rv_maven_types::Digest;
 
 #[test]
@@ -68,6 +70,16 @@ fn resolution_drift_names_what_changed() {
             .resolution_drift(&moved_snapshot, |_, _| true, |_, _, _| false)
             .is_some()
     );
+    let mut built = snapshot.clone();
+    for lock in [&mut built, &mut moved_snapshot] {
+        let pin = lock.platforms[0].support_poms.values_mut().next().unwrap();
+        pin.snapshot = rv_maven_types::SnapshotStamp::new("20260101.120000", 1);
+    }
+    assert_eq!(
+        built.resolution_drift(&moved_snapshot, |_, _| true, |_, _, _| false),
+        None,
+        "a timestamped build moves as a release does"
+    );
     let mut rebuilt = snapshot.clone();
     let pin = rebuilt.platforms[0]
         .support_poms
@@ -94,8 +106,12 @@ fn a_changed_companion_pom_build_is_drift_even_with_the_same_bytes() {
     ));
 }
 
+/// A timestamped SNAPSHOT build's pinned POM names one file, as a
+/// release's does: recorded under another declared repository it is no
+/// drift, as a `*` mirror that answers for the first repository searched
+/// records it. Other file origins that change are drift, as for a release.
 #[test]
-fn changed_snapshot_origins_are_drift_with_identical_bytes_and_builds() {
+fn a_snapshot_builds_pinned_pom_moves_as_a_release_and_other_origins_are_drift() {
     let mut on_disk = linux_lock("1-SNAPSHOT", '1');
     let artifact = &mut on_disk.platforms[0].artifacts[0];
     artifact.snapshot = rv_maven_types::SnapshotStamp::new("20261025.010101", 1);
@@ -120,15 +136,25 @@ fn changed_snapshot_origins_are_drift_with_identical_bytes_and_builds() {
             artifact.other_repo_urls = vec!["https://moved.example/".into()];
         }
         for (left, right) in [(&on_disk, &fresh), (&fresh, &on_disk)] {
-            assert!(
-                matches!(
-                    left.resolution_drift(right, |_, _| true, |_, _, _| false),
-                    Some(ResolutionDrift::Artifact { .. })
-                ),
+            let drift = left.resolution_drift(right, |_, _| true, |_, _, _| false);
+            assert_eq!(
+                matches!(drift, Some(ResolutionDrift::Artifact { .. })),
+                !pom,
                 "pom origins: {pom}"
             );
         }
     }
+    let mut base_pom = on_disk.clone();
+    base_pom.platforms[0].artifacts[0].pom_snapshot = None;
+    base_pom.platforms[0].artifacts[0].pom_base = true;
+    let mut fresh = base_pom.clone();
+    fresh.platforms[0].artifacts[0].pom_repo_urls = vec!["https://moved.example/".into()];
+    assert!(
+        base_pom
+            .resolution_drift(&fresh, |_, _| true, |_, _, _| false)
+            .is_some(),
+        "a base -SNAPSHOT.pom can be deployed again"
+    );
 }
 
 /// A mirror that serves several repositories answers for the first one
@@ -633,7 +659,8 @@ fn a_moved_row_excuses_no_id_another_record_needs() {
 fn range_versions_moved_between_modules_repositories_are_drift() {
     let (first, second) = ("https://first.example/", "https://second.example/");
     let reactor = |a: &str, b: &str| {
-        let mut lock = linux_lock("1", '1');
+        let packages = vec![package("a", "1", '1'), package("a", "2", '2')];
+        let mut lock = test_lock(vec![locked_platform("linux-x86_64", packages, '7')]);
         let mut module = lock.platforms[0].modules[0].clone();
         module.path = "b/pom.xml".into();
         module.gav = Gav::new("com.example", "b", "1");
@@ -726,13 +753,13 @@ fn range_versions_under_other_repositories_are_drift_only_when_the_versions_diff
         Some(ResolutionDrift::Artifact { .. })
     ));
 
-    // A line naming another version, as an edit of the lock makes, is
-    // drift with the same graph: the export lists what the line says.
+    // A line naming a version the module's packages do not hold, as an
+    // edit of the lock makes, does not read.
     let edited = with_range_reads("1.5", &[("1.5", file), ("2.0", central)]);
-    assert!(matches!(
+    assert_eq!(
         edited.resolution_drift(&without, all, |_, _, _| false),
-        Some(ResolutionDrift::Module { .. })
-    ));
+        Some(ResolutionDrift::Invalid)
+    );
 
     // Another range read is drift, whatever the repositories.
     let mut another_range = without.clone();
@@ -807,4 +834,48 @@ fn ranges_that_lost_under_other_repositories_are_drift_only_when_they_offer_othe
         taken(behind_star).resolution_drift(&taken(without), all, |_, _, _| false),
         Some(ResolutionDrift::Module { .. })
     ));
+}
+
+/// A POM one section marks lost is compared in another section, whose
+/// build may import it: lost-ness is the section's.
+#[test]
+fn a_pom_lost_in_one_section_is_compared_in_another() {
+    let sections = || {
+        let jdk = |jdk: &str| {
+            let mut entry = locked_platform("linux-x86_64", vec![package("a", "1", '1')], '7');
+            entry.platform = entry.platform.with_jdk(jdk);
+            entry
+        };
+        test_lock(vec![jdk("17"), jdk("21")])
+    };
+    let coord = "com.example:bom:1";
+    let pin = || SupportPom::new("https://repo.example/", "e".repeat(64).parse().unwrap());
+    let mut on_disk = sections();
+    let lost = SupportPom {
+        lost: true,
+        ..pin()
+    };
+    on_disk.platforms[0]
+        .support_poms
+        .insert(coord.to_string(), lost.clone());
+    let mut fresh = on_disk.clone();
+    fresh.platforms[1]
+        .support_poms
+        .insert(coord.to_string(), pin());
+    assert_eq!(
+        on_disk.resolution_drift(&fresh, |_, _| true, |_, _, _| false),
+        Some(ResolutionDrift::SupportPom {
+            platform: platform("linux-x86_64").with_jdk("21"),
+            coord: coord.to_string(),
+        })
+    );
+    // Lost on the other side of the same section is not compared.
+    let mut both = fresh.clone();
+    both.platforms[1]
+        .support_poms
+        .insert(coord.to_string(), lost);
+    assert_eq!(
+        both.resolution_drift(&fresh, |_, _| true, |_, _, _| false),
+        None
+    );
 }

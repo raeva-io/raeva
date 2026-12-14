@@ -240,6 +240,12 @@ impl Db {
         }
     }
 
+    /// How many times this process recreated or reopened this file after a
+    /// query found it damaged: rows written to it before are gone.
+    pub(crate) fn recreations(&self) -> u64 {
+        (self.state.read().unwrap_or_else(PoisonError::into_inner)).generation
+    }
+
     /// Whether `op` should run again: the file was recreated, by this
     /// process or another, or another operation reopened it since `seen`.
     fn recreate(&self, seen: u64, err: &dyn std::fmt::Display) -> Result<bool> {

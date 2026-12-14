@@ -1,14 +1,14 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raeva.io/schemas/raeva-lock.json",
-  "title": "raeva.lock schema 11",
-  "description": "The canonical Raeva lock format. raeva reads and writes schema 11 only; it refuses a lockfile with any other schema version or with a key this schema does not list, in any table, and a plain raeva sync (without --frozen) regenerates it.",
+  "title": "raeva.lock schema 12",
+  "description": "The canonical Raeva lock format. raeva reads and writes schema 12 only; it refuses a lockfile with any other schema version or with a key this schema does not list, in any table, and a plain raeva sync (without --frozen) regenerates it.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version"],
   "properties": {
     "schema_version": {
-      "const": 11,
+      "const": 12,
       "description": "On-disk schema version."
     },
     "config_hash": {
@@ -125,7 +125,7 @@
         },
         "support_poms": {
           "type": "array",
-          "description": "The parent POMs and imported BOMs this platform's resolution read from a repository, one row per coordinate. Export ships these exact bytes so an offline Maven build finds every parent and BOM. Rows of two platforms naming one coordinate must pin the same file and bytes, and a row naming the same .pom file as an artifact row's pom_sha256 must pin the same bytes: Maven has one local-repository path per file.",
+          "description": "The POMs this platform's resolution read from a repository that no artifact row pins: parents and imported BOMs, and, marked lost, those only nodes that lost mediation read, one row per coordinate. Of the versions a range read below the one it took, only one that decides what the build takes is pinned, and not marked lost. Export ships these exact bytes so an offline Maven build finds every parent and BOM. Rows of two platforms naming one coordinate must pin the same file and bytes, and a row naming the same .pom file as an artifact row's pom_sha256 must pin the same bytes: Maven has one local-repository path per file.",
           "items": {
             "$ref": "#/$defs/supportPom"
           }
@@ -264,7 +264,7 @@
         },
         "support_poms": {
           "type": "string",
-          "description": "The coordinates of the parents and BOMs the set's POMs read, one per line, sorted. Each names a support_poms row of the platform."
+          "description": "The coordinates of the POMs the set's resolution read that none of the set's artifacts rows pins: parents, BOMs and the versions a range or mediation did not take, one per line, sorted. Each names a support_poms row of the platform."
         },
         "modules": {
           "type": "string",
@@ -361,7 +361,7 @@
             ],
             "properties": {
               "path": {
-                "$ref": "#/$defs/text"
+                "$ref": "#/$defs/pomPath"
               },
               "sha256": {
                 "type": "string",
@@ -504,9 +504,13 @@
           "const": true,
           "description": "As an artifact row's missing_checksum, for this POM."
         },
+        "lost": {
+          "const": true,
+          "description": "Only a node that lost mediation, or what it brought in, read this POM, and Maven takes nothing from it: export writes it only with its parents, a frozen check neither needs nor compares it, and a sync never refuses for it. Never on a SNAPSHOT version, on a POM an artifact row takes, or on one a module names as a parent or imports as a BOM."
+        },
         "snapshot": {
           "$ref": "#/$defs/snapshot",
-          "description": "The deployed build of a -SNAPSHOT parent or BOM, whose timestamped file holds the pinned bytes. Only on a SNAPSHOT version."
+          "description": "The deployed build of a -SNAPSHOT POM, whose timestamped file holds the pinned bytes. Only on a SNAPSHOT version."
         }
       }
     },
@@ -569,7 +573,7 @@
         },
         "support_poms": {
           "type": "string",
-          "description": "The coordinates of every parent and BOM this module's resolution read, one per line, sorted. Each names a support_poms row of the platform, whose pin the module's graph digest covers.",
+          "description": "The coordinates of every POM this module's resolution read that its graph does not hold: parents, BOMs and the versions a range or mediation did not take, one per line, sorted. Each names a support_poms row of the platform, whose pin the module's graph digest covers.",
           "pattern": "^(?:(?!\\.)(?![^:]*\\.\\.)(?![^:]*\\.:)[A-Za-z0-9_.-]{1,255}:(?![^:]*\\.\\.)(?![^:]*\\.:)[A-Za-z0-9_.-]{1,255}:(?!.*\\.\\.)(?!.*\\.(?:\\n|$))[!$&'()+,.0-9=A-Z\\[\\]^_`a-z{}~-]{1,255}(?:\\n(?!\\.)(?![^:]*\\.\\.)(?![^:]*\\.:)[A-Za-z0-9_.-]{1,255}:(?![^:]*\\.\\.)(?![^:]*\\.:)[A-Za-z0-9_.-]{1,255}:(?!.*\\.\\.)(?!.*\\.(?:\\n|$))[!$&'()+,.0-9=A-Z\\[\\]^_`a-z{}~-]{1,255})*)?$"
         },
         "parents": {
@@ -594,7 +598,7 @@
         },
         "range_versions": {
           "type": "string",
-          "description": "The versions version ranges took: for each repository a range read, the highest version it listed that the module's graph holds, and for a remote parent's range, each listed version whose POM the module read. One per line and repository in tab-separated columns: the ranged artifact's group:artifact; the version as the repository's list spells it, a SNAPSHOT by its base version; and the origin of a repository whose list named it, spelled as repo_url. export-m2 lists these versions and the evicted ranges' under the ids of their repositories, with the markers, and no version the lock pins exactly, so that mvn -o takes a range's version from the versions Maven saw. Lines are sorted, each once. Omitted when there is none.",
+          "description": "The versions version ranges took: for each repository a range read, the highest version it listed that the module's graph holds, with each version it listed below that one which decides what the build takes, as one that relocates; and for a remote parent's range, the version it selected. For an artifact the module's packages hold, other than a reactor module, the highest version recorded under each repository is one of theirs or one of the module's support_poms. One per line and repository in tab-separated columns: the ranged artifact's group:artifact; the version as the repository's list spells it, a SNAPSHOT by its base version; and the origin of a repository whose list named it, spelled as repo_url. export-m2 lists these versions and the evicted ranges' under the ids of their repositories, with the markers, and no version the lock pins exactly, so that mvn -o takes a range's version from the versions Maven saw. A frozen check offers a range the lines every module records for its artifact under the repositories the range reads, as that export lists them. Lines are sorted, each once. Omitted when there is none.",
           "pattern": "^(?:[A-Za-z0-9_.-]{1,255}:[A-Za-z0-9_.-]{1,255}\\t[!$&'()+,.0-9=A-Z\\[\\]^_`a-z{}~-]{1,255}\\t[^\\s\\u0000-\\u001f\\u007f-\\u009f\\u00ad\\u034f\\u061c\\u115f\\u1160\\u17b4\\u17b5\\u180b-\\u180f\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u206f\\u3164\\ufe00-\\ufe0f\\ufeff\\uffa0\\ufff0-\\ufffb\ud82f\udca0-\ud82f\udca3\ud834\udd73-\ud834\udd7a\udb40\udc00-\udb43\udfff]*(?:\\n[A-Za-z0-9_.-]{1,255}:[A-Za-z0-9_.-]{1,255}\\t[!$&'()+,.0-9=A-Z\\[\\]^_`a-z{}~-]{1,255}\\t[^\\s\\u0000-\\u001f\\u007f-\\u009f\\u00ad\\u034f\\u061c\\u115f\\u1160\\u17b4\\u17b5\\u180b-\\u180f\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u206f\\u3164\\ufe00-\\ufe0f\\ufeff\\uffa0\\ufff0-\\ufffb\ud82f\udca0-\ud82f\udca3\ud834\udd73-\ud834\udd7a\udb40\udc00-\udb43\udfff]*)*)?$"
         },
         "extensions": {

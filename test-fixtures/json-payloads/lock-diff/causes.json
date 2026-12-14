@@ -68,9 +68,11 @@
       ],
       "checksum_markers": [],
       "edge_changes": [],
+      "maven_mode": null,
       "maven_release": null,
       "module_changes": [],
       "new": "<tmp>/project/raeva.lock",
+      "not_written": [],
       "old": "<tmp>/project/old.lock",
       "platforms_added": [],
       "platforms_removed": [],
@@ -96,6 +98,7 @@
         }
       ],
       "profile_changes": [],
+      "repo_id_changes": [],
       "via_limited": false,
       "warnings": []
     },

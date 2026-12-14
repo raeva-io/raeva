@@ -220,6 +220,37 @@ or several exits 2.
 the file `-o` names. It includes the SHA-256 hash `raeva.lock` pins for each
 artifact. It does not query OSV.
 
+### Associate a release file with its lock
+
+After packaging, give Raeva the actual file you plan to distribute. For
+a reactor, select the module that produced it. Run these steps in the same
+checkout using the same Maven profiles and properties.
+
+```sh
+raeva mvn -B package
+raeva sbom --module app/pom.xml --artifact app/target/app.jar -o app.cdx.json
+```
+
+Use the JAR's actual filename. Both file arguments are relative to the
+working directory. A project with a single module can omit `--module`.
+One artifact covers one recorded build target. If your lock has several,
+select the one that built the file with `--platform linux-x86_64`,
+`--jdk 21`, or both. Generate the SBOM and push inventory from the same
+checkout so the lock bytes agree, including line endings.
+
+The document records the file's SHA-256 on the root component and the
+SHA-256 of the exact `raeva.lock` bytes in `raeva:lock:sha256`. Keep
+the document alongside the delivered file and the release build record.
+If CI also runs `raeva lock push`, you can compare this lock digest with
+the one reported to Cloud. Neither digest contains a filesystem path.
+
+The graph still describes resolved Maven dependencies. Raeva takes your
+word for which module produced the file. It does not inspect the contents
+of a shaded JAR, identify files added by packaging steps, verify a Git
+commit or sign the build. Those checks need separate release evidence.
+
+### Coverage and licenses
+
 By default, the document combines all recorded targets when their selected
 module graphs and evidence agree. Identical graphs are deduplicated;
 disjoint inventories can be combined. If a shared module has different

@@ -85,6 +85,7 @@ impl CycloneDxGenerator {
                     version: &root.version,
                     bom_ref: root.reference(),
                     purl: &root.purl,
+                    hashes: hashes(root),
                     licenses: root
                         .licenses
                         .iter()
@@ -120,6 +121,22 @@ impl CycloneDxGenerator {
     }
 }
 
+fn hashes(component: &Component) -> Vec<Hash<'_>> {
+    component
+        .hashes
+        .iter()
+        .map(|hash| Hash {
+            algorithm: match hash.algorithm {
+                HashAlgorithm::Sha256 => "SHA-256",
+                HashAlgorithm::Sha512 => "SHA-512",
+                HashAlgorithm::Md5 => "MD5",
+                HashAlgorithm::Sha1 => "SHA-1",
+            },
+            value: &hash.value,
+        })
+        .collect()
+}
+
 fn library(component: &Component) -> Library<'_> {
     Library {
         bom_ref: component.reference(),
@@ -133,19 +150,7 @@ fn library(component: &Component) -> Library<'_> {
             .iter()
             .map(|license| LicenseChoice { license })
             .collect(),
-        hashes: component
-            .hashes
-            .iter()
-            .map(|hash| Hash {
-                algorithm: match hash.algorithm {
-                    HashAlgorithm::Sha256 => "SHA-256",
-                    HashAlgorithm::Sha512 => "SHA-512",
-                    HashAlgorithm::Md5 => "MD5",
-                    HashAlgorithm::Sha1 => "SHA-1",
-                },
-                value: &hash.value,
-            })
-            .collect(),
+        hashes: hashes(component),
         scope: component.scope,
         properties: (component.properties.iter())
             .map(|property| Property {
@@ -222,6 +227,8 @@ struct Tool<'a> {
 
 #[derive(Serialize)]
 struct MetadataComponent<'a> {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    hashes: Vec<Hash<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     licenses: Vec<LicenseChoice<'a>>,
     #[serde(rename = "type")]

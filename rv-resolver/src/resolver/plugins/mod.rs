@@ -264,7 +264,7 @@ impl Resolver {
         let config =
             (self.config).for_platforms([(platform.os(), platform.arch(), platform.jdk())]);
         let client = self.client.for_platform(&config);
-        let ctx = ResolveContext::from_config_with_state(
+        let mut ctx = ResolveContext::from_config_with_state(
             config,
             Arc::clone(&self.store),
             platform.clone(),
@@ -272,6 +272,7 @@ impl Resolver {
             ResolveState::with_plugin_sections(),
         )
         .recording_only_into(HostReads::default());
+        ctx.version_caps = self.caps_of(platform);
         let workspace = Arc::new(workspace.clone());
         let resolver = PlatformResolver::new(ctx);
         let lineages = resolver.read_lineages(&workspace, None, None, workspace.len(), |_| false);
@@ -437,12 +438,13 @@ impl PlatformResolver {
     ) -> Result<(
         Vec<request::ExtensionHandlers>,
         Vec<(String, SupportPomProvenance)>,
+        Vec<rv_lock::MetadataVersion>,
     )> {
         // What decides the build extensions is an input of the dependency
         // graph, which their handlers change.
         let resolver = Self::new(self.ctx.with_plugin_sections());
         let models = ReadModels::new(Mutex::new(Arc::unwrap_or_clone(models)));
-        let (project, _) = resolver
+        let (project, activation) = resolver
             .plugin_project(
                 path,
                 Arc::clone(&workspace),
@@ -463,7 +465,10 @@ impl PlatformResolver {
         let mut planner = request::Planner::new(&resolver, &workspace, &request);
         planner.support_poms = support_poms.cloned();
         planner.models = models;
-        planner.extension_handlers(pom_path, &model).await
+        let (found, poms) = planner
+            .extension_handlers(pom_path, &model, &activation)
+            .await?;
+        Ok((found, poms, planner.markers.into_iter().collect()))
     }
 
     /// Whether the build loads os-maven-plugin, which sets `os.detected.*`
@@ -585,6 +590,7 @@ fn plugin_error(module: &str, error: ResolveError) -> ResolveError {
             module: module.to_string(),
             via: Vec::new(),
             error: Box::new(error),
+            platform: None,
         },
         error => error.in_module(module),
     }

@@ -3631,7 +3631,12 @@ mod workspace_resolution {
         ] {
             routes.insert(
                 format!("/p/top/{version}/top-{version}.pom"),
-                pom("p", "top", version, revision),
+                pom(
+                    "p",
+                    "top",
+                    version,
+                    &format!("<packaging>pom</packaging>{revision}"),
+                ),
             );
             let payload = String::from_utf8(par(expression, "3")).unwrap().replacen(
                 "<groupId>p</groupId>",
@@ -4670,7 +4675,7 @@ async fn root_repository_urls_are_interpolated_and_bad_schemes_are_skipped() {
         format!(
             "<project><modelVersion>4.0.0</modelVersion><groupId>com.example</groupId>\
              <artifactId>app</artifactId><version>1.0</version><repositories><repository>\
-             <id>local</id><url>{url}</url></repository></repositories></project>"
+             <id>here</id><url>{url}</url></repository></repositories></project>"
         )
     };
     let (dir, loaded) = load_root(&pom_for("file:///${project.basedir}/lib"), &[]).await;
@@ -4860,6 +4865,7 @@ fn an_evicted_range_is_one_whose_highest_version_no_node_holds() {
         optional: false,
         repo_url: None,
         build_repo: None,
+        listed_repo: None,
         snapshot: None,
         repos: crate::context::RepoContext::default(),
         checksum: None,
@@ -4941,12 +4947,13 @@ fn an_evicted_range_is_one_whose_highest_version_no_node_holds() {
             .or_default()
             .insert(origins.collect());
     }
-    let (evicted, taken) = super::range_outcomes(
-        &graph,
-        &listings,
-        &reads,
-        rv_maven_types::MavenMode::Maven39,
-    );
+    let held = super::RangeHolds {
+        graph: &graph,
+        relocated: &[],
+        lower: false,
+    };
+    let (evicted, taken) =
+        super::range_outcomes(&held, &listings, &reads, rv_maven_types::MavenMode::Maven39);
     let taken: Vec<_> = (taken.iter())
         .map(|read| format!("{} {} {}", read.artifact, read.version, read.origin))
         .collect();

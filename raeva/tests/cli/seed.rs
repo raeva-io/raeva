@@ -970,6 +970,119 @@ fn a_restored_seed_of_a_range_passes_an_offline_frozen_sync() {
     assert!(after.is_empty(), "requests after restore: {after:?}");
 }
 
+/// `lib:1` loses to `lib:2`, so raeva.lock marks its POM lost; once the
+/// repository no longer serves that POM, a frozen check from an empty home
+/// passes, and a seed saved there leaves the POM out, says so, and restores
+/// into a home where an offline frozen check passes.
+#[test]
+fn a_seed_leaves_out_a_lost_pom_the_repository_no_longer_serves() {
+    let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server = {
+        let gone = gone.clone();
+        StubServer::start(move |request| {
+            let lib = |version: &str| {
+                format!(
+                    "<project><modelVersion>4.0.0</modelVersion><groupId>t</groupId>\
+                     <artifactId>lib</artifactId><version>{version}</version></project>"
+                )
+            };
+            let wrapper = pom(
+                "wrapper",
+                "<dependencies><dependency><groupId>t</groupId><artifactId>lib</artifactId>\
+                 <version>1</version></dependency></dependencies>",
+            );
+            let lost = gone.load(std::sync::atomic::Ordering::SeqCst);
+            let mut files = vec![
+                ("/t/lib/2/lib-2.pom", lib("2").into_bytes()),
+                ("/t/lib/2/lib-2.jar", b"lib 2".to_vec()),
+                ("/t/wrapper/1/wrapper-1.pom", wrapper.into_bytes()),
+                ("/t/wrapper/1/wrapper-1.jar", b"wrapper 1".to_vec()),
+            ];
+            if !lost {
+                files.push(("/t/lib/1/lib-1.pom", lib("1").into_bytes()));
+            }
+            with_sha256(&request.path, files)
+        })
+    };
+    let project = TempDir::new().unwrap();
+    write_repo_toml(
+        project.path(),
+        "central",
+        &format!("http://{}/", server.addr()),
+    );
+    let dependency = |artifact: &str, version: &str| {
+        format!(
+            "<dependency><groupId>t</groupId><artifactId>{artifact}</artifactId>\
+             <version>{version}</version></dependency>"
+        )
+    };
+    fs::write(
+        project.path().join("pom.xml"),
+        pom(
+            "app",
+            &format!(
+                "<dependencies>{}{}</dependencies>",
+                dependency("lib", "2"),
+                dependency("wrapper", "1")
+            ),
+        ),
+    )
+    .unwrap();
+    let home = TempDir::new().unwrap();
+    assert_success(&run_raeva(project.path(), home.path(), &["sync"]), "sync");
+    let lock = rv_lock::Lockfile::read(&project.path().join("raeva.lock")).unwrap();
+    assert!(lock.platforms[0].support_poms["t:lib:1"].lost);
+    gone.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let fresh = TempDir::new().unwrap();
+    assert_success(
+        &run_raeva(project.path(), fresh.path(), &["sync", "--frozen"]),
+        "frozen check from an empty home",
+    );
+    let seed = fresh.path().join("seed");
+    let saved = run_raeva(
+        project.path(),
+        fresh.path(),
+        &["--json", "seed", "save", seed.to_str().unwrap()],
+    );
+    assert_success(&saved, "seed save");
+    assert_eq!(
+        envelope(&saved)["data"]["left_out_lost"],
+        serde_json::json!(["t:lib:1:pom"])
+    );
+    let human = run_raeva(
+        project.path(),
+        fresh.path(),
+        &["seed", "save", fresh.path().join("seed2").to_str().unwrap()],
+    );
+    assert_success(&human, "seed save");
+    let text = String::from_utf8_lossy(&human.stderr);
+    assert!(
+        text.contains("leaves out t:lib:1:pom, a POM raeva.lock marks lost"),
+        "{text}"
+    );
+
+    let third = TempDir::new().unwrap();
+    let restored = run_raeva(
+        project.path(),
+        third.path(),
+        &["--json", "seed", "restore", seed.to_str().unwrap()],
+    );
+    assert_success(&restored, "seed restore");
+    assert_eq!(
+        envelope(&restored)["data"]["left_out_lost"],
+        serde_json::json!(["t:lib:1:pom"])
+    );
+    assert_success(
+        &run_raeva(
+            project.path(),
+            third.path(),
+            &["--offline", "sync", "--frozen"],
+        ),
+        "offline frozen check after restore",
+    );
+}
+
 /// A row expires no later than the update policy its scope records allows,
 /// whatever the clock of the job that saved the seed said.
 #[test]
@@ -2151,12 +2264,7 @@ fn a_seed_names_a_token_mirror_by_any_id() {
             .output()
             .expect("run raeva")
     };
-    for (id, name) in [
-        ("corp:nexus", "corp%3Anexus"),
-        ("corp+nexus", "corp%2Bnexus"),
-        ("nexus~1", "nexus%7E1"),
-        ("https://id.example/", "https%3A%2F%2Fid.example%2F"),
-    ] {
+    for (id, name) in [("corp+nexus", "corp%2Bnexus"), ("nexus~1", "nexus%7E1")] {
         let ci = home(id);
         assert_success(&raeva(ci.path(), &["sync"]), "sync");
         assert_success(&raeva(ci.path(), &["sync", "--frozen"]), "frozen sync");

@@ -542,7 +542,7 @@ fn a_parent_bump_names_the_lineage_versions() {
     assert_eq!(
         text,
         "  parent org.test:corp-parent 1 -> 2 (property x.version)\n    x  1 -> 2\n  \
-         support POMs (parents and BOMs): 1 removed; -v lists them\n",
+         support POMs (parents, BOMs and versions not taken): 1 removed; -v lists them\n",
         "{text}"
     );
     assert_eq!(
@@ -787,7 +787,7 @@ fn a_reactor_bom_is_named_for_the_boms_it_imports() {
     assert_eq!(
         text,
         "  BOM org.test:outer 1 changed (imported)\n    a  1 -> 2\n    b  1 -> 2\n  \
-         support POMs (parents and BOMs): 1 added, 1 removed; -v lists them\n",
+         support POMs (parents, BOMs and versions not taken): 1 added, 1 removed; -v lists them\n",
         "{text}"
     );
     let causes = data["causes"].as_array().unwrap();

@@ -1,0 +1,26 @@
+{
+  "exit_code": 0,
+  "stdout": {
+    "data": {
+      "failed": 0,
+      "targets": [
+        {
+          "artifact": "lib",
+          "group": "org.golden",
+          "mismatches": [],
+          "uses": 1,
+          "version": "1.0"
+        },
+        {
+          "artifact": "absent",
+          "group": "org.golden",
+          "mismatches": [],
+          "uses": 0,
+          "version": "1"
+        }
+      ],
+      "warnings": []
+    },
+    "success": true
+  }
+}

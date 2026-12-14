@@ -82,11 +82,12 @@ fn web_authority_normalized(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();
     };
-    let scheme = scheme.to_ascii_lowercase();
-    let default_port = match scheme.as_str() {
-        "http" => 80,
-        "https" => 443,
-        _ => return url.to_string(),
+    let default_port = if scheme.eq_ignore_ascii_case("http") {
+        80
+    } else if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else {
+        return url.to_string();
     };
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(end);
@@ -101,6 +102,13 @@ fn web_authority_normalized(url: &str) -> String {
         false => host_port.find(':').unwrap_or(host_port.len()),
     };
     let (host, port) = host_port.split_at(host_end);
+    if matches!(scheme, "http" | "https")
+        && port.is_empty()
+        && host.bytes().all(|byte| !byte.is_ascii_uppercase())
+    {
+        return url.to_string();
+    }
+    let scheme = scheme.to_ascii_lowercase();
     let host = host.to_ascii_lowercase();
     let port = match port.strip_prefix(':') {
         Some("") => String::new(),
@@ -318,9 +326,11 @@ pub fn is_central_origin(recorded: &str) -> bool {
 /// `recorded`, under [`recorded_key`], as the origin rules compare it:
 /// Maven Central under either of its names is one origin.
 pub fn compared_origin(recorded: &str) -> String {
-    match is_central_origin(recorded) {
-        true => CENTRAL_ORIGINS[0].to_string(),
-        false => recorded_key(recorded),
+    let key = recorded_key(recorded);
+    if key == CENTRAL_ORIGINS[1] {
+        CENTRAL_ORIGINS[0].to_string()
+    } else {
+        key
     }
 }
 
@@ -462,7 +472,8 @@ impl LockOrigins {
     /// directory it names, so a path through a link and the path it leads to
     /// are one. Text that matches needs no look at the disk.
     pub fn same_repository(&self, a: &str, b: &str) -> bool {
-        normalize_repo_url(a) == normalize_repo_url(b)
+        a == b
+            || normalize_repo_url(a) == normalize_repo_url(b)
             || file_scheme(a)
                 && file_scheme(b)
                 && (self.declared(a)).is_some_and(|key| self.declared(b) == Some(key))
@@ -748,7 +759,7 @@ mod tests {
             "https://repo1.maven.org/",
             "https://repo1.maven.org./maven2/",
             "https://repo1.maven.org.example/maven2/",
-            "https://user@repo.maven.apache.org/maven2/",
+            "https://user:@repo.maven.apache.org/maven2/",
             "https://repo.maven.apache.org/maven2/?x",
             "./maven2/",
             "",

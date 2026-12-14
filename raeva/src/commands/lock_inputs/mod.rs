@@ -259,6 +259,70 @@ fn jdk_home_lookups_answer(config: &Config, lock: &Lockfile, mut inputs: Resolut
     })
 }
 
+/// The most JDKs a lock may list for [`recorded_jdks`] to try each order
+/// of them.
+const MAX_REORDERED_JDKS: usize = 5;
+
+/// `lock`'s `config_hash` when `config` differs from the configuration
+/// `lock` was resolved under only in `[lock] jdks`, which keeps one of the
+/// JDKs `lock` has a section for: the sections of the JDKs that stay then
+/// hold under `config` as they did. The hash takes the JDKs in their
+/// configured order, which `lock` does not record, so each order of its
+/// JDKs is tried.
+pub(crate) fn jdks_only_change(config: &Config, lock: &Lockfile) -> Result<Option<String>> {
+    Ok(recorded_jdks(config, lock)?
+        .filter(|(order, _)| order.iter().any(|jdk| config.lock.jdks.contains(jdk)))
+        .map(|(_, hash)| hash))
+}
+
+/// The `[lock] jdks` `lock` was resolved under, in their configured order,
+/// and `lock`'s `config_hash`, when `config` differs from that
+/// configuration only in this list: empty for a lock without a section of a
+/// JDK.
+fn recorded_jdks(config: &Config, lock: &Lockfile) -> Result<Option<(Vec<String>, String)>> {
+    let jdks: Vec<Option<&str>> = (lock.platforms.iter())
+        .map(|entry| entry.platform.jdk())
+        .collect();
+    let recorded: BTreeSet<String> = match jdks.iter().all(Option::is_some) {
+        true => jdks.iter().flatten().map(|jdk| jdk.to_string()).collect(),
+        false if jdks.iter().all(Option::is_none) => BTreeSet::new(),
+        false => return Ok(None),
+    };
+    if lock.config_hash.is_none() || recorded.len() > MAX_REORDERED_JDKS {
+        return Ok(None);
+    }
+    let mut inputs = resolution_inputs(config, &recorded_ambient(lock))?;
+    let recorded: Vec<String> = recorded.into_iter().collect();
+    for order in orders(&recorded) {
+        if order == config.lock.jdks {
+            continue;
+        }
+        inputs.jdks = order.clone();
+        let hash = config_hash(&inputs);
+        if lock.config_hash.as_deref() == Some(hash.as_str()) {
+            return Ok(Some((order, hash)));
+        }
+    }
+    Ok(None)
+}
+
+/// Every order of `items`.
+fn orders(items: &[String]) -> Vec<Vec<String>> {
+    if items.len() <= 1 {
+        return vec![items.to_vec()];
+    }
+    let mut all = Vec::new();
+    for (at, first) in items.iter().enumerate() {
+        let mut rest = items.to_vec();
+        rest.remove(at);
+        for mut order in orders(&rest) {
+            order.insert(0, first.clone());
+            all.push(order);
+        }
+    }
+    all
+}
+
 pub(crate) fn recorded_ambient(lock: &Lockfile) -> BTreeSet<AmbientInput> {
     lock.resolution.ambient_inputs.clone()
 }
@@ -1071,6 +1135,22 @@ pub(crate) fn config_changed(config: &Config, lock: &Lockfile, models: &[Reactor
             set_as_written()
         );
     }
+    if changed.is_empty()
+        && profiles.is_none()
+        && let Ok(Some((recorded, _))) = recorded_jdks(config, lock)
+    {
+        let listed = match config.lock.jdks.is_empty() {
+            true => "lists no JDK".to_string(),
+            false => format!("lists {}", config.lock.jdks.join(", ")),
+        };
+        let sections = match recorded.is_empty() {
+            true => "was written without a JDK list".to_string(),
+            false => format!("has sections for {}", recorded.join(", ")),
+        };
+        return format!(
+            "{CONFIG_CHANGED} in [lock] jdks: raeva.toml {listed}, and raeva.lock {sections}"
+        );
+    }
     match (changed.is_empty(), profiles) {
         (true, Some(profiles)) => format!("{CONFIG_CHANGED}: {profiles}; {}", set_as_written()),
         (true, None) => format!(
@@ -1440,6 +1520,41 @@ fn refuse_settings_repositories_filled_apart(
     Ok(())
 }
 
+/// Refuse a module for which a settings.xml profile's `<file>` activation
+/// holds otherwise than at the reactor root: Maven tests it from each
+/// project's directory and builds each project with the profiles active
+/// there, while raeva activates the settings.xml profiles once for the whole
+/// build.
+fn refuse_settings_profiles_tested_apart(
+    config: &Config,
+    environment: &rv_maven_model::ModelEnvironment,
+    modules: &[&rv_resolver::WorkspaceModule],
+) -> Result<()> {
+    for module in modules {
+        let Some(dir) = module.pom_file().parent() else {
+            continue;
+        };
+        if let Some(id) = config.settings_profile_tested_apart(&rv_fs::plain_path(dir), environment)
+        {
+            let settings = (config.settings_path.as_deref())
+                .map(|path| format!(" ({})", rv_fs::plain_path(path).display()))
+                .unwrap_or_default();
+            return Err(CliError::InvalidProjectInput {
+                path: module.pom_file().to_path_buf(),
+                reason: format!(
+                    "the <activation><file> of the settings.xml{settings} profile '{}' holds in \
+                     this module's directory otherwise than at the reactor root: Maven tests it \
+                     from each module's directory and builds each module with the profiles \
+                     active there, while raeva activates settings.xml profiles once for the \
+                     whole build; select or deselect the profile with -P",
+                    rv_maven_types::bounded(id)
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Discover and hash one platform's reactor model without repository access.
 ///
 /// The inputs are those [`rv_lock::inputs::model_hash`] describes: every
@@ -1494,6 +1609,7 @@ pub(crate) fn discover_reactor_model(config: &Config, platform: &Platform) -> Re
     let environment = config.model_environment(platform.os(), platform.arch(), platform.jdk());
     let ids = config.settings_model_repository_ids(&environment);
     refuse_settings_repositories_filled_apart(&modules, &ids)?;
+    refuse_settings_profiles_tested_apart(config, &environment, &modules)?;
 
     // The settings.xml profiles a condition activates add only repositories,
     // which config_hash covers, so only the explicit ids count.
@@ -1526,6 +1642,14 @@ pub(crate) fn discover_reactor_model(config: &Config, platform: &Platform) -> Re
     for parent in workspace.local_parent_poms() {
         let label_path =
             pathdiff::diff_paths(parent, workspace.root()).unwrap_or_else(|| parent.clone());
+        if !label_path.is_relative() {
+            return Err(CliError::InvalidProjectInput {
+                path: parent.clone(),
+                reason: "it is a local parent POM on another drive than the project, and \
+                         raeva.lock names one only by its path from the lock's directory"
+                    .to_string(),
+            });
+        }
         local_parents.insert(
             parent,
             LocalParentInput {
@@ -1606,6 +1730,16 @@ fn discovery_error(config: &Config, err: WorkspaceError) -> CliError {
                 Some(_) => format!("{err}; select the profiles the build uses with -P"),
                 None => err.to_string(),
             },
+        },
+        WorkspaceError::UnreadModuleProperty {
+            ref declaring_pom, ..
+        } => CliError::InvalidProjectInput {
+            path: project_root.join(declaring_pom),
+            reason: err.to_string(),
+        },
+        WorkspaceError::ParentReadApart { ref module, .. } => CliError::InvalidProjectInput {
+            path: project_root.join(module),
+            reason: err.to_string(),
         },
         WorkspaceError::InvalidPom {
             source: source @ rv_maven_model::PomError::SettingsPropertyCycle(_),
@@ -1730,6 +1864,10 @@ pub(crate) fn model_change_note(
 ) -> Option<String> {
     let current: Vec<CurrentModel> = models.iter().map(|model| model.current(lock)).collect();
     let drift = lock.model_drift(&current)?;
+    // Profiles change the POM records too, so no POM is named.
+    if let Some(profiles) = profile_change(lock, models) {
+        return Some(format!("{profiles}, without changing the dependencies."));
+    }
     let mut paths = BTreeSet::new();
     for model in &current {
         if let Some(inputs) = lock
@@ -1818,13 +1956,14 @@ pub(crate) fn check_recorded_freshness(
 /// included; none when the check did not resolve. A command that `builds`
 /// on this machine's JDK refuses a lock that reads a JDK version neither
 /// the JDK nor `JAVA_VERSION` names; a report of the lock needs no JDK.
-pub(crate) async fn read_fresh_lockfile(
+pub(crate) async fn check_fresh_lockfile(
     config: &Config,
+    mut lock: Lockfile,
     builds: bool,
     offline: bool,
     output: &crate::output::Output,
 ) -> Result<(Lockfile, Vec<ReactorModel>, Vec<Repository>)> {
-    let mut lock = crate::commands::read_lockfile(config)?;
+    let written = crate::commands::util::check_written(&lock, &config.lock_path);
     let pom_path = config.project_root.join("pom.xml");
     if !pom_path.is_file() {
         return Err(CliError::ProjectFileMissing { path: pom_path });
@@ -1854,7 +1993,10 @@ pub(crate) async fn read_fresh_lockfile(
         "raeva.lock has no config_hash and cannot be checked for staleness",
     )?;
     crate::commands::sync::check_plugin_tables(&config, Some(&lock), &platforms)?;
-    crate::commands::sync::check_plugin_trace(&config, &lock, &platforms)?;
+    // A build checks the recording of the section it reads.
+    if !builds {
+        crate::commands::sync::check_plugin_trace(&config, &lock, &platforms)?;
+    }
     // Match `sync --frozen`: resolve again for model drift or an undeclared
     // origin, keeping the locked SNAPSHOT builds.
     // A lock hash that reads a host directory as a marker holds in a copy
@@ -1871,6 +2013,7 @@ pub(crate) async fn read_fresh_lockfile(
         ),
         false => None,
     };
+    let checked = client.is_some();
     let client = client.filter(|client| {
         drift || !crate::commands::sync::checked_here(&config, client, &platforms)
     });
@@ -1882,6 +2025,7 @@ pub(crate) async fn read_fresh_lockfile(
             std::sync::Arc::clone(&store),
             client.clone(),
             &lock,
+            None,
             &models,
             models_match,
             output,
@@ -1898,10 +2042,15 @@ pub(crate) async fn read_fresh_lockfile(
         // Reports name the modules as the POMs do now.
         lock.adopt_module_versions(&fresh);
     }
-    output.note(&format!(
-        "raeva.lock is up to date for {}",
-        crate::commands::sync::platform_list(&platforms)
-    ));
+    crate::commands::util::not_written(written)?;
+    let platforms = crate::commands::sync::platform_list(&platforms);
+    output.note(&match checked {
+        true => format!("raeva.lock is up to date for {platforms}"),
+        false => format!(
+            "raeva.lock matches the POMs and configuration for {platforms}; its pins were not \
+             resolved again"
+        ),
+    });
     Ok((lock, models, trusted))
 }
 

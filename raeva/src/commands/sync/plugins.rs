@@ -5,8 +5,6 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
 
-use futures::StreamExt;
-
 use rv_config::Config;
 use rv_lock::{LockPlatform, Lockfile, Platform, PluginFiles};
 use rv_maven_model::MavenRelease;
@@ -267,10 +265,10 @@ pub(super) async fn attach(
     let mut tables = Tables::Resolved;
     for at in 0..lock.platforms.len() {
         let entry = &lock.platforms[at];
-        let kept = (held.into_iter())
+        let recorded = (held.into_iter())
             .flat_map(|held| &held.platforms)
-            .find(|other| other.platform == entry.platform)
-            .and_then(LockPlatform::plugin_files);
+            .find(|other| other.platform == entry.platform);
+        let kept = recorded.and_then(LockPlatform::plugin_files);
         let model = models.iter().find(|model| model.platform == entry.platform);
         let mut files = match (kept, model) {
             // A platform kept from `held`, whose tables held there. Every
@@ -311,8 +309,67 @@ pub(super) async fn attach(
                     stepped = true;
                 }
                 let modules = module_reads(&entry.platform);
-                let mut files =
-                    resolve(config, &resolver, goals, entry, model, lock, modules, false).await?;
+                // Tables stale through the bytes of the POMs alone keep
+                // the versions they took where that leaves their sets as
+                // they are, as a frozen check holds them.
+                let mut again = None;
+                if let (Some(kept), Some(held), Some(recorded), false, true) =
+                    (kept.as_ref(), held, recorded, update, same_release)
+                    && kept.tables.inputs
+                        == digest(
+                            config,
+                            goals,
+                            lock,
+                            entry,
+                            &recorded.model_hash,
+                            &kept.tables.host_inputs,
+                        )?
+                {
+                    let capped =
+                        Resolver::new(Arc::new(config.clone()), Arc::clone(&store), client.clone())
+                            .with_locked_plugin_versions(held);
+                    let files = resolve(config, &capped, goals, entry, model, lock, modules, false);
+                    again = files.await.ok().filter(|files| {
+                        let (policy, at) = (client.policy(), &entry.platform);
+                        let repos =
+                            PluginRepositories::new(config, policy, models, at, Some(files));
+                        plugin_drift(entry, kept, files, &lock.repo_ids, &repos, true).is_none()
+                    });
+                }
+                let mut files = match again {
+                    Some(files) => files,
+                    None => {
+                        resolve(config, &resolver, goals, entry, model, lock, modules, false)
+                            .await?
+                    }
+                };
+                // The tables a frozen check replays: offered no other
+                // spelling of the version a range took, they read none.
+                if !files.tables.range_versions.is_empty() {
+                    // The replay holds a plugin without a version at the
+                    // one taken, and reads nothing of the host to choose it.
+                    let read = files.tables.host_inputs.clone();
+                    let held = super::resolve::held_in(&files.tables);
+                    let mut replayed = lock.clone();
+                    replayed.platforms[at].set_plugins(files, &lock.repo_ids)?;
+                    let capped = Resolver::new(
+                        Arc::new(config.clone()),
+                        Arc::clone(&store),
+                        client.clone().holding_lock_choices(),
+                    )
+                    .with_locked_plugin_versions(&replayed);
+                    let again = resolve(config, &capped, goals, entry, model, lock, modules, false);
+                    files = match again.await {
+                        Ok(files) => files,
+                        Err(cause) => {
+                            let platform = &entry.platform;
+                            return Err(super::resolve::unreplayed_tables(held, platform, cause));
+                        }
+                    };
+                    files.tables.host_inputs.extend(read);
+                    files.tables.inputs =
+                        inputs_digest(config, goals, lock, entry, &files.tables.host_inputs)?;
+                }
                 let fresh = files.clone();
                 // A trace stays only from tables a check passed.
                 if let Some(kept) = kept.filter(|_| !update && verified(&entry.platform)) {
@@ -659,20 +716,31 @@ pub(crate) fn check_held(
         };
         let inputs = inputs_digest(config, goals(config), lock, entry, &tables.host_inputs)?;
         if tables.inputs != inputs {
-            let read = (tables.host_inputs.iter())
-                .map(ToString::to_string)
-                .collect::<Vec<_>>();
-            let host = match read.is_empty() {
-                true => String::new(),
-                false => format!(
-                    ", or other values of what they read from this host ({})",
-                    read.join(", ")
-                ),
+            let host = other_host_values(config, entry, &tables.host_inputs);
+            // The tables record no plugin groups, which only a prefix reads.
+            let groups = match config.plugin_groups() {
+                [] => "this host has none".to_string(),
+                groups => format!("this host's: {}", groups.join(", ")),
             };
-            return Err(stale(format!(
+            let what = format!(
                 "the plugin tables of {on} were resolved from other inputs, such as other \
-                 [plugins] goals in raeva.toml{host}"
-            )));
+                 [plugins] goals in raeva.toml{} other <pluginGroups> in settings.xml \
+                 ({groups}){host}",
+                if host.is_empty() { " or" } else { "," }
+            );
+            let reads_java_version = config.lock.jdks.is_empty()
+                && (tables.host_inputs).contains(&rv_lock::AmbientInput::JavaVersion);
+            // Before the sync's, which would lock them without the options
+            // of the run that locked them, or for this JDK alone.
+            let first = misses_read_define(config, &tables.host_inputs)
+                .or(reads_java_version.then(|| JDKS_HINT.to_string()));
+            return Err(match first {
+                Some(first) => CliError::WithHint {
+                    cause: Box::new(CliError::unlocked_build(what, first)),
+                    hint: sync_hint(),
+                },
+                None => stale(what),
+            });
         }
         if !traces_hold(config, tables) {
             return Err(match config.plugin_trace() {
@@ -685,6 +753,80 @@ pub(crate) fn check_held(
         }
     }
     Ok(())
+}
+
+/// What can be told of the host values `read`, which the plugin tables of
+/// `entry` were resolved from: raeva.lock names them and records no value
+/// but a condition's outcome, so only a condition can be shown to differ,
+/// the inputs it holds no value for are named, up to [`NAMED_INPUTS`] of
+/// them, and a `-D` of this run that they read is named.
+fn other_host_values(
+    config: &Config,
+    entry: &LockPlatform,
+    read: &BTreeSet<rv_lock::AmbientInput>,
+) -> String {
+    if read.is_empty() {
+        return String::new();
+    }
+    let platform = &entry.platform;
+    let scoped = config.for_platforms([(platform.os(), platform.arch(), platform.jdk())]);
+    let mut known: Vec<String> = Vec::new();
+    let mut unrecorded: Vec<String> = Vec::new();
+    for input in read {
+        let now = crate::commands::lock_inputs::current_value(&scoped, input);
+        match (input, now) {
+            (rv_lock::AmbientInput::Condition { condition, holds }, Some(now)) => {
+                if now != holds.to_string() {
+                    known.push(format!("{condition} is now {now}"));
+                }
+            }
+            _ => unrecorded.push(input.to_string()),
+        }
+    }
+    let given: BTreeSet<&str> = (config.command_line().defines.iter())
+        .map(|define| rv_config::maven_config::define_property(define).0)
+        .collect();
+    let set: BTreeSet<&str> = (read.iter())
+        .filter_map(rv_lock::AmbientInput::user_property_name)
+        .map(|(name, _)| name)
+        .filter(|name| given.contains(name))
+        .collect();
+    let options = |names: BTreeSet<&str>| {
+        crate::commands::util::join_and(
+            (names.into_iter()).map(|name| crate::commands::util::shell_word(&format!("-D{name}"))),
+        )
+    };
+    let unset: BTreeSet<&str> = (read.iter())
+        .filter_map(rv_lock::AmbientInput::user_property_name)
+        .map(|(name, _)| name)
+        .filter(|name| !given.contains(name) && !answered_by_host(name))
+        .collect();
+    if !set.is_empty() {
+        known.push(format!("this run sets {}, which they read", options(set)));
+    }
+    if !unset.is_empty() {
+        known.push(format!(
+            "this run passes no {}, which they read",
+            options(unset)
+        ));
+    }
+    let unnamed = "which raeva.lock names without recording their values";
+    let mut said = match unrecorded.len() {
+        0 if known.is_empty() => return String::new(),
+        0 => ", or other values of what they read from this host".to_string(),
+        1..=NAMED_INPUTS => format!(
+            ", or other values of what they read from this host ({}), {unnamed}",
+            unrecorded.join(", ")
+        ),
+        count => {
+            format!(", or other values of the {count} inputs they read from this host, {unnamed}")
+        }
+    };
+    for known in known {
+        said.push_str("; ");
+        said.push_str(&known);
+    }
+    said
 }
 
 /// Why the recording raeva.lock holds for `on` is of another build.
@@ -899,28 +1041,95 @@ fn check_release(config: &Config, lock: &Lockfile) -> Result<()> {
 }
 
 fn stale(what: String) -> CliError {
-    CliError::unlocked_build(
-        what,
-        format!(
-            "Run '{}' and commit raeva.lock",
-            crate::output::command_line("sync")
-        ),
+    CliError::unlocked_build(what, sync_hint())
+}
+
+fn sync_hint() -> String {
+    format!(
+        "Run '{}' and commit raeva.lock",
+        crate::output::command_line("sync")
     )
 }
 
-/// `--frozen`: refuse plugin tables [`check_held`] refuses or that a
-/// resolution of the same inputs does not give, and a lock without the
-/// trace raeva.toml names for this machine, and put the files they pin in
-/// the store, each checked against its pin.
+/// How many host inputs a refusal of plugin tables names, past which it
+/// counts them.
+const NAMED_INPUTS: usize = 5;
+
+/// What to do first where plugin tables of other inputs read the host JDK's
+/// full version, without `[lock] jdks`.
+const JDKS_HINT: &str = "The plugin tables read this JDK's full version (java.version), which \
+     a patch release changes: list the JDKs in [lock] jdks in raeva.toml, such as jdks = \
+     [\"21\"], and they hold for every patch release of those";
+
+/// Whether the host answers the property `name`, as `java.version`, where
+/// no `-D` sets it: a `-D` of it is no option a lock was written with.
+fn answered_by_host(name: &str) -> bool {
+    rv_maven_model::PLATFORM_PROPERTIES.contains(&name)
+}
+
+/// What to check first where the plugin tables `read` a user property,
+/// which a `-D` or a `-P` of a settings.xml profile may set, that this run
+/// passes no `-D` of: this command with a `-D` of each, whose value
+/// raeva.lock does not record, and where `.mvn/maven.config` sets none of
+/// those either, that file. Which `-P` they read raeva.lock does not tell.
+fn misses_read_define(config: &Config, read: &BTreeSet<rv_lock::AmbientInput>) -> Option<String> {
+    let names = |line: &rv_config::maven_config::CommandLine| -> BTreeSet<String> {
+        (line.defines.iter())
+            .map(|define| {
+                rv_config::maven_config::define_property(define)
+                    .0
+                    .to_string()
+            })
+            .collect()
+    };
+    let (run, build) = (
+        names(config.command_line()),
+        names(&config.maven_command_line()),
+    );
+    let missing: Vec<&str> = (read.iter())
+        .filter_map(rv_lock::AmbientInput::user_property_name)
+        .map(|(name, _)| name)
+        .filter(|name| !run.contains(*name) && !answered_by_host(name))
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let options = crate::commands::util::join_and(
+        (missing.iter()).map(|name| crate::commands::util::shell_word(&format!("-D{name}"))),
+    );
+    let values = match missing.len() {
+        1 => "the value it was written with, which raeva.lock does not record",
+        _ => "the values it was written with, which raeva.lock does not record",
+    };
+    let first = match crate::output::command_setting(&missing) {
+        Some(command) => {
+            format!("If raeva.lock was written with {options}, run '{command}' with {values}")
+        }
+        None => format!("If raeva.lock was written with {options}, pass the same options"),
+    };
+    Some(match missing.iter().all(|name| build.contains(*name)) {
+        true => first,
+        false => format!(
+            "{first}; an option the build always needs can go in .mvn/maven.config, where \
+             Maven and raeva both read it"
+        ),
+    })
+}
+
+/// `--frozen`: refuse plugin tables of `compared` that [`check_held`]
+/// refuses or that a resolution of the same inputs does not give, and put
+/// the files the tables of `platforms`, among `compared`, pin in the store,
+/// each checked against its pin.
 pub(crate) async fn check_frozen(
     config: &Config,
     store: Arc<Store>,
     client: RepoClient,
     lock: Option<&Lockfile>,
     models: &[ReactorModel],
+    compared: &[Platform],
     platforms: &[Platform],
 ) -> Result<()> {
-    check_held(config, lock, platforms)?;
+    check_held(config, lock, compared)?;
     let Some(lock) = lock.filter(|_| wanted(config)) else {
         return Ok(());
     };
@@ -940,32 +1149,32 @@ pub(crate) async fn check_frozen(
         client.clone(),
         lock,
         models,
-        platforms,
+        compared,
     )
     .await
     .map_err(readied)?;
-    check_traced(config, lock, platforms)?;
     fetch(config, store, client, lock, models, platforms, &resolved)
         .await
         .map_err(readied)
 }
 
-/// Refuse a lock whose `platforms` of this machine's OS and architecture
-/// hold no trace of the build `[plugins] record` names.
+/// Refuse a lock whose section of this machine, among `platforms`, holds
+/// no trace of the build `[plugins] record` names.
 pub(crate) fn check_traced(config: &Config, lock: &Lockfile, platforms: &[Platform]) -> Result<()> {
-    let host = Platform::current()?.os_arch();
-    let here = (lock.platforms.iter())
-        .filter(|entry| platforms.contains(&entry.platform) && entry.platform.os_arch() == host);
-    if config.plugin_trace().is_some()
-        && here.clone().next().is_some()
-        && !super::trace::traced_here(config, here)?
-    {
-        return Err(stale(format!(
-            "raeva.lock has no recording for {host} of the build [plugins] record and mvn in \
-             raeva.toml name"
-        )));
+    if config.plugin_trace().is_none() {
+        return Ok(());
     }
-    Ok(())
+    let checked = (lock.platforms.iter()).filter(|entry| platforms.contains(&entry.platform));
+    let host_jdk = config.host().named_java_version();
+    let here = crate::commands::util::host_section(checked.clone().map(|e| &e.platform), host_jdk)?;
+    match here.and_then(|at| checked.clone().nth(at)) {
+        Some(entry) if !super::trace::traced(config, entry) => Err(stale(format!(
+            "raeva.lock has no recording for {} of the build [plugins] record and mvn in \
+             raeva.toml name",
+            entry.platform
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Refuse plugin tables of `lock`'s `platforms`, which [`check_held`]
@@ -988,9 +1197,11 @@ pub(crate) async fn check_resolved(
     let policy = client.policy().clone();
     let policy = &policy;
     let config_arc = Arc::new(config.clone());
-    // While the inputs match, the tables' version choices stand, as the
-    // dependencies' do, and a resolution without them is what a lock they do
-    // not replay must match. After a POM edit only that resolution counts.
+    // The tables' version choices stand, as the dependencies' do, and only
+    // a replay of them passes, after a POM edit too, where a plain sync
+    // holds them as well: a use they record no choice for fails. Tables
+    // stale through another input must also agree with a resolution
+    // without those choices, as a plain sync then resolves them again.
     // Unchanged inputs are first checked from what raeva holds, under the
     // lock's choices; anything but a pass is checked again from scratch.
     let held_resolver = Resolver::new(
@@ -1011,6 +1222,8 @@ pub(crate) async fn check_resolved(
         let inputs =
             current_inputs_digest(config, goals, lock, entry, model, &held.tables.host_inputs)?;
         let inputs_match = held.tables.inputs == inputs;
+        let recorded = inputs_digest(config, goals, lock, entry, &held.tables.host_inputs)?;
+        let edited = !inputs_match && held.tables.inputs == recorded;
         let check = async |resolver: &Resolver, held_choices: bool| -> Result<PluginFiles> {
             let resolved = resolve(config, resolver, goals, entry, model, lock, None, true).await?;
             let repos =
@@ -1037,21 +1250,16 @@ pub(crate) async fn check_resolved(
             }
         };
         let again = async || match check(&capped, true).await {
-            Ok(resolved) => Ok(resolved),
-            // As for the dependencies: when only the unreplayed resolution
-            // resolves, the lock is out of date.
-            Err(err) if capped.replayed_locked_versions() => match check(&uncapped, false).await {
-                Ok(resolved) => Ok(resolved),
-                Err(drift @ CliError::LockfileMismatch { .. })
-                    if super::resolve::no_locked_version(&err) =>
-                {
-                    Err(drift)
-                }
-                Err(_) => Err(err),
-            },
-            Err(err) => Err(err),
+            Err(err) => {
+                let unrestricted = async || check(&uncapped, false).await;
+                Err(super::resolve::replay_failed(err, unrestricted).await)
+            }
+            resolved => resolved,
         };
-        let resolved = if !inputs_match {
+        let resolved = if edited {
+            again().await?
+        } else if !inputs_match {
+            again().await?;
             check(&uncapped, false).await?
         } else {
             match check(&held_resolver, true).await {
@@ -1172,8 +1380,12 @@ pub(super) async fn fetch(
     // of the dependencies caches theirs.
     let client = client.with_lock_pins(lock);
     let origins = rv_lock::LockOrigins::for_root(&config.project_root);
-    let mut fetched = futures::stream::iter(wanted.into_iter().enumerate())
-        .map(|(index, (coordinate, pin, candidates))| {
+    // The first failure in the tables' order, not the first to finish, so
+    // the same lock gives the same error and exit code on every run.
+    rv_repo::in_order(
+        wanted,
+        config.network.fetch_concurrency(),
+        |(coordinate, pin, candidates)| {
             let (store, client, origins) = (&store, &client, &origins);
             async move {
                 let fetched = async {
@@ -1184,16 +1396,13 @@ pub(super) async fn fetch(
                     }
                     Ok::<_, CliError>(())
                 };
-                (index, fetched.await)
+                fetched.await
             }
-        })
-        .buffer_unordered(config.network.fetch_concurrency())
-        .collect::<Vec<_>>()
-        .await;
-    // The first failure in the tables' order, not the first to finish, so
-    // the same lock gives the same error and exit code on every run.
-    fetched.sort_unstable_by_key(|(index, _)| *index);
-    fetched.into_iter().try_for_each(|(_, fetched)| fetched)
+        },
+    )
+    .await
+    .into_iter()
+    .try_for_each(|fetched| fetched)
 }
 
 /// Put `coordinate`, pinned to `pin`, in the store from the first of
@@ -2125,8 +2334,29 @@ fn digest(
     for group in config.plugin_groups() {
         text.push_str(&format!("plugin group {group}\n"));
     }
-    // The values the plugin resolution read from the host, which the lock
-    // names and never holds.
+    text.push_str(&host_values(&scoped, host_inputs));
+    // raeva.lock reads the modules and their packages back in another order
+    // than a resolution lists them.
+    let mut modules: Vec<_> = entry.modules.iter().collect();
+    modules.sort_by(|a, b| a.path.cmp(&b.path));
+    for module in modules {
+        text.push_str(&format!("module {}\n", module.path));
+        let mut packages: Vec<String> = (module.packages.iter())
+            .map(|package| package.coordinate.to_string())
+            .collect();
+        packages.sort();
+        for package in packages {
+            text.push_str(&format!("package {package}\n"));
+        }
+    }
+    Ok(Sha256::from_bytes(text.as_bytes()))
+}
+
+/// This host's values of `host_inputs`, what a plugin resolution under
+/// `scoped`, the configuration of one platform, read from the host and of
+/// the `-D` values, one line each, as digests: the lock names them and never
+/// holds them.
+fn host_values(scoped: &Config, host_inputs: &BTreeSet<rv_lock::AmbientInput>) -> String {
     // An active settings.xml profile property of a user property's name
     // ranks below `-D` values and above `.mvn/jvm.config`, as for
     // `config_hash`.
@@ -2146,28 +2376,36 @@ fn digest(
         .filter(|(_, inputs)| !inputs.defined())
         .map(|(name, _)| rv_lock::AmbientInput::SettingsProperty(name))
         .filter(|settings| !host_inputs.contains(settings));
+    let mut text = String::new();
     for input in host_inputs.iter().cloned().chain(companions) {
-        let value = crate::commands::lock_inputs::current_value(&scoped, &input);
+        let value = crate::commands::lock_inputs::current_value(scoped, &input);
         let value = value.map_or("-".to_string(), |value| {
             Sha256::from_bytes(value.as_bytes()).to_string()
         });
         text.push_str(&format!("host {input} {value}\n"));
     }
-    // raeva.lock reads the modules and their packages back in another order
-    // than a resolution lists them.
-    let mut modules: Vec<_> = entry.modules.iter().collect();
-    modules.sort_by(|a, b| a.path.cmp(&b.path));
-    for module in modules {
-        text.push_str(&format!("module {}\n", module.path));
-        let mut packages: Vec<String> = (module.packages.iter())
-            .map(|package| package.coordinate.to_string())
-            .collect();
-        packages.sort();
-        for package in packages {
-            text.push_str(&format!("package {package}\n"));
-        }
+    text
+}
+
+/// This host's values of what the plugin tables of `lock` read from the
+/// host, which [`stays`] and [`kept`] read too, as one digest: `None` for
+/// tables that read nothing there.
+pub(super) fn tables_host_values(config: &Config, lock: &Lockfile) -> Option<Sha256> {
+    let mut text = String::new();
+    for entry in &lock.platforms {
+        let Some(tables) = entry
+            .plugins
+            .as_ref()
+            .filter(|tables| !tables.host_inputs.is_empty())
+        else {
+            continue;
+        };
+        let platform = &entry.platform;
+        let scoped = config.for_platforms([(platform.os(), platform.arch(), platform.jdk())]);
+        text.push_str(&format!("platform {platform}\n"));
+        text.push_str(&host_values(&scoped, &tables.host_inputs));
     }
-    Ok(Sha256::from_bytes(text.as_bytes()))
+    (!text.is_empty()).then(|| Sha256::from_bytes(text.as_bytes()))
 }
 
 #[cfg(test)]

@@ -17,7 +17,7 @@ fn every_field_lock() -> String {
     let digest = "a".repeat(64);
     format!(
         r#"
-schema_version = 11
+schema_version = 12
 config_hash = "{MODEL_HASH}"
 
 [resolution]
@@ -107,12 +107,13 @@ fn every_rule_of_the_schema_is_enforced_on_read() {
         "coordinate = \"com.example:parent:1\"" => "x = 1\ncoordinate = \"com.example:parent:1\"", r#"field "x" in support POM 'com.example:parent:1'"#;
         "parent/\"\n" => "parent/\"\nsnapshot = { timestamp = \"20240101.010101\" }\n", r#"missing field "build_number" in the snapshot table of support POM"#;
         // Schema versions.
-        "schema_version = 11" => "schema_version = 5", "unsupported lockfile schema version 5, written by raeva 0.6.0 or older";
-        "schema_version = 11" => "schema_version = 99", "unsupported lockfile schema version 99; this raeva reads schema 11 only, so upgrade";
-        "schema_version = 11" => "schema_version = \"6\"", "must be a whole number";
-        "schema_version = 11" => "", r#"missing field "schema_version""#;
-        "schema_version = 11" => "schema_version = 9", "unsupported lockfile schema version 9, written by raeva 0.6.0 or older; this raeva reads schema 11 only";
-        "schema_version = 11" => "schema_version = 10", "unsupported lockfile schema version 10, written by raeva 0.6.1 or a later 0.6 release; this raeva reads schema 11 only";
+        "schema_version = 12" => "schema_version = 5", "unsupported lockfile schema version 5, written by raeva 0.6.0 or older";
+        "schema_version = 12" => "schema_version = 99", "unsupported lockfile schema version 99; this raeva reads schema 12 only, so upgrade";
+        "schema_version = 12" => "schema_version = \"6\"", "must be a whole number";
+        "schema_version = 12" => "", r#"missing field "schema_version""#;
+        "schema_version = 12" => "schema_version = 9", "unsupported lockfile schema version 9, written by raeva 0.6.0 or older; this raeva reads schema 12 only";
+        "schema_version = 12" => "schema_version = 10", "unsupported lockfile schema version 10, written by raeva 0.6.1 or a later 0.6 release; this raeva reads schema 12 only";
+        "schema_version = 12" => "schema_version = 11", "unsupported lockfile schema version 11, written by raeva 0.7.0; this raeva reads schema 12 only";
         // The shared record of a target.
         "\n\n[resolution]" => "\nmaven = \"3.10\"\n\n[resolution]", "";
         "\n\n[resolution]" => "\nmaven = \"3.9\"\n\n[resolution]", r#"maven "3.9" must be "3.10" or left out"#;
@@ -199,6 +200,23 @@ fn every_rule_of_the_schema_is_enforced_on_read() {
         // A list out of order is still the module's list.
         "\"0 1 system\"\n\n" => "\"0 1 system\"\nsupport_poms = \"com.example:parent:1\\ncom.example:c:1\\ncom.example:b:1\"\nparents = \"com.example:parent:1\"\n\n{MORE}", "";
         "\"0 1 system\"\n" => "\"0 1 system\"\nsupport_poms = \"com.example:parent:1\"\nparents = \"com.example:parent:1\\ncom.example:parent:1\"\n", "or is named twice";
+        // A POM the build takes, a module's parent or imported BOM or an
+        // artifact row's, is never one only a losing node read.
+        "\"0 1 system\"\n\n[[platforms.support_poms]]\ncoordinate = \"com.example:parent:1\"\nrepo_url = \"https://repo.example/parent/\"\nsha256 = \"{A}\"\n" => "\"0 1 system\"\nsupport_poms = \"com.example:parent:1\"\nparents = \"com.example:parent:1\"\n\n[[platforms.support_poms]]\ncoordinate = \"com.example:parent:1\"\nrepo_url = \"https://repo.example/parent/\"\nsha256 = \"{A}\"\nlost = true\n", "support POM 'com.example:parent:1' on platform 'linux-x86_64' is marked lost, but module 'pom.xml' takes it as a parent";
+        "parent/\"\nsha256 = \"{A}\"\n" => "parent/\"\nsha256 = \"{A}\"\nlost = true\n", "";
+        "\"0 1 system\"\n\n[[platforms.support_poms]]\ncoordinate = \"com.example:parent:1\"\nrepo_url = \"https://repo.example/parent/\"\nsha256 = \"{A}\"\n" => "\"0 1 system\"\nsupport_poms = \"com.example:parent:1\"\nmanaged = \"import\\tcom.example:parent\\t\\t0\"\n\n[[platforms.support_poms]]\ncoordinate = \"com.example:parent:1\"\nrepo_url = \"https://repo.example/parent/\"\nsha256 = \"{A}\"\n", "";
+        "\"0 1 system\"\n\n[[platforms.support_poms]]\ncoordinate = \"com.example:parent:1\"\nrepo_url = \"https://repo.example/parent/\"\nsha256 = \"{A}\"\n" => "\"0 1 system\"\nsupport_poms = \"com.example:parent:1\"\nmanaged = \"import\\tcom.example:parent\\t\\t0\"\n\n[[platforms.support_poms]]\ncoordinate = \"com.example:parent:1\"\nrepo_url = \"https://repo.example/parent/\"\nsha256 = \"{A}\"\nlost = true\n", "support POM 'com.example:parent:1' on platform 'linux-x86_64' is marked lost, but module 'pom.xml' imports it as a BOM";
+        "parent:1\"" => "alpha:1.0-SNAPSHOT\"\n{BUILD}lost = true", "support POM 'com.example:alpha:1.0-SNAPSHOT' on platform 'linux-x86_64' is marked lost, but an artifact row takes it";
+        // An artifact row of another platform takes it too.
+        "parent/\"\nsha256 = \"{A}\"\n" => "parent/\"\nsha256 = \"{A}\"\n\n[[inputs]]\ntarget = \"windows-x86_64\"\nprofiles = []\npoms = [{ path = \"pom.xml\", sha256 = \"{HASH}\" }]\n\n[[platforms]]\ntargets = [\"windows-x86_64\"]\n\n[[platforms.modules]]\npath = \"pom.xml\"\ngav = \"com.example:root:1\"\npackaging = \"pom\"\npackages = \"\"\nedges = \"\"\n\n[[platforms.support_poms]]\ncoordinate = \"com.example:alpha:1.0-SNAPSHOT\"\nrepo_url = \"{REPO}\"\nsha256 = \"{A}\"\n{BUILD}", "";
+        "parent/\"\nsha256 = \"{A}\"\n" => "parent/\"\nsha256 = \"{A}\"\n\n[[inputs]]\ntarget = \"windows-x86_64\"\nprofiles = []\npoms = [{ path = \"pom.xml\", sha256 = \"{HASH}\" }]\n\n[[platforms]]\ntargets = [\"windows-x86_64\"]\n\n[[platforms.modules]]\npath = \"pom.xml\"\ngav = \"com.example:root:1\"\npackaging = \"pom\"\npackages = \"\"\nedges = \"\"\n\n[[platforms.support_poms]]\ncoordinate = \"com.example:alpha:1.0-SNAPSHOT\"\nrepo_url = \"{REPO}\"\nsha256 = \"{A}\"\n{BUILD}lost = true\n", "support POM 'com.example:alpha:1.0-SNAPSHOT' on platform 'windows-x86_64' is marked lost, but an artifact row takes it";
+        // A module's range takes a version its packages hold, or one below
+        // it that the module pins as a support POM.
+        "\"0 1 system\"\n" => "\"0 1 system\"\nrange_versions = \"com.example:alpha\\t1.0-SNAPSHOT\\t{REPO}\"\n", "";
+        "\"0 1 system\"\n" => "\"0 1 system\"\nrange_versions = \"com.example:other\\t2\\t{REPO}\"\n", "";
+        "\"0 1 system\"\n" => "\"0 1 system\"\nrange_versions = \"com.example:alpha\\t0.9\\t{REPO}\"\n", "range version com.example:alpha 0.9 of module 'pom.xml' on platform 'linux-x86_64' is the highest it records under a repository, and neither a version its packages hold (1.0-SNAPSHOT) nor one of its support POMs";
+        "\"0 1 system\"\n" => "\"0 1 system\"\nrange_versions = \"com.example:alpha\\t0.9\\t{REPO}\\ncom.example:alpha\\t1.0-SNAPSHOT\\t{REPO}\"\n", "";
+        "\"0 1 system\"\n\n[[platforms.support_poms]]\ncoordinate = \"com.example:parent:1\"" => "\"0 1 system\"\nsupport_poms = \"com.example:alpha:0.9\"\nrange_versions = \"com.example:alpha\\t0.9\\t{REPO}\\ncom.example:alpha\\t1.0-SNAPSHOT\\t{REPO}\"\n\n[[platforms.support_poms]]\ncoordinate = \"com.example:alpha:0.9\"", "";
         "jar:tests\\t" => "jar:\\t", "it must start with group:artifact:version";
         "SNAPSHOT\\tjar:tests\\tcompile" => "SNAPSHOT", "package line 1 of module 'pom.xml'";
         "{A}\"\"\"" => "{A}\\tx\"\"\"", "more than eight columns";
@@ -524,9 +542,31 @@ fn merge_conflicts_inside_package_and_edge_blocks_name_the_first_marker() {
     }
 }
 
+#[test]
+fn prepared_text_is_reusable_but_each_destination_is_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("raeva.lock");
+    let origin = url::Url::from_directory_path(dir.path())
+        .unwrap()
+        .to_string();
+    let lock = lock_with_origin(&origin);
+    let prepared = lock.prepare().unwrap();
+    assert_eq!(prepared.as_bytes(), lock.to_toml().unwrap().as_bytes());
+    assert!(prepared.write_atomic(&path).is_err());
+    assert!(!path.exists());
+    let other = tempfile::tempdir().unwrap();
+    let allowed = other.path().join("raeva.lock");
+    prepared.write_atomic(&allowed).unwrap();
+    assert_eq!(fs::read(&allowed).unwrap(), prepared.as_bytes());
+    assert!(prepared.is_written_at(&allowed));
+    assert!(!prepared.is_written_at(&path));
+    assert!(prepared.write_atomic(&path).is_err());
+}
+
 /// A checkout with `core.autocrlf` turns every line ending into CRLF,
-/// including those inside the multi-line `repo_ids` string. The lock reads
-/// the same, and an unchanged lock is not rewritten.
+/// including those inside the multi-line `repo_ids` string, and an editor
+/// may add a byte order mark. The lock reads the same, is the text raeva
+/// writes, and an unchanged lock is not rewritten.
 #[test]
 fn a_crlf_checkout_reads_the_same_lock() {
     let mut lock = lock_with_origin("https://repo.example/maven2/");
@@ -551,6 +591,13 @@ fn a_crlf_checkout_reads_the_same_lock() {
         kept.contains("\r\n"),
         "an unchanged CRLF lock is left as it is"
     );
+    for text in [format!("\u{feff}{lf}"), format!("\u{feff}{kept}")] {
+        fs::write(&path, &text).expect("byte order mark");
+        assert_eq!(Lockfile::read(&path).expect("byte order mark"), lock);
+        assert!(lock.is_written_at(&path).unwrap(), "{text:?}");
+        lock.write_atomic(&path).expect("rewrite");
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
 }
 
 /// Every coordinate component, path, scope, origin, snapshot stamp, model
@@ -606,6 +653,36 @@ fn hostile_values_are_refused_without_echoing_control_characters() {
             !err.chars().any(|c| c.is_control() && c != '\n'),
             "{to}: {err:?}"
         );
+    }
+}
+
+/// A POM path of `inputs.poms` is a module's or a local parent's, taken
+/// as a module path is, by the reader and the schema alike: relative to
+/// the lock's directory, any `..` parts first, and no root, drive, UNC
+/// share or backslash.
+#[test]
+fn an_input_pom_path_is_a_module_path() {
+    let schema = schema();
+    let base = every_field_lock();
+    let from = r#"path="pom.xml", sha256"#;
+    assert!(base.contains(from));
+    for (path, taken) in [
+        ("pom.xml", true),
+        ("../parent/pom.xml", true),
+        ("../../../app/pom.xml", true),
+        ("/etc/pom.xml", false),
+        ("C:/x/pom.xml", false),
+        ("C:pom.xml", false),
+        ("//server/share/pom.xml", false),
+        (r"\\\\server\\share\\pom.xml", false),
+        (r"..\\x\\pom.xml", false),
+        ("a/../../x/pom.xml", false),
+        ("./pom.xml", false),
+        ("..", false),
+    ] {
+        let lock = base.replacen(from, &format!(r#"path="{path}", sha256"#), 1);
+        assert_eq!(read(&lock).is_ok(), taken, "{path}");
+        assert_eq!(schema_takes(&schema, &lock), taken, "schema: {path}");
     }
 }
 

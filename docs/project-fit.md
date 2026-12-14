@@ -35,7 +35,7 @@ the pinned files to an isolated Maven repository without plugin locking.
 
 The lock includes build plugins, plugin dependencies and Maven extensions
 only when `[plugins] lock = true` in `raeva.toml`, which `raeva sync
---build` writes, asks for them, except the build extension jars of a
+--build` writes, asks for them, except the core and build extension jars of a
 module that resolves a dependency type Maven's core does not define, and
 what plugins fetch while they run only from a recorded build ([Locked
 plugins](offline-builds.md#locked-plugins)). A Maven extension that checks
@@ -133,6 +133,27 @@ where there is one. The main groups, all exit 3 unless noted:
 - With `[plugins] record`, an argument file or `-Duser.home` given by a
   relative path while raeva runs outside the project directory: run raeva
   in the project directory.
+
+## How big the lock gets
+
+`raeva.lock` grows with the files it pins, and with `--build` most of them
+are plugin files. With its plugins locked, OpenFeign/feign, about 50
+modules, had a lock of 844 KB and 26,584 lines under raeva 0.7.0.
+
+A version range costs the lock a line for the version it took, however
+many versions a repository lists below it: a sync reads their POMs, as
+Maven does, and the lock pins one only where it decides what the build
+takes ([Frozen checks](offline-builds.md#frozen-checks)). apache/flink,
+whose ranges list some 200 versions below the ones they take, has a lock
+within 0.1% of the size raeva 0.7.0 wrote, and a range over 300 versions
+of one artifact adds nothing to it.
+
+A lock change in a pull request can be long too;
+[Review lock changes in pull requests](ci.md#review-lock-changes-in-pull-requests)
+reads one with `raeva lock diff`. `raeva doctor` prints the `.gitattributes`
+line `raeva.lock linguist-generated=true` when no line marks the lock
+generated. GitHub then collapses the lock in a pull request's diff until
+it is expanded; git and the lock check still read all of it.
 
 ## Before adding a required CI check
 

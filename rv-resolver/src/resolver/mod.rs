@@ -72,6 +72,7 @@ pub struct Resolver {
     stall_timeout: Option<Duration>,
     state: Arc<ResolveState>,
     version_caps: Vec<(Platform, Arc<VersionCaps>)>,
+    pinned_reads: Vec<(Platform, String)>,
     root_repositories: Option<RootRepositories>,
 }
 
@@ -112,8 +113,19 @@ impl Resolver {
             stall_timeout: Some(WORKSPACE_STALL_TIMEOUT),
             state,
             version_caps: Vec::new(),
+            pinned_reads: Vec::new(),
             root_repositories: None,
         }
+    }
+
+    /// Mark no POM lost that the modules `modules` read, each a platform
+    /// and a POM path, so a replay of the lock
+    /// ([`Self::with_locked_versions`]) offers their ranges every version
+    /// they read. For a module where a version a range read below the one
+    /// it took decides what the build takes.
+    pub fn pinning_reads_of(mut self, modules: &[(Platform, String)]) -> Self {
+        self.pinned_reads = modules.to_vec();
+        self
     }
 
     /// Tell `observer` the root repositories as remote parents add to them;
@@ -124,29 +136,43 @@ impl Resolver {
     }
 
     /// Replay the version choices of `lock`: on a platform the lock
-    /// records, a version listing for a range, `LATEST` or `RELEASE` offers
-    /// no version above the highest one the lock records for that
-    /// `groupId:artifactId` and the request admits. A frozen check of
-    /// unchanged inputs sets it, so a version published since the lock was
-    /// written moves nothing.
-    pub fn with_locked_versions(mut self, lock: &rv_lock::Lockfile) -> Self {
+    /// records, each use of a range, `LATEST` or `RELEASE` takes the choice
+    /// its module recorded and reads no listing or marker, and a use the
+    /// lock records nothing for fails. A frozen check sets it, so a version
+    /// published or delisted since the lock was written moves nothing.
+    /// `tables` is the lock that holds the plugin tables, where `lock` comes
+    /// without them: a range is offered what their ranges recorded too.
+    pub fn with_locked_versions(
+        mut self,
+        lock: &rv_lock::Lockfile,
+        tables: &rv_lock::Lockfile,
+    ) -> Self {
+        let origins = rv_lock::LockOrigins::for_root(&self.config.project_root);
         self.version_caps = (lock.platforms.iter())
-            .map(|entry| (entry.platform.clone(), Arc::new(VersionCaps::of(entry))))
+            .map(|entry| {
+                let mut caps = VersionCaps::of(entry, origins.clone());
+                (tables.platforms.iter())
+                    .filter(|held| held.platform == entry.platform)
+                    .filter_map(|held| held.plugins.as_ref())
+                    .flat_map(|tables| &tables.range_versions)
+                    .for_each(|read| caps.list_range(read));
+                (entry.platform.clone(), Arc::new(caps))
+            })
             .collect();
         self
     }
 
     /// [`Self::with_locked_versions`] for a plugin resolution, from the
-    /// plugin tables of `lock`: what they took is all a range, `LATEST` or
-    /// `RELEASE` of a plugin's own dependencies offers, and a plugin or
+    /// plugin tables of `lock`: what they took, and for a range a version
+    /// above it that a module's range recorded, is all a range, `LATEST`
+    /// or `RELEASE` of a plugin's own dependencies offers, and a plugin or
     /// build extension without a version is held at the version it took.
     pub fn with_locked_plugin_versions(mut self, lock: &rv_lock::Lockfile) -> Self {
+        let origins = rv_lock::LockOrigins::for_root(&self.config.project_root);
         self.version_caps = (lock.platforms.iter())
             .map(|entry| {
-                (
-                    entry.platform.clone(),
-                    Arc::new(VersionCaps::of_plugins(entry)),
-                )
+                let caps = VersionCaps::of_plugins(entry, origins.clone());
+                (entry.platform.clone(), Arc::new(caps))
             })
             .collect();
         self
@@ -164,12 +190,6 @@ impl Resolver {
     pub fn with_stall_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.stall_timeout = timeout;
         self
-    }
-
-    /// Whether [`Self::with_locked_versions`] changed what a version listing
-    /// offered: a version above a locked one was listed, or marked.
-    pub fn replayed_locked_versions(&self) -> bool {
-        (self.version_caps.iter()).any(|(_, caps)| caps.was_applied())
     }
 
     /// Resolve every active module of `workspace` for `platform`, which
@@ -228,6 +248,12 @@ impl Resolver {
             state,
         );
         ctx.version_caps = self.caps_of(platform);
+        ctx.pinned_reads = Arc::new(
+            (self.pinned_reads.iter())
+                .filter(|(pinned, _)| pinned == platform)
+                .map(|(_, module)| module.clone())
+                .collect(),
+        );
         ctx.root_repositories.clone_from(&self.root_repositories);
         let misses = Arc::clone(&ctx.model_misses);
         let listings = Arc::clone(&ctx.id_listings);
@@ -257,10 +283,10 @@ fn max_module_concurrency() -> usize {
 /// Deliberately far above any plausible real latency: the watchdog is a
 /// backstop against a resolver bug that wedges the runtime, not a network
 /// timeout (rv-repo owns those, and bounds a single request attempt). Every
-/// request attempted, every response or failure returned, and every batch of
-/// blobs verified is a progress event, so a slow mirror, a retrying one, and a
-/// long local verification pass all keep resetting the clock no matter how
-/// long the whole resolve takes.
+/// request attempted, every chunk of a body received, every response or
+/// failure returned, and every batch of blobs verified is a progress event,
+/// so a slow mirror, a retrying one, and a long local verification pass all
+/// keep resetting the clock no matter how long the whole resolve takes.
 const WORKSPACE_STALL_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// Which part of the resolution a tracked unit of work is in, so a stall
@@ -297,11 +323,11 @@ const REACTOR_WIDE: usize = usize::MAX;
 ///
 /// `events` counts everything that means the resolve is still moving: a module
 /// entering or leaving a phase, every repository request attempted, every
-/// response or failure that comes back, every batch of blobs verified, every
-/// buffered support POM written to the store. The watchdog watches this
-/// counter and never wall-clock time, so an hour of genuinely slow downloads
-/// reads as healthy while a wedged runtime, which by construction raises no
-/// events, is caught.
+/// chunk of a body received, every response or failure that comes back,
+/// every batch of blobs verified, every buffered support POM written to the
+/// store. The watchdog watches this counter and never wall-clock time, so an
+/// hour of genuinely slow downloads reads as healthy while a wedged runtime,
+/// which by construction raises no events, is caught.
 ///
 /// A failure is progress: a repository that answers 500, or a request that
 /// times out and retries, proves the process is alive, which is the only
@@ -415,7 +441,7 @@ fn complete_resolution(
         root_support_pom_provenance,
         root_parent_ranges,
         parents,
-        losers,
+        pin_read_poms,
     } = pending;
     let (packages, edges) =
         build_lock_data(&graph, |gav, repos| backend.companion_pom(gav, repos))?;
@@ -448,26 +474,59 @@ fn complete_resolution(
     // parents/BOMs) with the root project's own (captured in
     // load_root_project on a separate backend).
     let mut merged = backend.support_pom_provenance_snapshot();
+    let mut kept: std::collections::HashSet<String> = (root_support_pom_provenance.iter())
+        .map(|(coord, _)| coord.clone())
+        .collect();
     merged.extend(root_support_pom_provenance);
     if let Some(types) = &backend.extension_types {
-        merged.extend(types.read_poms());
+        let read = types.read_poms();
+        kept.extend(read.iter().map(|(coord, _)| coord.clone()));
+        merged.extend(read);
     }
-    // `mvn -o` warns of a POM missing for a losing node. A version a range
-    // lists is read only where the export lists it, and a snapshot's POM
-    // would need the build the repository named.
-    let locked: std::collections::HashSet<&Gav> =
-        (packages.iter().map(|package| &package.coordinate.gav))
-            .chain([&module_gav])
-            .collect();
-    merged.extend(
-        (backend.read_poms(true).into_iter())
-            .filter(|(gav, _)| {
-                losers
-                    && !locked.contains(gav)
-                    && rv_maven_types::snapshot_base_version(gav.version()).is_none()
-            })
-            .map(|(gav, provenance)| (gav.to_string(), provenance)),
-    );
+    // `mvn -o` warns of a POM missing for a losing node, and reads the
+    // parents and BOMs of one it has. They decide nothing, so they are
+    // pinned as lost, and not for a SNAPSHOT, whose builds come and go.
+    let mut lost_poms = std::collections::BTreeSet::new();
+    if pin_read_poms {
+        let locked: std::collections::HashSet<&Gav> =
+            (packages.iter().map(|package| &package.coordinate.gav))
+                .chain([&module_gav])
+                .collect();
+        kept.extend(backend.support_poms_of(locked.iter().copied()));
+        let held = |coord: &str| backend.replays_pin(coord);
+        let pinned = (merged.iter().map(|(coord, _)| coord)).filter(|coord| held(coord));
+        kept.extend(pinned.cloned());
+        let lost = |coord: &str| {
+            !kept.contains(coord)
+                && rv_lock::split_support_pom_coord(coord)
+                    .is_some_and(|(.., version)| !rv_maven_types::is_snapshot_version(version))
+        };
+        let snapshot_only = |coord: &str| !kept.contains(coord) && !lost(coord);
+        merged.retain(|(coord, _)| !snapshot_only(coord));
+        lost_poms.extend(
+            (merged.iter())
+                .map(|(coord, _)| coord.clone())
+                .filter(|coord| lost(coord)),
+        );
+        let support: std::collections::HashSet<String> =
+            merged.iter().map(|(coord, _)| coord.clone()).collect();
+        for (gav, provenance) in backend.read_poms() {
+            let coord = gav.to_string();
+            if locked.contains(&gav)
+                || support.contains(&coord)
+                || rv_maven_types::is_snapshot_version(gav.version())
+            {
+                continue;
+            }
+            if !held(&coord) {
+                lost_poms.insert(coord.clone());
+            }
+            merged.push((coord, provenance));
+        }
+        if backend.pins_reads() {
+            lost_poms.clear();
+        }
+    }
     let support_pom_provenance = merge_support_pom_provenance(merged)?;
 
     let mut parent_ranges: std::collections::BTreeSet<_> = root_parent_ranges.into_iter().collect();
@@ -487,21 +546,41 @@ fn complete_resolution(
             }
         }
     }
+    let held = RangeHolds {
+        graph: &graph,
+        relocated: &backend.relocated(),
+        lower: backend.pins_reads() || backend.replays_lists(),
+    };
     let (evicted_ranges, mut range_versions) = range_outcomes(
-        &graph,
+        &held,
         &lock(&backend.range_listings),
         &lock(&backend.range_reads),
         backend.mode(),
     );
-    range_versions.extend(
-        range_outcomes(
-            &graph,
-            &lock(&backend.reactor_range_listings),
-            &backend::RangeReads::new(),
-            backend.mode(),
-        )
-        .1,
-    );
+    if held.lower {
+        // The reactor's module stands in for the version such a range
+        // takes, which no list names.
+        for ((group, artifact, _), by_origin) in lock(&backend.reactor_range_listings).iter() {
+            for (origin, versions) in by_origin {
+                range_versions.extend(versions.iter().map(|version| rv_lock::RangeVersion {
+                    group: group.clone(),
+                    artifact: artifact.clone(),
+                    version: version.clone(),
+                    origin: origin.clone(),
+                }));
+            }
+        }
+    } else {
+        range_versions.extend(
+            range_outcomes(
+                &held,
+                &lock(&backend.reactor_range_listings),
+                &backend::RangeReads::new(),
+                backend.mode(),
+            )
+            .1,
+        );
+    }
     range_versions.extend(pinned_range_versions(
         &graph,
         &lock(&backend.pinned_range_listings),
@@ -536,11 +615,14 @@ fn complete_resolution(
         trusted_repositories,
         import_repositories: backend.import_repositories(),
         support_pom_provenance,
+        lost_poms,
         parent_ranges: parent_ranges.into_iter().collect(),
         parents,
         evicted_ranges,
         metadata_versions,
         range_versions,
+        ranged: !lock(&backend.range_listings).is_empty()
+            || !lock(&backend.reactor_range_listings).is_empty(),
         extensions: (backend.extension_types.as_ref())
             .map(|types| types.read_jars())
             .unwrap_or_default(),
@@ -621,8 +703,24 @@ fn pinned_range_versions(
     taken
 }
 
+/// What decides the rows a module's ranges record.
+struct RangeHolds<'a> {
+    graph: &'a Graph,
+    /// The `groupId:artifactId:version` of each POM read that relocates:
+    /// the graph holds such a version as the artifact it relocates to.
+    relocated: &'a [String],
+    /// Whether to record every version a list named for a range, and not
+    /// only the one taken: for a module that pins what it read below it,
+    /// and in a replay, which is offered what the lock records.
+    lower: bool,
+}
+
 fn range_outcomes(
-    graph: &Graph,
+    RangeHolds {
+        graph,
+        relocated,
+        lower,
+    }: &RangeHolds<'_>,
     listings: &backend::RangeListings,
     reads: &backend::RangeReads,
     mode: rv_maven_types::MavenMode,
@@ -645,6 +743,15 @@ fn range_outcomes(
                 .entry((&coord.group_id, &coord.artifact_id))
                 .or_default())
             .push((version, spelling));
+        }
+    }
+    for name in relocated.iter() {
+        if let Some((group, artifact, version)) = rv_lock::split_support_pom_coord(name) {
+            let spelling = rv_maven_types::snapshot_base_version(version)
+                .unwrap_or_else(|| version.to_string());
+            if let Ok(version) = Version::parse(&spelling) {
+                (held.entry((group, artifact)).or_default()).push((version, spelling));
+            }
         }
     }
     let mut evicted = Vec::new();
@@ -671,16 +778,33 @@ fn range_outcomes(
             };
             // Of spellings that compare equal, the one the graph holds.
             let version = match holds(&own_highest) {
-                Some((_, spelling)) if listed.contains(spelling) => spelling,
-                Some(_) => own_top,
-                None => continue,
+                Some((_, spelling)) if listed.contains(spelling) => Some(spelling),
+                Some(_) => Some(own_top),
+                None => None,
             };
-            taken.push(rv_lock::RangeVersion {
-                group: group.clone(),
-                artifact: artifact.clone(),
-                version: version.clone(),
-                origin: origin.clone(),
+            // A version that relocates is read as another artifact, which
+            // may decide what the graph holds, and Maven reads none above
+            // the first that does: beside one, each version the graph
+            // holds is one the list must name, whichever is the highest.
+            let relocates =
+                |listed: &String| relocated.contains(&format!("{group}:{artifact}:{listed}"));
+            let relocating = own.iter().any(relocates);
+            let read = |listed: &String| {
+                Version::parse(listed).is_ok_and(|parsed| holds(&parsed).is_some())
+            };
+            let rows = (own.iter()).filter(|listed| {
+                Some(*listed) == version
+                    || (*lower && version.is_some())
+                    || (relocating && read(listed))
             });
+            for version in rows {
+                taken.push(rv_lock::RangeVersion {
+                    group: group.clone(),
+                    artifact: artifact.clone(),
+                    version: version.clone(),
+                    origin: origin.clone(),
+                });
+            }
         }
         let evicts = |origin: &String| {
             holds(&highest).is_none()
@@ -714,10 +838,14 @@ fn range_outcomes(
     (evicted, taken)
 }
 
-/// The markers `backend` read, and the spellings `graph` holds that a
-/// range took among listed versions that compare equal, sorted.
+/// The markers `backend` read, those of its build extensions declared
+/// without a version, and the spellings `graph` holds that a range took
+/// among listed versions that compare equal, sorted.
 fn metadata_versions(graph: &Graph, backend: &ModelService) -> Vec<rv_lock::MetadataVersion> {
     let mut read: Vec<_> = lock(&backend.markers).iter().cloned().collect();
+    if let Some(types) = &backend.extension_types {
+        read.extend(types.read_markers());
+    }
     let ties = lock(&backend.range_ties);
     for index in graph.reachable() {
         if let Some(node) = graph.node(index)
@@ -852,9 +980,9 @@ struct PendingModuleResolution {
     root_support_pom_provenance: Vec<(String, SupportPomProvenance)>,
     root_parent_ranges: Vec<rv_lock::ParentRange>,
     parents: Vec<String>,
-    /// Pin the POMs of nodes that lost; a plugin set pins every dependency
-    /// POM its collections read but its files' own.
-    losers: bool,
+    /// Pin every POM the resolution read that its graph does not keep; a
+    /// plugin set pins those of all its collections together.
+    pin_read_poms: bool,
 }
 
 /// The classifier likes of a platform pass, and what finding them read.
@@ -956,7 +1084,10 @@ impl PlatformResolver {
         // all; a watchdog awaited from inside that same task would stop being
         // polled with it and never fire. On a separate task the timer wakes
         // independently of whatever wedged the resolution.
-        let resolver = self.clone();
+        let mut resolver = self.clone();
+        // A body that keeps arriving is progress, however long the file.
+        let noted = Arc::clone(&progress);
+        resolver.ctx.note_data(Arc::new(move || noted.note()));
         let owned = workspace.clone();
         let module_progress = Arc::clone(&progress);
         let mut resolution = AbortOnDrop(tokio::spawn(async move {
@@ -1989,7 +2120,7 @@ impl PlatformResolver {
             root_support_pom_provenance,
             root_parent_ranges,
             parents,
-            losers: true,
+            pin_read_poms: true,
         })
     }
 
@@ -2022,23 +2153,12 @@ impl PlatformResolver {
                 ),
                 other => ResolveError::Config(other),
             })?;
-        // Discovery already parsed these bytes through ParsedPomCache; reuse
-        // that entry instead of parsing the root POM again. unwrap_or_clone
-        // keeps a unique Arc free and clones only when the cache still holds
-        // the shared model.
         let mut pom = (self.ctx.parsed_poms())
-            .parse_project(&BlobId::from_bytes(&contents), &contents)
-            .map(Arc::unwrap_or_clone)
+            .checked_project(&contents)
             .map_err(|source| ResolveError::LocalPom {
                 path: rv_fs::plain_path(path).display().to_string(),
                 source,
             })?;
-        rv_maven_model::check_project_pom(&contents, None).map_err(|source| {
-            ResolveError::LocalPom {
-                path: rv_fs::plain_path(path).display().to_string(),
-                source,
-            }
-        })?;
         pom.set_provenance(workspace.module_provenance(path).unwrap_or_else(|| {
             rv_maven_model::Provenance::RootProject {
                 path: path.to_path_buf(),
@@ -2063,7 +2183,10 @@ impl PlatformResolver {
         // `local_parent_boundary` owns the containment rule, so discovery,
         // `raeva sync`'s model hashing, and resolution accept the same parents.
         let boundary = workspace.local_parent_boundary();
-        let mut backend = ModelService::new(&self.ctx, repos.to_vec()).with_workspace(workspace);
+        let pom_path = crate::workspace::normalized_relative_pom(workspace.root(), path);
+        let mut backend = ModelService::new(&self.ctx, repos.to_vec())
+            .with_workspace(workspace)
+            .with_recorded_choices(pom_path);
         if let Some(support_poms) = support_poms {
             backend = backend.with_workspace_support_poms(Arc::clone(support_poms));
         }
@@ -2341,8 +2464,11 @@ impl PlatformResolver {
                 combined.extend_from_slice(node.repos.as_slice());
                 std::borrow::Cow::Owned(combined)
             };
+            // Maven Central is always among the root's repositories.
             if node_repos.is_empty() {
-                return Err(ResolveError::NoRepositories);
+                return Err(ResolveError::InternalError(
+                    "a dependency has no repository to fetch it from".to_string(),
+                ));
             }
             // A pom-packaged dependency's artifact is the POM this graph was
             // built from, one file in the repository, so its bytes are the
@@ -2399,6 +2525,18 @@ impl PlatformResolver {
                     repo_candidates.sort_by_key(|repo| !build_repo.is(repo));
                 }
                 None => {}
+            }
+            // A version a range took is asked of the repository whose list
+            // named it, as Maven's collector gives the node that repository
+            // alone. A file the lock pins is the same from any repository.
+            if let Some(listed) = (node.listed_repo.as_ref()).filter(|_| node.build_repo.is_none())
+            {
+                let locked =
+                    (self.ctx.client.as_ref()).is_some_and(|client| client.keeps_pin(&key));
+                if !locked {
+                    repo_candidates.retain(|repo| listed.is(repo));
+                }
+                repo_candidates.sort_by_key(|repo| !listed.is(repo));
             }
 
             // The lock records the repository the model declares, never the

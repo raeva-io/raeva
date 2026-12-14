@@ -401,9 +401,8 @@ fn zip64_values(record: &[u8], extra: &[u8]) -> Result<([u64; 3], bool), JarErro
         if len != needed {
             return Err(format("ZIP64 extra field"));
         }
-        let mut given = block
-            .chunks_exact(8)
-            .map(|value| u64::from_le_bytes(value.try_into().unwrap_or_default()));
+        let (fields, _) = block.as_chunks::<8>();
+        let mut given = fields.iter().copied().map(u64::from_le_bytes);
         for (value, marked) in values.iter_mut().zip(marked) {
             if !marked {
                 continue;

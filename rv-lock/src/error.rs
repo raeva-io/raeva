@@ -32,12 +32,7 @@ pub enum LockError {
     /// The lockfile has another schema version.
     #[error(
         "unsupported lockfile schema version {found}{}; this raeva reads schema {expected} only{}",
-        // Schema 10 came with raeva 0.6.1, schema 11 with 0.7.0.
-        match found {
-            ..10 => ", written by raeva 0.6.0 or older",
-            10 if *expected == 11 => ", written by raeva 0.6.1 or a later 0.6 release",
-            _ => "",
-        },
+        writer(*found, *expected).map_or(String::new(), |writer| format!(", written by {writer}")),
         if found > expected { ", so upgrade raeva to read it" } else { "" }
     )]
     UnsupportedSchema {
@@ -72,7 +67,30 @@ pub enum LockError {
     UnrecordableOrigin(String),
 }
 
+/// The raeva that wrote schema `found`, older than `expected`, where known.
+fn writer(found: u32, expected: u32) -> Option<&'static str> {
+    // Schema 10 came with raeva 0.6.1, schema 11 with 0.7.0, schema 12
+    // with 0.8.0.
+    match found {
+        ..10 => Some("raeva 0.6.0 or older"),
+        10 if expected == 12 => Some("raeva 0.6.1 or a later 0.6 release"),
+        11 if expected == 12 => Some("raeva 0.7.0"),
+        _ => None,
+    }
+}
+
 impl LockError {
+    /// For a lockfile of an older schema, that schema and the raeva that
+    /// wrote it, where known.
+    pub fn older_schema(&self) -> Option<(u32, Option<&'static str>)> {
+        match self {
+            Self::UnsupportedSchema { found, expected } if found < expected => {
+                Some((*found, writer(*found, *expected)))
+            }
+            _ => None,
+        }
+    }
+
     /// Whether this error means the file is not a lockfile this raeva can use,
     /// as opposed to one it could not read or write.
     pub fn is_incompatible_lockfile(&self) -> bool {

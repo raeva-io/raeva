@@ -258,7 +258,7 @@ fn argument_files_are_read_in_place() {
     );
 }
 
-/// Found by review: a mavenrc's `MAVEN_OPTS="-Xmx2g"` drops an inherited
+/// A mavenrc's `MAVEN_OPTS="-Xmx2g"` drops an inherited
 /// `-Duser.home`; quotes and backslashes do not hide `user.home`; an
 /// argument file may name a VM options file; and the JVM splits its
 /// variables at `\r`, while `mvn` passes `\f` in `MAVEN_OPTS` on.
@@ -357,7 +357,7 @@ fn a_command_line_user_home_skips_the_refusals() {
     );
 }
 
-/// A1: a byte that is not UTF-8 beside the `-Duser.home` of a variable
+/// A byte that is not UTF-8 beside the `-Duser.home` of a variable
 /// leaves the value as it is; one inside it refuses.
 #[cfg(unix)]
 #[test]
@@ -395,13 +395,14 @@ fn a_variable_that_is_not_utf8_beside_user_home_is_read() {
     }
 }
 
-/// A5 and B4: what a mavenrc sets is read as `/bin/sh` leaves it.
+/// What a mavenrc sets is read as `/bin/sh` leaves it.
 #[cfg(unix)]
 #[test]
 fn mavenrc_assignments_are_followed() {
     let inherited = [("MAVEN_OPTS", "-Duser.home=/o"), ("H", "/h")];
     for (rc, expected) in [
-        // B4
+        // An assignment that appends to the inherited value keeps its
+        // `-Duser.home`.
         ("MAVEN_OPTS=\"$MAVEN_OPTS -Xmx64m\"", Some("/o")),
         ("export MAVEN_OPTS=\"${MAVEN_OPTS} -Xmx64m\"", Some("/o")),
         ("MAVEN_OPTS=\"-Duser.h${NOPE}ome=$H/b\"", Some("/h/b")),

@@ -282,6 +282,9 @@ pub(crate) struct ResolveContext {
     /// The versions a listing may choose, when a frozen check replays the
     /// lock's choices.
     pub(crate) version_caps: Option<Arc<crate::version_caps::VersionCaps>>,
+    /// The POM paths of the modules that mark no POM they read lost; see
+    /// `Resolver::pinning_reads_of`.
+    pub(crate) pinned_reads: Arc<std::collections::HashSet<String>>,
     /// Told the root repositories each time a remote parent adds to them.
     pub(crate) root_repositories: Option<crate::RootRepositories>,
     /// How the repositories answered for each parent or imported BOM found
@@ -404,6 +407,30 @@ impl ResolveContext {
     ) -> bool {
         (self.version_caps.as_deref())
             .is_none_or(|caps| caps.admits(group, artifact, req, version, mode))
+    }
+
+    /// The error for a use of a range no version was found for: where a
+    /// frozen replay offered the choices the lock records (`replayed`),
+    /// that it records none for this use. `what` names the use: `range` or
+    /// `parent range`.
+    pub(crate) fn no_version_for(
+        &self,
+        (group, artifact): (&str, &str),
+        req: &VersionReq,
+        what: &str,
+        replayed: bool,
+    ) -> ResolveError {
+        let coord = format!("{group}:{artifact}");
+        match replayed {
+            true => ResolveError::UnrecordedChoice {
+                coord,
+                requirement: format!("the {what} {req}"),
+            },
+            false => ResolveError::VersionNotFound {
+                coord,
+                requirement: req.to_string(),
+            },
+        }
     }
 
     /// [`VersionCaps::order_taken`], when a frozen replay caps versions.
@@ -613,6 +640,24 @@ impl ResolveContext {
         }
     }
 
+    /// Has the client call `note` for each chunk of a body it downloads,
+    /// through the POM source and the prefetcher too, which hold clients of
+    /// their own.
+    pub(crate) fn note_data(&mut self, note: Arc<dyn Fn() + Send + Sync>) {
+        let Some(client) = self.client.take() else {
+            return;
+        };
+        self.client = Some(client.noting_data(note));
+        self.pom_source = client_source(self.client.as_ref());
+        self.prefetcher = prefetcher_for(
+            self.pom_source.as_ref(),
+            self.client.as_ref(),
+            &self.store,
+            &self.state,
+            &self.config,
+        );
+    }
+
     #[cfg(test)]
     pub(crate) fn with_pom_source(mut self, source: Arc<dyn PomSource>) -> Self {
         self.prefetcher =
@@ -654,6 +699,7 @@ impl ResolveContext {
             reactor_through_dependencies: Arc::default(),
             reads: None,
             version_caps: None,
+            pinned_reads: Arc::default(),
             root_repositories: None,
             model_misses: Arc::default(),
             id_listings: Arc::default(),

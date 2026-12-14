@@ -506,7 +506,12 @@ fn maven_310_refuses_what_maven_39_warns_about_in_a_project() {
              <artifactId>app</artifactId></project>"
         ))
     };
-    let source = MemorySource::new().with_parent("g", "parent", "1", project_pom("parent", ""));
+    let source = MemorySource::new().with_parent(
+        "g",
+        "parent",
+        "1",
+        project_pom("parent", "<packaging>pom</packaging>"),
+    );
     let with_parent = |mode, relative_path: &str| {
         let ctx = context(mode, PropertySource::User, &[]);
         build_with(child(relative_path), &source, ModelPolicy::PROJECT, &ctx)
@@ -541,15 +546,27 @@ fn maven_310_refuses_what_maven_39_warns_about_in_a_project() {
         let ctx = context(MavenMode::Maven310, PropertySource::User, &[]);
         build_with(pom, &MemorySource::new(), ModelPolicy::PROJECT, &ctx).unwrap()
     };
+    // Maven 3.9 builds with any of these; raeva refuses a repository id
+    // there too, with Maven's words.
     let errors = |version: &str, repository: &str| {
         let project = project(version, repository);
-        assert!(
-            project
-                .validate_build_coordinates(MavenMode::Maven39)
-                .is_ok()
-        );
-        let error = project.validate_build_coordinates(MavenMode::Maven310);
-        error.err().map(|error| error.to_string())
+        let in_39 = (project.validate_build_coordinates(MavenMode::Maven39).err())
+            .map(|error| error.to_string());
+        let error = (project
+            .validate_build_coordinates(MavenMode::Maven310)
+            .err())
+        .map(|error| error.to_string());
+        match (&error, repository) {
+            (Some(error), "a/b" | "local") => assert!(
+                in_39
+                    .as_deref()
+                    .is_some_and(|in_39| in_39.starts_with(error.as_str())
+                        && in_39.contains("raeva refuses it")),
+                "{in_39:?}"
+            ),
+            _ => assert_eq!(in_39, None),
+        }
+        error
     };
     assert_eq!(errors("1.0-SNAPSHOT", "r"), None);
     let invalid = |message: &str| Some(format!("invalid model: {message}"));
@@ -596,7 +613,8 @@ fn a_parent_range_is_read_in_the_mode_order() {
 /// Maven 3.10 refuses a plugin declared twice in one `<build>` section of
 /// the project or a local parent, in any profile, active or not, and a
 /// plugin repository of the effective model whose id is `local` or has a
-/// character it bans. Maven 3.9 warns of both and builds.
+/// character it bans. Maven 3.9 warns of both and builds; raeva refuses the
+/// plugin repository there too.
 #[test]
 fn maven_310_refuses_duplicate_plugins_and_invalid_plugin_repository_ids() {
     let plugin = |group: &str| {
@@ -706,11 +724,17 @@ fn maven_310_refuses_duplicate_plugins_and_invalid_plugin_repository_ids() {
     };
     for (body, error) in &cases {
         let source = MemorySource::new();
-        assert_eq!(
-            built(MavenMode::Maven39, with_plugins("app", body), &source),
-            Ok(()),
-            "{body}"
-        );
+        let in_39 = built(MavenMode::Maven39, with_plugins("app", body), &source);
+        match error {
+            Some(error) if error.starts_with("'pluginRepositories.") => assert!(
+                in_39.as_ref().is_err_and(|in_39| {
+                    in_39.starts_with(&format!("invalid model: {error}"))
+                        && in_39.contains("raeva refuses it")
+                }),
+                "{body}: {in_39:?}"
+            ),
+            _ => assert_eq!(in_39, Ok(()), "{body}"),
+        }
         assert_eq!(
             built(MavenMode::Maven310, with_plugins("app", body), &source).err(),
             error
@@ -721,7 +745,7 @@ fn maven_310_refuses_duplicate_plugins_and_invalid_plugin_repository_ids() {
         // From a parent: a local one is validated as the project is, and
         // only the plugin repositories of one from a repository are.
         for local in [true, false] {
-            let mut parent = with_plugins("parent", body);
+            let mut parent = with_plugins("parent", &format!("<packaging>pom</packaging>{body}"));
             if local {
                 parent.set_provenance(crate::Provenance::LocalParent {
                     path: "parent/pom.xml".into(),
@@ -862,7 +886,7 @@ fn both_modes_refuse_invalid_plugin_repositories_and_plugin_sections() {
                 "{mode:?} {body}"
             );
             // A parent's POM is, when its plugin sections were kept.
-            let parent = pom("parent", body, true);
+            let parent = pom("parent", &format!("<packaging>pom</packaging>{body}"), true);
             let source = MemorySource::new().with_parent("g", "parent", "1", parent);
             let child = pom(
                 "app",

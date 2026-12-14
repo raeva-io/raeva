@@ -373,10 +373,15 @@ async fn scan(
             let baseline_lock = baseline_path
                 .as_ref()
                 .map(|path| {
-                    rv_lock::Lockfile::read(path).map_err(|err| CliError::InvalidProjectInput {
-                        path: path.clone(),
-                        reason: format!("cannot read --baseline lockfile: {err}"),
-                    })
+                    super::util::read_baseline(path, session, false)
+                        .map(|(lock, _)| lock)
+                        .map_err(|err| match err {
+                            CliError::LockfileTooNew { .. } => err,
+                            _ => CliError::InvalidProjectInput {
+                                path: path.clone(),
+                                reason: format!("cannot read --baseline lockfile: {err}"),
+                            },
+                        })
                 })
                 .transpose()?;
             let config = session.config()?;
@@ -685,10 +690,15 @@ impl VulnReport {
         {
             return Vec::new();
         }
-        let word = |word: &str| crate::commands::util::quote_word(word, false);
+        let word = |word: &str| {
+            crate::commands::util::quote_word(word, crate::commands::util::Shell::Posix)
+        };
         let purl = &report.vulnerabilities[finding.result].purl;
         let (vex, author) = match self.vex.first() {
-            Some(path) => (crate::commands::util::path_word(path, false), ""),
+            Some(path) => (
+                crate::commands::util::path_word(path, crate::commands::util::Shell::Posix),
+                "",
+            ),
             None => ("vex.json".to_string(), " --author NAME"),
         };
         let mut test = String::new();
@@ -708,7 +718,7 @@ impl VulnReport {
                         word(purl),
                         word(module),
                     ),
-                    false,
+                    crate::commands::util::Shell::Posix,
                 )
             })
             .collect()
@@ -1106,10 +1116,7 @@ fn render_table(
     let report = &scan.report;
     if findings.is_empty() {
         if report.is_complete() {
-            human.line(format!(
-                "No vulnerabilities found in {}.",
-                plural(report.total_dependencies, "dependency", "dependencies")
-            ))?;
+            human.line(clean_summary(report.total_dependencies, scan.test_only))?;
         }
         return render_test_only(human, scan.test_only);
     }
@@ -1261,6 +1268,21 @@ fn render_table(
         ))?;
     }
     render_test_only(human, scan.test_only)
+}
+
+/// The line of a complete scan of `scanned` dependencies without findings,
+/// where `test_only` are left out.
+fn clean_summary(scanned: usize, test_only: usize) -> String {
+    match (scanned, test_only) {
+        (0, 0) => "No dependencies to scan.".to_string(),
+        (0, _) => "No dependency is outside the test classpath, so none was scanned; \
+                   --include-test scans those on it."
+            .to_string(),
+        (scanned, _) => format!(
+            "No vulnerabilities found in the {} scanned.",
+            plural(scanned, "dependency", "dependencies")
+        ),
+    }
 }
 
 fn baseline_label(new: bool) -> &'static str {
@@ -1512,7 +1534,24 @@ fn scan_metadata(query_timestamp: &str) -> serde_json::Value {
 mod tests {
     use rv_vuln::Vulnerability;
 
-    use super::{SeverityThreshold, fixed_version, purl_coordinate, sarif_level};
+    use super::{SeverityThreshold, clean_summary, fixed_version, purl_coordinate, sarif_level};
+
+    /// A scan without findings says how many dependencies it scanned, and
+    /// one of a project whose dependencies are all on the test classpath
+    /// says that none was scanned.
+    #[test]
+    fn a_clean_scan_names_what_it_scanned() {
+        assert_eq!(
+            clean_summary(412, 23),
+            "No vulnerabilities found in the 412 dependencies scanned."
+        );
+        assert_eq!(
+            clean_summary(0, 23),
+            "No dependency is outside the test classpath, so none was scanned; \
+             --include-test scans those on it."
+        );
+        assert_eq!(clean_summary(0, 0), "No dependencies to scan.");
+    }
 
     /// A purl's coordinates are shown and matched decoded.
     #[test]

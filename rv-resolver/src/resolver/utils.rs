@@ -595,6 +595,7 @@ mod tests {
             optional: false,
             repo_url: Some(std::sync::Arc::from("https://central.example/")),
             build_repo: None,
+            listed_repo: None,
             snapshot: None,
             repos: crate::context::RepoContext::default(),
             checksum: Some("a".repeat(64).parse().unwrap()),

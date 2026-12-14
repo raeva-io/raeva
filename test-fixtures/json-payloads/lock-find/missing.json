@@ -1,0 +1,13 @@
+{
+  "exit_code": 3,
+  "stdout": {
+    "code": "LOCKFILE_MISSING",
+    "data": {
+      "warnings": []
+    },
+    "error": "lockfile not found: <tmp>/project/missing.lock",
+    "exit_code": 3,
+    "hints": [],
+    "success": false
+  }
+}

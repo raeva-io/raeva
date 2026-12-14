@@ -114,8 +114,8 @@ fn a_cold_sync_asks_for_each_file_once() {
         &run_raeva(project.path(), cold.path(), &frozen),
         "frozen sync",
     );
-    // The check resolves again, reading the version listing and its
-    // checksum once more, and the pinned files without theirs.
+    // The check resolves again under the lock's choices, reading no
+    // version listing, and the pinned files without their checksums.
     let restored = counts(&served);
     let sidecars = |counts: &HashMap<String, usize>| -> usize {
         (counts.iter())
@@ -125,10 +125,87 @@ fn a_cold_sync_asks_for_each_file_once() {
             .sum()
     };
     assert_eq!(sidecars(&restored), sidecars(&downloaded), "{restored:?}");
-    assert_eq!(restored[&listing], 2, "{restored:?}");
+    assert_eq!(restored[&listing], 1, "{restored:?}");
     for artifact in ["a", "b", "c"] {
         let jar = format!("/org/example/{artifact}/1/{artifact}-1.jar");
         assert_eq!(restored[&jar], 2, "{restored:?}");
+    }
+}
+
+/// A range reads the POM of every version its listing names, as Maven
+/// does, and like Maven 3.9.16 and 3.10.2 downloads the file of the one it
+/// takes only. A frozen check from an empty home reads the version the
+/// range took and nothing of those below it.
+#[test]
+fn a_range_downloads_one_jar_and_a_frozen_check_reads_the_version_it_took() {
+    for mode in ["3.9", "3.10"] {
+        let versions: Vec<String> = (1..=12).map(|version| version.to_string()).collect();
+        let mut files = HashMap::new();
+        for version in &versions {
+            let dir = format!("/org/example/lib/{version}/lib-{version}");
+            files.insert(
+                format!("{dir}.pom"),
+                format!(
+                    "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>\
+                     <artifactId>lib</artifactId><version>{version}</version></project>"
+                ),
+            );
+            files.insert(format!("{dir}.jar"), format!("lib {version}"));
+        }
+        let listed: String = (versions.iter())
+            .map(|version| format!("<version>{version}</version>"))
+            .collect();
+        files.insert(
+            "/org/example/lib/maven-metadata.xml".to_string(),
+            format!(
+                "<metadata><groupId>org.example</groupId><artifactId>lib</artifactId>\
+                 <versioning><versions>{listed}</versions></versioning></metadata>"
+            ),
+        );
+        let served = sha256_repository(files);
+        let project = TempDir::new().unwrap();
+        fs::write(
+            project.path().join("raeva.toml"),
+            format!(
+                "[[repositories]]\nid = \"central\"\nurl = \"http://{}/\"\n\n\
+                 [lock]\nmaven = \"{mode}\"\n",
+                served.addr()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            project.path().join("pom.xml"),
+            "<project><modelVersion>4.0.0</modelVersion><groupId>test</groupId>\
+             <artifactId>app</artifactId><version>1</version><dependencies><dependency>\
+             <groupId>org.example</groupId><artifactId>lib</artifactId><version>[1,)</version>\
+             </dependency></dependencies></project>",
+        )
+        .unwrap();
+        let home = TempDir::new().unwrap();
+        assert_success(&run_raeva(project.path(), home.path(), &["sync"]), mode);
+        let asked = counts(&served);
+        let mut jars: Vec<_> = (asked.keys())
+            .filter(|path| path.ends_with(".jar"))
+            .collect();
+        jars.sort();
+        assert_eq!(jars, ["/org/example/lib/12/lib-12.jar"], "{mode}");
+        for version in &versions {
+            let pom = format!("/org/example/lib/{version}/lib-{version}.pom");
+            assert_eq!(asked[&pom], 1, "{mode}: {asked:?}");
+        }
+
+        let synced = served.requests().len();
+        let cold = TempDir::new().unwrap();
+        let frozen = run_raeva(project.path(), cold.path(), &["sync", "--frozen"]);
+        assert_success(&frozen, mode);
+        let read: Vec<String> = (served.requests().into_iter().skip(synced))
+            .map(|request| request.path)
+            .collect();
+        assert!(!read.is_empty(), "{mode}");
+        assert!(
+            read.iter().all(|path| path.contains("/lib/12/")),
+            "{mode}: {read:?}"
+        );
     }
 }
 
@@ -964,6 +1041,38 @@ fn a_late_sha256_retried_after_a_busy_answer_is_not_a_stall() {
         .unwrap();
     assert_success(&synced, "sync");
     assert_eq!(*busy.lock().unwrap(), BUSY + 1);
+}
+
+/// A download whose body keeps arriving is progress, however long it
+/// takes: a jar trickled over about 4.5 s, with no other event in flight,
+/// outlasts a 2 s stall timeout.
+#[test]
+fn a_download_that_keeps_arriving_does_not_stall_the_sync() {
+    let jar = "a slow jar ".repeat(2000);
+    let server = StubServer::start(move |request| {
+        let jar = jar.as_str();
+        let pom = pom("a", "");
+        let file = |path: &str| match path {
+            "/t/a/1/a-1.pom" => Some(pom.clone()),
+            "/t/a/1/a-1.jar" => Some(jar.to_string()),
+            _ => None,
+        };
+        let response = serve_sha256(&request.path, file);
+        match request.path.as_str() {
+            "/t/a/1/a-1.jar" => response.trickled(10, Duration::from_millis(500)),
+            _ => response,
+        }
+    });
+    let project = chain_project(&server, "a");
+    let home = TempDir::new().unwrap();
+    let started = Instant::now();
+    let synced = raeva_command(project.path(), home.path())
+        .args(["sync"])
+        .env("RAEVA_WORKSPACE_STALL_TIMEOUT_SECS", "2")
+        .output()
+        .unwrap();
+    assert_success(&synced, "sync");
+    assert!(started.elapsed() > Duration::from_secs(4));
 }
 
 /// A warm `sync --frozen` asks no repository for anything. Module `a`

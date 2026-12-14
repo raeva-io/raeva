@@ -47,10 +47,48 @@ pub const PROJECT_DIR_UNSHOWN_TEST_ENV: &str = "RAEVA_TEST_PROJECT_DIR_UNSHOWN";
 /// Whether `PROJECT_DIR_UNSHOWN_TEST_ENV` is set in a build that reads it.
 pub fn project_dir_unshown() -> bool {
     #[cfg(any(test, feature = "testing"))]
-    if env::var_os(PROJECT_DIR_UNSHOWN_TEST_ENV).is_some() {
-        return true;
+    {
+        env::var_os(PROJECT_DIR_UNSHOWN_TEST_ENV).is_some()
     }
-    false
+    #[cfg(not(any(test, feature = "testing")))]
+    {
+        false
+    }
+}
+
+/// Test hook: the seconds of a blocking task raeva leaves behind, as a read
+/// on a hung file system does, for a test of how long it waits for that
+/// task at exit. Only builds with the `testing` feature read it.
+#[cfg(any(test, feature = "testing"))]
+pub const LEFT_BLOCKING_TEST_ENV: &str = "RAEVA_TEST_LEFT_BLOCKING_SECS";
+
+/// The seconds `LEFT_BLOCKING_TEST_ENV` sets in a build that reads it.
+pub fn left_blocking_secs() -> Option<u64> {
+    #[cfg(any(test, feature = "testing"))]
+    if let Some(secs) = (env::var(LEFT_BLOCKING_TEST_ENV).ok()).and_then(|s| s.parse().ok()) {
+        return Some(secs);
+    }
+    None
+}
+
+/// Test hook: `group:artifact=version`, the version a sync's replay of the
+/// lock it is about to write holds that artifact's ranges at, in place of
+/// the one its resolution took, for a test of a replay that gives another
+/// result or fails. Only builds with the `testing` feature read it.
+#[cfg(any(test, feature = "testing"))]
+pub const REPLAYED_RANGE_TEST_ENV: &str = "RAEVA_TEST_REPLAYED_RANGE";
+
+/// The artifact and version `REPLAYED_RANGE_TEST_ENV` sets in a build that
+/// reads it.
+pub fn replayed_range() -> Option<(String, String)> {
+    #[cfg(any(test, feature = "testing"))]
+    if let Some((artifact, version)) = (env::var(REPLAYED_RANGE_TEST_ENV).ok())
+        .as_deref()
+        .and_then(|set| set.split_once('='))
+    {
+        return Some((artifact.to_string(), version.to_string()));
+    }
+    None
 }
 
 /// The JDK Maven's launcher runs, as far as raeva knows it: its feature
@@ -984,7 +1022,7 @@ mod tests {
         }
     }
 
-    /// A9: with a `..`, Foundation resolves links, as macOS 27 gave
+    /// With a `..`, Foundation resolves links, as macOS 27 gave
     /// `CFFIXED_USER_HOME=<dir>/x/l/../C` as `<l's target>/../C`, so a `..`
     /// on a path through a link refuses; one through none does not.
     #[cfg(unix)]

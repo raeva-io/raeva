@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use rv_lock::{
     LockArtifact, LockPlatform, Lockfile, MetadataVersion, MetadataVersionKind, Platform,
 };
-use rv_maven_types::{ArtifactCoord, BlobId, Gav, MavenMode, SnapshotStamp, VersionReq};
+use rv_maven_types::{ArtifactCoord, BlobId, Gav, MavenMode, SnapshotStamp};
 use rv_repo::Repository;
 
 use crate::error::{ExportError, Result};
@@ -72,9 +72,8 @@ pub struct ExportPlan {
     /// By lock key, the route of each repository the configuration or the
     /// project's POMs declare there, after mirrors.
     endpoints: HashMap<String, Vec<ServedRoute>>,
-    /// The ranges the modules' resolutions listed and lost: see
-    /// [`evicted_ranges`].
-    pub(crate) evicted_ranges: Vec<EvictedListing>,
+    /// The ranges the modules listed and lost, by origin.
+    pub(crate) evicted_ranges: Vec<rv_lock::EvictedListing>,
     /// The `<release>` and `<latest>` the resolutions read, by `(group,
     /// artifact)`: see [`markers`].
     pub(crate) markers: HashMap<(String, String), Markers>,
@@ -84,6 +83,9 @@ pub struct ExportPlan {
     /// The spellings ranges took, as `(group, artifact, version)`: see
     /// [`range_picks`].
     pub(crate) range_picks: BTreeSet<(String, String, String)>,
+    /// The parents each `<parent>` range selected, by the declared
+    /// `group:artifact:range`.
+    pub(crate) parent_picks: BTreeMap<String, BTreeSet<String>>,
     /// What each module's ranges read: see [`module_range_reads`].
     pub(crate) module_range_reads: Vec<ModuleRangeRead>,
     /// The versions ranges took and the origins whose lists named them,
@@ -104,20 +106,6 @@ pub(crate) struct ModuleRangeRead {
     pub(crate) artifact: String,
     pub(crate) versions: BTreeSet<String>,
     pub(crate) origins: BTreeSet<String>,
-}
-
-/// A version range that lost mediation, with the versions a repository's
-/// list offered it when raeva.lock was written, and that repository.
-#[derive(Debug, Clone)]
-pub(crate) struct EvictedListing {
-    pub(crate) group: String,
-    pub(crate) artifact: String,
-    pub(crate) range: VersionReq,
-    pub(crate) origin: String,
-    pub(crate) versions: Vec<String>,
-    /// The versions of `group:artifact` the modules that recorded the
-    /// range hold: the spelling Maven took where two compare equal.
-    pub(crate) held: BTreeSet<String>,
 }
 
 impl ExportPlan {
@@ -206,10 +194,11 @@ impl ExportPlan {
             origins,
             declared: trusted_keys,
             endpoints,
-            evicted_ranges: evicted_ranges(lock),
+            evicted_ranges: rv_lock::EvictedListing::collect(&lock.platforms, str::to_owned),
             markers,
             unversioned_plugins: BTreeSet::new(),
             range_picks: range_picks(lock),
+            parent_picks: parent_picks(lock),
             module_range_reads: module_range_reads(lock),
             range_versions: range_versions(lock),
             marker_versions: metadata_versions(lock)
@@ -592,6 +581,19 @@ fn range_picks(lock: &Lockfile) -> BTreeSet<(String, String, String)> {
     ranges.chain(parents).collect()
 }
 
+/// The parents each `<parent>` range of a module's lineage selected, by the
+/// declared `group:artifact:range`.
+fn parent_picks(lock: &Lockfile) -> BTreeMap<String, BTreeSet<String>> {
+    let mut picks: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for range in (lock.platforms.iter())
+        .flat_map(|platform| &platform.modules)
+        .flat_map(|module| &module.parent_ranges)
+    {
+        (picks.entry(range.parent.clone()).or_default()).insert(range.selected.clone());
+    }
+    picks
+}
+
 /// For each module of every platform, what its ranges read of each
 /// `group:artifact`. `mvn -o` takes a range's version from the lists of
 /// every repository the module reads, so where those lists name two
@@ -610,15 +612,16 @@ fn module_range_reads(lock: &Lockfile) -> Vec<ModuleRangeRead> {
             let (_, origins) = by.entry((&range.group, &range.artifact)).or_default();
             origins.insert(range.origin.clone());
         }
-        for ((group, artifact), (mut versions, origins)) in by {
-            versions.extend(
-                (module.packages.iter())
-                    .map(|package| &package.coordinate)
-                    .filter(|coordinate| {
-                        coordinate.group_id() == group && coordinate.artifact_id() == artifact
-                    })
-                    .map(|coordinate| coordinate.version().to_string()),
-            );
+        if by.is_empty() {
+            continue;
+        }
+        for package in &module.packages {
+            let c = &package.coordinate;
+            if let Some((versions, _)) = by.get_mut(&(c.group_id(), c.artifact_id())) {
+                versions.insert(c.version().to_string());
+            }
+        }
+        for ((group, artifact), (versions, origins)) in by {
             reads.push(ModuleRangeRead {
                 group: group.to_string(),
                 artifact: artifact.to_string(),
@@ -631,9 +634,12 @@ fn module_range_reads(lock: &Lockfile) -> Vec<ModuleRangeRead> {
 }
 
 /// The versions the ranges of every module and plugin table of every
-/// platform took, with the origin whose list named each. Only these, the
-/// listings of evicted ranges and the markers are version lists `mvn -o`
-/// reads: a version the lock pins exactly is no version a list named.
+/// platform recorded, with the origin whose list named each: the version
+/// a range took and, where one below it decides the graph, as a
+/// relocation does, each version the list named for the range. Only
+/// these, the listings of evicted ranges and the markers are version
+/// lists `mvn -o` reads: a version the lock pins exactly is no version a
+/// list named.
 fn range_versions(lock: &Lockfile) -> BTreeSet<(String, String, String, String)> {
     (lock.platforms.iter())
         .flat_map(|platform| {
@@ -644,45 +650,6 @@ fn range_versions(lock: &Lockfile) -> BTreeSet<(String, String, String, String)>
         .map(|read| {
             let (group, artifact) = (read.group.clone(), read.artifact.clone());
             (group, artifact, read.version.clone(), read.origin.clone())
-        })
-        .collect()
-}
-
-/// The evicted ranges of every module of every platform, one per
-/// `group:artifact`, range and origin, with the versions every module's
-/// listing of that origin offered.
-fn evicted_ranges(lock: &Lockfile) -> Vec<EvictedListing> {
-    type Listing<'a> = (BTreeSet<&'a str>, BTreeSet<&'a str>);
-    let mut ranges: BTreeMap<(&str, &str, &str, &str), Listing<'_>> = BTreeMap::new();
-    for module in (lock.platforms.iter()).flat_map(|platform| &platform.modules) {
-        for range in &module.evicted_ranges {
-            let (versions, held) = ranges
-                .entry((&range.group, &range.artifact, &range.range, &range.origin))
-                .or_default();
-            versions.extend(range.versions.iter().map(String::as_str));
-            held.extend(
-                (module.packages.iter())
-                    .map(|package| &package.coordinate)
-                    .filter(|coordinate| {
-                        coordinate.group_id() == range.group
-                            && coordinate.artifact_id() == range.artifact
-                    })
-                    .map(|coordinate| coordinate.version()),
-            );
-        }
-    }
-    ranges
-        .into_iter()
-        .filter_map(|((group, artifact, range, origin), (versions, held))| {
-            Some(EvictedListing {
-                group: group.to_string(),
-                artifact: artifact.to_string(),
-                // The reader checked that the range parses in this mode.
-                range: VersionReq::parse_in(range, lock.maven).ok()?,
-                origin: origin.to_string(),
-                versions: versions.into_iter().map(str::to_string).collect(),
-                held: held.into_iter().map(str::to_string).collect(),
-            })
         })
         .collect()
 }
@@ -892,11 +859,12 @@ fn configured_repositories(
 }
 
 /// The `_remote.repositories` ids for each recorded origin: the declared id
-/// of each repository there, and the id of the mirror that serves it under
-/// the configuration now. Maven records only the id it read a file through,
-/// but `mvn -o` may run with other mirrors than the export saw: in a
-/// `settings.xml` without the mirror, or a `config.toml` one Maven does not
-/// read, it reads the declared id. Origins without a known id are left out;
+/// of each repository there, the id of the mirror that serves it under the
+/// configuration now, and that of the settings.xml mirror Maven, which
+/// reads no config.toml, serves it through. Maven records only the id it
+/// read a file through, but `mvn -o` may run with other mirrors than the
+/// export saw: in a `settings.xml` without the mirror, it reads the
+/// declared id. Origins without a known id are left out;
 /// the exporter labels them `central`.
 fn marker_ids(
     config: &rv_config::Config,
@@ -909,6 +877,7 @@ fn marker_ids(
                 .iter()
                 .flat_map(|repo| {
                     (rv_repo::mirrored_repository(config, repo).id.into_iter())
+                        .chain(rv_repo::maven_mirrored_repository(config, repo).id)
                         .chain(repo.id.clone())
                 })
                 .collect();
@@ -952,12 +921,16 @@ fn lock_support_poms(
     repo_ids: &HashMap<String, Vec<String>>,
 ) -> HashMap<String, SupportPomPin> {
     let mut origins: HashMap<&str, HashSet<String>> = HashMap::new();
+    let mut kept: HashSet<&str> = HashSet::new();
     for (coord, pin) in lock
         .platforms
         .iter()
         .flat_map(|platform| &platform.support_poms)
     {
         (origins.entry(coord).or_default()).extend(pin.origins().map(rv_lock::recorded_key));
+        if !pin.lost {
+            kept.insert(coord);
+        }
     }
     for platform in &lock.platforms {
         for (coord, read) in (platform.plugins.iter()).flat_map(|tables| &tables.shared_pom_origins)
@@ -992,6 +965,7 @@ fn lock_support_poms(
                 .then(|| pin.file_gav(&coord))
                 .flatten()
                 .map(|gav| gav.version().to_string());
+            let lost = !kept.contains(coord.as_str());
             (
                 coord,
                 SupportPomPin {
@@ -1001,6 +975,7 @@ fn lock_support_poms(
                     repo_url: pin.repo_url,
                     build,
                     snapshot: pin.snapshot,
+                    lost,
                 },
             )
         })

@@ -80,13 +80,18 @@ pub use maven_home::{
     verify_launcher_matches_lock,
 };
 pub use maven_mode::{MavenModeSource, MavenSelection, wrapper_release};
-pub use maven_settings::{expand_local_repository, unset_env_references};
+pub use maven_settings::{
+    expand_local_repository, global_settings_additions, unset_env_references,
+};
 #[cfg(any(test, feature = "testing"))]
 pub use paths::{
-    MAVEN_USER_HOME_TEST_ENV, PASSWD_HOME_TEST_ENV, PROJECT_DIR_UNSHOWN_TEST_ENV,
-    REAL_HOME_GUARD_TEST_ENV,
+    LEFT_BLOCKING_TEST_ENV, MAVEN_USER_HOME_TEST_ENV, PASSWD_HOME_TEST_ENV,
+    PROJECT_DIR_UNSHOWN_TEST_ENV, REAL_HOME_GUARD_TEST_ENV, REPLAYED_RANGE_TEST_ENV,
 };
-pub use paths::{ResolvedPaths, UNKNOWN_USER_HOME, is_unknown_user_home, project_dir_unshown};
+pub use paths::{
+    ResolvedPaths, UNKNOWN_USER_HOME, is_unknown_user_home, left_blocking_secs,
+    project_dir_unshown, replayed_range,
+};
 pub use plugins::{
     PluginTrace, PluginsConfig, accepts_launcher, project_launcher, project_launcher_name,
     project_launcher_shown,
@@ -97,12 +102,12 @@ pub use policy::{
 pub use prime::prime_secrets;
 pub use proxy_env::{EnvironmentProxy, NoProxy, PROXY_FORM, environment_proxies, percent_decode};
 pub use redact::{
-    Redactor, UNPARSABLE_URL, UNRECORDED_REPOSITORY, UNRECORDED_URL, redact_repository_url,
-    redact_secrets, redact_secrets_in_json, redact_url, redact_urls_in, redacted_url,
-    register_literal_secret, register_named_secret, register_option_secrets, register_secret,
-    register_stored_name, restored_urls, secret_input_in_path, secret_named, secret_part_refusal,
-    secret_read, secret_url_part, serde_found_type, stored_repository, stored_urls,
-    url_holds_secret, url_path_holds, url_refusal, without_secret_values,
+    Redactor, UNPARSABLE_URL, UNRECORDED_REPOSITORY, UNRECORDED_URL, ordinary_value,
+    redact_repository_url, redact_secrets, redact_secrets_in_json, redact_url, redact_urls_in,
+    redacted_url, register_literal_secret, register_named_secret, register_option_secrets,
+    register_secret, register_stored_name, restored_urls, secret_input_in_path, secret_named,
+    secret_part_refusal, secret_read, secret_url_part, serde_found_type, stored_repository,
+    stored_urls, url_holds_secret, url_path_holds, url_refusal, without_secret_values,
 };
 pub use repository_filters::RepositoryFilters;
 pub use settings::{

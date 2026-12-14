@@ -4,11 +4,11 @@ Status: a design. Nothing on this page is built.
 
 The goal: plain `mvn`, with no raeva binary on the path, fails or warns when
 what it resolves differs from `raeva.lock`. Today the lock binds only builds
-that run raeva (`raeva sync --frozen`, or `export-m2` and `mvn -o`); a job
-that runs `mvn` alone resolves on its own. A Maven core extension committed
-in `.mvn/extensions.xml` closes that bypass. Removing the extension stays
-possible, as `--dependency-verification off` is in Gradle, but it is then a
-visible change to the project.
+that run raeva (`raeva mvn`, `raeva sync --frozen`, or `export-m2` and
+`mvn -o`); a job that runs `mvn` alone resolves on its own. A Maven core
+extension committed in `.mvn/extensions.xml` closes that bypass. Removing
+the extension stays possible, as `--dependency-verification off` is in
+Gradle, but it is then a visible change to the project.
 
 ## What Maven checks today
 

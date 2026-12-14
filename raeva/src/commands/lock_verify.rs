@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use chrono::DateTime;
 use clap::{Args, Subcommand};
-use futures::stream::{self, StreamExt};
 use serde::Serialize;
 
 use rv_config::Config;
@@ -26,6 +25,7 @@ use crate::session::Session;
 #[derive(Debug, Args)]
 #[command(after_long_help = crate::commands::util::help_examples(&[
     ("lock verify", "Check the store against every pin"),
+    ("lock find slf4j", "Find a package across modules and platforms"),
     ("lock diff old.lock", "Compare old.lock with raeva.lock"),
     ("lock info", "Show the schema, platforms and package counts"),
 ]))]
@@ -44,6 +44,10 @@ pub(crate) enum LockCommand {
         ("--json lock info", "Output as JSON"),
     ]))]
     Info,
+    /// Find a package across one or more local lockfiles
+    Find(super::lock_find::LockFindArgs),
+    /// Check exact package versions locally or against team targets
+    CheckVersions(super::lock_check_versions::VersionArgs),
     /// Compare two lockfiles without resolving or downloading
     Diff(super::lock_diff::LockDiffArgs),
     /// Send the lock's packages to raeva Cloud's dependency inventory (optional)
@@ -68,6 +72,17 @@ pub(crate) struct LockVerifyArgs {
 
 pub(crate) async fn run(args: &LockArgs, session: &Session) -> Result<Report> {
     match &args.command {
+        LockCommand::CheckVersions(args) => super::lock_check_versions::run(args, session)
+            .await
+            .map_err(|err| CliError::LockCheck(Box::new(err))),
+        LockCommand::Find(args) => {
+            let args = args.clone();
+            session
+                .blocking("lock find", move |session| {
+                    super::lock_find::run(&args, session)
+                })
+                .await
+        }
         LockCommand::Diff(args) => {
             let args = args.clone();
             session
@@ -101,13 +116,13 @@ fn lock_info(session: &Session) -> Result<Report> {
         .map(|dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
         .unwrap_or_else(|| "unknown".to_string());
 
-    let mut unique_coords: HashSet<String> = HashSet::new();
+    let mut unique_coords = HashSet::new();
     let platforms: Vec<PlatformInfo> = lock
         .platforms
         .iter()
         .map(|platform| {
             for artifact in &platform.artifacts {
-                unique_coords.insert(artifact.coordinate.to_string());
+                unique_coords.insert(&artifact.coordinate);
             }
             PlatformInfo {
                 platform: platform.platform.os_arch(),
@@ -236,6 +251,15 @@ async fn verify_inner(
     // repair is the resolution `--download` runs as `sync --frozen` does,
     // which knows the repositories they come from.
     let mut lock = read_lockfile(config)?;
+    // A lock that records no platform pins nothing to verify.
+    if lock.platforms.is_empty() {
+        return Err(CliError::PlatformMissing {
+            platform: rv_lock::Platform::current()?.os_arch(),
+            recorded: Vec::new(),
+            frozen: false,
+            offline: false,
+        });
+    }
     let written = crate::commands::util::check_written(&lock, &config.lock_path);
     let held = (lock.platforms.iter())
         .any(|entry| entry.plugins.is_some())
@@ -497,35 +521,31 @@ async fn check_pins(
     targets: Vec<PreparedTarget>,
     parallelism: usize,
 ) -> Result<Vec<(PreparedTarget, PinCheck)>> {
-    let mut results: Vec<(usize, Result<(PreparedTarget, PinCheck)>)> =
-        stream::iter(targets.into_iter().enumerate())
-            .map(|(index, target)| {
-                let store = Arc::clone(store);
-                async move {
-                    let result = async {
-                        let blob = target.expected.clone();
-                        let digests = target.digests();
-                        let status = tokio::task::spawn_blocking(move || {
-                            for digest in &digests {
-                                match store.check_pin(&blob, digest)? {
-                                    PinCheck::Match => {}
-                                    other => return Ok(other),
-                                }
-                            }
-                            Ok::<_, rv_store::StoreError>(PinCheck::Match)
-                        })
-                        .await
-                        .map_err(|e| CliError::task_failed("verify", e))??;
-                        Ok((target, status))
-                    };
-                    (index, result.await)
-                }
-            })
-            .buffer_unordered(parallelism)
-            .collect()
-            .await;
-    results.sort_unstable_by_key(|(index, _)| *index);
-    results.into_iter().map(|(_, result)| result).collect()
+    rv_repo::in_order(targets, parallelism, |target| {
+        let store = Arc::clone(store);
+        async move {
+            let result = async {
+                let blob = target.expected.clone();
+                let digests = target.digests();
+                let status = tokio::task::spawn_blocking(move || {
+                    for digest in &digests {
+                        match store.check_pin(&blob, digest)? {
+                            PinCheck::Match => {}
+                            other => return Ok(other),
+                        }
+                    }
+                    Ok::<_, rv_store::StoreError>(PinCheck::Match)
+                })
+                .await
+                .map_err(|e| CliError::task_failed("verify", e))??;
+                Ok((target, status))
+            };
+            result.await
+        }
+    })
+    .await
+    .into_iter()
+    .collect()
 }
 
 /// Sort pin checks into `missing` and `corrupt`, returning how many matched.
@@ -599,6 +619,7 @@ async fn resolve_frozen(
             Arc::clone(&store),
             client.clone(),
             lock,
+            held,
             &models,
             models_match,
             output,
@@ -611,8 +632,13 @@ async fn resolve_frozen(
             held,
             &models,
             &platforms,
+            &platforms,
         )
-        .await
+        .await?;
+        match held {
+            Some(held) => crate::commands::sync::check_plugin_trace(&config, held, &platforms),
+            None => Ok(()),
+        }
     };
     if let Err(err) = resolved.await {
         let env = crate::error::HintEnv::for_config(&config);
@@ -1011,22 +1037,14 @@ async fn download_targets(
         .map(|context| context.as_restore())
         .collect();
     // In the targets' order, while a slow download holds only its own slot.
-    let mut downloads: Vec<_> = stream::iter(targets.into_iter().enumerate())
-        .map(|(index, target)| {
-            let contexts = &contexts;
-            async move {
-                let outcome = download_from_owners(store, lock, contexts, &target.target).await;
-                (index, (outcome, target))
-            }
-        })
-        .buffer_unordered(parallelism)
-        .collect()
-        .await;
-    downloads.sort_unstable_by_key(|(index, _)| *index);
-    downloads
-        .into_iter()
-        .map(|(_, download)| download)
-        .collect()
+    rv_repo::in_order(targets, parallelism, |target| {
+        let contexts = &contexts;
+        async move {
+            let outcome = download_from_owners(store, lock, contexts, &target.target).await;
+            (outcome, target)
+        }
+    })
+    .await
 }
 
 /// [`download_and_verify`] through each platform that pins the file until
@@ -1131,8 +1149,43 @@ async fn download_and_verify(
             ..
         }) => Ok(Downloaded::Mismatch(Some(actual.hex().to_string()), served)),
         Err(RepoError::UntrustedRepoUrl(_)) => Ok(Downloaded::Untrusted),
-        Err(err) => Err(err.into()),
+        Err(err) => Err(refused_at(context, err, &target.key.to_string())),
     }
+}
+
+/// `err`, a download of `coord` failed, naming the repository that refused
+/// a request without credentials, as a sync's search does, so that its
+/// hints give the id to store them under.
+fn refused_at(context: &rv_repo::RestoreContext<'_>, err: RepoError, coord: &str) -> CliError {
+    let RepoError::Unauthorized {
+        status,
+        url,
+        sent: None,
+        ..
+    } = err.cause()
+    else {
+        return err.into();
+    };
+    let Some(repo) = context.repository_at(url) else {
+        return err.into();
+    };
+    let mut searched = rv_resolver::RepoSearchStatus::new(
+        &repo.url,
+        rv_resolver::RepoStatus::Http(status.as_u16()),
+    );
+    searched.repo_id = repo.id.clone();
+    searched.refused_by = Some(rv_resolver::CredentialTarget {
+        id: repo.id.clone(),
+        url: repo.url.clone(),
+        sent: None,
+        redirect_target: false,
+    });
+    rv_resolver::ResolveError::Repo {
+        coord: Some(coord.to_string()),
+        source: Box::new(err),
+        searched: vec![searched],
+    }
+    .into()
 }
 
 #[derive(Debug)]

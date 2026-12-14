@@ -217,6 +217,7 @@ mod tests {
                 gav: Gav::new("com.example", "ext", version),
                 classifier: None,
                 sha256: sha.to_string().repeat(64).parse().unwrap(),
+                role: crate::lock::ExtensionRole::Build,
             });
         }
         lock.maven_release = Some(MavenFingerprint {

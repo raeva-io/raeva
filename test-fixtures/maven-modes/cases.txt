@@ -5,6 +5,8 @@
 # An `expect 3.10.1` line gives what Maven 3.10.1 and later resolve where
 # that is not the 3.10.0 result (maven-resolver 2.0.25 expands every node a
 # range asks for).
+# An `expect 3.10.3` line pins Maven 3.10.3 (Resolver 2.0.27), whose
+# collection changes make a small set of these graphs differ from 3.10.2.
 # differential.py checks the expect lines against real Maven; the Rust tests
 # in rv-resolver/src/solver/tests/modes.rs check raeva in each mode.
 
@@ -181,7 +183,8 @@ expect 3.10: core:1 guava:31 sniffer:1.23 util:1 w:1 x:1 y:1 z:1
 ## cycle-sorted-after-a-group-keeps-two-versions
 # As above, with util taking sniffer:1.24: the group has no winner, and
 # Maven 3.9.11 keeps both versions. Maven 3.10.0 sorts the ids apart and
-# mediates the group.
+# mediates the group. From 3.10.3 the cycle is resolved before the
+# sniffer group even when collecting depth first.
 root: guava:31 x:1 y:1
 x:1 > guava:24
 guava:24 > sniffer:1.14
@@ -196,6 +199,7 @@ sniffer:1.23
 sniffer:1.24
 expect 3.9: core:1 guava:31 sniffer:1.23 sniffer:1.24 util:1 w:1 x:1 y:1 z:1
 expect 3.10: core:1 guava:31 sniffer:1.23 util:1 w:1 x:1 y:1 z:1
+expect 3.10.3-df: core:1 guava:31 sniffer:1.23 util:1 w:1 x:1 y:1 z:1
 
 ## cycle-sorted-after-a-group-leaves-its-declared-scope
 # As above, below a test dependency: the node left keeps the scope its
@@ -213,6 +217,7 @@ sniffer:1.14
 sniffer:1.23
 expect 3.9: core:1@test guava:31 sniffer:1.23 util:1@test w:1@test x:1 y:1@test z:1@test
 expect 3.10: core:1@test guava:31 sniffer:1.23@test util:1@test w:1@test x:1 y:1@test z:1@test
+expect 3.10.3-df: core:1@test guava:31 sniffer:1.23@test util:1@test w:1@test x:1 y:1@test z:1@test
 
 ## optional-and-exclusion
 root: a:1 b:1!x
@@ -281,6 +286,7 @@ b:2 > z:1
 z:1
 expect 3.9: b:2 z:1
 expect 3.10: b:2
+expect 3.10.3: b:2 z:1
 
 ## version-relocation-unmanaged
 # A relocation within the same group and artifact turns off the root's
@@ -400,6 +406,7 @@ d:1 > p:[2,2]
 expect 3.9: b:1 c:1 d:1 p:2 x:2 z:1
 expect 3.10: b:1 c:1 d:1 p:2
 expect 3.10.1: b:1 c:1 d:1 p:2 x:2
+expect 3.10.3: b:1 c:1 d:1 p:2 x:2 z:1
 
 ## range-cycle-through-winner
 root: a:1 d:1 b:1
@@ -412,6 +419,7 @@ c:2 > q:1
 q:1
 expect 3.9: a:2 b:1 c:2 d:1 q:1
 expect 3.10: a:2 b:1 c:1 d:1
+expect 3.10.3: a:2 b:1 c:2 d:1 q:1
 
 ## excluded-path-range
 root: a:1 b:1
@@ -471,6 +479,7 @@ p3:1 > a:[2]
 expect 3.9: a:2 c:2 leaf:1 p1:1 p2:1 p3:1
 expect 3.10: a:2 p1:1 p2:1 p3:1
 expect 3.10.1: a:2 c:2 p1:1 p2:1 p3:1
+expect 3.10.3: a:2 c:2 leaf:1 p1:1 p2:1 p3:1
 
 ## range-winner-child-loses
 root: a:1 d:1
@@ -496,6 +505,7 @@ d:1 > x:2
 x:2
 expect 3.9: a:2 b:1 c:1 d:1 e:1 x:1
 expect 3.10: a:2 b:1 c:1 d:1 e:1 x:2
+expect 3.10.3: a:2 b:1 c:1 d:1 e:1 x:1
 
 ## relocation-range-direct-first
 root: new:1 old:[1,2]@test
@@ -507,6 +517,7 @@ leaf:1
 versions old 1 2
 expect 3.9: leaf:1 new:2
 expect 3.10: new:2
+expect 3.10.3: leaf:1 new:2
 
 ## hard-pins-conflict-breadth-first
 root: p:[1,2] x:[1,1] a:1
@@ -819,6 +830,7 @@ m:1 > a:[2,2]
 x:1 > c:2
 expect 3.9: a:2 c:2 m:1 x:1
 expect 3.10: a:1 c:1 x:1
+expect 3.10.3: a:2 c:2 m:1 x:1
 
 ## soft-below-loser
 root: a:1 x:1
@@ -930,3 +942,64 @@ a:1 > x:(1.0,1.0)
 x:1.0
 expect 3.9: ERR conflict resolver did not select winner among [g:x:jar:1.0 (compile) @ 2 < g:a:jar:1]
 expect 3.10: ERR conflict resolver did not select winner among [g:x:jar:1.0 (compile) @ 2 < g:a:jar:1]
+
+## evicted-range-carried-by-cached-descriptor
+# a:3 loses but has already cached x:2 with the constraint [2,4).
+# Only the newer collector expands a:2 and uses that cached descriptor.
+root: a:3 b:1 x:1
+a:1
+a:2 > x:2
+a:3 > x:[2,4)
+b:1 > c:1
+c:1 > a:[1,2]
+x:1
+x:2
+x:3
+expect 3.9: a:2 b:1 c:1 x:1
+expect 3.10: a:2 b:1 c:1 x:1
+expect 3.10.1: a:2 b:1 c:1 x:2
+
+## cached-singleton-range
+# A range that found just one version fills no per-version cache.
+root: a:3 b:1 x:1
+a:1
+a:2 > x:2
+a:3 > x:[2]
+b:1 > c:1
+c:1 > a:[1,2]
+x:1
+x:2
+x:3
+expect 3.9: a:2 b:1 c:1 x:1
+expect 3.10: a:2 b:1 c:1 x:1
+
+## cached-release-seen-first
+# d asked for x:2 before the range was read. That first request stands.
+root: d:1 a:3 b:1 x:1
+a:1
+a:2 > x:2
+a:3 > x:[2,4)
+b:1 > c:1
+c:1 > a:[1,2]
+d:1 > x:2
+x:1
+x:2
+x:3
+expect 3.9: a:2 b:1 c:1 d:1 x:1
+expect 3.10: a:2 b:1 c:1 d:1 x:1
+
+## evicted-parent-descriptor-range
+# Here d asks for x:2 after a:3 filled the cache. All breadth-first
+# collectors reuse the constraint, even when they skip a:2's children.
+root: a:3 b:1 x:1
+a:1
+a:2
+a:3 > x:[2,4)
+b:1 > c:1
+c:1 > a:[1,2] d:1
+d:1 > x:2
+x:1
+x:2
+x:3
+expect 3.9: a:2 b:1 c:1 d:1 x:1
+expect 3.10: a:2 b:1 c:1 d:1 x:2

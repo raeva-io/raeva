@@ -493,6 +493,13 @@ fn baseline_gates_new_dependency_advisories_and_queries_only_the_current_invento
     remove_dependency(&mut lock, "removed-lib");
     lock.write_atomic(&current).unwrap();
     let (url, server) = baseline_osv(None);
+    // A migration PR still compares packages against the checked-in 0.7 lock.
+    let text = std::fs::read_to_string(&baseline).unwrap();
+    std::fs::write(
+        &baseline,
+        text.replacen("schema_version = 12", "schema_version = 11", 1),
+    )
+    .unwrap();
     for format in ["json", "table", "sarif"] {
         let mut command = raeva_command(project.path(), home.path());
         command.env("RAEVA_OSV_BASE_URL", &url);

@@ -167,9 +167,27 @@ impl Lockfile {
     ) -> Option<ResolutionDrift> {
         // The canonical form sorts platforms, modules and rows, so the two
         // sides zip in order.
-        let (Ok(a), Ok(b)) = (self.canonical(), fresh.canonical()) else {
+        let (Ok(mut a), Ok(mut b)) = (self.canonical(), fresh.canonical()) else {
             return Some(ResolutionDrift::Invalid);
         };
+        // A POM only a losing node read decides nothing the build takes,
+        // on either side, in the section that marks it: another section's
+        // build may import it.
+        let mut lost: HashMap<Platform, HashSet<String>> = HashMap::new();
+        for platform in a.platforms.iter().chain(&b.platforms) {
+            let marked = (platform.support_poms.iter()).filter(|(_, pin)| pin.lost);
+            (lost.entry(platform.platform.clone()).or_default())
+                .extend(marked.map(|(coord, _)| coord.clone()));
+        }
+        for platform in (a.platforms.iter_mut()).chain(&mut b.platforms) {
+            let lost = &lost[&platform.platform];
+            platform
+                .support_poms
+                .retain(|coord, _| !lost.contains(coord));
+            for module in &mut platform.modules {
+                module.support_poms.retain(|coord| !lost.contains(coord));
+            }
+        }
         if inputs_drifted(&a, &b) {
             return Some(ResolutionDrift::Inputs);
         }
@@ -781,8 +799,9 @@ fn support_pom_drift(
                 || (l.repo_url != r.repo_url
                     && (!declared(coord, &l.repo_url)
                         || pomless(coord, l)
-                        || split_support_pom_coord(coord)
-                            .is_none_or(|(_, _, version)| is_snapshot_version(version))))
+                        || (l.snapshot.is_none()
+                            && split_support_pom_coord(coord)
+                                .is_none_or(|(_, _, version)| is_snapshot_version(version)))))
         }
         _ => true,
     };
@@ -844,7 +863,7 @@ fn pom_origins_differ(l: &LockArtifact, r: &LockArtifact) -> bool {
 fn origin_drifted(l: &LockArtifact, r: &LockArtifact, declared: &dyn Fn(&str) -> bool) -> bool {
     let pinned_pom = |row: &LockArtifact| {
         row.pom_sha256.is_some()
-            && !is_snapshot_version(row.coordinate.version())
+            && !resolves_through_snapshot_metadata(row.pom_gav().version())
             && row.pom_origins().all(declared)
     };
     if other_origins_differ(

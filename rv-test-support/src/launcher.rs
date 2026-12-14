@@ -22,11 +22,15 @@ pub struct Config {
     /// repository's files, as `find . -type f | sort` prints them) and
     /// `<name>.version` (a line for each `--version`). With a name the run
     /// prints `maven output` and `maven error output`, writes `<name>.term`
-    /// when SIGTERM ends it under `HANG`, and exits with `FAKE_STATUS`.
+    /// when SIGTERM ends it under `HANG`, or `<name>.hup` when SIGHUP does,
+    /// and exits with `FAKE_STATUS`.
     pub name: Option<String>,
     /// The Maven version `--version` reports, from the home
     /// `maven <version>` beside the launcher; it needs a name.
     pub version: Option<String>,
+    /// The `java.version` `--version` reports Maven runs on, from the home
+    /// `jdk <version>` beside the launcher.
+    pub java: Option<String>,
     /// What every run prints and exits with, in place of all the rest.
     pub reply: Option<Reply>,
     /// What each run does after that, in order.
@@ -106,6 +110,13 @@ impl FakeMaven {
         })
     }
 
+    /// The launcher, running Maven on the JDK of `java.version` `version`.
+    #[must_use]
+    pub fn on_java(mut self, version: &str) -> Self {
+        self.0.java = Some(version.to_string());
+        self
+    }
+
     /// A launcher that prints `stdout` and `stderr` and exits with `status`.
     pub fn reply(stdout: &str, stderr: &str, status: i32) -> Self {
         Self(Config {
@@ -182,14 +193,18 @@ fn script(helper: &Path, config: &str) -> String {
     )
 }
 
-/// The `fake-mvn` binary, which cargo builds beside the test binaries'
-/// `deps` directory for this crate's integration tests.
+/// Cargo installs the ordinary helper at the profile root. Integration
+/// tests live under `deps` or, on newer Cargo, `build/<package>/<hash>/out`.
 pub fn helper() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
-    let mut dir = exe.parent().unwrap();
-    if dir.ends_with("deps") {
-        dir = dir.parent().unwrap();
-    }
+    let dir = exe.parent().unwrap();
+    let dir = if dir.ends_with("deps") {
+        dir.parent().unwrap()
+    } else if dir.ends_with("out") && dir.ancestors().nth(3).is_some_and(|p| p.ends_with("build")) {
+        dir.ancestors().nth(4).unwrap()
+    } else {
+        dir
+    };
     let helper = dir.join(format!("fake-mvn{}", std::env::consts::EXE_SUFFIX));
     assert!(
         helper.is_file(),

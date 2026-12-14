@@ -30,7 +30,7 @@ use rv_lock::Lockfile;
 use rv_maven_types::Sha256;
 
 use crate::error::{RepoError, Result};
-use crate::fetch::{FetchConfig, FetchProgress};
+use crate::fetch::{FetchConfig, FetchProgress, Unanswered};
 use crate::metadata::SnapshotCandidate;
 use crate::policy::RepositoryPolicy;
 use crate::repository::Repository;
@@ -58,6 +58,9 @@ pub struct RepoClient {
     router: Router,
     fetch: FetchConfig,
     progress: Option<Arc<dyn FetchProgress>>,
+    /// Told of each chunk of a body that `progress` does not see, as a
+    /// prefetched artifact's.
+    unseen: Option<Arc<dyn FetchProgress>>,
     cache: MetadataCache,
     offline: bool,
     freshness: Freshness,
@@ -71,6 +74,9 @@ pub struct RepoClient {
     /// The pin of each file raeva.lock pins, by path, and the origins it
     /// records as serving the file.
     lock_pins: Arc<HashMap<String, (Sha256, std::collections::BTreeSet<String>)>>,
+    /// The SHA-256 raeva.lock records for each POM only `lost` pins name
+    /// ([`rv_lock::Lockfile::lost_paths`]), by path.
+    lock_lost: Arc<HashMap<String, Sha256>>,
     /// Whether a read takes a version listing or a kept miss past its
     /// update policy and prefetches only what the lock pins
     /// ([`Self::holding_lock_choices`]).
@@ -255,6 +261,7 @@ impl RepoClient {
             router,
             fetch,
             progress: None,
+            unseen: None,
             cache,
             offline: false,
             freshness: Freshness::Policy,
@@ -262,6 +269,7 @@ impl RepoClient {
             keep_cached_poms: false,
             maven_mode: config.lock.maven.mode(),
             lock_pins: Arc::default(),
+            lock_lost: Arc::default(),
             holds_choices: false,
             reads_ahead: true,
             lock_missing_poms: Arc::default(),
@@ -435,6 +443,24 @@ impl RepoClient {
     pub fn with_progress(mut self, progress: Arc<dyn FetchProgress>) -> Self {
         self.fetch.progress = Some(Arc::clone(&progress));
         self.progress = Some(progress);
+        self
+    }
+
+    /// This client, calling `note` for each chunk of a body it downloads, a
+    /// POM's, a listing's or an artifact's, besides telling its progress.
+    pub fn noting_data(mut self, note: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let noting = |inner| -> Arc<dyn FetchProgress> {
+            Arc::new(NotingData {
+                inner,
+                note: Arc::clone(&note),
+            })
+        };
+        self.progress = Some(noting(self.progress.take()));
+        self.unseen = Some(noting(None));
+        // Without a progress of its own, the fetch tells retries itself.
+        if let Some(told) = self.fetch.progress.take() {
+            self.fetch.progress = Some(noting(Some(told)));
+        }
         self
     }
 
@@ -618,7 +644,15 @@ impl RepoClient {
         self.lock_missing_poms = Arc::new(lock.missing_pom_paths());
         self.lock_unverified = Arc::new(lock.missing_checksum_files().into_keys().collect());
         self.lock_marked = Arc::new(lock.missing_checksum_origins());
-        self.lock_pins = Arc::new(lock.pinned_paths());
+        let lost = lock.lost_paths();
+        let (lost, pins): (HashMap<_, _>, _) =
+            (lock.pinned_paths().into_iter()).partition(|(path, _)| lost.contains(path));
+        self.lock_lost = Arc::new(
+            lost.into_iter()
+                .map(|(path, (pin, _))| (path, pin))
+                .collect(),
+        );
+        self.lock_pins = Arc::new(pins);
         self
     }
 
@@ -776,6 +810,13 @@ impl RepoClient {
         self.lock_pins.get(path).map(|(pin, _)| pin)
     }
 
+    /// [`Self::lock_pin`], or the SHA-256 a `lost` pin records for `path`:
+    /// bytes that match it need no checksum file, and other bytes are read
+    /// as an unpinned POM's are, as the build does not take them.
+    fn checking_pin(&self, path: &str) -> Option<&Sha256> {
+        self.lock_pin(path).or_else(|| self.lock_lost.get(path))
+    }
+
     /// Whether the pin of `path` stands in for its checksum file on
     /// `route`: a file raeva.lock marks as accepted without one there still
     /// asks for it.
@@ -805,6 +846,12 @@ impl RepoClient {
     fn release_lock_pin(&self, path: &str) -> Option<&Sha256> {
         self.release_file_pin(path)
             .filter(|_| self.refresh_before().is_none())
+    }
+
+    /// The proxy a request for `url` goes through, as `host:port`, an IPv6
+    /// literal in brackets, without credentials.
+    pub fn proxy_for(&self, url: &url::Url) -> Option<String> {
+        self.transport.proxy_shown(url)
     }
 
     /// Where requests for `repo` go: the mirror that serves it, if any.
@@ -890,6 +937,65 @@ impl RepoClient {
         unlike: Option<crate::Unlike>,
     ) -> Box<crate::Served> {
         self.router.route(repo).served(unlike)
+    }
+}
+
+/// The transfers' progress of [`RepoClient::noting_data`].
+struct NotingData {
+    inner: Option<Arc<dyn FetchProgress>>,
+    note: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl FetchProgress for NotingData {
+    fn on_start(&self, url: &str, total: Option<u64>) {
+        if let Some(inner) = &self.inner {
+            inner.on_start(url, total);
+        }
+    }
+
+    fn on_chunk(&self, bytes: usize) {
+        if let Some(inner) = &self.inner {
+            inner.on_chunk(bytes);
+        }
+        (self.note)();
+    }
+
+    fn on_finish(&self, url: &str, total: Option<usize>) {
+        if let Some(inner) = &self.inner {
+            inner.on_finish(url, total);
+        }
+    }
+
+    fn on_retry(&self, url: &str, error: &RepoError, wait: Duration, attempt: usize, of: usize) {
+        if let Some(inner) = &self.inner {
+            inner.on_retry(url, error, wait, attempt, of);
+        }
+    }
+
+    fn on_unanswered_retry(
+        &self,
+        host: &Unanswered,
+        url: &str,
+        error: &RepoError,
+        wait: Duration,
+        attempt: usize,
+        of: usize,
+    ) {
+        if let Some(inner) = &self.inner {
+            inner.on_unanswered_retry(host, url, error, wait, attempt, of);
+        }
+    }
+
+    fn on_waiting(&self, host: &Unanswered) {
+        if let Some(inner) = &self.inner {
+            inner.on_waiting(host);
+        }
+    }
+
+    fn on_down(&self, host: &Unanswered, attempts: usize, again: bool) {
+        if let Some(inner) = &self.inner {
+            inner.on_down(host, attempts, again);
+        }
     }
 }
 

@@ -3,6 +3,7 @@
 //! when the checkout moves, and the origin grants nothing that no current
 //! declaration grants.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -211,9 +212,13 @@ fn classifier_export_refuses_origins_no_declaration_names() {
 }
 
 /// A lock whose only other origins are ones the project's POM declares is
-/// reused as written: a sync into an empty home restores the jars from
-/// those origins without resolving, so the configured repository gets no
-/// request, and a loopback one keeps the grant the declaration gives it.
+/// reused as written: a sync into an empty home checks it once and restores
+/// the jars from those origins, a loopback one keeping the grant the
+/// declaration gives it. That check fetches the pinned files from the
+/// origins the lock records and then resolves in repository order, as
+/// `--frozen` does, so the configured repository, which comes first, is
+/// asked for each pinned POM and jar and for nothing else. The next sync
+/// there does not resolve and asks it nothing.
 #[test]
 fn a_lock_with_a_pom_declared_origin_is_reused() {
     let base = TempDir::new().expect("base");
@@ -234,12 +239,21 @@ fn a_lock_with_a_pom_declared_origin_is_reused() {
     let lock = fs::read(project.join("raeva.lock")).expect("read lock");
 
     let cold = TempDir::new().expect("cold home");
-    let requests = server.requests().len();
-    let sync = run_raeva(&project, cold.path(), &["sync"]);
-    assert_success(&sync, "sync from the lock");
-    assert!(stderr(&sync).contains("Checked"), "{}", stderr(&sync));
-    assert_eq!(server.requests().len(), requests, "the sync resolved again");
-    assert_eq!(fs::read(project.join("raeva.lock")).unwrap(), lock);
+    let pinned: BTreeSet<String> = ["lib/1.0/lib-1.0", "native/1.0/native-1.0"]
+        .iter()
+        .flat_map(|file| ["pom", "jar"].map(|kind| format!("/org/test/{file}.{kind}")))
+        .collect();
+    for asked in [pinned, BTreeSet::new()] {
+        let before = server.requests().len();
+        let sync = run_raeva(&project, cold.path(), &["sync"]);
+        assert_success(&sync, "sync from the lock");
+        assert!(stderr(&sync).contains("Checked"), "{}", stderr(&sync));
+        assert_eq!(fs::read(project.join("raeva.lock")).unwrap(), lock);
+        let paths: BTreeSet<String> = (server.requests()[before..].iter())
+            .map(|request| request.path.clone())
+            .collect();
+        assert_eq!(paths, asked);
+    }
 }
 
 /// A row that also names an origin nothing declares fails `--frozen`, so a
@@ -423,9 +437,10 @@ fn a_pom_file_repository_keeps_its_id_however_it_is_spelled() {
     assert_success(&frozen, "frozen sync after a harmless edit");
 }
 
-/// An export covers every platform raeva.lock records, so on an empty home
-/// `sync --frozen`, or `lock verify --download` after a sync of the current
-/// platform only, fetches the files of the others too, POMs included.
+/// An export of every platform raeva.lock records needs their files, so on
+/// an empty home `sync --frozen`, or `lock verify --download` after a sync
+/// of the current platform only, fetches the files of the others too, POMs
+/// included.
 #[test]
 fn a_cold_home_gets_every_locked_platform_for_export() {
     let base = TempDir::new().expect("base");
@@ -467,7 +482,13 @@ fn a_cold_home_gets_every_locked_platform_for_export() {
         let output = run_raeva(
             &project,
             home,
-            &["export-m2", "--m2-path", m2.to_str().unwrap()],
+            &[
+                "export-m2",
+                "--platform",
+                &platforms,
+                "--m2-path",
+                m2.to_str().unwrap(),
+            ],
         );
         (
             output,
@@ -904,7 +925,7 @@ fn a_project_through_a_link_and_by_its_own_path_reads_one_store() {
 /// by, through a symbolic link, and also declares under another id as a
 /// repository: a seed saved there restores into a fresh home through the
 /// plugin repository's route, by either path, and with the repository gone
-/// the store stands for its jars: a sync keeps the lock that the
+/// the store stands for its jars: a sync checks and keeps the lock that the
 /// extension's handler types a dependency in, and `raeva mvn` and `sync
 /// --frozen` run. Central serves the same POMs, as the store keeps no POM a
 /// file: repository serves.
@@ -993,12 +1014,16 @@ fn a_plugin_from_a_repository_beside_a_linked_project_restores_from_a_seed() {
         settings(restored.path());
         let output = run_raeva(project, restored.path(), &["seed", "restore", seed]);
         assert_success(&output, &format!("{case}: seed restore"));
-        // The stored jars stand for the extension that types `t:web`, so a
-        // sync keeps the lock rather than resolve it again.
+        // The stored jars stand for the extension that types `t:web`, so
+        // the sync's check of the lock resolves without the repository
+        // and keeps it.
         let output = run_raeva(project, restored.path(), &["sync", "--build", "test"]);
         assert_success(&output, &format!("{case}: sync"));
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!stderr.contains("Resolving"), "{case}: {stderr}");
+        assert!(
+            stderr.contains("raeva.lock is up to date"),
+            "{case}: {stderr}"
+        );
         let _ = fs::remove_file(real.join("mvnw.args"));
         let output = run_raeva(project, restored.path(), &["mvn", "test"]);
         assert_success(&output, &format!("{case}: raeva mvn"));

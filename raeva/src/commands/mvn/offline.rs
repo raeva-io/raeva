@@ -462,14 +462,14 @@ mod tests {
              Network is unreachable\")': /simple/pip/\n\
              ERROR: ReadTimeoutError(\"HTTPSConnectionPool(host='files.pythonhosted.org', \
              port=443): Read timed out.\")\n\
-             npm error request to https://user:pw@registry.npmjs.org:8443/left-pad failed, reason: \
+             npm error request to https://user:pw@registry.example:8443/left-pad failed, reason: \
              connect ECONNREFUSED 127.0.0.1:443\n\
              [ERROR] java.net.UnknownHostException: buildbox: buildbox: Name or service not known\n",
         );
         assert!(programs.missing.is_empty(), "{programs:?}");
         assert_eq!(
             programs.hosts,
-            ["pypi.org", "files.pythonhosted.org", "registry.npmjs.org"]
+            ["pypi.org", "files.pythonhosted.org", "registry.example"]
         );
         // pip 21 on macOS, where a refused connect is EPERM, names no host,
         // as opengrok's build printed it; "Operation not permitted" alone is

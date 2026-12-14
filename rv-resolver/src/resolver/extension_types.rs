@@ -50,8 +50,8 @@ struct Source {
     imports: Arc<KeptImports>,
 }
 
-/// The jars of a build extension's realm, its own first, and the artifact
-/// handlers they define.
+/// The jars of one extension realm, its own first, and the artifact handlers
+/// they define.
 pub(crate) type ExtensionHandlers = (Vec<ExtensionJar>, Vec<DefinedType>);
 
 struct Loaded {
@@ -62,6 +62,8 @@ struct Loaded {
     poms: Vec<(String, SupportPomProvenance)>,
     /// The extension whose handler counts for each type one defines.
     owners: BTreeMap<String, Gav>,
+    /// The version each extension declared without one took.
+    markers: Vec<rv_lock::MetadataVersion>,
 }
 
 impl ExtensionTypes {
@@ -179,7 +181,7 @@ impl ExtensionTypes {
             return Ok(loaded);
         }
         let source = (self.source.as_ref()).expect("handlers read before are loaded");
-        let (found, poms) = (source.resolver)
+        let (found, poms, markers) = (source.resolver)
             .extension_handlers(
                 &source.path,
                 &source.pom_path,
@@ -189,7 +191,10 @@ impl ExtensionTypes {
                 &source.imports,
             )
             .await?;
-        let loaded = self.define(found, Vec::new(), poms);
+        let loaded = Loaded {
+            markers,
+            ..self.define(found, Vec::new(), poms)
+        };
         Ok(self.loaded.get_or_init(|| loaded))
     }
 
@@ -210,20 +215,39 @@ impl ExtensionTypes {
                 }
             }
             for jar in realm {
-                if !jars.contains(&jar) {
+                if let Some(known) = jars.iter_mut().find(|known| {
+                    known.gav == jar.gav
+                        && known.classifier == jar.classifier
+                        && known.sha256 == jar.sha256
+                }) {
+                    if known.role != jar.role {
+                        known.role = rv_lock::ExtensionRole::Both;
+                    }
+                } else {
                     jars.push(jar);
                 }
             }
             handlers.extend(defined);
         }
         self.types.define(handlers);
-        Loaded { jars, poms, owners }
+        Loaded {
+            jars,
+            poms,
+            owners,
+            markers: Vec::new(),
+        }
     }
 
     /// The jars of each extension's realm, once the resolution met a type
     /// that made it read them.
     pub(crate) fn read_jars(&self) -> Vec<ExtensionJar> {
         (self.loaded.get()).map_or_else(Vec::new, |loaded| loaded.jars.clone())
+    }
+
+    /// The version each extension of [`Self::read_jars`] declared without
+    /// one took, which says which of a realm's jars is the extension's own.
+    pub(crate) fn read_markers(&self) -> Vec<rv_lock::MetadataVersion> {
+        (self.loaded.get()).map_or_else(Vec::new, |loaded| loaded.markers.clone())
     }
 
     /// The SNAPSHOT parents and BOMs the realms of [`Self::read_jars`]

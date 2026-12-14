@@ -230,3 +230,23 @@ fn an_unknown_scope_reads_back_as_written() {
     let expected = [("${scope}", false), ("optional", false), ("optional", true)];
     assert_eq!(scopes, expected, "{text}");
 }
+
+/// A lock write removes the temp copy of raeva.lock a writer killed before
+/// its rename left beside it, and only that.
+#[test]
+fn a_lock_write_removes_a_killed_writers_temp_file() {
+    let lock = Lockfile::read(&golden_locks()[0]).expect("read golden lock");
+    let dir = TempDir::new().expect("temp dir");
+    let left = dir.path().join(".raeva-tmp-AbCdEf");
+    let other = dir.path().join(".tmpAbCdEf");
+    for path in [&left, &other] {
+        fs::write(path, "half a lock").unwrap();
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+            .unwrap();
+    }
+    lock.write_atomic(&dir.path().join("raeva.lock"))
+        .expect("write lock");
+    assert!(!left.exists(), "the dead writer's file goes");
+    assert!(other.exists(), "another program's file stays");
+}

@@ -7,32 +7,23 @@ use std::time::Instant;
 
 /// A loopback port that refuses every connection.
 ///
-/// The port is the local end of an established loopback connection, so it
-/// stays reserved while this value lives and nothing listens on it. A socket
-/// that is only bound would do on Linux, but macOS silently drops connection
-/// attempts to one, and they time out instead of being refused.
-pub struct RefusingPort {
-    _connection: TcpStream,
-    _peer: TcpStream,
-    addr: SocketAddr,
-}
+/// The port is held as [`ClosedPort`] holds its own, so it stays reserved
+/// while this value lives and nothing listens on it. A socket that is only
+/// bound would do on Linux, but macOS silently drops connection attempts to
+/// one, and they time out instead of being refused. The connecting end's
+/// port would not do either: Linux can give a connection to it that same
+/// port as its source, and the connection then connects to itself. The
+/// listener's port, which the accepting end keeps bound, is never given as
+/// a source port.
+pub struct RefusingPort(ClosedPort);
 
 impl RefusingPort {
     pub fn bind() -> Self {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind peer listener");
-        let connection = TcpStream::connect(listener.local_addr().expect("peer address"))
-            .expect("connect reserved port");
-        let (peer, _) = listener.accept().expect("accept reserved connection");
-        let addr = connection.local_addr().expect("refusing port address");
-        Self {
-            _connection: connection,
-            _peer: peer,
-            addr,
-        }
+        Self(ClosedPort::bind())
     }
 
     pub fn addr(&self) -> SocketAddr {
-        self.addr
+        self.0.addr()
     }
 }
 
@@ -44,8 +35,8 @@ impl RefusingPort {
 /// A server's port, once closed, is free for the next one that binds port
 /// 0, of this test or of another running beside it, which then answers
 /// requests meant to find nothing there. This port is held instead by the
-/// accepting end of an established loopback connection, as
-/// [`RefusingPort`] holds its own, and nothing listens on it.
+/// accepting end of an established loopback connection, and nothing listens
+/// on it.
 pub struct ClosedPort {
     accepted: TcpStream,
     connection: TcpStream,

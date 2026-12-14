@@ -107,7 +107,8 @@ pub(crate) fn run(args: &WhyArgs, session: &Session) -> Result<Report> {
         },
         show_headers: selection.is_aggregate(),
         all: args.all,
-    });
+    })
+    .finding_exits_one();
     // A coordinate that is not in the graph exits 1, like `grep` with no
     // match, so scripts can test membership with the exit status.
     if found {
@@ -309,12 +310,10 @@ pub(super) fn collect_paths(
             parents[to].push(from);
         }
     }
-    let mut is_target = vec![false; count];
     let mut distance = vec![usize::MAX; count];
     let mut queue = VecDeque::new();
     for &target in targets {
-        if target < count && !is_target[target] {
-            is_target[target] = true;
+        if target < count && distance[target] != 0 {
             distance[target] = 0;
             queue.push_back(target);
         }
@@ -345,7 +344,7 @@ pub(super) fn collect_paths(
     while let Some(Reverse((_, _, at))) = heap.pop() {
         taken += 1;
         let last = steps[at].node;
-        if is_target[last] {
+        if distance[last] == 0 {
             if paths.len() == limit {
                 return (paths, true);
             }
@@ -355,11 +354,11 @@ pub(super) fn collect_paths(
         if !paths.is_empty() && (taken > MAX_SEARCH_STEPS || steps.len() > MAX_SEARCH_NODES) {
             return (paths, true);
         }
-        let next: Vec<usize> = (children[last].iter().copied())
-            .filter(|&child| distance[child] != usize::MAX && !contains(&steps, at, child))
-            .collect();
         let len = steps[at].len + 1;
-        for child in next {
+        for &child in &children[last] {
+            if distance[child] == usize::MAX || contains(&steps, at, child) {
+                continue;
+            }
             heap.push(Reverse((
                 len - 1 + distance[child],
                 Reverse(len),
@@ -401,8 +400,12 @@ fn matches_target(package: &LockModulePackage, target: &PartialCoord, maven: Mav
     coordinate.artifact_id() == target.artifact_id.as_str()
         && (target.group_id.as_ref()).is_none_or(|group| coordinate.group_id() == group.as_str())
         && (target.version.as_ref()).is_none_or(|version| {
-            rv_maven_types::Version::parse(coordinate.version())
-                .is_ok_and(|locked| locked.cmp_in(version, maven).is_eq())
+            // Most queries name the exact spelling in the lock. Keep that
+            // hot path allocation-free; parsing is still needed for Maven's
+            // equal spellings such as `1.0` and `1.0.0`.
+            coordinate.version() == version.as_str()
+                || rv_maven_types::Version::parse(coordinate.version())
+                    .is_ok_and(|locked| locked.cmp_in(version, maven).is_eq())
         })
         && (target.packaging.as_ref()).is_none_or(|packaging| {
             package.maven_type() == *packaging || coordinate.extension() == *packaging

@@ -8,7 +8,7 @@ pub(crate) mod report;
 mod status;
 
 pub(crate) use classify::ErrorClass;
-pub(crate) use diagnose::{Diagnostic, HintEnv};
+pub(crate) use diagnose::{Diagnostic, HintEnv, proxy_label, sync_creates_lock};
 pub(crate) use status::ExitStatus;
 
 pub(crate) type Result<T> = std::result::Result<T, CliError>;
@@ -150,6 +150,16 @@ pub(crate) enum CliError {
     #[error("internal error (please file a bug): {0}")]
     Internal(String),
 
+    /// A sync cannot write a lock its own frozen check would pass: resolved
+    /// again with each range, `LATEST` and `RELEASE` held at the version it
+    /// took, the project gives another result, or fails with `cause`.
+    /// `details` names the module, the versions held and what differs.
+    #[error("{details}")]
+    UnreplayedLock {
+        details: String,
+        cause: Option<Box<CliError>>,
+    },
+
     /// The command line asks for something that cannot be done.
     #[error("{0}")]
     Usage(String),
@@ -174,22 +184,14 @@ pub(crate) enum CliError {
     #[error(
         "lockfile not found: {}{}",
         from_working_dir(path),
-        match reactor {
-            Some(root) => format!(
-                " (this directory is a module of the Maven project in {}, whose raeva.lock \
-                 covers every module: add -C {})",
-                root.display(),
-                crate::commands::util::shell_word(&root.display().to_string())
-            ),
-            None => String::new(),
-        }
+        project.as_ref().map(EnclosingProject::note).unwrap_or_default()
     )]
     LockfileMissing {
         path: PathBuf,
         /// The project's own raeva.lock beside its pom.xml, which `raeva
         /// sync` creates.
         sync_creates: bool,
-        reactor: Option<PathBuf>,
+        project: Option<EnclosingProject>,
     },
 
     #[error(
@@ -200,26 +202,29 @@ pub(crate) enum CliError {
     /// raeva.lock is not a lockfile this raeva can use. `regenerate` when a
     /// sync reads enough of it to replace it, which it cannot for a file too
     /// large or not UTF-8: whether a plain sync keeps its pins, or only
-    /// `--update` replaces it.
+    /// `--update` replaces it. `conflict` when it holds Git merge conflict
+    /// markers.
     #[error("raeva.lock cannot be used: {reason}")]
     LockfileIncompatible {
         reason: String,
         regenerate: Option<bool>,
+        conflict: bool,
     },
 
     /// raeva.lock is not a lockfile this raeva can use, and a plain sync
-    /// cannot replace it: it cannot read it whole, or keep its pins. `hint`
-    /// says what replaces it.
+    /// cannot replace it: it cannot read it whole, or keep its pins, or the
+    /// build needs a sync that names it, as `raeva mvn` says. `hint` says
+    /// what replaces it.
     #[error("raeva.lock cannot be used: {reason}")]
     LockfileUnreplaced { reason: String, hint: String },
 
-    /// A lock `raeva lock diff` was given that is not the project's own,
+    /// An explicit lock input that is not the project's own,
     /// which this raeva cannot read: a sync of this project would not
     /// replace it.
     #[error("{} cannot be used: {reason}", path.display())]
-    LockDiffInput { path: PathBuf, reason: String },
+    LockInput { path: PathBuf, reason: String },
 
-    /// raeva.lock, or the lock at `path` that `raeva lock diff` was given
+    /// raeva.lock, or the lock at `path` the command was given
     /// in its place, has a schema a later raeva wrote. A sync with this one
     /// would rewrite it in the older schema, so nothing regenerates it.
     #[error(
@@ -242,6 +247,17 @@ pub(crate) enum CliError {
         hint: Option<String>,
         unlocked_build: bool,
     },
+
+    /// A repository no longer serves POMs raeva.lock pins, which `gone`
+    /// names with the repositories the lock records for them, one a line.
+    #[error(
+        "raeva.lock pins {} that the repository it records no longer serves; the \
+         repository removed {} or cannot be reached:\n{}",
+        if gone.len() == 1 { "a POM" } else { "POMs" },
+        if gone.len() == 1 { "it" } else { "them" },
+        gone.join("\n")
+    )]
+    PinnedFilesGone { gone: Vec<String> },
 
     /// raeva.lock parses, but holds a value this command cannot use, such as a
     /// malformed digest or a graph edge that points nowhere.
@@ -277,6 +293,8 @@ pub(crate) enum CliError {
         /// Raised by `sync --frozen`, which can check the recorded
         /// platforms instead.
         frozen: bool,
+        /// The run is offline, as that check can be.
+        offline: bool,
     },
 
     #[error(
@@ -317,7 +335,10 @@ pub(crate) enum CliError {
         policy: Option<String>,
     },
 
-    /// `raeva lock diff --check` could not run. The cause gives the message;
+    #[error("{count} package version target{} missed", if *count == 1 { "" } else { "s" })]
+    VersionTargetMissed { count: usize },
+
+    /// A lock check could not run. The cause gives the message;
     /// its status stays, but 1, which means violations, becomes 2.
     #[error("{0}")]
     LockCheck(Box<CliError>),
@@ -370,14 +391,19 @@ pub(crate) enum CliError {
     #[error("{0}")]
     Launcher(String),
 
+    /// The project's Maven launcher runs a release whose build raeva does
+    /// not lock; `hint` says how to have it run one raeva does.
+    #[error("{message}")]
+    UnlockableMaven { message: String, hint: String },
+
     /// `cause`, with `hint` after its own hints where it is a lock that is
     /// missing, invalid or out of date, and before them where a repository
     /// could not be reached.
     #[error("{cause}")]
     WithHint { cause: Box<CliError>, hint: String },
 
-    /// `raeva lock push` could not be set up, or raeva Cloud refused or
-    /// failed it. The message names the host, never the token.
+    /// A raeva Cloud command could not be set up, or Cloud refused or failed
+    /// it. The message names the host, never the token.
     #[error("{message}")]
     Cloud {
         failure: CloudFailure,
@@ -386,7 +412,7 @@ pub(crate) enum CliError {
     },
 }
 
-/// What kind of failure ended `raeva lock push`, which decides its code.
+/// What kind of failure ended a raeva Cloud command, which decides its code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CloudFailure {
     /// No URL, org or token, or one raeva refuses.
@@ -401,6 +427,37 @@ pub(crate) enum CloudFailure {
     Network,
     /// raeva Cloud refused the request or failed it.
     Refused,
+}
+
+/// The Maven project a directory without a raeva.lock of its own is part
+/// of: the reactor that lists it, or one of its parents, as a module, or else
+/// the project whose root is above it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EnclosingProject {
+    pub(crate) root: PathBuf,
+    /// The directory is a module of the reactor in `root`, or below one.
+    pub(crate) module: bool,
+    /// `root` holds a raeva.lock.
+    pub(crate) locked: bool,
+    /// A hint gives the command to run in `root`.
+    pub(crate) rerun: bool,
+}
+
+impl EnclosingProject {
+    fn note(&self) -> String {
+        let word = crate::commands::util::path_word(&self.root, crate::commands::util::Shell::HERE);
+        let root = self.root.display();
+        let part_of = format!("this directory is part of the Maven project in {root}");
+        let add = match self.rerun {
+            true => String::new(),
+            false => format!(": add -C {word}"),
+        };
+        match (self.locked, self.module) {
+            (false, _) => format!(" ({part_of}, which has no raeva.lock yet)"),
+            (true, true) => format!(" ({part_of}, whose raeva.lock covers every module{add})"),
+            (true, false) => format!(" ({part_of}{add})"),
+        }
+    }
 }
 
 /// `path` relative to the working directory when it lies under it: a CI

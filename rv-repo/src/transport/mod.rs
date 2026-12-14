@@ -87,6 +87,7 @@ impl Routed {
             .map_err(|rejection| RepoError::RedirectRejected {
                 kind: rejection.kind,
                 details: rejection.details,
+                target: rejection.target,
             })
     }
 }
@@ -260,6 +261,11 @@ impl ClientSet {
     /// applied here for direct requests: a literal outside the public
     /// internet is refused unless its origin is exempt. A root issuer's client
     /// exempts its own host, so its literal passes too.
+    /// The proxy a request for `url` goes through, as `host:port`.
+    pub(crate) fn proxy_shown(&self, url: &Url) -> Option<String> {
+        (self.proxies.endpoint_for(url)).map(|endpoint| endpoint.shown.clone())
+    }
+
     pub(crate) fn client_for(&self, url: &Url) -> Result<Routed> {
         let mut routed = self.routed_for(url)?;
         routed.proxies = Some(Arc::clone(&self.proxies));

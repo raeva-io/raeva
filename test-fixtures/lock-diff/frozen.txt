@@ -26,5 +26,5 @@ lock-golden/single-module/raeva.lock -> lock-golden/round-trip/raeva.lock
   lib                 1.0 (removed, in the root module)
   lib:jar:jdk11       1.0 (removed, in the root module)
   lib:test-jar:tests  1.0 (removed, in the root module)
-  ... and 8 more; 'raeva sync' lists every change
+  ... and 10 more; 'raeva sync' lists every change
 

@@ -26,11 +26,34 @@ Known differences:
   way, but a constructed graph with evictions and relocations can differ. Maven 3.10 with
   `-Daether.dependencyCollector.impl=df` collects depth-first as 3.9 does,
   though a range whose versions relocate can still resolve otherwise.
-- Raeva models Maven 3.9.16 and 3.10.2, the newest release of each line,
-  and of another release of their line it reads the lifecycle bindings and the super POM from its jars and
-  follows the changes
-  [Configuration](configuration.md#maven-line-and-release) lists, checked
-  against Maven 3.9.0 to 3.10.2 with `test-fixtures/maven-releases`. It
+- When a version range and a request for an exact version reach the
+  same dependency through different paths, Maven 3.10.2 can select
+  different versions on repeated runs. Its parallel collector can read
+  the requests in either order. Raeva processes them in a fixed order.
+  To diagnose a difference, compare several clean Maven runs with one
+  using `-Daether.dependencyCollector.bf.threads=1`. A single thread
+  makes the comparison repeatable on the graphs tested here. It does
+  not guarantee Maven will choose the same order as Raeva.
+- On Maven 3.10.0 and 3.10.2, the breadth-first collector can report a
+  conflict even when two ranges overlap. We saw this with a direct
+  dependency on `[1,2]`, two paths requesting `1` and `[2,3]`, and
+  versions `1`, `2` and `3` in repository metadata. Raeva and Maven's
+  depth-first collector selected `2`. Maven also accepted `2` offline
+  when the export listed only the locked version. To check a suspected
+  difference, compare the original repository listing with the export
+  and repeat the online build with `-Daether.dependencyCollector.impl=df`.
+- Seven of the 80 graphs in `test-fixtures/maven-modes` resolve
+  differently on Maven 3.10.2 and 3.10.3. The fixtures check each release
+  separately. For example, a later version can win a conflict after
+  3.10.2 has skipped its children. 3.10.3 visits those children. With
+  `-Daether.dependencyCollector.impl=df`, two cycle cases change instead.
+  In one, 3.10.2 keeps two versions of a transitive dependency and 3.10.3
+  selects just one.
+- Raeva carries lifecycle bindings and super POM data for 3.9.16 and
+  3.10.2. For other releases it reads them from Maven's jars. It follows
+  the release-specific changes in
+  [Configuration](configuration.md#maven-line-and-release), checked
+  against Maven 3.9.0 to 3.10.3 with `test-fixtures/maven-releases`. It
   refuses what a release reads in a way it does not follow, listed there
   too. Other patch releases still differ where Maven fails and raeva does
   not: `#` comments in `.mvn/maven.config` before 3.9.3, a `<jdk>` range
@@ -100,12 +123,16 @@ Known differences:
   SNAPSHOT builds' included, so which module reads it first decides what
   the others get, and that changes with the module order, `-T` and `-pl`.
   Raeva's 3.9 mode refuses (exit 5), naming the coordinate and two
-  modules, when the modules read different bytes for one, or one finds no
-  POM and another a POM with dependencies, managed dependencies, a
-  relocation or repositories. Declare the repository that serves the POM
-  for every module that uses it, or, where one module finds no POM,
-  resolve as Maven 3.10. Plugin locking compares the plugins' reads too,
-  as below.
+  modules, when one module reads a POM with dependencies, managed
+  dependencies, a relocation or repositories and another reads other bytes
+  or no POM. This holds for a version that lost mediation and for one a
+  range read below the version it took, which a sync reads though
+  raeva.lock does not pin it; two POMs that give Maven none of
+  these pass whatever their bytes. A version the build takes needs the
+  same POM bytes in every module in either mode, as raeva.lock pins one.
+  Declare the repository that serves the POM for every module that uses
+  it, or, where one module finds no POM, resolve as Maven 3.10. Plugin
+  locking compares the plugins' reads too, as below.
 - Maven 3.9.12 and 3.10.0 read a parent or an imported BOM once for the
   whole build, and the first module to read it decides the bytes every
   other module gets, also one whose repositories serve other bytes or do

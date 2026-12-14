@@ -235,6 +235,8 @@ fn sync_build_refuses_options_and_unknown_phases_and_frozen() {
         (&["sync", "--build=-Dsecret=x"][..], 2),
         (&["sync", "--build", "tset"][..], 2),
         (&["sync", "--frozen", "--build", "test"][..], 2),
+        (&["sync", "--no-build", "--build", "test"][..], 2),
+        (&["sync", "--no-build", "--record"][..], 2),
     ] {
         let output = raeva_in(root, home.path(), None, args);
         assert_status(&output, code, &args.join(" "));
@@ -300,8 +302,8 @@ fn sync_build_refuses_options_and_unknown_phases_and_frozen() {
     assert!(!root.join("raeva.toml").exists());
 }
 
-/// An argument clap refuses is quoted in its error without the password
-/// of a URL.
+/// An argument clap refuses is not quoted in its error where it is a URL
+/// with a password.
 #[test]
 fn an_argument_clap_refuses_shows_no_url_password() {
     let project = TempDir::new().unwrap();
@@ -316,7 +318,7 @@ fn an_argument_clap_refuses_shows_no_url_password() {
         assert_status(&output, 2, &args.join(" "));
         let all = format!("{}{}", stdout(&output), stderr(&output));
         assert!(
-            all.contains("repo.example.invalid") && !all.contains("hunter2-pass"),
+            all.contains("unexpected argument '<value>'") && !all.contains("hunter2-pass"),
             "{all}"
         );
     }
@@ -345,52 +347,100 @@ fn a_failed_sync_build_leaves_raeva_toml_as_it_was() {
     );
 }
 
-/// A sync stopped by SIGTERM while it builds a costly model after editing
-/// raeva.toml puts raeva.toml back before it exits.
+/// A sync stopped by SIGTERM, or by the SIGHUP of a closed terminal, while
+/// it builds a costly model after editing raeva.toml puts raeva.toml back
+/// before it exits. Under nohup, which ignores SIGHUP, the sync goes on.
 #[cfg(unix)]
 #[test]
 fn a_sync_build_stopped_while_busy_puts_raeva_toml_back() {
     use std::time::{Duration, Instant};
-    let (_server, project, home) = wrapped_project();
-    let root = project.path();
-    let costly = format!(
-        "<project><modelVersion>4.0.0</modelVersion><groupId>t</groupId><artifactId>a</artifactId>\
-         <version>1{1}</version><properties><e></e><s>{0}</s></properties></project>",
-        "${e}".repeat(100_000),
-        "${s}".repeat(100_000)
+    // `ignore_hangup` starts raeva with SIGHUP ignored, as nohup does.
+    let busy = |ignore_hangup: bool| {
+        let (server, project, home) = wrapped_project();
+        let root = project.path();
+        let costly = format!(
+            "<project><modelVersion>4.0.0</modelVersion><groupId>t</groupId>\
+             <artifactId>a</artifactId><version>1{1}</version><properties><e></e><s>{0}</s>\
+             </properties></project>",
+            "${e}".repeat(100_000),
+            "${s}".repeat(100_000)
+        );
+        fs::write(root.join("pom.xml"), costly).unwrap();
+        let raeva = raeva_command(root, home.path());
+        let mut command = match ignore_hangup {
+            false => raeva,
+            true => {
+                let mut sh = Command::new("/bin/sh");
+                sh.args(["-c", "trap '' HUP; exec \"$@\"", "sh"])
+                    .arg(raeva.get_program())
+                    .args(raeva.get_args());
+                for (key, value) in raeva.get_envs() {
+                    match value {
+                        Some(value) => sh.env(key, value),
+                        None => sh.env_remove(key),
+                    };
+                }
+                sh
+            }
+        };
+        let mut child = command
+            .args(["sync", "--build", "test"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !root.join("raeva.toml").exists() {
+            if Instant::now() > deadline || child.try_wait().unwrap().is_some() {
+                let _ = child.kill();
+                panic!("the sync edited no raeva.toml");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        (server, project, home, child)
+    };
+    let signal = |child: &std::process::Child, signal: &str| {
+        let kill = Command::new("kill")
+            .args([signal, &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(kill.success());
+    };
+    let end = |mut child: std::process::Child, signal: &str| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                child.kill().unwrap();
+                panic!("sync went on after {signal}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        child.wait_with_output().unwrap()
+    };
+    for (name, code) in [("-TERM", 143), ("-HUP", 129)] {
+        let (_server, project, _home, child) = busy(false);
+        signal(&child, name);
+        let output = end(child, name);
+        assert_status(&output, code, &format!("sync --build stopped by {name}"));
+        assert!(
+            !project.path().join("raeva.toml").exists(),
+            "{name}: {}",
+            stderr(&output)
+        );
+    }
+
+    let (_server, project, _home, mut child) = busy(true);
+    signal(&child, "-HUP");
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "a hangup stopped nohup's sync"
     );
-    fs::write(root.join("pom.xml"), costly).unwrap();
-    let mut child = raeva_command(root, home.path())
-        .args(["sync", "--build", "test"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !root.join("raeva.toml").exists() {
-        if Instant::now() > deadline || child.try_wait().unwrap().is_some() {
-            let _ = child.kill();
-            panic!("the sync edited no raeva.toml");
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    std::thread::sleep(Duration::from_secs(1));
-    let kill = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(kill.success());
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while child.try_wait().unwrap().is_none() {
-        if Instant::now() > deadline {
-            child.kill().unwrap();
-            panic!("sync went on after SIGTERM");
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let output = child.wait_with_output().unwrap();
-    assert_status(&output, 143, "sync --build stopped by SIGTERM");
-    assert!(!root.join("raeva.toml").exists(), "{}", stderr(&output));
+    signal(&child, "-TERM");
+    let output = end(child, "-TERM");
+    assert_status(&output, 143, "sync --build under nohup stopped by SIGTERM");
+    assert!(!project.path().join("raeva.toml").exists());
 }
 
 /// Runs `raeva sync --build test --record`, with and without `--update`,
@@ -587,8 +637,8 @@ fn a_failed_build_recording_names_the_sync_with_its_options() {
             "then run 'raeva sync --allow-missing-checksums --build test' again".to_string(),
         ),
         // `SETTINGS` stands for a copy of the home's settings.xml in the
-        // project. No `-D` value is repeated, however it was spelled: one
-        // may be a URL with a token in it.
+        // project. No `-D` value but `true` is repeated, however it was
+        // spelled: one may be a URL with a token in it.
         (
             None,
             vec![
@@ -607,8 +657,9 @@ fn a_failed_build_recording_names_the_sync_with_its_options() {
                 "verify",
                 "--record",
             ],
-            "then run 'raeva sync -Pci -s SETTINGS --build verify --record'\nwith your -D \
-             options again: -Dapi.token, -Dskip.it, -Ddownload.url, -Dflavor, -Dbare"
+            "then run 'raeva sync -Pci -Dapi.token=<value> -Dskip.it=true \
+             -Ddownload.url=<value> -Dflavor=<value> -Dbare -s SETTINGS --build verify --record' \
+             again"
                 .to_string(),
         ),
     ];
@@ -643,7 +694,7 @@ fn a_failed_build_recording_names_the_sync_with_its_options() {
         );
         let shown: Vec<String> = crate::common::markers_in(&said).collect();
         assert!(
-            said.contains(&again) && shown.is_empty() && !said.contains("=true"),
+            said.contains(&again) && shown.is_empty(),
             "{args:?}: {said}"
         );
     }
@@ -729,6 +780,17 @@ fn record_started(
     home: &Path,
     log: Option<&Path>,
 ) -> (std::process::Child, [Option<Vec<u8>>; 2]) {
+    record_started_with(root, home, log, &[])
+}
+
+/// [`record_started`], with `envs` set for the sync.
+#[cfg(unix)]
+fn record_started_with(
+    root: &Path,
+    home: &Path,
+    log: Option<&Path>,
+    envs: &[(&str, &str)],
+) -> (std::process::Child, [Option<Vec<u8>>; 2]) {
     use std::time::{Duration, Instant};
     FakeMaven::maven("mvnw", "3.9.12")
         .then(Step::Write("started".to_string(), String::new()))
@@ -739,6 +801,7 @@ fn record_started(
     let found = ["raeva.toml", "raeva.lock"].map(|name| fs::read(root.join(name)).ok());
     let mut child = raeva_command(root, home)
         .args(["sync", "--build", "test", "--record"])
+        .envs(envs.iter().copied())
         .stdout(std::process::Stdio::null())
         .stderr(match log {
             Some(log) => fs::File::create(log).unwrap().into(),
@@ -931,6 +994,49 @@ fn a_record_stopped_before_it_kept_the_recording_puts_both_files_back() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A record stopped while it waits for the guard of raeva.lock, beside a
+/// blocking task that does not end, says once that it was stopped, puts
+/// both files back and exits 130 once the runtime has waited two seconds
+/// for that task.
+#[cfg(unix)]
+#[test]
+fn a_record_stopped_beside_a_blocking_task_says_so_once() {
+    let (_server, project, home) = wrapped_project();
+    let (root, home) = (project.path(), home.path());
+    let log = root.join("stderr.log");
+    let left = [(rv_config::LEFT_BLOCKING_TEST_ENV, "120")];
+    let (mut child, found) = record_started_with(root, home, Some(&log), &left);
+    let held = rv_lock::LockfileGuard::acquire(
+        &home.join("cache"),
+        root,
+        std::time::Duration::from_secs(5),
+        || {},
+    )
+    .unwrap();
+    wait_for(&mut child, &log, "the wait for the guard", || {
+        read_log(&log).contains("Waiting for another raeva sync of this project to finish")
+    });
+    let stopped = std::time::Instant::now();
+    let code = stop(&child, 1);
+    wait_for(&mut child, &log, "the stop", || {
+        read_log(&log).contains("Interrupted.")
+    });
+    // Let go at once, so that the put-back ends well within the watcher's
+    // second.
+    drop(held);
+    let status = exited(&mut child, 1);
+    let took = stopped.elapsed();
+    let said = read_log(&log);
+    assert_eq!(status, Some(code), "{said}");
+    assert_eq!(said.matches("Interrupted.").count(), 1, "{took:?}: {said}");
+    let now = ["raeva.toml", "raeva.lock"].map(|name| fs::read(root.join(name)).ok());
+    assert!(now == found, "the files are not as found: {said}");
+    assert!(
+        took >= std::time::Duration::from_secs(2) && took < std::time::Duration::from_secs(10),
+        "{took:?}"
+    );
+}
+
 /// A record stopped before it keeps the recording, whose stderr closes once
 /// it says so, still puts both files back and exits 143 or 130, when the
 /// put-back waits long enough for the watcher to take it over.
@@ -993,6 +1099,69 @@ fn a_record_stopped_with_its_stderr_closed_still_exits() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A record stopped while another raeva holds the guard of raeva.lock for
+/// seconds puts back the raeva.lock it rewrote and the raeva.toml it
+/// edited once the guard is free, and exits 143: the signal watcher waits
+/// for the put-back as long as the stopped sync does.
+#[cfg(unix)]
+#[test]
+fn a_record_stopped_while_another_holds_the_guard_for_seconds_puts_both_files_back() {
+    use std::time::{Duration, Instant};
+    let (_server, project, home) = wrapped_project();
+    let (root, home) = (project.path(), home.path());
+    let log = root.join("stderr.log");
+    FakeMaven::maven("mvnw", "3.9.12")
+        .then(Step::Write("started".to_string(), String::new()))
+        .then(Step::Sleep(30_000))
+        .write(&root.join("mvnw"));
+    fs::write(root.join("raeva.toml"), "# mine\n").unwrap();
+    assert_success(&raeva_in(root, home, None, &["sync"]), "plain sync");
+    // A trailing blank line the sync rewrites before the build.
+    let mut lock = fs::read(root.join("raeva.lock")).unwrap();
+    lock.push(b'\n');
+    fs::write(root.join("raeva.lock"), &lock).unwrap();
+    let found = ["raeva.toml", "raeva.lock"].map(|name| fs::read(root.join(name)).ok());
+    let mut child = raeva_command(root, home)
+        .args(["sync", "--build", "test", "--record"])
+        .stdout(std::process::Stdio::null())
+        .stderr(fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    wait_for(&mut child, &log, "the build", || {
+        root.join("started").exists()
+    });
+    let during = ["raeva.toml", "raeva.lock"].map(|name| fs::read(root.join(name)).ok());
+    assert!(
+        during[0] != found[0] && during[1] != found[1],
+        "the sync left a file as found"
+    );
+    let held =
+        rv_lock::LockfileGuard::acquire(&home.join("cache"), root, Duration::from_secs(5), || {})
+            .unwrap();
+    let stopped = Instant::now();
+    let code = stop(&child, 0);
+    // Past the watcher's second and the five seconds a put-back once waited.
+    std::thread::sleep(Duration::from_secs(8));
+    let early = child.try_wait().unwrap();
+    drop(held);
+    let status = exited(&mut child, 0);
+    let said = read_log(&log);
+    assert_eq!(
+        early,
+        None,
+        "exited {:?} while the guard was held: {said}",
+        stopped.elapsed()
+    );
+    assert_eq!(status, Some(code), "{said}");
+    let now = ["raeva.toml", "raeva.lock"].map(|name| fs::read(root.join(name)).ok());
+    assert!(now == found, "the files are not as found: {said}");
+    assert_eq!(said.matches("Terminated.").count(), 1, "{said}");
+    assert!(
+        said.contains("raeva.lock is as it was before this sync"),
+        "{said}"
+    );
 }
 
 #[test]
@@ -1105,6 +1274,11 @@ fn mvn_runs_the_wrapper_offline_on_a_copy_of_the_locked_files() {
             "-Pextra",
             "-Dmaven.repo.local.tail=",
             "-Dmaven.repo.local.head=",
+            "-Daether.offline.protocols=",
+            "-Daether.offline.hosts=",
+            "-Daether.offline.repositories=",
+            "-Daether.enhancedLocalRepository.split=false",
+            "-Daether.lrm.enhanced.split=false",
         ]
     );
     let export = TempDir::new().unwrap();
@@ -1242,7 +1416,7 @@ fn mvn_refuses_a_lock_without_plugins_or_out_of_date_before_maven_starts() {
     );
     assert_status(&unlocked, 7, "raeva mvn without plugin tables");
     assert!(
-        stderr(&unlocked).contains("raeva sync -Dtoken=VALUE --build verify"),
+        stderr(&unlocked).contains("raeva sync -Dtoken=<value> --build verify"),
         "{}",
         stderr(&unlocked)
     );
@@ -1284,6 +1458,122 @@ fn mvn_refuses_a_lock_without_plugins_or_out_of_date_before_maven_starts() {
         stderr(&missing)
     );
     assert!(!root.join("mvnw.args").exists(), "Maven ran");
+}
+
+/// `raeva mvn` refuses, before Maven starts, a property that would have its
+/// offline build download, look for files elsewhere in the local
+/// repository, build another directory or load files into Maven itself,
+/// wherever raeva reads it, and names where it was set.
+#[test]
+fn mvn_refuses_a_property_that_widens_the_offline_build_before_maven_starts() {
+    let (_server, project, home) = wrapped_project();
+    let root = project.path();
+    assert_success(
+        &raeva_in(root, home.path(), None, &["sync", "--build", "test"]),
+        "sync --build",
+    );
+    let args = root.join("mvnw.args");
+    let _ = fs::remove_file(&args);
+    // A `--version` probe of the launcher writes this, not `mvnw.args`.
+    let probes = || fs::read_to_string(root.join("mvnw.version")).unwrap_or_default();
+    let probed = probes();
+    let mvn_dir = root.join(".mvn");
+    let file = |name: &str| mvn_dir.join(name);
+    let maven_config = fs::read_to_string(file("maven.config")).unwrap();
+    assert!(!file("jvm.config").exists());
+    for (define, place) in [
+        ("aether.offline.protocols=file", "these arguments"),
+        ("aether.offline.hosts=127.0.0.1", "MAVEN_ARGS"),
+        ("aether.offline.repositories=central", ".mvn/maven.config"),
+        (
+            "aether.enhancedLocalRepository.split=true",
+            ".mvn/jvm.config",
+        ),
+        ("aether.lrm.enhanced.splitRemote=true", "MAVEN_OPTS"),
+        (
+            "aether.chainedLocalRepository.ignoreTailAvailability=false",
+            "MAVEN_ARGS",
+        ),
+        ("user.dir=/elsewhere", "MAVEN_OPTS"),
+        (
+            "maven.multiModuleProjectDirectory=/elsewhere",
+            ".mvn/jvm.config",
+        ),
+        ("maven.ext.class.path=/extension.jar", "these arguments"),
+        ("maven.ext.class.path=/extension.jar", ".mvn/maven.config"),
+        ("maven.conf=/elsewhere", "JAVA_TOOL_OPTIONS"),
+        ("maven.home=/elsewhere", "these arguments"),
+    ] {
+        let option = format!("-D{define}");
+        let mut mvn = vec!["mvn", "-B", "test"];
+        match place {
+            "these arguments" => mvn.push(&option),
+            ".mvn/maven.config" => {
+                fs::write(file("maven.config"), format!("{maven_config}\n{option}\n")).unwrap()
+            }
+            ".mvn/jvm.config" => fs::write(file("jvm.config"), &option).unwrap(),
+            _ => {}
+        }
+        let refused = raeva_with(root, home.path(), None, &mvn, |command| {
+            if place.contains('_') {
+                // The test's MAVEN_OPTS names its Maven user home.
+                let set = (command.get_envs())
+                    .find(|(name, _)| *name == place)
+                    .and_then(|(_, value)| value.map(|value| value.to_string_lossy().into_owned()));
+                let value = set.map_or(option.clone(), |set| format!("{set} {option}"));
+                command.env(place, value);
+            }
+        });
+        assert_status(&refused, 2, &option);
+        let name = &option[..option.find('=').unwrap()];
+        let said = stderr(&refused);
+        let named = match place {
+            "these arguments" => format!("these arguments: {name} "),
+            _ => format!("{name} in {place}, which "),
+        };
+        assert!(said.contains(&named), "{option} in {place}: {said}");
+        assert!(!args.exists(), "Maven ran with {option} in {place}");
+        assert_eq!(
+            probes(),
+            probed,
+            "the launcher ran with {option} in {place}"
+        );
+        fs::write(file("maven.config"), &maven_config).unwrap();
+        let _ = fs::remove_file(file("jvm.config"));
+    }
+    // One that an argument file MAVEN_OPTS names holds is named by the file.
+    let argument_file = root.join("jvm-args.txt");
+    fs::write(&argument_file, "-Daether.offline.hosts=127.0.0.1\n").unwrap();
+    let refused = raeva_with(root, home.path(), None, &["mvn", "-B", "test"], |command| {
+        let set = (command.get_envs())
+            .find(|(name, _)| *name == "MAVEN_OPTS")
+            .and_then(|(_, value)| value.map(|value| value.to_string_lossy().into_owned()));
+        let file = format!("@{}", argument_file.display());
+        command.env(
+            "MAVEN_OPTS",
+            set.map_or(file.clone(), |set| format!("{set} {file}")),
+        );
+    });
+    assert_status(&refused, 2, "an argument file of MAVEN_OPTS");
+    let said = stderr(&refused);
+    assert!(
+        said.contains(&format!(
+            "-Daether.offline.hosts in MAVEN_OPTS's argument file {}, which ",
+            argument_file.display()
+        )),
+        "{said}"
+    );
+    assert!(
+        !args.exists(),
+        "Maven ran with an argument file of MAVEN_OPTS"
+    );
+    // The local repository of .mvn/maven.config is the one raeva sets.
+    let elsewhere = format!("{maven_config}\n-Dmaven.repo.local=/elsewhere\n");
+    fs::write(file("maven.config"), elsewhere).unwrap();
+    assert_success(
+        &raeva_in(root, home.path(), None, &["mvn", "-B", "test"]),
+        "raeva mvn with a local repository in .mvn/maven.config",
+    );
 }
 
 /// `raeva mvn` tells a project without raeva.lock, with or without
@@ -1360,6 +1650,31 @@ fn mvn_without_the_network_runs_the_lock_and_refuses_a_changed_pom() {
         &raeva_in(root, home.path(), None, &["mvn", "test"]),
         "raeva mvn without the repository",
     );
+    // Maven got every file the lock pins.
+    let export = TempDir::new().unwrap();
+    let m2 = export.path().join("m2");
+    assert_success(
+        &raeva_in(
+            root,
+            home.path(),
+            None,
+            &["--offline", "export-m2", "--m2-path", m2.to_str().unwrap()],
+        ),
+        "export-m2",
+    );
+    let exported: Vec<String> = tree(&m2)
+        .keys()
+        .map(|path| {
+            let parts: Vec<_> = path.strip_prefix(&m2).unwrap().iter().collect();
+            format!("./{}", parts.join("/".as_ref()).display())
+        })
+        .collect();
+    let files = fs::read_to_string(root.join("mvnw.files")).unwrap();
+    assert_eq!(files.lines().collect::<Vec<_>>(), exported);
+    assert!(
+        exported.contains(&"./t/demo-maven-plugin/1/demo-maven-plugin-1.jar".to_string()),
+        "{exported:?}"
+    );
     fs::remove_file(root.join("mvnw.args")).unwrap();
     let pom = fs::read_to_string(root.join("pom.xml")).unwrap();
     fs::write(
@@ -1421,7 +1736,11 @@ fn mvn_names_the_profiles_and_properties_it_was_given_in_its_hint() {
     let said = stderr(&stale);
     assert_eq!(
         suggestions(&said),
-        ["Run 'raeva sync -Pextra -Dsecret=VALUE' and commit raeva.lock"],
+        [
+            "Run 'raeva sync -Pextra -Dsecret=<value>' and commit raeva.lock",
+            "Write the value this run gave -Dsecret in place of <value>: raeva prints a -D \
+             value only when it is true or false, as any other may be a secret",
+        ],
         "{said}"
     );
     assert!(!root.join("mvnw.args").exists(), "Maven ran");
@@ -1974,10 +2293,33 @@ fn suggestions(said: &str) -> Vec<&str> {
 const PLAIN_SYNC: Option<&str> = Some("Run 'raeva sync' and commit raeva.lock");
 const BUILD_SYNC: Option<&str> =
     Some("Run 'raeva sync --build test' and commit raeva.toml and raeva.lock");
+const INPUTS_MATCH: &str = "Run 'raeva sync' and commit raeva.lock: its inputs are unchanged, so \
+                            it writes what resolving again gives and keeps what each version \
+                            range, LATEST, RELEASE and SNAPSHOT chose where those choices still \
+                            resolve; 'raeva sync --update' moves them. Read 'git diff raeva.lock' \
+                            first";
+/// The first hint where plugin tables read `-Dext.version`, which this run
+/// passes none of: `command`, this run's with it, and where `.mvn/maven.config`
+/// does not set it, that file.
+fn pass_the_same(command: &str, config: bool) -> String {
+    let first = format!(
+        "If raeva.lock was written with -Dext.version, run '{command}' with the value it was \
+         written with, which raeva.lock does not record"
+    );
+    match config {
+        true => format!(
+            "{first}; an option the build always needs can go in .mvn/maven.config, where \
+             Maven and raeva both read it"
+        ),
+        false => first,
+    }
+}
 
 /// `raeva mvn` gives one hint for a stale lock: a plain sync where the lock
 /// locks the plugins for the Maven that runs, `raeva sync --build` where it
 /// does not, and none of its own where the refusal says what to do itself.
+/// Plugin tables of other inputs, which read a `-D` this run does not pass,
+/// first get the hint to pass the same options.
 #[test]
 fn mvn_advises_one_sync_for_a_stale_lock() {
     let refusals = [
@@ -2071,7 +2413,7 @@ fn mvn_advises_one_sync_for_a_stale_lock() {
                 let edited = format!("{}-edited{}", &lock[..id], &lock[id..]);
                 fs::write(root.join("raeva.lock"), edited).unwrap();
             },
-            hint: None,
+            hint: Some(INPUTS_MATCH),
         },
     ];
     for refusal in refusals {
@@ -2084,7 +2426,17 @@ fn mvn_advises_one_sync_for_a_stale_lock() {
         let said = stderr(&mvn);
         assert_eq!(mvn.status.code(), Some(7), "{}: {said}", refusal.kind);
         match refusal.hint {
-            Some(hint) => assert_eq!(suggestions(&said), [hint], "{}: {said}", refusal.kind),
+            Some(hint) => {
+                let mut shown = suggestions(&said);
+                if refusal.kind == "other [plugins] goals" {
+                    assert_eq!(
+                        shown.remove(0),
+                        pass_the_same("raeva mvn -Dext.version=<value> test", false),
+                        "{said}"
+                    );
+                }
+                assert_eq!(shown, [hint], "{}: {said}", refusal.kind)
+            }
             None => assert!(
                 !said.contains("raeva sync --build test")
                     && !said.contains("Run 'raeva sync' and commit"),
@@ -2093,6 +2445,13 @@ fn mvn_advises_one_sync_for_a_stale_lock() {
             ),
         }
         assert!(!root.join("mvnw.args").exists(), "Maven ran");
+        if refusal.hint == Some(INPUTS_MATCH) {
+            let sync = raeva_in(root, home.path(), None, &["sync"]);
+            assert_success(&sync, refusal.kind);
+            let mvn = raeva_in(root, home.path(), None, &["mvn", "test"]);
+            assert_success(&mvn, refusal.kind);
+            assert!(root.join("mvnw.args").exists(), "{}", stderr(&mvn));
+        }
     }
 }
 
@@ -2178,6 +2537,28 @@ fn sync_build_asks_a_wrapper_raeva_cannot_read() {
     assert!(toml.contains("maven = \"3.9.12\""), "{toml}");
 }
 
+/// In a directory without a pom.xml, sync --build names the project file
+/// it lacks, not the Maven it would lock: a wrapper written there to fix
+/// the Maven leaves the project still missing.
+#[test]
+fn sync_build_without_a_project_names_the_project_file_not_the_maven() {
+    let empty = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    fake_launcher(&empty.path().join("mvnw"), "3.8.8", "mvnw");
+    let sync = raeva_in(
+        empty.path(),
+        home.path(),
+        None,
+        &["sync", "--build", "test"],
+    );
+    assert_status(&sync, 3, "sync --build without a pom.xml");
+    let text = stderr(&sync);
+    assert!(text.contains("project file not found: "), "{text}");
+    assert!(!text.contains("Maven 3.8.8"), "{text}");
+    assert!(!text.contains("wrapper:wrapper"), "{text}");
+    assert!(!empty.path().join("mvnw.args").exists(), "the launcher ran");
+}
+
 /// A Maven raeva does not lock builds for is refused before raeva.toml is
 /// written, with what changes that.
 #[test]
@@ -2190,20 +2571,92 @@ fn sync_build_refuses_a_maven_older_than_3_9() {
     let sync = raeva_in(root, home.path(), None, &["sync", "--build", "test"]);
     assert_status(&sync, 3, "sync --build with Maven 3.8.8");
     let text = stderr(&sync);
-    assert!(text.contains("runs Maven 3.8.8 from "), "{text}");
-    assert!(
-        text.contains("it locks the builds of Maven 3.9.x and 3.10.x releases"),
-        "{text}"
-    );
     assert!(
         text.contains(&format!(
-            "have {} run one of them (for the Maven Wrapper, the version distributionUrl names",
+            "error: {} (the Maven Wrapper in the project) runs Maven 3.8.8 from ",
             shown("./mvnw")
         )),
         "{text}"
     );
+    assert!(
+        text.contains("it locks the builds of Maven 3.9.x and 3.10.x releases"),
+        "{text}"
+    );
+    assert!(!text.contains("raeva.toml"), "{text}");
+    let fix = |launcher: &str| {
+        format!(
+            "- Run '{} wrapper:wrapper -Dmaven=3.9.16', which writes a Maven Wrapper that runs \
+             Maven 3.9.16 into the project, then run this again",
+            shown(launcher)
+        )
+    };
+    assert!(text.contains(&fix("./mvnw")), "{text}");
     assert!(!root.join("raeva.toml").exists());
     assert!(!root.join("raeva.lock").exists());
+    // Given -C from another directory, the command runs the wrapper in the
+    // project, as pasted there.
+    #[cfg(unix)]
+    {
+        let parent = root.parent().unwrap();
+        let name = root.file_name().unwrap().to_str().unwrap();
+        let typed = (crate::common::raeva_typed(home.path()).current_dir(parent))
+            .args(["-C", name, "sync", "--build", "test"])
+            .output()
+            .unwrap();
+        assert_status(&typed, 3, "sync --build with -C");
+        let command = format!("(cd {name} && ./mvnw wrapper:wrapper -Dmaven=3.9.16)");
+        let text = stderr(&typed);
+        assert!(
+            text.contains(&format!("- Run '{command}', which writes")),
+            "{text}"
+        );
+        let pasted = (Command::new("sh")
+            .current_dir(parent)
+            .args(["-c", &command]))
+        .output()
+        .unwrap();
+        assert_success(&pasted, &command);
+        let args = fs::read_to_string(root.join("mvnw.args")).unwrap();
+        assert!(args.contains("wrapper:wrapper"), "{args}");
+        fs::remove_file(root.join("mvnw.args")).unwrap();
+    }
+    // A wrapper without the execute bit runs through sh, and so does the
+    // command the hint gives.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(root.join("mvnw"), fs::Permissions::from_mode(0o644)).unwrap();
+        let text = stderr(&raeva_in(
+            root,
+            home.path(),
+            None,
+            &["sync", "--build", "test"],
+        ));
+        assert!(text.contains(&fix("sh ./mvnw")), "{text}");
+        fs::set_permissions(root.join("mvnw"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Nor with mvn on PATH, where the same command adds the wrapper.
+    fs::remove_file(mvnw(root)).unwrap();
+    let bin = TempDir::new().unwrap();
+    fake_launcher(&bin.path().join("mvn"), "3.8.7", "mvn");
+    let sync = raeva_in(
+        root,
+        home.path(),
+        Some(bin.path()),
+        &["sync", "--build", "test"],
+    );
+    assert_status(&sync, 3, "sync --build with Maven 3.8.7 on PATH");
+    let text = stderr(&sync);
+    assert!(
+        text.contains(&format!(
+            "error: {} (mvn on PATH, as the project has no Maven Wrapper) runs Maven 3.8.7 from ",
+            shown("mvn")
+        )),
+        "{text}"
+    );
+    assert!(text.contains(&fix("mvn")), "{text}");
+    assert!(!root.join("raeva.toml").exists());
 
     // Nor does it lock the build of Maven 3.9.0.
     fake_launcher(&root.join("mvnw"), "3.9.0", "mvnw");
@@ -2214,6 +2667,7 @@ fn sync_build_refuses_a_maven_older_than_3_9() {
         text.contains("Maven 3.9.1 is the first release whose build raeva locks"),
         "{text}"
     );
+    assert!(text.contains(&fix("./mvnw")), "{text}");
     assert!(!root.join("raeva.toml").exists());
 }
 
@@ -2284,7 +2738,8 @@ fn lock_diff_shows_a_changed_maven_release_and_no_check_rule_fires() {
 /// A wrapper whose `--version` fails, as offline before it has downloaded
 /// its Maven, stops `raeva mvn` before Maven starts, with the last lines it
 /// printed, without a URL's credentials or the Wrapper's password; one
-/// that printed nothing gets the advice to run it by hand. So does `mvn`
+/// that printed nothing gets the advice to run it by hand. Only output of
+/// a failed download says that the wrapper needs the network. So does `mvn`
 /// on PATH.
 #[test]
 fn mvn_shows_what_a_failed_version_of_the_launcher_printed() {
@@ -2303,7 +2758,9 @@ fn mvn_shows_what_a_failed_version_of_the_launcher_printed() {
     let failing = |out: &str, err: &str| {
         FakeMaven::reply(out, err, 1).write(&root.join("mvnw"));
         let failed = raeva_with(root, home.path(), None, &["mvn", "test"], |command| {
-            command.env("MVNW_PASSWORD", "wrapper-pass");
+            command
+                .env("MVNW_PASSWORD", "wrapper-pass")
+                .env("REVIEW_PROBE", "review-marker-741");
         });
         assert_status(&failed, 3, "raeva mvn with a failing wrapper");
         stderr(&failed)
@@ -2316,8 +2773,9 @@ fn mvn_shows_what_a_failed_version_of_the_launcher_printed() {
     assert!(
         text.contains(&format!(
             "cannot tell which Maven {wrapper} (the Maven Wrapper in the project) runs: \
-             {exited}; {network}. {wrapper} printed:\n  | Downloading \
-             https://repo.example/maven.zip\n  | fetch failed: HTTP 429 for user ***\n"
+             {exited}; {network}. The first of the 2 lines {wrapper} printed (run '{wrapper} \
+             --version' in the project to see them all):\n  | fetch failed: HTTP 429 for user \
+             ***\n"
         )),
         "{text}"
     );
@@ -2325,7 +2783,6 @@ fn mvn_shows_what_a_failed_version_of_the_launcher_printed() {
         !text.contains("hidden") && !text.contains("wrapper-pass"),
         "{text}"
     );
-    assert!(!text.contains("--version' in the project"), "{text}");
 
     let long: String = (1..=100)
         .map(|n| format!("{n:03} {}\n", "x".repeat(500)))
@@ -2333,12 +2790,42 @@ fn mvn_shows_what_a_failed_version_of_the_launcher_printed() {
     let text = failing("", &long);
     assert!(
         text.contains(&format!(
-            "The last 8 of the 100 lines {wrapper} printed:\n  | 093 "
+            "The first of the 100 lines {wrapper} printed (run '{wrapper} --version' in the \
+             project to see them all):\n  | 001 "
         )),
         "{text}"
     );
+    assert!(!text.contains("002 x") && !text.contains("100 x"), "{text}");
+    assert!(!text.contains(network), "{text}");
+
+    // A value of the environment the launcher repeats.
+    let text = failing("", "build.label=review-marker-741\n");
     assert!(
-        text.contains("  | 100 x") && !text.contains("092 x"),
+        text.contains(&format!("{wrapper} printed:\n  | build.label=***\n")),
+        "{text}"
+    );
+
+    // The Maven Wrapper 3.3 script, offline.
+    let text = failing(
+        "",
+        "curl: (6) Could not resolve host: repo.maven.apache.org\n\
+         curl: Failed to fetch https://repo.maven.apache.org/maven2/maven.zip\n",
+    );
+    assert!(text.contains(&format!("{exited}; {network}. ")), "{text}");
+
+    // A JVM option of .mvn/jvm.config this JDK does not know.
+    let text = failing(
+        "",
+        "Unrecognized option: --sun-misc-unsafe-memory-access=allow\n\
+         Error: Could not create the Java Virtual Machine.\n",
+    );
+    assert!(
+        text.contains(&format!(
+            "cannot tell which Maven {wrapper} (the Maven Wrapper in the project) runs: \
+             {exited}. The first of the 2 lines {wrapper} printed (run '{wrapper} --version' in \
+             the project to see them all):\n  | Unrecognized option: \
+             --sun-misc-unsafe-memory-access=allow\n"
+        )),
         "{text}"
     );
 
@@ -2346,7 +2833,7 @@ fn mvn_shows_what_a_failed_version_of_the_launcher_printed() {
     assert!(
         text.contains(&format!(
             "cannot tell which Maven {wrapper} (the Maven Wrapper in the project) runs: \
-             {exited}; run '{wrapper} --version' in the project to see why; {network}"
+             {exited}; run '{wrapper} --version' in the project to see why\n"
         )),
         "{text}"
     );
@@ -2363,17 +2850,77 @@ fn mvn_shows_what_a_failed_version_of_the_launcher_printed() {
     let bin = TempDir::new().unwrap();
     FakeMaven::reply("", "Error: JAVA_HOME is not defined correctly.\n", 1)
         .write(&bin.path().join("mvn"));
-    let path = raeva_in(root, home.path(), Some(bin.path()), &["mvn", "test"]);
+    // A JAVA_HOME without a JDK, as the launcher's text says, which raeva
+    // names under it.
+    let path = raeva_with(
+        root,
+        home.path(),
+        Some(bin.path()),
+        &["mvn", "test"],
+        |command| {
+            command.env("JAVA_HOME", bin.path());
+        },
+    );
     assert_status(&path, 3, "raeva mvn with a failing mvn");
     let mvn = shown("mvn");
     assert!(
         stderr(&path).contains(&format!(
             "cannot tell which Maven {mvn} (mvn on PATH, as the project has no Maven Wrapper) \
-             runs: {exited}. {mvn} printed:\n  | Error: JAVA_HOME is not defined correctly."
+             runs: {exited}. {mvn} printed:\n  | Error: JAVA_HOME is not defined correctly.\n\
+             raeva looks for the JDK as the launcher does, in JAVA_HOME, else from java on \
+             PATH: JAVA_HOME is {}, where it finds no JDK with a release file\n",
+            bin.path().display()
         )),
         "{}",
         stderr(&path)
     );
+
+    // A launcher raeva.toml names by a path with a space, in the command
+    // to run as the shell reads it.
+    if cfg!(unix) {
+        fs::create_dir_all(root.join("build tools")).unwrap();
+        FakeMaven::reply("", "", 1).write(&root.join("build tools/mvn"));
+        let toml = fs::read_to_string(root.join("raeva.toml")).unwrap();
+        let toml = toml.replacen("[plugins]\n", "[plugins]\nmvn = \"./build tools/mvn\"\n", 1);
+        fs::write(root.join("raeva.toml"), toml).unwrap();
+        let named = raeva_in(root, home.path(), None, &["mvn", "test"]);
+        assert_status(&named, 3, "raeva mvn with a failing named launcher");
+        assert!(
+            stderr(&named).contains("run ''./build tools/mvn' --version' in the project"),
+            "{}",
+            stderr(&named)
+        );
+    }
+}
+
+/// raeva mvn on an empty store, as the one step of a CI job, says how many
+/// files it fetches before it fetches what raeva.lock pins, and when it is
+/// done, without a terminal; with the files in the store it says neither.
+#[test]
+fn mvn_says_what_it_fetches_before_maven_starts() {
+    let (_server, project, home) = wrapped_project();
+    let root = project.path();
+    assert_success(
+        &raeva_in(root, home.path(), None, &["sync", "--build", "test"]),
+        "sync --build",
+    );
+    fs::remove_dir_all(home.path().join("store")).unwrap();
+    let mvn = raeva_in(root, home.path(), None, &["mvn", "test"]);
+    assert_success(&mvn, "raeva mvn on an empty store");
+    let text = stderr(&mvn);
+    let at = |line: &str| text.find(line).unwrap_or_else(|| panic!("{line}: {text}"));
+    let fetching = at("Fetching ");
+    assert!(
+        text[fetching..].contains(" files raeva.lock pins, which the store lacks...\n"),
+        "{text}"
+    );
+    assert!(
+        fetching < at("Fetched them in ") && at("Fetched them in ") < at("Running "),
+        "{text}"
+    );
+    let again = raeva_in(root, home.path(), None, &["mvn", "test"]);
+    assert_success(&again, "raeva mvn on a full store");
+    assert!(!stderr(&again).contains("Fetching "), "{}", stderr(&again));
 }
 
 /// Under -q, as from `.mvn/maven.config`, `--version` prints the version
@@ -2399,6 +2946,137 @@ fn sync_build_names_a_quiet_version_output() {
         "{}",
         stderr(&sync)
     );
+}
+
+/// A license header at the top of raeva.toml stays there when sync --build
+/// writes the file again, and a build that Apache RAT failed ends with a
+/// hint that RAT checks raeva.toml too, where one that another goal failed
+/// does not.
+#[test]
+fn mvn_says_that_apache_rat_checks_raeva_toml_after_a_failed_build() {
+    let (_server, project, home) = wrapped_project();
+    let root = project.path();
+    replace_in(
+        &root.join("pom.xml"),
+        "</plugin></plugins>",
+        "</plugin><plugin><groupId>org.apache.rat</groupId>\
+         <artifactId>apache-rat-plugin</artifactId><version>0.16</version><executions>\
+         <execution><phase>validate</phase><goals><goal>check</goal></goals></execution>\
+         </executions></plugin></plugins>",
+    );
+    assert_success(
+        &raeva_in(root, home.path(), None, &["sync", "--build", "test"]),
+        "sync --build",
+    );
+    let lock = fs::read_to_string(root.join("raeva.lock")).unwrap();
+    assert!(
+        lock.contains("org.apache.rat:apache-rat-plugin:0.16"),
+        "{lock}"
+    );
+    // Another Maven release rewrites [lock] maven below the header.
+    let header = "# Licensed to the Apache Software Foundation (ASF) under one\n\
+                  # or more contributor license agreements.\n";
+    let settings = root.join("raeva.toml");
+    let toml = fs::read_to_string(&settings).unwrap();
+    fs::write(&settings, format!("{header}{toml}")).unwrap();
+    fake_launcher(&root.join("mvnw"), "3.9.16", "mvnw");
+    assert_success(
+        &raeva_in(root, home.path(), None, &["sync", "--build", "test"]),
+        "sync --build with Maven 3.9.16",
+    );
+    let toml = fs::read_to_string(&settings).unwrap();
+    assert!(
+        toml.starts_with(header) && toml.contains("maven = \"3.9.16\""),
+        "{toml}"
+    );
+
+    let hint = "Apache RAT checks raeva.toml too: add the project's license header to the top \
+                of raeva.toml as # comments, or exclude raeva.toml in the RAT configuration";
+    // As Maven ends a build that a goal failed.
+    let failing = |goal: &str| {
+        FakeMaven::maven("mvnw", "3.9.16")
+            .then(Step::Stdout(format!(
+                "[ERROR] Failed to execute goal {goal} (default) on project app: failed\n"
+            )))
+            .then(Step::Exit(1))
+            .write(&root.join("mvnw"));
+        raeva_in(root, home.path(), None, &["mvn", "test"])
+    };
+    let rat = failing("org.apache.rat:apache-rat-plugin:0.16:check");
+    assert_status(&rat, 1, "raeva mvn with a failing RAT check");
+    assert!(stderr(&rat).contains(hint), "{}", stderr(&rat));
+    let compile = failing("org.apache.maven.plugins:maven-compiler-plugin:3.13.0:compile");
+    assert_status(&compile, 1, "raeva mvn with a failing compile");
+    assert!(
+        !stderr(&compile).contains("Apache RAT"),
+        "{}",
+        stderr(&compile)
+    );
+    fake_launcher(&root.join("mvnw"), "3.9.16", "mvnw");
+    let passed = raeva_in(root, home.path(), None, &["mvn", "test"]);
+    assert_success(&passed, "raeva mvn with a passing build");
+    assert!(
+        !stderr(&passed).contains("Apache RAT"),
+        "{}",
+        stderr(&passed)
+    );
+}
+
+/// A lock of an older schema refused by `raeva mvn` gets the plain sync
+/// `--frozen` names where raeva.toml names the Maven release and lists the
+/// build's goals, as that sync writes the plugin tables again, and the sync
+/// that writes them into raeva.toml where it does not; Maven does not run.
+#[test]
+fn mvn_names_the_sync_that_regenerates_a_lock_of_an_older_schema() {
+    // A plain sync that cannot read the lock's record of the Maven release
+    // reads the release's data from its jars.
+    let server = StubServer::start(|request| {
+        let path = request.path.trim_start_matches('/');
+        let jar = path.strip_suffix(".sha256").unwrap_or(path);
+        match crate::maven_releases::maven_release_jar(jar) {
+            Some(_) => crate::common::serve_sha256(path, crate::maven_releases::maven_release_jar),
+            None => serve(request, None, |_| (JAR, true), |_| false),
+        }
+    });
+    let (project, home) = plugin_project(&format!("http://{}/", server.addr()));
+    let root = project.path();
+    fake_launcher(&root.join("mvnw"), "3.9.12", "mvnw");
+    assert_success(
+        &raeva_in(root, home.path(), None, &["sync", "--build", "test"]),
+        "sync --build",
+    );
+    let lock_path = root.join("raeva.lock");
+    let written = fs::read_to_string(&lock_path).unwrap();
+    let current = format!("schema_version = {}\n", rv_lock::LOCKFILE_SCHEMA_VERSION);
+    let old = written.replace(&current, "schema_version = 11\n");
+    fs::write(&lock_path, &old).unwrap();
+    for (args, hint) in [
+        (
+            &["mvn", "test"][..],
+            "Keep the old lock for rollback. Run 'raeva sync' to regenerate it, read 'git diff raeva.lock', commit raeva.lock, \
+             then run 'raeva mvn test' again",
+        ),
+        (
+            &["mvn", "t:demo-maven-plugin:1:run"],
+            "Keep the old lock for rollback. Run 'raeva sync --build t:demo-maven-plugin:1:run' to regenerate it, read 'git \
+             diff raeva.lock', commit raeva.toml and raeva.lock, then run 'raeva mvn \
+             t:demo-maven-plugin:1:run' again",
+        ),
+    ] {
+        let mvn = raeva_in(root, home.path(), None, args);
+        assert_status(&mvn, 3, &format!("{args:?} with a lock of schema 11"));
+        let text = stderr(&mvn);
+        assert_eq!(suggestions(&text), [hint], "{text}");
+        assert!(!text.contains("Running"), "Maven ran: {text}");
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), old);
+    }
+    assert_success(&raeva_in(root, home.path(), None, &["sync"]), "sync");
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), written);
+    assert_success(
+        &raeva_in(root, home.path(), None, &["mvn", "test"]),
+        "raeva mvn test",
+    );
+    assert!(root.join("mvnw.args").exists(), "Maven did not run");
 }
 
 /// Under `--json` Maven's output goes to stderr, and stdout holds the
@@ -2434,8 +3112,60 @@ fn mvn_json_keeps_stdout_for_the_envelope() {
     assert!(!stderr(&own).contains("/x"), "{}", stderr(&own));
 }
 
-/// SIGTERM reaches Maven through raeva, which waits for it and then removes
-/// the run's repository.
+/// A raeva that runs a hanging Maven, in the process group of a `sleep`
+/// that is never waited for, so that the group's ID stays this test's own.
+/// Dropping this kills the whole group, so a test leaves no Maven behind,
+/// also where raeva exited without ending it.
+#[cfg(unix)]
+struct Grouped {
+    leader: std::process::Child,
+    child: std::process::Child,
+}
+
+#[cfg(unix)]
+impl Grouped {
+    fn spawn(command: &mut Command) -> Self {
+        use std::os::unix::process::CommandExt;
+        let leader = (Command::new("sleep").arg("3600").process_group(0))
+            .spawn()
+            .unwrap();
+        let child = (command.process_group(leader.id() as i32))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        Self { leader, child }
+    }
+
+    fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// raeva's exit status, or a panic when it has not exited by `deadline`.
+    fn wait_by(&mut self, deadline: std::time::Instant, what: &str) -> std::process::ExitStatus {
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Grouped {
+    fn drop(&mut self) {
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", self.leader.id())])
+            .status();
+        let _ = self.child.wait();
+        let _ = self.leader.wait();
+    }
+}
+
+/// SIGTERM and SIGHUP reach Maven through raeva, which waits for it and
+/// then removes the run's repository.
 #[cfg(unix)]
 #[test]
 fn mvn_passes_sigterm_on_and_removes_the_repository() {
@@ -2445,41 +3175,33 @@ fn mvn_passes_sigterm_on_and_removes_the_repository() {
         &raeva_in(root, home.path(), None, &["sync", "--build", "test"]),
         "sync --build",
     );
-    let mut child = raeva_command(root, home.path())
-        .args(["mvn", "test"])
-        .env("HANG", "1")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let files = root.join("mvnw.files");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while !files.exists() {
-        assert!(std::time::Instant::now() < deadline, "Maven did not start");
-        std::thread::sleep(std::time::Duration::from_millis(50));
+    for (signal, code, got) in [("-TERM", 143, "mvnw.term"), ("-HUP", 129, "mvnw.hup")] {
+        let files = root.join("mvnw.files");
+        let _ = fs::remove_file(&files);
+        let mut child = Grouped::spawn(
+            raeva_command(root, home.path())
+                .args(["mvn", "test"])
+                .env("HANG", "1"),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !files.exists() {
+            assert!(std::time::Instant::now() < deadline, "Maven did not start");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let killed = Command::new("kill")
+            .args([signal, &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(killed.success());
+        let status = child.wait_by(deadline, &format!("raeva did not exit after {signal}"));
+        assert_eq!(status.code(), Some(code), "{signal}");
+        assert!(root.join(got).exists(), "Maven got no {signal}");
+        let repo = PathBuf::from(fs::read_to_string(root.join("mvnw.repo")).unwrap().trim());
+        assert!(
+            !repo.parent().unwrap().exists(),
+            "{signal}: the run's repository is left behind"
+        );
     }
-    let killed = Command::new("kill")
-        .args(["-TERM", &child.id().to_string()])
-        .status()
-        .unwrap();
-    assert!(killed.success());
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if std::time::Instant::now() > deadline {
-            let _ = child.kill();
-            panic!("raeva did not exit after SIGTERM");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    };
-    assert_eq!(status.code(), Some(143));
-    assert!(root.join("mvnw.term").exists(), "Maven got no SIGTERM");
-    let repo = PathBuf::from(fs::read_to_string(root.join("mvnw.repo")).unwrap().trim());
-    assert!(
-        !repo.parent().unwrap().exists(),
-        "the run's repository is left behind"
-    );
 }
 
 /// A run's directory that a killed raeva left, which no process owns any
@@ -2572,13 +3294,11 @@ fn mvn_leaves_the_directory_of_a_running_maven() {
     let files = root.join("mvnw.files");
     let hanging = || {
         let _ = fs::remove_file(&files);
-        let child = raeva_command(root, home.path())
-            .args(["mvn", "test"])
-            .env("HANG", "1")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        let child = Grouped::spawn(
+            raeva_command(root, home.path())
+                .args(["mvn", "test"])
+                .env("HANG", "1"),
+        );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !files.exists() {
             assert!(std::time::Instant::now() < deadline, "Maven did not start");
@@ -2587,36 +3307,20 @@ fn mvn_leaves_the_directory_of_a_running_maven() {
         let repo = PathBuf::from(fs::read_to_string(root.join("mvnw.repo")).unwrap().trim());
         (child, repo.parent().unwrap().to_path_buf())
     };
-    let signal = |child: &mut std::process::Child, signal: &str| {
+    let signal = |child: &mut Grouped, signal: &str| {
         let sent = Command::new("kill")
             .args([signal, &child.id().to_string()])
             .status()
             .unwrap();
         assert!(sent.success());
-        child.wait().unwrap()
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        child.wait_by(deadline, &format!("raeva did not exit after {signal}"))
     };
     let beside = |what: &str| {
         assert_success(&raeva_in(root, home.path(), None, &["mvn", "test"]), what);
     };
 
-    /// A hanging Maven, stopped by the run's random name, which no other
-    /// process's arguments hold.
-    struct Hanging(String);
-    impl Hanging {
-        fn stop(&self) -> bool {
-            (Command::new("pkill")
-                .args(["-KILL", "-f", &self.0])
-                .status())
-            .is_ok_and(|status| status.success())
-        }
-    }
-    impl Drop for Hanging {
-        fn drop(&mut self) {
-            self.stop();
-        }
-    }
     let (mut running, dir) = hanging();
-    let _running = Hanging(dir.file_name().unwrap().to_str().unwrap().to_string());
     beside("raeva mvn beside another");
     assert!(
         dir.join("repository").is_dir(),
@@ -2631,13 +3335,18 @@ fn mvn_leaves_the_directory_of_a_running_maven() {
     // Killed past its cleanup: its Maven goes on, holding the directory.
     let (mut killed, orphaned) = hanging();
     signal(&mut killed, "-KILL");
-    let orphan = Hanging(orphaned.file_name().unwrap().to_str().unwrap().to_string());
     beside("raeva mvn beside an orphaned Maven");
     assert!(
         orphaned.join("repository").is_dir(),
         "a running Maven's directory is gone"
     );
-    assert!(orphan.stop(), "no orphaned Maven");
+    // The run's random name is in no other process's arguments.
+    let name = orphaned.file_name().unwrap().to_str().unwrap();
+    let stopped = Command::new("pkill")
+        .args(["-KILL", "-f", name])
+        .status()
+        .unwrap();
+    assert!(stopped.success(), "no orphaned Maven");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         beside("raeva mvn after the orphaned Maven");
@@ -2933,6 +3642,142 @@ fn record_runs_the_named_build_once_in_a_clean_copy_and_mvn_replays_it() {
         "sync --record again",
     );
     assert_eq!(runs().len(), 2, "--record did not run the build again");
+}
+
+/// A recording is the section's of the JDK the build ran on, which an
+/// export of another JDK's section does not hold: `raeva mvn` there refuses
+/// the lock and names the sync that records it, and recording there keeps
+/// the first JDK's.
+#[test]
+fn each_jdk_section_holds_its_own_recording() {
+    let (_server, project, home) = wrapped_project();
+    let root = project.path();
+    fs::write(root.join("raeva.toml"), "[lock]\njdks = [\"17\", \"21\"]\n").unwrap();
+    let failure = tool_failure(home.path());
+    let run = |jdk: &str, args: &[&str]| {
+        raeva_with(root, home.path(), None, args, |command| {
+            command.env("TOOL", &failure).env("JAVA_VERSION", jdk);
+        })
+    };
+    let record = ["sync", "--build", "package", "--record"];
+    assert_success(&run("21", &record), "record on JDK 21");
+    assert_success(&run("21", &["mvn", "package"]), "mvn on JDK 21");
+    let other = run("17", &["mvn", "package"]);
+    assert_status(&other, 7, "mvn on JDK 17 without its recording");
+    let missing = "(JDK 17) of the build [plugins] record and mvn in raeva.toml name, so Maven \
+                   would miss offline";
+    assert!(
+        stderr(&other).contains(missing)
+            && stderr(&other).contains("raeva sync")
+            && !stdout(&other).contains("t:tool:jar:1"),
+        "{}{}",
+        stdout(&other),
+        stderr(&other)
+    );
+    // The section is that of the JDK the launcher runs Maven on.
+    let launcher = |java: Option<&str>| {
+        let maven = FakeMaven::maven("mvnw", "3.9.12");
+        let maven = match java {
+            Some(java) => maven.on_java(java),
+            None => maven,
+        };
+        maven.write(&root.join("mvnw"));
+    };
+    launcher(Some("17.0.2"));
+    let launched = run("21", &["mvn", "package"]);
+    assert_status(
+        &launched,
+        7,
+        "mvn with Maven on JDK 17 without its recording",
+    );
+    assert!(stderr(&launched).contains(missing), "{}", stderr(&launched));
+    launcher(Some("21.0.2"));
+    let recorded = run("17", &["mvn", "package"]);
+    assert_success(
+        &recorded,
+        "mvn with Maven on JDK 21, recorded, and raeva on 17",
+    );
+    launcher(Some("17.0.2"));
+    let elsewhere = run("21", &record);
+    assert_status(&elsewhere, 2, "record on JDK 21 with Maven on JDK 17");
+    assert!(
+        stderr(&elsewhere).contains("runs Maven on JDK 17.0.2"),
+        "{}",
+        stderr(&elsewhere)
+    );
+    launcher(None);
+    assert_success(&run("17", &record), "record on JDK 17");
+    for jdk in ["17", "21"] {
+        assert_success(&run(jdk, &["mvn", "package"]), &format!("mvn on JDK {jdk}"));
+        assert_success(
+            &run(jdk, &["sync", "--frozen"]),
+            &format!("frozen on JDK {jdk}"),
+        );
+    }
+}
+
+/// The diagnosis of a failed build reads the section the build read: a
+/// file only another JDK's section pins is one raeva.lock does not pin
+/// for this build.
+#[test]
+fn a_failed_build_is_diagnosed_from_the_section_it_read() {
+    let (_server, project, home) = wrapped_project();
+    let root = project.path();
+    let pom = fs::read_to_string(root.join("pom.xml")).unwrap();
+    let profile = "<profiles><profile><id>j21</id><activation><jdk>21</jdk></activation>\
+         <dependencies><dependency><groupId>t</groupId><artifactId>tool</artifactId>\
+         <version>1</version></dependency></dependencies></profile></profiles></project>";
+    fs::write(root.join("pom.xml"), pom.replace("</project>", profile)).unwrap();
+    fs::write(root.join("raeva.toml"), "[lock]\njdks = [\"17\", \"21\"]\n").unwrap();
+    let failure = tool_failure(home.path());
+    let run = |args: &[&str]| {
+        raeva_with(root, home.path(), None, args, |command| {
+            command.env("TOOL", &failure).env("JAVA_VERSION", "17");
+        })
+    };
+    assert_success(&run(&["sync", "--build", "package"]), "static lock");
+    let lock = fs::read_to_string(root.join("raeva.lock")).unwrap();
+    assert!(lock.contains("artifact = \"tool\""), "{lock}");
+    let missed = run(&["mvn", "package"]);
+    assert_status(&missed, 1, "mvn package on JDK 17");
+    assert!(
+        stderr(&missed).contains("raeva.lock does not pin it"),
+        "{}",
+        stderr(&missed)
+    );
+}
+
+#[test]
+fn no_build_updates_the_lock_without_invoking_the_wrapper() {
+    let (_server, project, home) = wrapped_project();
+    let root = project.path();
+    let args = ["sync", "--no-build"];
+    let settings = "[plugins]\nlock = true\n";
+    fs::write(root.join("raeva.toml"), settings).unwrap();
+    let output = raeva_in(root, home.path(), None, &args);
+    assert_success(&output, "lock configured plugins without launching Maven");
+    let lock = fs::read(root.join("raeva.lock")).unwrap();
+    assert_eq!(
+        fs::read_to_string(root.join("raeva.toml")).unwrap(),
+        settings
+    );
+
+    let recorded = format!("{settings}record = ['package']\n");
+    fs::write(root.join("raeva.toml"), &recorded).unwrap();
+    let refused = raeva_in(root, home.path(), None, &args);
+    assert_status(&refused, 2, "sync --no-build with [plugins] record");
+    assert!(
+        stderr(&refused).contains("[plugins] record"),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("raeva.toml")).unwrap(),
+        recorded
+    );
+    assert_eq!(fs::read(root.join("raeva.lock")).unwrap(), lock);
+    assert!(!root.join("mvnw.args").exists(), "Maven ran");
+    assert!(!root.join("mvnw.version").exists(), "wrapper launched");
 }
 
 /// `--record` needs `--build` and the network, and `[plugins] record`
@@ -3714,6 +4559,386 @@ fn mvn_reads_a_define_name_trimmed_as_java_trims_it() {
     );
 }
 
+/// A `-D` that changes what the plugin tables read is named as this run's
+/// in the refusal, the sync the hint names has it with `<value>` for its
+/// value, and a second hint says where a `-D` every build needs goes.
+#[test]
+fn mvn_names_the_define_that_changed_the_plugin_tables_with_its_value() {
+    let (_server, project, home) = wrapped_project();
+    let root = project.path();
+    assert_success(
+        &raeva_in(root, home.path(), None, &["sync", "--build", "test"]),
+        "sync --build",
+    );
+    let stale = raeva_in(root, home.path(), None, &["mvn", "-Dext.version=3", "test"]);
+    assert_status(&stale, 7, "raeva mvn -Dext.version=3");
+    let said = stderr(&stale);
+    assert!(
+        said.contains(
+            "were resolved from other inputs, such as other [plugins] goals in raeva.toml, \
+             other <pluginGroups> in settings.xml (this host has none), or other values of what \
+             they read from this host (user-property:ext.version), which raeva.lock names \
+             without recording their values; this run sets -Dext.version, which they read\n"
+        ),
+        "{said}"
+    );
+    assert_eq!(
+        suggestions(&said),
+        [
+            "Run 'raeva sync -Dext.version=<value>' and commit raeva.lock",
+            "A -D the build always needs can go in .mvn/maven.config, where Maven and raeva \
+             both read it",
+            "Write the value this run gave -Dext.version in place of <value>: raeva prints a \
+             -D value only when it is true or false, as any other may be a secret",
+        ],
+        "{said}"
+    );
+    assert!(!root.join("mvnw.args").exists(), "Maven ran");
+}
+
+/// The command a suggestion `said` runs: its first `Run '...'`.
+#[cfg(unix)]
+fn run_line(said: &str) -> String {
+    let line = (suggestions(said).into_iter())
+        .find_map(|hint| hint.strip_prefix("Run '").map(str::to_string))
+        .unwrap_or_else(|| panic!("no command in {said}"));
+    match line.find("' to ") {
+        Some(end) => line[..end].to_string(),
+        None => line.strip_suffix('\'').expect(&line).to_string(),
+    }
+}
+
+/// `line` pasted into `sh` in `dir`, with the environment of a test's
+/// `raeva` and that `raeva` first on `PATH`.
+#[cfg(unix)]
+fn paste(dir: &Path, home: &Path, line: &str) -> Output {
+    let typed = crate::common::raeva_typed(home);
+    let mut sh = Command::new("sh");
+    for (name, value) in typed.get_envs() {
+        match value {
+            Some(value) => sh.env(name, value),
+            None => sh.env_remove(name),
+        };
+    }
+    let bin = Path::new(env!("CARGO_BIN_EXE_raeva")).parent().unwrap();
+    sh.env("PATH", crate::common::test_path(&[bin]));
+    (sh.current_dir(dir).arg("-c").arg(line).output()).expect("run sh")
+}
+
+/// `raeva mvn` in a module directory suggests the build of that module at
+/// the reactor root, with the arguments as given but for the files a
+/// relative path names, and the command runs as pasted. Where the root has
+/// no raeva.lock, the suggested sync runs as pasted too.
+#[cfg(unix)]
+#[test]
+fn mvn_in_a_module_suggests_the_module_build_at_the_root_and_it_runs() {
+    let (_server, project, home) = wrapped_project();
+    let root = dunce::canonicalize(project.path()).unwrap();
+    let pom = fs::read_to_string(root.join("pom.xml")).unwrap();
+    fs::write(
+        root.join("pom.xml"),
+        pom.replacen(
+            "<packaging>pom</packaging>",
+            "<packaging>pom</packaging><modules><module>mod</module></modules>",
+            1,
+        ),
+    )
+    .unwrap();
+    let module = root.join("mod");
+    fs::create_dir_all(&module).unwrap();
+    fs::write(
+        module.join("pom.xml"),
+        crate::common::pom("mod", "<packaging>pom</packaging>"),
+    )
+    .unwrap();
+    fs::copy(home.path().join(".m2/settings.xml"), root.join("s.xml")).unwrap();
+    fs::write(module.join("tc.xml"), "<toolchains/>").unwrap();
+    let word = crate::common::shell_word(&root.display().to_string());
+    fn args<'a>(extra: &[&'a str]) -> Vec<&'a str> {
+        [&["mvn", "-s", "../s.xml", "-t", "tc.xml"][..], extra].concat()
+    }
+    // No raeva.lock at the root yet.
+    let unlocked = raeva_typed_in(&module, home.path(), &args(&["test"]));
+    assert_status(&unlocked, 3, "raeva mvn in a module of an unlocked reactor");
+    let line = run_line(&stderr(&unlocked));
+    assert_eq!(
+        line,
+        format!(
+            "raeva -C {word} sync -s {}/mod/../s.xml --build test",
+            root.display()
+        )
+    );
+    assert_success(&paste(&module, home.path(), &line), &line);
+    assert!(root.join("raeva.lock").is_file());
+    for (extra, selection) in [
+        (
+            &["-Dflag=true", "test", "--", "-x"][..],
+            &["-pl", "mod"][..],
+        ),
+        (&["-pl", ":mod", "-am", "test"], &[]),
+    ] {
+        let given = args(extra);
+        let said = raeva_typed_in(&module, home.path(), &given);
+        assert_status(&said, 3, &given.join(" "));
+        let text = stderr(&said);
+        assert!(
+            text.starts_with(&format!(
+                "error: lockfile not found: raeva.lock (this directory is part of the Maven \
+                 project in {}, whose raeva.lock covers every module)\n",
+                root.display()
+            )),
+            "{text}"
+        );
+        let line = run_line(&text);
+        let maven: Vec<String> = [
+            selection,
+            &[
+                "-s",
+                &format!("{}/mod/../s.xml", root.display()),
+                "-t",
+                &format!("{}/mod/tc.xml", root.display()),
+            ],
+            extra,
+        ]
+        .concat()
+        .iter()
+        .map(|word| word.to_string())
+        .collect();
+        assert_eq!(line, format!("raeva -C {word} mvn {}", maven.join(" ")));
+        let _ = fs::remove_file(root.join("mvnw.args"));
+        assert_success(&paste(&module, home.path(), &line), &line);
+        // raeva adds its own options before the first `--`.
+        let split = |words: &[String]| {
+            let at = (words.iter().position(|word| word == "--")).unwrap_or(words.len());
+            (words[..at].to_vec(), words[at..].to_vec())
+        };
+        let ran: Vec<String> = (fs::read_to_string(root.join("mvnw.args")).unwrap().lines())
+            .map(str::to_string)
+            .collect();
+        let ((options, rest), (ran_options, ran_rest)) = (split(&maven), split(&ran));
+        assert!(
+            ran_options
+                .windows(options.len())
+                .any(|window| window == options)
+                && ran_rest == rest,
+            "{ran:?}"
+        );
+    }
+    // A POM or global settings file of its own is refused before any
+    // suggestion.
+    for (option, file) in [("-f", "pom.xml"), ("-gs", "tc.xml")] {
+        let said = raeva_typed_in(&module, home.path(), &["mvn", option, file, "test"]);
+        assert_status(&said, 2, option);
+        assert!(
+            !stderr(&said).contains(&root.display().to_string()),
+            "{}",
+            stderr(&said)
+        );
+    }
+}
+
+/// `raeva` with `args` as typed in `dir`, without `-C`.
+#[cfg(unix)]
+fn raeva_typed_in(dir: &Path, home: &Path, args: &[&str]) -> Output {
+    let mut command = crate::common::raeva_typed(home);
+    (command.current_dir(dir).args(args).output()).expect("run raeva")
+}
+
+/// Plugin tables that read a property `.mvn/maven.config` sets name it,
+/// and the hint to pass the same options does not send it to that file,
+/// which holds it already; with one of two `-D` options they read missing,
+/// they name both inputs and the hint has that file.
+#[test]
+fn plugin_tables_of_other_inputs_read_maven_config_and_each_define() {
+    let (_server, project, home) = wrapped_project();
+    let root = project.path();
+    assert_success(
+        &raeva_in(root, home.path(), None, &["sync", "--build", "test"]),
+        "sync --build",
+    );
+    let toml = fs::read_to_string(root.join("raeva.toml")).unwrap();
+    fs::write(
+        root.join("raeva.toml"),
+        toml.replace("lock = true\n", "lock = true\ngoals = [\"verify\"]\n"),
+    )
+    .unwrap();
+    let stale = raeva_in(root, home.path(), None, &["sync", "--frozen"]);
+    assert_status(&stale, 7, "other goals, ext.version in .mvn/maven.config");
+    let said = stderr(&stale);
+    assert!(said.contains("(user-property:ext.version)"), "{said}");
+    assert_eq!(
+        suggestions(&said),
+        [
+            pass_the_same("raeva sync --frozen -Dext.version=<value>", false).as_str(),
+            "Run 'raeva sync' and commit raeva.lock"
+        ],
+        "{said}"
+    );
+    fs::write(root.join("raeva.toml"), &toml).unwrap();
+    fs::remove_file(root.join(".mvn/maven.config")).unwrap();
+    fs::write(
+        root.join(".mvn/extensions.xml"),
+        "<extensions><extension><groupId>${ext.group}</groupId><artifactId>ext</artifactId>\
+         <version>${ext.version}</version></extension></extensions>",
+    )
+    .unwrap();
+    assert_success(
+        &raeva_in(
+            root,
+            home.path(),
+            None,
+            &[
+                "sync",
+                "-Dext.group=t",
+                "-Dext.version=2",
+                "--build",
+                "test",
+            ],
+        ),
+        "sync with two -D",
+    );
+    let stale = raeva_in(
+        root,
+        home.path(),
+        None,
+        &["sync", "--frozen", "-Dext.group=t"],
+    );
+    assert_status(&stale, 7, "one of two -D");
+    let said = stderr(&stale);
+    assert!(
+        said.contains("(user-property:ext.group, user-property:ext.version)"),
+        "{said}"
+    );
+    assert_eq!(
+        suggestions(&said),
+        [
+            pass_the_same(
+                "raeva sync -Dext.group=<value> --frozen -Dext.version=<value>",
+                true
+            )
+            .as_str(),
+            "Run 'raeva sync -Dext.group=<value>' and commit raeva.lock",
+            "Write the value this run gave -Dext.group in place of <value>: raeva prints a -D \
+             value only when it is true or false, as any other may be a secret",
+        ],
+        "{said}"
+    );
+}
+
+/// No `-D` value but `true` or `false` is repeated in a refusal, its
+/// suggestions or the JSON envelope: not one whose name or shape looks
+/// ordinary, nor a URL with credentials.
+#[test]
+fn mvn_repeats_no_define_value_but_true_or_false() {
+    let (_server, project, home) = wrapped_project();
+    let root = project.path();
+    assert_success(
+        &raeva_in(root, home.path(), None, &["sync", "--build", "test"]),
+        "sync --build",
+    );
+    let values = [
+        ("ext.version", "4829"),
+        ("gpg.pin", "4829"),
+        ("sonar.login", "12345678.87654321.11223344"),
+        ("db.pwd", "1234-567-890-123"),
+        ("api_tok", "12345678.a"),
+        ("short.pwd", "x9"),
+        ("repo.url", "https://ci:hunter2@repo.example/m2/"),
+    ];
+    let defines: Vec<String> = (values.iter())
+        .map(|(name, value)| format!("-D{name}={value}"))
+        .collect();
+    for json in [false, true] {
+        let mut args: Vec<&str> = Vec::new();
+        if json {
+            args.push("--json");
+        }
+        args.push("mvn");
+        args.extend(defines.iter().map(String::as_str));
+        args.extend(["-DskipTests=true", "-Dbare", "test"]);
+        let stale = raeva_in(root, home.path(), None, &args);
+        assert_status(&stale, 7, &format!("json {json}"));
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&stale.stdout),
+            stderr(&stale)
+        );
+        for (name, value) in values {
+            assert!(
+                said.contains(&format!("-D{name}=<value>")) && !said.contains(value),
+                "{name}, json {json}: {said}"
+            );
+        }
+        assert!(
+            said.contains("-DskipTests=true")
+                && said.contains("-Dbare")
+                && !said.contains("-Dbare="),
+            "json {json}: {said}"
+        );
+    }
+    assert!(!root.join("mvnw.args").exists(), "Maven ran");
+}
+
+/// The other way round, as for a teammate of the one who locked: a build
+/// without the `-D` the plugin tables were resolved with is told, before
+/// the sync that would lock them without it, to pass the same options, and
+/// so is `sync --frozen`.
+#[test]
+fn mvn_without_the_define_the_plugin_tables_read_says_to_pass_the_same_options() {
+    let (_server, project, home) = wrapped_project();
+    let root = project.path();
+    assert_success(
+        &raeva_in(
+            root,
+            home.path(),
+            None,
+            &["sync", "-Dext.version=3", "--build", "test"],
+        ),
+        "sync -Dext.version=3 --build test",
+    );
+    for (args, command) in [
+        (&["mvn", "test"][..], "raeva mvn -Dext.version=<value> test"),
+        (
+            &["sync", "--frozen"],
+            "raeva sync --frozen -Dext.version=<value>",
+        ),
+    ] {
+        let stale = raeva_in(root, home.path(), None, args);
+        assert_status(&stale, 7, &format!("{args:?}"));
+        let said = stderr(&stale);
+        assert!(
+            said.contains(
+                "were resolved from other inputs, such as other [plugins] goals in raeva.toml, \
+                 other <pluginGroups> in settings.xml (this host has none), or other values of \
+                 what they read from this host (user-property:ext.version), which raeva.lock \
+                 names without recording their values; this run passes no -Dext.version, \
+                 which they read\n"
+            ),
+            "{said}"
+        );
+        // The command with the option comes first, and nothing tells the
+        // value of the one the lock was written with but those words.
+        assert_eq!(
+            suggestions(&said),
+            [
+                pass_the_same(command, false).as_str(),
+                "Run 'raeva sync' and commit raeva.lock"
+            ],
+            "{args:?}: {said}"
+        );
+    }
+    // Not where this run passes one they read.
+    let stale = raeva_in(root, home.path(), None, &["mvn", "-Dext.version=4", "test"]);
+    assert_status(&stale, 7, "raeva mvn -Dext.version=4 test");
+    let said = stderr(&stale);
+    assert!(
+        said.contains("; this run sets -Dext.version, which they read\n")
+            && !said.contains("If raeva.lock was written with"),
+        "{said}"
+    );
+    assert!(!root.join("mvnw.args").exists(), "Maven ran");
+}
+
 /// The sync a hint names keeps a `-D` that Java's trim, unlike Rust's,
 /// leaves another name than the local repository's.
 #[test]
@@ -3727,7 +4952,10 @@ fn mvn_names_in_its_hint_a_define_java_does_not_read_as_the_local_repository() {
         &["mvn", "-D\u{a0}maven.repo.local=x", "test"],
     );
     let said = stderr(&output);
-    assert!(said.contains("maven.repo.local=VALUE"), "{said}");
+    assert!(
+        said.contains("maven.repo.local'=<value> --build test"),
+        "{said}"
+    );
     assert!(!root.join("mvnw.args").exists(), "Maven ran");
 }
 
@@ -5160,6 +6388,121 @@ fn mvn_checks_in_full_once_for_another_jdk_raeva_maven_opts_or_proxy() {
             assert_success(&mvn, &format!("{run} raeva mvn with {change}"));
             assert_eq!(reused(&mvn), take, "{run} with {change}: {}", stderr(&mvn));
         }
+    }
+}
+
+/// raeva.lock holds a section for JDK 17, where the project takes no
+/// `t:lib`, and one for JDK 21, where a `<jdk>21</jdk>` profile takes
+/// `t:lib:1`. raeva runs on JDK 17 and the launcher runs Maven on JDK 21, so
+/// `raeva mvn` exports the section of JDK 21, which that Maven builds. With
+/// the launcher on a JDK raeva.lock has no section for, it refuses before
+/// Maven builds, naming both JDKs, and so it does without sections by JDK
+/// where the launcher's JDK turns the profile on.
+#[test]
+fn mvn_exports_the_section_of_the_jdk_the_launcher_runs_maven_on() {
+    let (_server, project, home) = wrapped_project();
+    let root = project.path();
+    let pom = root.join("pom.xml");
+    let text = fs::read_to_string(&pom).unwrap();
+    fs::write(
+        &pom,
+        text.replace(
+            "<packaging>pom</packaging>",
+            "<packaging>pom</packaging><profiles><profile><id>j21</id><activation>\
+             <jdk>21</jdk></activation><dependencies><dependency><groupId>t</groupId>\
+             <artifactId>lib</artifactId><version>1</version></dependency></dependencies>\
+             </profile></profiles>",
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("raeva.toml"), "[lock]\njdks = [\"17\", \"21\"]\n").unwrap();
+    let no_java = root.join("no-java-home");
+    let on_17 = |args: &[&str]| {
+        raeva_with(root, home.path(), None, args, |command| {
+            command.env("JAVA_VERSION", "17").env("JAVA_HOME", &no_java);
+        })
+    };
+    assert_success(&on_17(&["sync", "--build", "test"]), "sync --build");
+    let launcher = |java: &str| {
+        (FakeMaven::maven("mvnw", "3.9.12").on_java(java)).write(&root.join("mvnw"));
+    };
+    launcher("21.0.2");
+    assert_success(&on_17(&["mvn", "test"]), "raeva mvn with Maven on JDK 21");
+    let files = fs::read_to_string(root.join("mvnw.files")).unwrap();
+    assert!(files.contains("t/lib/1/lib-1.jar"), "{files}");
+    fs::remove_file(root.join("mvnw.args")).unwrap();
+    launcher("11.0.2");
+    let refused = on_17(&["mvn", "test"]);
+    assert_status(&refused, 7, "raeva mvn with Maven on JDK 11");
+    let said = stderr(&refused);
+    assert!(
+        said.contains(&format!(
+            "Maven runs on JDK 11.0.2 ('{} --version'), while raeva runs on JDK 17, and \
+             raeva.lock has sections for the JDKs 17 and 21 only",
+            shown("./mvnw")
+        )) && said.contains("Add that JDK to [lock] jdks in raeva.toml"),
+        "{said}"
+    );
+    assert!(!root.join("mvnw.args").exists(), "Maven ran");
+    // Without sections by JDK, the launcher's JDK turns on the profile the
+    // lock records off, which `raeva mvn` refuses alike; one that leaves it
+    // off builds.
+    let config = fs::read_to_string(root.join("raeva.toml")).unwrap();
+    let without = config.replace("jdks = [\"17\", \"21\"]\n", "");
+    assert_ne!(without, config);
+    fs::write(root.join("raeva.toml"), without).unwrap();
+    launcher("17.0.9");
+    assert_success(
+        &on_17(&["sync", "--build", "test"]),
+        "sync --build on JDK 17",
+    );
+    launcher("21.0.2");
+    let refused = on_17(&["mvn", "test"]);
+    assert_status(
+        &refused,
+        7,
+        "raeva mvn with Maven on JDK 21, no sections by JDK",
+    );
+    let said = stderr(&refused);
+    assert!(
+        said.contains(&format!(
+            "Maven runs on JDK 21.0.2 ('{} --version'), where the profile activation \
+             <jdk>21</jdk> holds, while raeva locked the dependencies on JDK 17, where it does \
+             not",
+            shown("./mvnw")
+        )) && said.contains("List both JDKs in [lock] jdks"),
+        "{said}"
+    );
+    assert!(!root.join("mvnw.args").exists(), "Maven ran");
+    launcher("17.0.9");
+    assert_success(&on_17(&["mvn", "test"]), "raeva mvn with Maven on JDK 17");
+
+    // A launcher raeva.toml names by a path with a space, as the shell
+    // reads it.
+    if cfg!(unix) {
+        let named = |java: &str| {
+            (FakeMaven::maven("mvn", "3.9.12").on_java(java)).write(&root.join("build tools/mvn"));
+        };
+        fs::create_dir_all(root.join("build tools")).unwrap();
+        fake_launcher(&root.join("build tools/mvn"), "3.9.12", "mvn");
+        fs::write(
+            root.join("raeva.toml"),
+            "[plugins]\nmvn = \"./build tools/mvn\"\n",
+        )
+        .unwrap();
+        named("17.0.9");
+        assert_success(
+            &on_17(&["sync", "--build", "test"]),
+            "sync --build with a named launcher",
+        );
+        named("21.0.2");
+        let refused = on_17(&["mvn", "test"]);
+        assert_status(&refused, 7, "raeva mvn with a named launcher on JDK 21");
+        let said = stderr(&refused);
+        assert!(
+            said.contains("Maven runs on JDK 21.0.2 (''./build tools/mvn' --version')"),
+            "{said}"
+        );
     }
 }
 

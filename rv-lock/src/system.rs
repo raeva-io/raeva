@@ -103,6 +103,31 @@ impl SystemFile {
     /// project that points outside it is refused like the outside path
     /// itself.
     pub fn record(lock_root: &Path, system_path: &Path) -> Result<Self, SystemPathError> {
+        SystemFiles::new(lock_root).record(system_path)
+    }
+}
+
+/// System files read while assembling one lock. Modules and platforms can
+/// share a digest for the same canonical path, size and modification time.
+pub struct SystemFiles<'a> {
+    root: &'a Path,
+    digests: foldhash::HashMap<PathBuf, (u64, std::time::SystemTime, Sha256)>,
+}
+
+impl<'a> SystemFiles<'a> {
+    /// Start a fresh set of system file reads for the lock in `root`.
+    pub fn new(root: &'a Path) -> Self {
+        Self {
+            root,
+            digests: Default::default(),
+        }
+    }
+
+    /// Resolve and validate each path before reusing a digest. In particular,
+    /// a link followed by `..` may name a different file than textual cleanup
+    /// would suggest.
+    pub fn record(&mut self, system_path: &Path) -> Result<SystemFile, SystemPathError> {
+        let lock_root = self.root;
         if !system_path.is_absolute() {
             return Err(SystemPathError::NotAbsolute {
                 path: system_path.to_path_buf(),
@@ -114,10 +139,8 @@ impl SystemFile {
         };
         let root = dunce::canonicalize(lock_root).map_err(unreadable(lock_root))?;
         let file = dunce::canonicalize(system_path).map_err(unreadable(system_path))?;
-        if !std::fs::metadata(&file)
-            .map_err(unreadable(system_path))?
-            .is_file()
-        {
+        let metadata = std::fs::metadata(&file).map_err(unreadable(system_path))?;
+        if !metadata.is_file() {
             return Err(SystemPathError::NotAFile {
                 path: system_path.to_path_buf(),
             });
@@ -149,8 +172,21 @@ impl SystemFile {
                 reason,
             });
         }
-        let sha256 = Sha256::from_file(&file).map_err(unreadable(system_path))?;
-        Ok(Self { path, sha256 })
+        let modified = metadata.modified().ok();
+        let sha256 = match self.digests.get(&file) {
+            Some((size, time, digest)) if metadata.len() == *size && modified == Some(*time) => {
+                digest.clone()
+            }
+            _ => {
+                let digest = Sha256::from_file(&file).map_err(unreadable(system_path))?;
+                if let Some(time) = modified {
+                    self.digests
+                        .insert(file, (metadata.len(), time, digest.clone()));
+                }
+                digest
+            }
+        };
+        Ok(SystemFile { path, sha256 })
     }
 }
 
@@ -200,6 +236,28 @@ mod tests {
         assert_eq!(
             SystemFile::record(project.path(), &dotted).unwrap(),
             recorded
+        );
+    }
+
+    #[test]
+    fn one_assembly_shares_digests_but_rechecks_each_path() {
+        let project = tempfile::tempdir().unwrap();
+        let jar = project.path().join("vendor.jar");
+        let sub = project.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let mut files = SystemFiles::new(project.path());
+        assert!(files.record(&jar).is_err());
+        std::fs::write(&jar, b"first").unwrap();
+        let first = files.record(&jar).unwrap();
+        assert_eq!(first, files.record(&sub.join("../vendor.jar")).unwrap());
+        assert_eq!(files.digests.len(), 1);
+        std::fs::remove_file(&jar).unwrap();
+        assert!(files.record(&jar).is_err());
+        std::fs::write(&jar, b"second").unwrap();
+        assert_ne!(first, files.record(&jar).unwrap());
+        assert_eq!(
+            files.record(&jar).unwrap(),
+            SystemFile::record(project.path(), &jar).unwrap()
         );
     }
 

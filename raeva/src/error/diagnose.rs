@@ -35,6 +35,16 @@ pub(crate) struct HintEnv {
     pub(crate) core_extensions: Vec<String>,
 }
 
+/// `proxy` as `host:port`, an IPv6 literal bracketed, as in a URL. A host
+/// with credentials is refused before any request.
+pub(crate) fn proxy_label(proxy: &rv_config::ProxyConfig) -> String {
+    let host = &proxy.host;
+    match host.contains(':') && !host.starts_with('[') {
+        true => format!("[{host}]:{}", proxy.port),
+        false => format!("{host}:{}", proxy.port),
+    }
+}
+
 impl HintEnv {
     pub(crate) fn from_paths(paths: Option<&rv_config::ResolvedPaths>) -> Self {
         Self {
@@ -103,13 +113,7 @@ impl HintEnv {
     fn proxy_labels(config: &rv_config::Config) -> (Vec<String>, Vec<String>) {
         let (mut env, mut files) = (Vec::new(), Vec::new());
         for proxy in config.proxies() {
-            // An IPv6 literal bracketed, as in a URL. A host with
-            // credentials is refused before any request.
-            let host = &proxy.host;
-            let label = match host.contains(':') && !host.starts_with('[') {
-                true => format!("[{host}]:{}", proxy.port),
-                false => format!("{host}:{}", proxy.port),
-            };
+            let label = proxy_label(proxy);
             match &proxy.environment {
                 Some(environment) => env.push(format!("{label} from {}", environment.variable)),
                 None if !files.contains(&label) => files.push(label),
@@ -148,6 +152,15 @@ impl HintEnv {
     }
 }
 
+/// The hint on a missing raeva.lock that `sync`, a `raeva sync` command,
+/// creates.
+pub(crate) fn sync_creates_lock(sync: &str) -> String {
+    format!(
+        "Run '{sync}' to create it and commit raeva.lock; CI checks it with '{}'",
+        crate::output::ci_command_line("sync --frozen")
+    )
+}
+
 fn shown(path: &Option<PathBuf>, unknown: &str) -> String {
     path.as_ref()
         .map_or_else(|| unknown.to_string(), |path| path.display().to_string())
@@ -164,22 +177,26 @@ pub(crate) struct Diagnostic {
     pub(crate) location: Option<Location>,
 }
 
-/// Where a failure happened: the reactor module's POM path, and the
+/// Where a failure happened: the reactor module's POM path, the
 /// `group:artifact:version` of each POM from the module's direct dependency
-/// down to the one that declares the failed dependency.
+/// down to the one that declares the failed dependency, and the platform
+/// whose resolution failed when a run resolves several.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Location {
     pub(crate) module: String,
     pub(crate) via: Vec<String>,
+    pub(crate) platform: Option<String>,
 }
 
 impl Location {
     fn line(&self) -> Option<String> {
+        let on =
+            (self.platform.as_ref()).map_or_else(String::new, |platform| format!(" on {platform}"));
         match (self.module.as_str(), self.via.as_slice()) {
-            ("", []) => None,
-            (module, []) => Some(format!("  In {module}")),
-            ("", via) => Some(format!("  Through {}", via.join(" -> "))),
-            (module, via) => Some(format!("  In {module}, through {}", via.join(" -> "))),
+            ("", []) => (self.platform.as_ref()).map(|platform| format!("  On {platform}")),
+            (module, []) => Some(format!("  In {module}{on}")),
+            ("", via) => Some(format!("  Through {}{on}", via.join(" -> "))),
+            (module, via) => Some(format!("  In {module}{on}, through {}", via.join(" -> "))),
         }
     }
 }
@@ -276,9 +293,14 @@ impl CliError {
                 return Diagnostic::new(status, code, rendered);
             }
             CliError::VulnerabilityScan(cause) => {
-                // A scan with no lock to read never started.
+                // A scan with no lock to read never started, also where
+                // dispatch added a hint to the missing lock.
+                let read = match &**cause {
+                    CliError::WithHint { cause, .. } => cause,
+                    cause => cause,
+                };
                 let started = !matches!(
-                    **cause,
+                    read,
                     CliError::LockfileMissing { .. }
                         | CliError::LockfileNotAFile { .. }
                         | CliError::LockfileIncompatible { .. }
@@ -304,9 +326,7 @@ impl CliError {
             CliError::BaseLockSchema { .. } => {
                 let mut rendered = Rendered::plain(self.to_string());
                 rendered.hints.push(
-                    "The change that moves raeva across a lock schema fails this check once; \
-                     review its raeva.lock change by hand and accept it, and later changes are \
-                     checked against the new base"
+                    "Use a base lock from raeva 0.7.0 or 0.8. For a newer lock, upgrade raeva in CI."
                         .to_string(),
                 );
                 return Diagnostic::new(S::Config, "LOCK_CHECK_SCHEMA", rendered);
@@ -348,6 +368,25 @@ impl CliError {
                 }
                 return cause;
             }
+            CliError::UnreplayedLock { details, cause } => {
+                let message = match cause.as_ref().map(|cause| cause.diagnose(env)) {
+                    // A repository that did not answer, or a file that did
+                    // not read, is its own failure.
+                    Some(cause) if !matches!(cause.status, S::Resolution | S::LockMismatch) => {
+                        return cause;
+                    }
+                    Some(cause) => format!("{details}\n\n{}", cause.message),
+                    None => details.clone(),
+                };
+                let mut rendered = Rendered::plain(message);
+                rendered.hints.push(
+                    "raeva.lock is as it was. This is a limit of raeva, not an error in the \
+                     project: please report it with the lines above. One version in place of \
+                     a range, LATEST or RELEASE they name lets the sync write the lock"
+                        .to_string(),
+                );
+                return Diagnostic::new(S::Resolution, "UNREPLAYED_LOCK", rendered);
+            }
             CliError::Config(_) | CliError::Platform(_) => (S::Config, "CONFIG"),
             CliError::Lock(err) => match err {
                 rv_lock::LockError::Io { .. } => (S::Failure, "IO"),
@@ -372,33 +411,41 @@ impl CliError {
             CliError::LocalRepository { .. } => (S::Config, "LOCAL_REPOSITORY"),
             CliError::LockfileMissing {
                 sync_creates,
-                reactor,
+                project,
                 ..
             } => {
                 let mut rendered = Rendered::plain(self.to_string());
-                if *sync_creates && reactor.is_none() {
-                    rendered.hints.push(format!(
-                        "Run '{}' to create it and commit raeva.lock; CI checks it with \
-                         'raeva sync --frozen'",
-                        command_line("sync")
-                    ));
+                if *sync_creates && project.is_none() {
+                    rendered
+                        .hints
+                        .push(sync_creates_lock(&command_line("sync")));
                 }
                 return Diagnostic::new(S::Config, "LOCKFILE_MISSING", rendered);
             }
             CliError::LockfileNotAFile { .. } => (S::Config, "LOCKFILE_NOT_A_FILE"),
-            CliError::LockfileIncompatible { regenerate, .. } => {
+            CliError::LockfileIncompatible {
+                regenerate,
+                conflict,
+                ..
+            } => {
                 let mut rendered = Rendered::plain(self.to_string());
-                rendered.hints.push(match regenerate {
-                    Some(true) => format!(
-                        "Run '{}' without --frozen to regenerate it",
+                rendered.hints.push(match (regenerate, conflict) {
+                    (Some(true), true) => format!(
+                        "Run '{}', which keeps the pins of both sides of the merge conflict, \
+                         then read 'git diff raeva.lock' and commit it",
                         command_line("sync")
                     ),
-                    Some(false) => format!(
+                    (_, true) => crate::commands::util::conflict_hint(),
+                    (Some(true), false) => format!(
+                        "Keep the old lock for rollback. Run '{}' to regenerate it, read 'git diff raeva.lock' and commit it",
+                        command_line("sync")
+                    ),
+                    (Some(false), false) => format!(
                         "Run '{}' to regenerate it without its pins, which a plain sync cannot \
                          keep, or delete raeva.lock",
                         command_line("sync --update")
                     ),
-                    None => format!(
+                    (None, false) => format!(
                         "Delete raeva.lock and run '{}', which cannot read this one to keep the \
                          platforms it names",
                         command_line("sync")
@@ -411,7 +458,7 @@ impl CliError {
                 rendered.hints.push(hint.clone());
                 return Diagnostic::new(S::Config, "LOCKFILE_INVALID", rendered);
             }
-            CliError::LockfileDefect { .. } | CliError::LockDiffInput { .. } => {
+            CliError::LockfileDefect { .. } | CliError::LockInput { .. } => {
                 (S::Config, "LOCKFILE_INVALID")
             }
             CliError::LockfileTooNew { found, .. } => {
@@ -426,6 +473,7 @@ impl CliError {
                 platform,
                 recorded,
                 frozen,
+                offline,
             } => {
                 let mut rendered = Rendered::plain(self.to_string());
                 rendered.hints.push(format!(
@@ -435,7 +483,11 @@ impl CliError {
                 if *frozen && !recorded.is_empty() {
                     rendered.hints.push(format!(
                         "Or check only the recorded platforms: '{}'",
-                        command_line(&format!("sync --frozen --platforms {}", recorded.join(",")))
+                        command_line(&format!(
+                            "sync --frozen{} --platforms {}",
+                            if *offline { " --offline" } else { "" },
+                            recorded.join(",")
+                        ))
                     ));
                 }
                 let unknown: Vec<&str> = recorded
@@ -468,6 +520,15 @@ impl CliError {
                     format!("Run '{}' to update raeva.lock", command_line("sync"))
                 }));
                 return Diagnostic::new(S::LockMismatch, "LOCKFILE_MISMATCH", rendered);
+            }
+            CliError::PinnedFilesGone { .. } => {
+                let mut rendered = Rendered::plain(self.to_string());
+                rendered.hints.push(
+                    "Check that the repository is where the project's POMs and settings say and \
+                     that it can be read; the build needs the files raeva.lock pins"
+                        .to_string(),
+                );
+                return Diagnostic::new(S::Resolution, "NOT_FOUND", rendered);
             }
             CliError::LockfileBusy { .. } => (S::Failure, "LOCKFILE_BUSY"),
             CliError::Usage(_) => (S::Usage, "USAGE"),
@@ -513,6 +574,7 @@ impl CliError {
                 );
                 return Diagnostic::new(S::Config, "JDK_VERSION_UNNAMED", rendered);
             }
+            CliError::VersionTargetMissed { .. } => (S::Failure, "VERSION_TARGET_MISSED"),
             CliError::LockCheckFailed { policy, .. } => {
                 let mut rendered = Rendered::plain(self.to_string());
                 rendered.hints.push(match policy {
@@ -529,6 +591,11 @@ impl CliError {
             }
             CliError::Message(_) => (S::Failure, "ERROR"),
             CliError::Launcher(_) => (S::Config, "CONFIG"),
+            CliError::UnlockableMaven { message, hint } => {
+                let mut rendered = Rendered::plain(message.clone());
+                rendered.hints.push(hint.clone());
+                return Diagnostic::new(S::Config, "CONFIG", rendered);
+            }
             CliError::Cloud { failure, hints, .. } => {
                 use crate::error::CloudFailure as F;
                 let (status, code) = match failure {
@@ -611,7 +678,9 @@ pub(crate) fn class_code(class: ErrorClass) -> &'static str {
         ErrorClass::Tls => "TLS",
         ErrorClass::Config => "REPOSITORY_CONFIG",
         ErrorClass::Integrity(
-            rv_repo::IntegritySource::Sidecar | rv_repo::IntegritySource::Header,
+            rv_repo::IntegritySource::Sidecar
+            | rv_repo::IntegritySource::Sha1WithoutSha256
+            | rv_repo::IntegritySource::Header,
         ) => "INTEGRITY",
         ErrorClass::Integrity(rv_repo::IntegritySource::LockPin) => "LOCKFILE_MISMATCH",
         ErrorClass::NotFound => "NOT_FOUND",
@@ -689,11 +758,17 @@ pub(crate) fn diagnose_resolve(err: &ResolveError, env: &HintEnv) -> Diagnostic 
             }
             diagnostic
         }
-        ResolveError::Declared { module, via, error } => {
+        ResolveError::Declared {
+            module,
+            via,
+            error,
+            platform,
+        } => {
             let mut diagnostic = diagnose_resolve(error, env);
             let location = Location {
                 module: module.clone(),
                 via: via.clone(),
+                platform: platform.clone(),
             };
             if let Some(line) = location.line() {
                 // After the line that names the failure; "While fetching x:"
@@ -718,21 +793,15 @@ pub(crate) fn diagnose_resolve(err: &ResolveError, env: &HintEnv) -> Diagnostic 
             searched,
             dropped_repos,
             classifier_like,
-        } => Diagnostic::new(
-            S::Resolution,
-            "ARTIFACT_NOT_FOUND",
-            report::render_dependency_not_found(
+        } => {
+            let rendered = report::render_dependency_not_found(
                 coord,
                 searched,
                 dropped_repos,
                 classifier_like.as_deref(),
-            ),
-        ),
-        ResolveError::NoRepositories => Diagnostic::new(
-            S::Config,
-            "NO_REPOSITORIES",
-            report::render_no_repositories(),
-        ),
+            );
+            Diagnostic::new(S::Resolution, "ARTIFACT_NOT_FOUND", rendered)
+        }
         ResolveError::VersionConflict {
             coord,
             requested,
@@ -882,21 +951,29 @@ pub(crate) fn diagnose_resolve(err: &ResolveError, env: &HintEnv) -> Diagnostic 
             },
         ),
         ResolveError::ConflictingCompanionPomBytes(_)
-        | ResolveError::ConflictingSupportCompanionPom { .. } => Diagnostic::new(
-            S::Resolution,
-            "RESOLUTION",
-            Rendered {
-                message: err.to_string(),
-                hints: vec![
-                    "Make one repository serve this POM to every module: remove or restrict \
-                     the <repository> that serves the other bytes in the POM that declares it, \
-                     or take it off [security] transitive_repository_allowlist, or point a \
-                     mirror at the repository you trust (a settings.xml <mirror>, or \
-                     [[mirrors]] in config.toml, whose mirror_of is the other repository's id)"
-                        .to_string(),
-                ],
-            },
-        ),
+        | ResolveError::ConflictingSupportCompanionPom { .. }
+        | ResolveError::ConflictingSupportPomBytes(_)
+        | ResolveError::ConflictingResolvedPomBytes(_) => {
+            let readers = match err {
+                ResolveError::ConflictingResolvedPomBytes(_) => "all that read it",
+                _ => "every module",
+            };
+            Diagnostic::new(
+                S::Resolution,
+                "RESOLUTION",
+                Rendered {
+                    message: err.to_string(),
+                    hints: vec![format!(
+                        "Make one repository serve this POM to {readers}: remove or restrict the \
+                         <repository> that serves the other bytes in the POM that declares it, \
+                         or take it off [security] transitive_repository_allowlist, or point a \
+                         mirror at the repository you trust (a settings.xml <mirror>, or \
+                         [[mirrors]] in config.toml, whose mirror_of is the other repository's \
+                         id)"
+                    )],
+                },
+            )
+        }
         ResolveError::ConflictingPomPackagedBytes { .. } => Diagnostic::new(
             S::Resolution,
             "RESOLUTION",
@@ -990,11 +1067,10 @@ pub(crate) fn diagnose_resolve(err: &ResolveError, env: &HintEnv) -> Diagnostic 
         | ResolveError::ReactorChoice { .. }
         | ResolveError::SplitListing { .. }
         | ResolveError::ConflictingArtifactBytes { .. }
-        | ResolveError::ConflictingSupportPomBytes(_)
-        | ResolveError::ConflictingResolvedPomBytes(_)
         | ResolveError::MissingVersion { .. }
         | ResolveError::InvalidVersionRequirement { .. }
         | ResolveError::VersionNotFound { .. }
+        | ResolveError::UnrecordedChoice { .. }
         | ResolveError::GraphLimitExceeded { .. }
         | ResolveError::MediationDiverged { .. }
         | ResolveError::UnrecordableSnapshotBuild { .. }
@@ -1100,7 +1176,8 @@ fn diagnose_export(err: &ExportError, env: &HintEnv) -> Diagnostic {
             "LOCKFILE_INVALID",
             Some(format!(
                 "Give {coordinate} one version in the project, such as in \
-                 <dependencyManagement>, so that no range chooses between them"
+                 <dependencyManagement>, so that no range chooses between them. If raeva.lock \
+                 was edited by hand, run '{sync} --update' to rewrite it"
             )),
         ),
         ExportError::UnversionedPlugin { .. } => (
@@ -1117,10 +1194,10 @@ fn diagnose_export(err: &ExportError, env: &HintEnv) -> Diagnostic {
         | ExportError::WindowsUnsafeName { .. }
         | ExportError::ShortNameAlias { .. } => (S::Config, "LOCKFILE_INVALID", None),
         // The coordinates are valid by now: a link inside the destination
-        // leads out of it.
-        ExportError::PathTraversal(_) | ExportError::Destination { .. } => {
-            (S::Config, "LOCAL_REPOSITORY", None)
-        }
+        // leads out of it, or may to another directory there.
+        ExportError::PathTraversal(_)
+        | ExportError::LinkedDirectory(_)
+        | ExportError::Destination { .. } => (S::Config, "LOCAL_REPOSITORY", None),
         ExportError::DestinationCollision { .. } => (
             S::Config,
             "LOCAL_REPOSITORY",
@@ -1159,6 +1236,11 @@ fn diagnose_export(err: &ExportError, env: &HintEnv) -> Diagnostic {
             S::Failure,
             "EXPORT",
             Some("Rerun with --overwrite to replace it".to_string()),
+        ),
+        ExportError::UnreadableDestination { .. } => (
+            S::Failure,
+            "EXPORT",
+            Some("Close what holds it, or rerun with --overwrite to replace it unread".to_string()),
         ),
         // `ExportError` is non-exhaustive: an error this build predates is a
         // plain export failure.
@@ -1650,6 +1732,7 @@ mod tests {
                         RepoStatus::Http(404),
                     )],
                 )),
+                platform: None,
             }
             .into(),
             not_found("g:a:1", {
@@ -1690,10 +1773,11 @@ mod tests {
                     group_id: s("g"),
                     artifact_id: s("a"),
                 }),
+                platform: None,
             }
             .into(),
             ResolveError::MultipleArtifactErrors {
-                first: Box::new(ResolveError::NoRepositories),
+                first: Box::new(not_found("g:a:first", Vec::new())),
                 rest: (0..12)
                     .map(|n| not_found(&format!("g:a:{n}"), Vec::new()))
                     .collect(),
@@ -1722,6 +1806,18 @@ mod tests {
             ResolveError::ConflictingPluginBytes {
                 coord: s("t:p:1:jar"),
             }
+            .into(),
+            ResolveError::ConflictingResolvedPomBytes(Box::new(rv_resolver::ConflictingPom::new(
+                "t:pp:1",
+                ("https://ra.example/", "f98c"),
+                ("https://rb.example/", "91dc"),
+            )))
+            .into(),
+            ResolveError::ConflictingSupportPomBytes(Box::new(rv_resolver::ConflictingPom::new(
+                "t:pp:1",
+                ("a/pom.xml from https://ra.example/", "f98c"),
+                ("b/pom.xml from https://rb.example/", "91dc"),
+            )))
             .into(),
             ResolveError::WorkspaceStalled {
                 modules: s("app"),
@@ -1875,11 +1971,13 @@ mod tests {
                 platform: s("linux-x86_64"),
                 recorded: vec![s("darwin-arm64")],
                 frozen: false,
+                offline: false,
             },
             CliError::PlatformMissing {
                 platform: s("linux-x86_64"),
                 recorded: vec![s("macos-aarch64"), s("windows-x86_64")],
                 frozen: true,
+                offline: false,
             },
             CliError::OtherPlatformOrigin {
                 file: s("org.test:s:1:jar"),
@@ -1894,7 +1992,7 @@ mod tests {
             CliError::LockfileMissing {
                 path: "/p/raeva.lock".into(),
                 sync_creates: true,
-                reactor: None,
+                project: None,
             },
             CliError::ProjectFileMissing {
                 path: "pom.xml".into(),
@@ -1907,6 +2005,10 @@ mod tests {
             CliError::Sbom(rv_sbom::SbomError::InvalidComponent(s("x"))),
             CliError::Message(s("plain")),
             CliError::Usage(s("x")),
+            CliError::UnreplayedLock {
+                details: s("raeva cannot write raeva.lock: resolved again, pom.xml differs"),
+                cause: None,
+            },
             CliError::RepositoryOriginAlias {
                 origin: s("./repo/"),
                 first: s("a"),

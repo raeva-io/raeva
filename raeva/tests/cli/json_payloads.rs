@@ -75,6 +75,16 @@ impl Env {
         self.command(args).output().expect("run raeva")
     }
 
+    fn cloud(&self, server: &StubServer) -> Command {
+        let mut command = self.command(&[]);
+        command
+            .env("RAEVA_RETRIES", "0")
+            .env("RAEVA_CLOUD_URL", format!("http://{}", server.addr()))
+            .env("RAEVA_CLOUD_ORG", "acme")
+            .env("RAEVA_CLOUD_TOKEN", "rvt_payload_token");
+        command
+    }
+
     fn single_module_project(&self) {
         let fixture = fixtures::path("lock-golden");
         fixtures::copy_tree_lf(&fixture.join("single-module/project"), &self.project());
@@ -149,7 +159,7 @@ impl Env {
             format!("on platform {}", host_platform()),
             "on platform <host-platform>".to_string(),
         ));
-        replacements.sort_by(|left, right| right.0.len().cmp(&left.0.len()));
+        replacements.sort_by_key(|entry| std::cmp::Reverse(entry.0.len()));
         replacements.dedup();
         replacements
     }
@@ -364,13 +374,17 @@ fn every_command_has_json_payload_snapshots() {
 /// is `raeva lock info`; hyphenated commands keep the hyphen. Tree and why
 /// share a heading.
 fn command_json_heading<'a>(docs: &'a str, command: &str) -> Option<&'a str> {
-    let needles = [
-        format!("`raeva {command}`"),
-        format!("`raeva {}`", command.replace('-', " ")),
-    ];
     fixtures::markdown_prose_lines(docs)
         .into_iter()
-        .find(|line| line.starts_with("## ") && needles.iter().any(|needle| line.contains(needle)))
+        .find(|line| {
+            line.starts_with("## ")
+                && line
+                    .split('`')
+                    .skip(1)
+                    .step_by(2)
+                    .filter_map(|span| span.strip_prefix("raeva "))
+                    .any(|name| name.replace(' ', "-") == command)
+        })
 }
 
 /// `json!({ "field": ... })` keys in the command's `to_json` source, so a
@@ -484,6 +498,19 @@ fn normalize_replaces_volatile_values() {
     );
 }
 
+#[test]
+fn try_success() {
+    let env = Env::new();
+    env.single_module_project();
+    env.check("try/success", &env.run(&["try", "--offline"]));
+}
+
+#[test]
+fn try_without_a_pom() {
+    let env = Env::new();
+    env.check("try/missing-pom", &env.run(&["try", "--offline"]));
+}
+
 // sync
 
 #[test]
@@ -585,6 +612,174 @@ fn lock_info_success() {
 }
 
 #[test]
+fn lock_find_reads_named_locks_without_a_checkout_or_store() {
+    let env = Env::new();
+    env.synced_project();
+    let project = env.project();
+    let other = project.join("service");
+    fs::create_dir(&other).unwrap();
+    fs::copy(project.join("raeva.lock"), other.join("raeva.lock")).unwrap();
+    fs::remove_file(project.join("pom.xml")).unwrap();
+    fs::remove_dir_all(env.home()).unwrap();
+    let output = env.run(&[
+        "--offline",
+        "lock",
+        "find",
+        "org.golden:lib:1.0",
+        "raeva.lock",
+        "service",
+    ]);
+    assert_success(&output, "find across a lock and directory");
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let locks = value["data"]["locks"].as_array().unwrap();
+    assert_eq!(locks.len(), 2);
+    let packages = &locks[0]["platforms"][0]["modules"][0]["packages"];
+    assert_eq!(packages.as_array().unwrap().len(), 3);
+    assert_eq!(
+        packages,
+        &locks[1]["platforms"][0]["modules"][0]["packages"]
+    );
+    env.check("lock-find/success", &output);
+    for query in ["org.golden:lib:1", "org.golden:LIB", "absent"] {
+        let result = env.run(&["lock", "find", query]);
+        assert_success(&result, "no matching package");
+        let reply: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(
+            reply["data"]["locks"][0]["platforms"],
+            serde_json::json!([])
+        );
+    }
+    let found = env.run(&["lock", "find", "CoRe"]);
+    assert_success(&found, "case insensitive name search");
+    assert!(String::from_utf8_lossy(&found.stdout).contains("\"core\""));
+}
+
+#[test]
+fn lock_find_does_not_hide_a_missing_input() {
+    let env = Env::new();
+    env.synced_project();
+    let output = env.run(&["lock", "find", "core", ".", "missing.lock"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("missing.lock"));
+    env.check("lock-find/missing", &output);
+}
+
+#[test]
+fn version_targets_allow_existing_debt_and_block_new_drift() {
+    let mut env = Env::new();
+    env.synced_project();
+    let run = |args: &[&str]| {
+        let mut cmd = env.command(&["--offline", "lock", "check-versions"]);
+        cmd.args(args).output().unwrap()
+    };
+    let correct = run(&["org.golden:lib:1.0", "org.golden:absent:1"]);
+    assert_success(&correct, "matching and unused targets");
+    env.check("lock-check-versions/success", &correct);
+    let drift = run(&["org.golden:lib:2.0"]);
+    assert_eq!(drift.status.code(), Some(1));
+    env.check("lock-check-versions/miss", &drift);
+    let carried = run(&["--base", "raeva.lock", "org.golden:lib:2.0"]);
+    assert_success(&carried, "pre-existing mismatch");
+    let reply: Value = serde_json::from_slice(&carried.stdout).unwrap();
+    assert_eq!(
+        reply["data"]["targets"][0]["mismatches"][0]["preexisting"],
+        true
+    );
+    for args in [
+        vec!["org.golden:lib"],
+        vec!["org.golden:absent:1.0\u{200b}"],
+        vec!["org.golden:lib:1", "org.golden:lib:2"],
+        vec!["--base", "unknown.lock", "org.golden:lib:1"],
+        vec!["--cloud"],
+    ] {
+        assert!(run(&args).status.code().unwrap() > 1);
+    }
+    let mut check = |body: &'static str| {
+        let server = env.stub(move |req| {
+            assert!(req.path.ends_with("/inventory/targets"));
+            Response::new(200, body)
+        });
+        env.cloud(&server)
+            .args(["lock", "check-versions", "--cloud"])
+            .output()
+            .unwrap()
+    };
+    let ready = r#"{"targets":[{"group":"org.golden","artifact":"lib","version":"2.0"}]}"#;
+    assert_eq!(check(ready).stdout, drift.stdout);
+    for body in [
+        r#"{"targets":[]}"#,
+        r#"{"targets":[{"group":"bad id","artifact":"lib","version":"1"}]}"#,
+        r#"{"targets":[{"group":"g","artifact":"lib"}]}"#,
+    ] {
+        assert!(check(body).status.code().unwrap() > 1);
+    }
+}
+
+#[test]
+fn version_targets_name_a_baseline_from_a_newer_release() {
+    let env = Env::new();
+    env.synced_project();
+    let future = rv_lock::LOCKFILE_SCHEMA_VERSION + 1;
+    fs::write(
+        env.project().join("future.lock"),
+        format!("schema_version = {future}\n"),
+    )
+    .unwrap();
+    let output = env.run(&[
+        "lock",
+        "check-versions",
+        "--base",
+        "future.lock",
+        "org.golden:lib:2.0",
+    ]);
+    assert_eq!(output.status.code(), Some(3));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["code"], "LOCKFILE_INVALID");
+    let message = result["error"].as_str().unwrap();
+    assert!(
+        message.contains("future.lock") && message.contains(&future.to_string()),
+        "{message}"
+    );
+}
+
+#[test]
+fn version_targets_check_new_platforms_even_when_the_module_already_failed() {
+    let env = Env::new();
+    env.synced_project();
+    let path = env.project().join("raeva.lock");
+    let mut lock = rv_lock::Lockfile::read(&path).unwrap();
+    lock.platforms[0].platform = lock.platforms[0].platform.clone().with_jdk("17");
+    let base = env.project().join("main.lock");
+    fs::write(
+        &base,
+        lock.to_toml()
+            .unwrap()
+            .replacen("schema_version = 12", "schema_version = 11", 1),
+    )
+    .unwrap();
+    let mut other = lock.platforms[0].clone();
+    other.platform = other.platform.with_jdk("23");
+    lock.platforms.push(other);
+    lock.write_atomic(&path).unwrap();
+    let output = env.run(&[
+        "lock",
+        "check-versions",
+        "--base",
+        "main.lock",
+        "org.golden:lib:2.0",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let report = &result["data"]["targets"][0];
+    assert_eq!(report["uses"], 2);
+    let sites = report["mismatches"].as_array().unwrap();
+    assert_eq!(sites.len(), 2);
+    for site in sites {
+        assert_eq!(site["preexisting"], site["jdk"] != "23");
+    }
+}
+
+#[test]
 fn seed_save_and_restore() {
     let env = Env::new();
     env.synced_project();
@@ -665,16 +860,12 @@ fn lock_push_success_and_refusal() {
     )
     .expect("stage lock");
     let push = |env: &Env, server: &StubServer| {
-        let mut command = env.command(&[]);
-        command
-            .env("RAEVA_RETRIES", "0")
-            .env("RAEVA_CLOUD_URL", format!("http://{}", server.addr()))
-            .env("RAEVA_CLOUD_ORG", "acme")
-            .env("RAEVA_CLOUD_TOKEN", "rvt_payload_token")
+        env.cloud(server)
             .args(["lock", "push", "--project", "payments", "--branch", "main"])
             .args(["--commit", "3f2a9c1e5b7d4f6a8c0e2b4d6f8a0c2e4b6d8f0a"])
-            .args(["--committed-at", "2026-11-20T09:14:03Z"]);
-        command.output().expect("lock push")
+            .args(["--committed-at", "2026-11-20T09:14:03Z"])
+            .output()
+            .expect("lock push")
     };
     let created = env.stub(|_| {
         Response::new(
@@ -685,6 +876,50 @@ fn lock_push_success_and_refusal() {
     env.check("lock-push/success", &push(&env, &created));
     let forbidden = env.stub(|_| Response::new(403, r#"{"error":"forbidden"}"#));
     env.check("lock-push/forbidden", &push(&env, &forbidden));
+}
+
+#[test]
+fn cloud_read_success_and_refusal() {
+    let mut env = Env::new();
+    let ready=env.stub(|req| {
+        let data=if req.path.ends_with("/projects") {
+            serde_json::json!({"projects":[{
+                "name":"payments","branches":["main"],"default_branch":"main","created_at":"2026-11-20T09:14:03Z",
+                "current":{"push_id":"b","commit":"abcdef1234567890","committed_at":"2026-11-20T09:14:03Z"}
+            }]})
+        } else if req.path.contains("/versions?") {
+            serde_json::json!({"matches":[{
+                "project":"payments", "push_id":"b", "version":"1.0",
+                "modules":2, "direct":true, "kinds":["dependency"]
+            }],"next_cursor":null})
+        } else {
+            serde_json::json!({"matches":[{
+                "project":"payments","branch":"main","current":true,"commit":"abcdef1234567890",
+                "committed_at":"2026-11-20T09:14:03Z","push_id":"b",
+                "module":{"path":"pom.xml","group":"org.example","artifact":"payments","version":"1"},
+                "platform":"linux-x86_64","jdk":"17","group":"org.example","artifact":"lib","version":"1",
+                "type":"jar","kind":"dependency","scope":"compile","direct":true
+            }]})
+        };
+        Response::new(200,data.to_string())
+    });
+    let forbidden = env.stub(|_| Response::new(403, r#"{"error":"forbidden"}"#));
+    let read = |server, args: &[&str]| {
+        env.cloud(server)
+            .arg("cloud")
+            .args(args)
+            .output()
+            .expect("read Cloud")
+    };
+    let projects = &["projects"];
+    let find = &["find", "org.example:lib"];
+    env.check("cloud-projects/success", &read(&ready, projects));
+    env.check("cloud-projects/forbidden", &read(&forbidden, projects));
+    env.check("cloud-find/success", &read(&ready, find));
+    env.check("cloud-find/forbidden", &read(&forbidden, find));
+    let versions = &["versions", "org.example:lib", "--target", "2.0"];
+    env.check("cloud-versions/success", &read(&ready, versions));
+    env.check("cloud-versions/forbidden", &read(&forbidden, versions));
 }
 
 #[test]

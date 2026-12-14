@@ -5,7 +5,6 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use clap::Args;
-use futures::stream::{self, StreamExt};
 
 use rv_config::maven_config::LOCAL_REPOSITORY_PROPERTY;
 use rv_export::{
@@ -46,6 +45,11 @@ locked versions, so `mvn -o` resolves what raeva.lock pins, also with a \
 the locked versions, removes nothing, and warns that `mvn -o` there is not a \
 locked build.
 
+The export writes the section of raeva.lock for this machine's platform and \
+JDK, which a Maven build here reads; --platforms and --jdk select others. Of \
+several sections, it refuses two that write other versions into one version \
+list, as mvn -o reads the one file whichever section it builds.
+
 Build plugins and extensions are exported only when [plugins] lock = true in \
 raeva.toml locks them, and what they download while they run only when \
 [plugins] record pins it. Otherwise fill another repository with one online \
@@ -55,9 +59,9 @@ exported either: run `mvn -o` at the reactor root, or with -pl <module> -am.
 --plan-json prints what an export into an empty directory writes, as JSON, \
 and writes nothing: each file a repository serves, with its SHA-256 and the \
 URL of the repository raeva.lock records for it, not a mirror's, and the text \
-of each file the export writes itself. It covers every platform in raeva.lock \
-and takes the digests from raeva's store, so run raeva sync first. The format \
-is unstable.
+of each file the export writes itself. It covers every section of raeva.lock, \
+or those --platforms and --jdk select, and takes the digests from raeva's \
+store, so run raeva sync first. The format is unstable.
 
 ",
     crate::commands::util::help_examples(&[
@@ -93,6 +97,8 @@ pub(crate) struct ExportM2Args {
     pub with_sources: bool,
     #[arg(long, help = "Also fetch/export -javadoc classifier JARs")]
     pub with_javadocs: bool,
+    #[command(flatten)]
+    pub target: ExportTarget,
     #[arg(
         long,
         conflicts_with_all = ["dry_run", "overwrite", "link", "m2_path"],
@@ -103,6 +109,89 @@ pub(crate) struct ExportM2Args {
     /// see [`ExportOptions::private`].
     #[arg(skip)]
     pub private: bool,
+}
+
+/// The sections of raeva.lock an export writes.
+#[derive(Debug, Clone, Default, Args)]
+pub(crate) struct ExportTarget {
+    #[arg(
+        long = "platforms",
+        visible_alias = "platform",
+        value_name = "OS-ARCH",
+        action = clap::ArgAction::Append,
+        value_delimiter = ',',
+        value_parser = crate::commands::parse_platform,
+        help = "Export the sections of these recorded platforms, such as \
+                linux-x86_64,macos-aarch64 (default: this machine's, or with --plan-json \
+                every one)"
+    )]
+    platforms: Vec<Platform>,
+    #[arg(
+        long,
+        value_name = "VERSION",
+        help = "Export the sections of this exact recorded target JDK (default: this \
+                machine's, or with --plan-json every one)"
+    )]
+    jdk: Option<String>,
+}
+
+impl ExportTarget {
+    /// The section of `platform` and the target JDK `jdk`.
+    pub(crate) fn section(platform: Platform, jdk: &str) -> Self {
+        Self {
+            platforms: vec![platform],
+            jdk: Some(jdk.to_string()),
+        }
+    }
+
+    /// The indexes of the sections of `lock` the options select, where any
+    /// is given. Each platform asked for, and the JDK, needs a section.
+    fn select(&self, lock: &rv_lock::Lockfile) -> Option<Result<Vec<usize>>> {
+        if self.platforms.is_empty() && self.jdk.is_none() {
+            return None;
+        }
+        let sections: Vec<usize> = (lock.platforms.iter().enumerate())
+            .filter(|(_, entry)| {
+                let platform = &entry.platform;
+                (self.platforms.is_empty() || self.platforms.contains(&platform.without_jdk()))
+                    && (self.jdk.as_deref()).is_none_or(|jdk| platform.jdk() == Some(jdk))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let unmatched: Vec<&Platform> = (self.platforms.iter())
+            .filter(|asked| {
+                !(sections.iter()).any(|&at| lock.platforms[at].platform.without_jdk() == **asked)
+            })
+            .collect();
+        if !sections.is_empty() && unmatched.is_empty() {
+            return Some(Ok(sections));
+        }
+        let mut platforms: Vec<String> = Vec::new();
+        for platform in unmatched {
+            let name = platform.to_string();
+            if !platforms.contains(&name) {
+                platforms.push(name);
+            }
+        }
+        let asked = ((!platforms.is_empty())
+            .then(|| format!("--platforms {}", platforms.join(","))))
+        .into_iter()
+        .chain(self.jdk.iter().map(|jdk| format!("--jdk {jdk}")))
+        .collect::<Vec<_>>()
+        .join(" and ");
+        let mut recorded: Vec<String> = (lock.platforms.iter())
+            .map(|entry| entry.platform.to_string())
+            .collect();
+        recorded.sort();
+        Some(Err(CliError::Usage(format!(
+            "no section of raeva.lock matches {asked}; it records {}",
+            if recorded.is_empty() {
+                "none".to_string()
+            } else {
+                recorded.join(", ")
+            }
+        ))))
+    }
 }
 
 pub(crate) async fn run(args: &ExportM2Args, session: &Session) -> Result<Report> {
@@ -154,7 +243,7 @@ pub(crate) async fn run_with(
     }
     let start = std::time::Instant::now();
     let lock_config = config.clone();
-    let (lock, models, resolved) = session
+    let (whole, models, resolved) = session
         .blocking("lockfile load", move |session| {
             session.fresh_lockfile(&lock_config, true)
         })
@@ -168,28 +257,20 @@ pub(crate) async fn run_with(
         })
         .await?;
     let output = session.output();
-    // The export is for a Maven build on this machine, which may need native
-    // files only this platform's resolution names. A plan is for any.
-    let host = Platform::current()?.os_arch();
-    if !args.plan_json && !(lock.platforms.iter()).any(|entry| entry.platform.os_arch() == host) {
-        let mut recorded: Vec<String> = (lock.platforms.iter())
-            .map(|entry| entry.platform.os_arch())
-            .collect();
-        recorded.sort();
-        recorded.dedup();
-        return Err(CliError::PlatformMissing {
-            platform: host,
-            recorded,
-            frozen: false,
-        });
+    let sections = export_sections(args, &config, &whole, trace)?;
+    // The recording of the build is this machine's section's, where the
+    // export writes it; `raeva mvn` checks the one of its launcher's JDK.
+    let exported: Vec<rv_lock::Platform> = (sections.iter())
+        .map(|&at| whole.platforms[at].platform.clone())
+        .collect();
+    crate::commands::sync::check_plugin_trace(&config, &whole, &exported)?;
+    let lock = whole.sections(&sections)?;
+    let models: Vec<ReactorModel> = (sections.iter())
+        .map(|&index| models[index].clone())
+        .collect();
+    if lock.platforms.len() > 1 {
+        agree_across_sections(session, &config, &lock, &models, &resolved, &store).await?;
     }
-    if !args.plan_json
-        && !trace
-        && let Some((reason, hint)) = crate::commands::sync::unlisted_host_jdk(&config)
-    {
-        return Err(CliError::lockfile_mismatch_with(reason, hint));
-    }
-
     let options = if args.plan_json {
         ExportOptions {
             dry_run: true,
@@ -203,172 +284,18 @@ pub(crate) async fn run_with(
         destination_options(args, &config, output)?
     };
 
-    // Every locked platform's files are exported, so the repositories and
-    // mirrors are those the settings profiles active on any of them declare,
-    // as the freshness check read them.
-    let platforms = (lock.platforms.iter()).map(|entry| &entry.platform);
-    let config = config.for_platforms(platforms.map(|p| (p.os(), p.arch(), p.jdk())));
+    let Prepared {
+        config,
+        projects,
+        plan,
+        trusted,
+    } = prepare(session, &config, &lock, &models, resolved, &store).await?;
     let m2_display_path = options.m2_path.display().to_string();
     let shared = options.shared;
-    // The root project's own pom.xml drives its parent/imported-BOM closure,
-    // which must be exported too (Maven reads the root pom from disk but needs
-    // its ancestry in ~/.m2 to build offline). Only the primary export walks
-    // it; the sources/javadocs passes below pass None.
-    let projects: HashMap<Platform, LocalProject> = (lock.platforms.iter())
-        .zip(&models)
-        .map(|(platform, model)| {
-            let project = local_project(&config, model, &platform.modules);
-            (platform.platform.clone(), project)
-        })
-        .collect();
-    let declared: HashMap<Platform, Vec<Repository>> = projects
-        .iter()
-        .map(|(platform, project)| (platform.clone(), project.declared_repositories.clone()))
-        .collect();
-    // Configured repos (private repos, mirrors) come from config; POM-declared
-    // repos that backed resolution come from the lockfile (export-m2 can't see
-    // the observed repo set otherwise). Config wins on conflict. Stored files
-    // stand in for a row only when a repository the project declares, or the
-    // freshness check's resolution trusted, served them.
-    let mut resolved = resolved;
-    if resolved.is_empty() {
-        // Offline: export takes the files the store holds and fetches none.
-        let client = (crate::commands::sync::Mode::check(true).client(&config))
-            .await?
-            .with_lock_pins(&lock);
-        let platforms: Vec<_> = (lock.platforms.iter())
-            .map(|entry| entry.platform.clone())
-            .collect();
-        resolved = declared.values().flatten().cloned().collect();
-        // The plugin rows come from the POMs' plugin repositories.
-        if lock.platforms.iter().any(|entry| entry.plugins.is_some()) {
-            let plugins = models
-                .iter()
-                .flat_map(ReactorModel::declared_plugin_repositories);
-            let admission =
-                rv_repo::RepositoryPolicy::screen(&config, plugins, rv_repo::Declaration::LocalPom);
-            resolved.extend(admission.admitted);
-        }
-        let store = std::sync::Arc::new(store.clone());
-        crate::commands::sync::count_stored(
-            &config,
-            store,
-            &client,
-            &lock,
-            &platforms,
-            &mut resolved,
-            Some(&models),
-        )
-        .await?;
-    }
-    let mut searched = declared.clone();
-    for repos in searched.values_mut() {
-        repos.extend(resolved.iter().cloned());
-    }
-    let plugin_tables: Vec<(&rv_lock::Platform, &rv_lock::PluginTables)> = (lock.platforms.iter())
-        .filter_map(|entry| Some((&entry.platform, entry.plugins.as_ref()?)))
-        .collect();
-    let plan = if plugin_tables.is_empty() {
-        // Without plugin tables no version a plugin took is recorded.
-        let mut unversioned = BTreeSet::new();
-        if lineages_may_name(&lock, &store, &models) {
-            let client = (crate::commands::sync::Mode::check(true).client(&config))
-                .await?
-                .with_lock_pins(&lock);
-            let resolver = rv_resolver::Resolver::new(
-                std::sync::Arc::new(config.clone()),
-                std::sync::Arc::new(store.clone()),
-                client,
-            )
-            .with_locked_versions(&lock);
-            for (entry, model) in lock.platforms.iter().zip(&models) {
-                match (resolver.unversioned_plugins(&model.workspace, &entry.platform)).await {
-                    Ok((found, unmapped)) => {
-                        unversioned.extend(found);
-                        if let Some(error) = unmapped {
-                            output.warn(warnings::plugins_unchecked(&entry.platform, &error));
-                        }
-                    }
-                    // A home that holds the locked files may not serve every
-                    // read of the plugin models.
-                    Err(error) => output.warn(warnings::plugins_unchecked(&entry.platform, &error)),
-                }
-            }
-        }
-        ExportPlan::from_lock(&config, &lock, &searched)?.with_unversioned_plugins(unversioned)
-    } else {
-        // The plugin files' origins are named by the ids the plugin tables
-        // record, which the lock's own ids do not hold.
-        let mut merged = lock.clone();
-        let mut prefixes = Vec::new();
-        let origins = rv_lock::LockOrigins::for_root(&config.project_root);
-        for (platform, tables) in &plugin_tables {
-            for (origin, ids) in &tables.repo_ids {
-                (merged.repo_ids.entry(origin.clone()).or_default()).extend(ids.iter().cloned());
-            }
-            if let Some(repos) = searched.get_mut(*platform) {
-                let scoped =
-                    config.for_platforms([(platform.os(), platform.arch(), platform.jdk())]);
-                let pom = (models.iter())
-                    .filter(|model| model.platform == **platform)
-                    .flat_map(ReactorModel::declared_plugin_repositories);
-                let pom =
-                    rv_repo::RepositoryPolicy::screen(&config, pom, rv_repo::Declaration::LocalPom);
-                let configured: Vec<_> = (scoped.profile_plugin_repositories().iter())
-                    .chain(scoped.plugin_repositories())
-                    .map(Repository::from)
-                    .chain(pom.admitted)
-                    .collect();
-                repos.extend(plugin_repositories(tables, &origins, &configured));
-            }
-            prefixes.extend(tables.prefixes.iter().map(|row| {
-                (
-                    row.group.clone(),
-                    row.repo_url.clone(),
-                    row.prefix.clone(),
-                    row.artifact.clone(),
-                )
-            }));
-        }
-        ExportPlan::from_lock(&config, &merged, &searched)?.with_plugin_prefixes(prefixes)
-    };
     let classifiers = [
         ("sources", args.with_sources),
         ("javadoc", args.with_javadocs),
     ];
-    // The plugin rows come from the plugin repositories the configuration
-    // and the POMs declare, Maven's `central` among them. Without a
-    // resolution only the declarations the POMs vouch for are trusted.
-    let mut trusted: HashMap<Platform, Vec<Repository>> = (lock.platforms.iter())
-        .zip(&models)
-        .map(|(platform, model)| {
-            let vouched = rv_repo::RepositoryPolicy::screen(
-                &config,
-                model.vouched_repositories(),
-                rv_repo::Declaration::LocalPom,
-            );
-            (platform.platform.clone(), vouched.admitted)
-        })
-        .collect();
-    if !plugin_tables.is_empty() {
-        for model in &models {
-            let Some(repos) = trusted.get_mut(&model.platform) else {
-                continue;
-            };
-            let platform = &model.platform;
-            let scoped = config.for_platforms([(platform.os(), platform.arch(), platform.jdk())]);
-            let configured = (scoped.profile_plugin_repositories().iter())
-                .chain(scoped.plugin_repositories())
-                .map(Repository::from);
-            let declared = model.vouched_plugin_repositories();
-            let admission = rv_repo::RepositoryPolicy::screen(
-                &config,
-                declared,
-                rv_repo::Declaration::LocalPom,
-            );
-            repos.extend(configured.chain(admission.admitted));
-        }
-    }
     let candidates = if args.with_sources || args.with_javadocs {
         let (candidates, warnings) = plan.authorize_classifiers(&config, &trusted);
         report_warnings(output, &warnings);
@@ -437,9 +364,10 @@ pub(crate) async fn run_with(
         .map_err(|failure| report_failure(output, failure))?;
     report_warnings(output, &stats.warnings);
     // The lock a recorded build exports is the sync's, which records it.
+    // The use is the whole lock's, whose other sections other builds export.
     if !trace && !args.dry_run {
         let written = (items.iter()).filter_map(|item| item.sha256().cloned());
-        crate::commands::util::record_use(&config, &store, &lock, written).await?;
+        crate::commands::util::record_use(&config, &store, &whole, written).await?;
     }
     let optional =
         |classifier: &str| (stats.optional_exported.get(classifier).copied()).unwrap_or_default();
@@ -457,6 +385,335 @@ pub(crate) async fn run_with(
         shared,
         elapsed: start.elapsed(),
     }))
+}
+
+/// The indexes of the sections of `lock` an export writes: those `args`
+/// select; else, for a plan or a traced build's lock, every one; else the
+/// section of this machine's platform and JDK, which a Maven build here
+/// reads, as a frozen check does.
+fn export_sections(
+    args: &ExportM2Args,
+    config: &rv_config::Config,
+    lock: &rv_lock::Lockfile,
+    trace: bool,
+) -> Result<Vec<usize>> {
+    if let Some(selected) = args.target.select(lock) {
+        return selected;
+    }
+    let every = || (0..lock.platforms.len()).collect();
+    if args.plan_json {
+        return Ok(every());
+    }
+    let host = Platform::current()?.os_arch();
+    let recorded = |name: fn(&Platform) -> String| {
+        let mut recorded: Vec<String> = (lock.platforms.iter())
+            .map(|entry| name(&entry.platform))
+            .collect();
+        recorded.sort();
+        recorded.dedup();
+        recorded
+    };
+    if !(lock.platforms.iter()).any(|entry| entry.platform.os_arch() == host) {
+        return Err(CliError::PlatformMissing {
+            platform: host,
+            recorded: recorded(Platform::os_arch),
+            frozen: false,
+            offline: false,
+        });
+    }
+    // A traced build runs on the one section the trace wrote, on whatever
+    // JDK runs it.
+    if trace {
+        return Ok(every());
+    }
+    if let Some((reason, hint)) = crate::commands::sync::unlisted_host_jdk(config) {
+        return Err(CliError::lockfile_mismatch_with(reason, hint));
+    }
+    let host_jdk = config.host().named_java_version();
+    let sections: Vec<usize> = (lock.platforms.iter().enumerate())
+        .filter(|(_, entry)| {
+            entry.platform.os_arch() == host
+                && entry.platform.jdk().is_none_or(|jdk| {
+                    host_jdk.is_some_and(|host| rv_config::jdk_matches_target(jdk, host))
+                })
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if sections.is_empty() {
+        return Err(CliError::lockfile_mismatch_with(
+            format!(
+                "raeva.lock has no section for {host} and this JDK ({}); it records {}",
+                host_jdk.unwrap_or("unknown"),
+                recorded(Platform::to_string).join(", ")
+            ),
+            format!(
+                "Run '{}' to resolve the JDKs in [lock] jdks",
+                crate::output::command_line("sync")
+            ),
+        ));
+    }
+    Ok(sections)
+}
+
+/// Refuse an export of several sections of `lock` where one writes a
+/// version list, a marker or a goal prefix under a repository id that
+/// another writes otherwise: Maven reads the one file the export writes
+/// there, whichever section its build is.
+async fn agree_across_sections(
+    session: &Session,
+    config: &rv_config::Config,
+    lock: &rv_lock::Lockfile,
+    models: &[ReactorModel],
+    resolved: &[Repository],
+    store: &rv_store::Store,
+) -> Result<()> {
+    let options = ExportOptions {
+        dry_run: true,
+        overwrite: false,
+        link_strategy: LinkStrategy::Copy,
+        m2_path: PathBuf::new(),
+        shared: false,
+        private: false,
+    };
+    let mut written: BTreeMap<String, (&Platform, String)> = BTreeMap::new();
+    for (at, (entry, model)) in lock.platforms.iter().zip(models).enumerate() {
+        let one = lock.sections(&[at])?;
+        let models = std::slice::from_ref(model);
+        let prepared = prepare(session, config, &one, models, resolved.to_vec(), store).await?;
+        let reactor = reactor(&prepared.projects, session.project_root());
+        let layout = Exporter::new(options.clone(), store, prepared.plan)
+            .with_layout_keeping_case()
+            .layout(&reactor, &[])
+            .await
+            .map_err(|failure| report_failure(session.output(), failure))?;
+        let target = &entry.platform;
+        let lists = (layout.generated.into_iter()).filter(|(path, _)| {
+            path.rsplit('/')
+                .next()
+                .is_some_and(|name| name.starts_with("maven-metadata-"))
+        });
+        for (path, text) in lists {
+            match written.get(&path) {
+                Some((other, known)) if *known != text => {
+                    let id = (path.rsplit('/').next())
+                        .and_then(|name| name.strip_prefix("maven-metadata-"))
+                        .and_then(|name| name.strip_suffix(".xml"))
+                        .unwrap_or_default();
+                    return Err(CliError::Usage(format!(
+                        "the sections for {other} and {target} of raeva.lock list other \
+                         versions under repository id '{id}' in {path}, and an export \
+                         writes that file once, so mvn -o would read one section's list in \
+                         the build of the other; pass {} or {} to export one section",
+                        section_options(other),
+                        section_options(target),
+                    )));
+                }
+                Some(_) => {}
+                None => {
+                    written.insert(path, (target, text));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The options that select the one section of `platform`.
+fn section_options(platform: &Platform) -> String {
+    let jdk = platform.jdk().map(|jdk| format!(" --jdk {jdk}"));
+    format!(
+        "--platforms {}{}",
+        platform.without_jdk(),
+        jdk.unwrap_or_default()
+    )
+}
+
+/// What an export of `lock`'s sections writes, with what it needs beside
+/// the plan: the configuration scoped to those sections, each section's
+/// local project, and the repositories trusted to serve a classifier jar.
+struct Prepared {
+    config: rv_config::Config,
+    projects: HashMap<Platform, LocalProject>,
+    plan: ExportPlan,
+    trusted: HashMap<Platform, Vec<Repository>>,
+}
+
+/// The [`Prepared`] export of `lock`, whose sections `models` read in
+/// order, with the repositories a freshness check trusted, `resolved`.
+async fn prepare(
+    session: &Session,
+    config: &rv_config::Config,
+    lock: &rv_lock::Lockfile,
+    models: &[ReactorModel],
+    resolved: Vec<Repository>,
+    store: &rv_store::Store,
+) -> Result<Prepared> {
+    let output = session.output();
+    // The repositories and mirrors are those the settings profiles active on
+    // any exported section declare, as the freshness check read them.
+    let platforms = (lock.platforms.iter()).map(|entry| &entry.platform);
+    let config = config.for_platforms(platforms.map(|p| (p.os(), p.arch(), p.jdk())));
+    // The root project's own pom.xml drives its parent/imported-BOM closure,
+    // which must be exported too (Maven reads the root pom from disk but needs
+    // its ancestry in ~/.m2 to build offline). Only the primary export walks
+    // it; the sources/javadocs passes below pass None.
+    let projects: HashMap<Platform, LocalProject> = (lock.platforms.iter())
+        .zip(models)
+        .map(|(platform, model)| {
+            let project = local_project(&config, model, &platform.modules);
+            (platform.platform.clone(), project)
+        })
+        .collect();
+    let declared: HashMap<Platform, Vec<Repository>> = projects
+        .iter()
+        .map(|(platform, project)| (platform.clone(), project.declared_repositories.clone()))
+        .collect();
+    // Configured repos (private repos, mirrors) come from config; POM-declared
+    // repos that backed resolution come from the lockfile (export-m2 can't see
+    // the observed repo set otherwise). Config wins on conflict. Stored files
+    // stand in for a row only when a repository the project declares, or the
+    // freshness check's resolution trusted, served them.
+    let mut resolved = resolved;
+    if resolved.is_empty() {
+        // Offline: export takes the files the store holds and fetches none.
+        let client = (crate::commands::sync::Mode::check(true).client(&config))
+            .await?
+            .with_lock_pins(lock);
+        let platforms: Vec<_> = (lock.platforms.iter())
+            .map(|entry| entry.platform.clone())
+            .collect();
+        resolved = declared.values().flatten().cloned().collect();
+        // The plugin rows come from the POMs' plugin repositories.
+        if lock.platforms.iter().any(|entry| entry.plugins.is_some()) {
+            let plugins = models
+                .iter()
+                .flat_map(ReactorModel::declared_plugin_repositories);
+            let admission =
+                rv_repo::RepositoryPolicy::screen(&config, plugins, rv_repo::Declaration::LocalPom);
+            resolved.extend(admission.admitted);
+        }
+        let store = std::sync::Arc::new(store.clone());
+        crate::commands::sync::count_stored(
+            &config,
+            store,
+            &client,
+            lock,
+            &platforms,
+            &mut resolved,
+            Some(models),
+        )
+        .await?;
+    }
+    let mut searched = declared.clone();
+    for repos in searched.values_mut() {
+        repos.extend(resolved.iter().cloned());
+    }
+    let plugin_tables: Vec<(&rv_lock::Platform, &rv_lock::PluginTables)> = (lock.platforms.iter())
+        .filter_map(|entry| Some((&entry.platform, entry.plugins.as_ref()?)))
+        .collect();
+    let plan = if plugin_tables.is_empty() {
+        // Without plugin tables no version a plugin took is recorded.
+        let mut unversioned = BTreeSet::new();
+        if lineages_may_name(lock, store, models) {
+            let client = (crate::commands::sync::Mode::check(true).client(&config))
+                .await?
+                .with_lock_pins(lock);
+            let resolver = rv_resolver::Resolver::new(
+                std::sync::Arc::new(config.clone()),
+                std::sync::Arc::new(store.clone()),
+                client,
+            )
+            .with_locked_versions(lock, lock);
+            for (entry, model) in lock.platforms.iter().zip(models) {
+                match (resolver.unversioned_plugins(&model.workspace, &entry.platform)).await {
+                    Ok((found, unmapped)) => {
+                        unversioned.extend(found);
+                        if let Some(error) = unmapped {
+                            output.warn(warnings::plugins_unchecked(&entry.platform, &error));
+                        }
+                    }
+                    // A home that holds the locked files may not serve every
+                    // read of the plugin models.
+                    Err(error) => output.warn(warnings::plugins_unchecked(&entry.platform, &error)),
+                }
+            }
+        }
+        ExportPlan::from_lock(&config, lock, &searched)?.with_unversioned_plugins(unversioned)
+    } else {
+        // The plugin files' origins are named by the ids the plugin tables
+        // record, which the lock's own ids do not hold.
+        let mut merged = lock.clone();
+        let mut prefixes = Vec::new();
+        let origins = rv_lock::LockOrigins::for_root(&config.project_root);
+        for (platform, tables) in &plugin_tables {
+            for (origin, ids) in &tables.repo_ids {
+                (merged.repo_ids.entry(origin.clone()).or_default()).extend(ids.iter().cloned());
+            }
+            if let Some(repos) = searched.get_mut(*platform) {
+                let scoped =
+                    config.for_platforms([(platform.os(), platform.arch(), platform.jdk())]);
+                let pom = (models.iter())
+                    .filter(|model| model.platform == **platform)
+                    .flat_map(ReactorModel::declared_plugin_repositories);
+                let pom =
+                    rv_repo::RepositoryPolicy::screen(&config, pom, rv_repo::Declaration::LocalPom);
+                let configured: Vec<_> = (scoped.profile_plugin_repositories().iter())
+                    .chain(scoped.plugin_repositories())
+                    .map(Repository::from)
+                    .chain(pom.admitted)
+                    .collect();
+                repos.extend(plugin_repositories(tables, &origins, &configured));
+            }
+            prefixes.extend(tables.prefixes.iter().map(|row| {
+                (
+                    row.group.clone(),
+                    row.repo_url.clone(),
+                    row.prefix.clone(),
+                    row.artifact.clone(),
+                )
+            }));
+        }
+        ExportPlan::from_lock(&config, &merged, &searched)?.with_plugin_prefixes(prefixes)
+    };
+    // The plugin rows come from the plugin repositories the configuration
+    // and the POMs declare, Maven's `central` among them. Without a
+    // resolution only the declarations the POMs vouch for are trusted.
+    let mut trusted: HashMap<Platform, Vec<Repository>> = (lock.platforms.iter())
+        .zip(models)
+        .map(|(platform, model)| {
+            let vouched = rv_repo::RepositoryPolicy::screen(
+                &config,
+                model.vouched_repositories(),
+                rv_repo::Declaration::LocalPom,
+            );
+            (platform.platform.clone(), vouched.admitted)
+        })
+        .collect();
+    if !plugin_tables.is_empty() {
+        for model in models {
+            let Some(repos) = trusted.get_mut(&model.platform) else {
+                continue;
+            };
+            let platform = &model.platform;
+            let scoped = config.for_platforms([(platform.os(), platform.arch(), platform.jdk())]);
+            let configured = (scoped.profile_plugin_repositories().iter())
+                .chain(scoped.plugin_repositories())
+                .map(Repository::from);
+            let declared = model.vouched_plugin_repositories();
+            let admission = rv_repo::RepositoryPolicy::screen(
+                &config,
+                declared,
+                rv_repo::Declaration::LocalPom,
+            );
+            repos.extend(configured.chain(admission.admitted));
+        }
+    }
+    Ok(Prepared {
+        config,
+        projects,
+        plan,
+        trusted,
+    })
 }
 
 /// Where and how `args` export: the destination, and whether it is the
@@ -983,20 +1240,16 @@ async fn fetch_classifier_items(
 
     // The items and a failure follow the candidates' order, while a slow
     // download holds only its own slot.
-    let mut results: Vec<(usize, Result<Option<rv_lock::LockArtifact>>)> = stream::iter(
-        candidates.into_iter().enumerate(),
-    )
-    .map(
+    let results = rv_repo::in_order(
+        candidates,
+        concurrency,
         |(
-            index,
-            (
-                AuthorizedClassifier {
-                    candidate,
-                    repository: repo,
-                    ..
-                },
-                client,
-            ),
+            AuthorizedClassifier {
+                candidate,
+                repository: repo,
+                ..
+            },
+            client,
         )| async move {
             let client = &client;
             let mut artifact = candidate.artifact(classifier);
@@ -1012,16 +1265,16 @@ async fn fetch_classifier_items(
             match stored_classifier(store, client, &repo, &key).await {
                 Ok(Some(blob)) => {
                     artifact.checksums = vec![rv_maven_types::Digest::Sha256(blob)];
-                    return (index, Ok(Some(artifact)));
+                    return Ok(Some(artifact));
                 }
                 Ok(None) => {}
-                Err(err) => return (index, Err(err.into())),
+                Err(err) => return Err(err.into()),
             }
 
             // Sources and javadoc jars are best-effort: one that does not
             // exist, or whose repository publishes no checksum sidecar, is
             // skipped. Every other error stays fatal.
-            let outcome = match client
+            match client
                 .fetch_artifact_to_store_and_index(&repo, &request, store, &key)
                 .await
             {
@@ -1061,16 +1314,13 @@ async fn fetch_classifier_items(
                     )],
                     first: err,
                 }),
-            };
-            (index, outcome)
+            }
         },
     )
-    .buffer_unordered(concurrency)
-    .collect()
     .await;
-    results.sort_unstable_by_key(|(index, _)| *index);
-    (results.into_iter())
-        .filter_map(|(_, result)| result.transpose())
+    results
+        .into_iter()
+        .filter_map(|result| result.transpose())
         .collect()
 }
 

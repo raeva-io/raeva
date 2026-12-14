@@ -861,7 +861,9 @@ fn a_checkouts_settings_file_proxy_gets_none_of_the_users_plain_http_credentials
             let envelope: serde_json::Value = serde_json::from_str(&stdout).expect("doctor JSON");
             let checks = envelope["data"]["checks"].as_array().expect("checks");
             let corp = (checks.iter())
-                .find(|check| check["check"].as_str() == Some("corp"))
+                .find(|check| {
+                    (check["check"].as_str()).is_some_and(|name| name.starts_with("corp "))
+                })
                 .unwrap_or_else(|| panic!("doctor {case}: no corp row: {stdout}"));
             let details = corp["details"].as_str().unwrap_or_default();
             assert!(

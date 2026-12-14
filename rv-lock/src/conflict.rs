@@ -4,8 +4,8 @@
 //! `conflict-marker-size` attribute or for the base of a recursive merge, so
 //! a marker here is any run of 7 or more.
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::error::LockError;
 use crate::lock::{LockPlatform, Lockfile};
@@ -61,7 +61,7 @@ impl std::fmt::Display for Side {
 /// that does not decode or a conflict marker out of place, whose pins are
 /// then lost.
 pub fn recover_pins(text: &str) -> Result<Vec<(Option<Side>, Lockfile)>, String> {
-    let versions = match sides(text) {
+    let versions = match own_sides(text) {
         Sides::Clean => vec![(None, text.replace("\r\n", "\n"))],
         Sides::Conflicted { ours, theirs } => {
             vec![(Some(Side::Ours), ours), (Some(Side::Theirs), theirs)]
@@ -72,6 +72,20 @@ pub fn recover_pins(text: &str) -> Result<Vec<(Option<Side>, Lockfile)>, String>
             ));
         }
     };
+    read_pins(versions)
+}
+
+/// [`recover_pins`] of the two versions a merge conflict is between, as
+/// whole texts, such as the ones git keeps in its index while a merge of
+/// the file is in progress.
+pub fn recover_pins_of(ours: &str, theirs: &str) -> Result<Vec<(Option<Side>, Lockfile)>, String> {
+    let versions = [(Side::Ours, ours), (Side::Theirs, theirs)];
+    read_pins((versions.into_iter()).map(|(side, text)| (Some(side), text.replace("\r\n", "\n"))))
+}
+
+fn read_pins(
+    versions: impl IntoIterator<Item = (Option<Side>, String)>,
+) -> Result<Vec<(Option<Side>, Lockfile)>, String> {
     (versions.into_iter())
         .map(|(side, text)| {
             let platforms = crate::codec::decode_pins(&text).map_err(|err| {
@@ -112,9 +126,16 @@ pub struct Disagreement {
 
 /// Each release file or timestamped snapshot build that rows of `locks`, in
 /// one lock or across them, pin to other bytes by one algorithm, or that
-/// one row pins as a companion POM and another records as missing. Only
-/// non-unique snapshot filenames, which can be redeployed, are left out.
+/// one lock pins as a POM and another records as missing. Only
+/// non-unique snapshot filenames, which can be redeployed, and POMs that
+/// every lock pinning them marks [`crate::SupportPom::lost`] are left out.
 pub fn disagreements(locks: &[&Lockfile]) -> Vec<Disagreement> {
+    let held: HashSet<String> = (locks.iter())
+        .flat_map(|lock| &lock.platforms)
+        .flat_map(LockPlatform::pinned_files)
+        .filter(|file| !matches!(file.row, crate::PinnedRow::Support(_, pin) if pin.lost))
+        .map(|file| file.path())
+        .collect();
     let mut seen: BTreeMap<(String, &'static str), (usize, String)> = BTreeMap::new();
     let mut found: BTreeMap<String, Disagreement> = BTreeMap::new();
     for (index, lock) in locks.iter().enumerate() {
@@ -146,12 +167,23 @@ pub fn disagreements(locks: &[&Lockfile]) -> Vec<Disagreement> {
         }
         for platform in platforms {
             for (coord, pin) in &platform.support_poms {
-                if let Some(path) = pin.repository_path(coord) {
+                if let Some(path) = pin.repository_path(coord)
+                    && (!pin.lost || held.contains(&path))
+                {
                     records.push((path.clone(), "sha256", format!("sha256 {}", pin.sha256)));
                     records.push((path, "pom", "a POM".to_string()));
                 }
             }
         }
+        // A lock that pins a POM at a path says there is one, whatever row
+        // was read without it.
+        let pinned: BTreeSet<String> = (records.iter())
+            .filter(|(_, kind, value)| *kind == "pom" && value == "a POM")
+            .map(|(path, _, _)| path.clone())
+            .collect();
+        records.retain(|(path, kind, value)| {
+            !(*kind == "pom" && value == "no POM" && pinned.contains(path))
+        });
         for (path, kind, value) in records {
             if rv_maven_types::layout::is_mutable_snapshot_path(&path) || found.contains_key(&path)
             {
@@ -251,6 +283,176 @@ pub(crate) fn first_marker_line(text: &str) -> Option<usize> {
 /// `>`, all of one length; a marker of another length inside it is a line
 /// of the conflict.
 pub fn sides(text: &str) -> Sides {
+    match split(text) {
+        Ok(Some([ours, theirs])) => Sides::Conflicted {
+            ours: joined(&ours),
+            theirs: joined(&theirs),
+        },
+        Ok(None) => Sides::Clean,
+        Err(line) => Sides::Malformed { line },
+    }
+}
+
+/// [`sides`], with each row that pins files left out of a side where a
+/// conflict cuts it. Git merged the lines outside the conflicts from
+/// either branch, so a row whose lines come from inside and outside a
+/// conflict may pair one branch's coordinate with the other's digest. A
+/// module so cut keeps no build extension jars. A row wholly outside the
+/// conflicts is the merge's own text and goes to both sides.
+pub fn own_sides(text: &str) -> Sides {
+    match split(text) {
+        Ok(Some([ours, theirs])) => Sides::Conflicted {
+            ours: joined(&uncut(ours)),
+            theirs: joined(&uncut(theirs)),
+        },
+        Ok(None) => Sides::Clean,
+        Err(line) => Sides::Malformed { line },
+    }
+}
+
+/// A line of one side of a merge conflict, and whether it is inside a
+/// conflict, which gives it to that side alone.
+type SideLine<'a> = (&'a str, bool);
+
+fn joined(lines: &[SideLine<'_>]) -> String {
+    let mut text = String::new();
+    for (line, _) in lines {
+        text.push_str(line);
+        text.push('\n');
+    }
+    text
+}
+
+/// The rows of `text` that pin files and that one of its merge conflicts
+/// cuts, in our side and then in theirs, each as `<row> in <side>`: the
+/// artifact rows, support POMs and modules with build extension jars that
+/// [`own_sides`] leaves out of a side. Each holds pins of one branch that
+/// the side read without it lacks, so where two branches pin other bytes
+/// for a file, or one a POM and the other none, these rows may be the
+/// only place the text says so.
+pub fn cut_rows(text: &str) -> Vec<String> {
+    let Ok(Some(sides)) = split(text) else {
+        return Vec::new();
+    };
+    let mut cut = Vec::new();
+    for (side, lines) in [Side::Ours, Side::Theirs].into_iter().zip(sides) {
+        for (name, row) in rows(lines) {
+            let pins = match name.as_str() {
+                "platforms.artifacts" | "platforms.support_poms" => true,
+                "platforms.modules" => row.iter().any(|(line, _)| key(line) == Some("extensions")),
+                _ => false,
+            };
+            if pins && is_cut(&row) {
+                cut.push(format!("{} in {side}", row_name(&row)));
+            }
+        }
+    }
+    cut
+}
+
+/// The key `line` sets, if it sets one.
+fn key(line: &str) -> Option<&str> {
+    let (key, _) = line.split_once('=')?;
+    let key = key.trim();
+    (!key.is_empty() && !key.starts_with('[')).then_some(key)
+}
+
+/// What a row names itself by: a support POM's coordinate, a module's path
+/// or an artifact row's coordinate.
+fn row_name(row: &[SideLine<'_>]) -> String {
+    let value = |name: &str| {
+        row.iter().find_map(|(line, _)| {
+            let value = line.split_once('=')?.1.trim();
+            (key(line) == Some(name)).then(|| value.trim_matches('"').to_string())
+        })
+    };
+    match [
+        value("coordinate"),
+        value("path"),
+        value("group"),
+        value("artifact"),
+        value("version"),
+    ] {
+        [Some(coordinate), ..] => format!("the support POM {coordinate}"),
+        [_, Some(path), ..] => format!("the module {path}"),
+        [_, _, Some(group), Some(artifact), Some(version)] => {
+            format!("the row of {group}:{artifact}:{version}")
+        }
+        _ => "an artifact row".to_string(),
+    }
+}
+
+/// Whether some of `row`'s lines other than blank ones are inside a
+/// conflict and some outside.
+fn is_cut(row: &[SideLine<'_>]) -> bool {
+    let mut kinds = (row.iter())
+        .filter(|(line, _)| !line.trim().is_empty())
+        .map(|(_, inside)| *inside);
+    let first = kinds.next();
+    first.is_some_and(|first| kinds.any(|inside| inside != first))
+}
+
+/// `lines` without the rows a conflict cuts: the artifact rows, support
+/// POMs and modules whose lines other than blank ones are not all inside a
+/// conflict or all outside. A module keeps its table header.
+fn uncut(lines: Vec<SideLine<'_>>) -> Vec<SideLine<'_>> {
+    let mut kept = Vec::new();
+    for (name, row) in rows(lines) {
+        let cut = is_cut(&row);
+        match name.as_str() {
+            "platforms.artifacts" | "platforms.support_poms" if cut => {}
+            "platforms.modules" if cut => kept.extend(row.into_iter().take(1)),
+            _ => kept.extend(row),
+        }
+    }
+    kept
+}
+
+/// `lines` as rows, by the dotted name of the table that opens each.
+fn rows(lines: Vec<SideLine<'_>>) -> Vec<(String, Vec<SideLine<'_>>)> {
+    // Rows by the dotted name of the table that opens them; a header that
+    // extends it, as an artifact row's `coordinate` and `checksums` do,
+    // continues the row, but the tables a platform holds are rows of their
+    // own.
+    let mut rows: Vec<(String, Vec<SideLine<'_>>)> = vec![(String::new(), Vec::new())];
+    let mut in_string = false;
+    for line in lines {
+        let name = (!in_string).then(|| header(line.0)).flatten();
+        if line.0.matches("\"\"\"").count() % 2 == 1 {
+            in_string = !in_string;
+        }
+        if let Some(name) = name {
+            let current = &rows.last().expect("a row").0;
+            let extends = current != "platforms"
+                && !current.is_empty()
+                && name
+                    .strip_prefix(current.as_str())
+                    .is_some_and(|rest| rest.starts_with('.'));
+            if !extends {
+                rows.push((name.to_string(), Vec::new()));
+            }
+        }
+        rows.last_mut().expect("a row").1.push(line);
+    }
+    rows
+}
+
+/// The dotted name of the table or array of tables that `line` opens.
+fn header(line: &str) -> Option<&str> {
+    let line = line.trim();
+    let inner = (line
+        .strip_prefix("[[")
+        .and_then(|rest| rest.strip_suffix("]]")))
+    .or_else(|| {
+        line.strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+    })?;
+    Some(inner.trim())
+}
+
+/// The lines of each side of `text`'s merge conflicts, `None` when it has
+/// none, or the line of a marker out of place.
+fn split(text: &str) -> Result<Option<[Vec<SideLine<'_>>; 2]>, usize> {
     #[derive(Clone, Copy)]
     enum In {
         Both,
@@ -258,13 +460,13 @@ pub fn sides(text: &str) -> Sides {
         Base(usize),
         Theirs(usize),
     }
-    let (mut ours, mut theirs) = (String::new(), String::new());
+    let (mut ours, mut theirs) = (Vec::new(), Vec::new());
     let (mut state, mut conflicted, mut lines) = (In::Both, false, 0);
     for line in text.lines() {
         lines += 1;
         let next = match (state, marker(line)) {
             (In::Both, Some((Marker::Open, size))) => Some(In::Ours(size)),
-            (In::Both, Some(_)) => return Sides::Malformed { line: lines },
+            (In::Both, Some(_)) => return Err(lines),
             (In::Ours(open), Some((Marker::Base, size))) if size == open => Some(In::Base(open)),
             (In::Ours(open) | In::Base(open), Some((Marker::Split, size))) if size == open => {
                 Some(In::Theirs(open))
@@ -273,7 +475,7 @@ pub fn sides(text: &str) -> Sides {
             (In::Ours(open) | In::Base(open) | In::Theirs(open), Some((_, size)))
                 if size == open =>
             {
-                return Sides::Malformed { line: lines };
+                return Err(lines);
             }
             _ => None,
         };
@@ -288,23 +490,25 @@ pub fn sides(text: &str) -> Sides {
             In::Base(_) => (false, false),
             In::Theirs(_) => (false, true),
         };
+        let inside = !matches!(state, In::Both);
         for (side, keep) in [(&mut ours, to_ours), (&mut theirs, to_theirs)] {
             if keep {
-                side.push_str(line);
-                side.push('\n');
+                side.push((line, inside));
             }
         }
     }
     match state {
-        In::Both if conflicted => Sides::Conflicted { ours, theirs },
-        In::Both => Sides::Clean,
-        _ => Sides::Malformed { line: lines + 1 },
+        In::Both if conflicted => Ok(Some([ours, theirs])),
+        In::Both => Ok(None),
+        _ => Err(lines + 1),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Disagreement, Side, Sides, disagreements, first_marker_line, recover_pins, sides};
+    use super::{
+        Disagreement, Side, Sides, cut_rows, disagreements, first_marker_line, recover_pins, sides,
+    };
     use crate::test_lock::{linux_lock, lock, locked_platform, package, set_support_pom};
 
     fn conflicted(ours: &str, theirs: &str) -> Sides {
@@ -325,9 +529,9 @@ mod tests {
             format!("{line}not toml\n"),
             format!("=======\n{line}"),
             format!("<<<<<<< ours\n{line}"),
-            format!("<<<<<<< ours\nschema_version = 11\n[[platforms]]\n=======\n{line}"),
+            format!("<<<<<<< ours\nschema_version = 12\n[[platforms]]\n=======\n{line}"),
             format!(
-                "<<<<<<< ours\nschema_version = 11\n[[platforms]]\nx = 1\n=======\n{line}{line}"
+                "<<<<<<< ours\nschema_version = 12\n[[platforms]]\nx = 1\n=======\n{line}{line}"
             ),
         ] {
             assert_eq!(super::newer_schema(&text), Some(newer), "{text:?}");
@@ -488,6 +692,7 @@ mod tests {
                 gav: rv_maven_types::Gav::new("t", "ext", "2"),
                 classifier: None,
                 sha256: digest.to_string().repeat(64).parse().unwrap(),
+                role: crate::ExtensionRole::Build,
             }];
             lock.to_toml().unwrap()
         };
@@ -501,6 +706,57 @@ mod tests {
         assert_eq!(pin.as_str(), "c".repeat(64));
         let locks: Vec<_> = versions.iter().map(|(_, lock)| lock).collect();
         assert_eq!(disagreements(&locks)[0].path, "t/ext/2/ext-2.jar");
+    }
+
+    /// A conflict that cuts a row of pins names it in the side it cuts:
+    /// one branch dropped the row's POM and the other changed its bytes,
+    /// and only that side's lines inside the conflict say which.
+    #[test]
+    fn a_row_a_conflict_cuts_is_named() {
+        let text = linux_lock("1.0", 'a').to_toml().unwrap();
+        let pom = format!("pom_sha256 = \"{}\"\n", "7".repeat(64));
+        assert!(text.contains(&pom), "{text}");
+        let other = format!("pom_sha256 = \"{}\"\n", "8".repeat(64));
+        let lost = text.replace(
+            &pom,
+            &format!("<<<<<<< ours\n=======\n{other}>>>>>>> theirs\n"),
+        );
+        assert_eq!(
+            cut_rows(&lost),
+            ["the row of com.example:a:1.0 in their side"]
+        );
+        let swapped = text.replace(
+            &pom,
+            &format!("<<<<<<< ours\n{other}=======\n>>>>>>> theirs\n"),
+        );
+        assert_eq!(
+            cut_rows(&swapped),
+            ["the row of com.example:a:1.0 in our side"]
+        );
+        let whole = format!(
+            "<<<<<<< ours\n{text}=======\n{}>>>>>>> theirs\n",
+            text.replace(&pom, &other)
+        );
+        assert!(cut_rows(&whole).is_empty());
+        assert!(cut_rows(&text).is_empty());
+        // A module's build extension jars pin files; its packages do not.
+        let mut extended = linux_lock("1.0", 'a');
+        extended.platforms[0].modules[0].extensions = vec![crate::ExtensionJar {
+            gav: rv_maven_types::Gav::new("t", "ext", "2"),
+            classifier: None,
+            sha256: "c".repeat(64).parse().unwrap(),
+            role: crate::ExtensionRole::Build,
+        }];
+        let extended = extended.to_toml().unwrap();
+        let jar = format!("extensions = \"t:ext:2\\t{}\"\n", "c".repeat(64));
+        assert!(extended.contains(&jar), "{extended}");
+        let other = jar.replace(&"c".repeat(64), &"d".repeat(64));
+        let cut = extended.replace(
+            &jar,
+            &format!("<<<<<<< ours\n{jar}=======\n{other}>>>>>>> theirs\n"),
+        );
+        assert_eq!(cut_rows(&cut).len(), 2, "{cut}");
+        assert!(cut_rows(&cut)[0].starts_with("the module "), "{cut:?}");
     }
 
     #[test]
@@ -538,11 +794,213 @@ mod tests {
         let mut support = lock(vec![locked_platform("linux-x86_64", Vec::new(), '7')]);
         set_support_pom(&mut support, "com.example:a:1.0", '7');
         assert_eq!(disagreements(&[&support, &missing])[0].first.1, "a POM");
+        // A row read without a POM beside a support POM the same lock pins
+        // at its path, as Maven's local repository holds it, in one lock and
+        // in two that say the same.
+        let mut beside = missing.clone();
+        set_support_pom(&mut beside, "com.example:a:1.0", '7');
+        assert!(disagreements(&[&beside]).is_empty());
+        assert!(disagreements(&[&beside, &beside]).is_empty());
+        assert_eq!(disagreements(&[&beside, &missing])[0].second.1, "no POM");
+        // A POM only a losing node read decides nothing, whatever bytes or
+        // presence another lock records, unless one pins it as more.
+        let lost = |digest| {
+            let mut lock = good.clone();
+            set_support_pom(&mut lock, "com.example:b:1.0", digest);
+            for platform in &mut lock.platforms {
+                platform
+                    .support_poms
+                    .values_mut()
+                    .for_each(|pin| pin.lost = true);
+            }
+            lock
+        };
+        assert!(disagreements(&[&lost('c'), &lost('d')]).is_empty());
+        let mut strict = good.clone();
+        set_support_pom(&mut strict, "com.example:b:1.0", 'e');
+        assert_eq!(
+            disagreements(&[&lost('c'), &strict])[0].path,
+            "com/example/b/1.0/b-1.0.pom"
+        );
         // A non-unique snapshot filename can be redeployed.
         let snapshot = |digest| {
             let packages = vec![package("a", "1.0-SNAPSHOT", digest)];
             lock(vec![locked_platform("linux-x86_64", packages, '7')])
         };
         assert!(disagreements(&[&snapshot('a'), &snapshot('b')]).is_empty());
+    }
+
+    /// A lock of rows `(artifact, version, digest, POM digest)`, a POM digest
+    /// `-` for a row read without its POM, and support POMs `(coordinate,
+    /// digest, lost)`, as raeva writes it.
+    fn rows_lock(rows: &[(&str, &str, char, char)], poms: &[(&str, char, bool)]) -> String {
+        let packages = (rows.iter())
+            .map(|&(artifact, version, digest, pom)| {
+                let mut row = package(artifact, version, digest);
+                row.pom_sha256 = (pom != '-').then(|| pom.to_string().repeat(64).parse().unwrap());
+                row
+            })
+            .collect();
+        let mut platform = locked_platform("linux-x86_64", Vec::new(), '7');
+        platform.artifacts = packages;
+        platform.modules = super::super::lock::LockPlatform::single_module(
+            platform.platform.clone(),
+            rv_maven_types::Gav::new("com.example", "root", "1"),
+            "jar",
+            platform.artifacts.clone(),
+        )
+        .modules;
+        let mut written = lock(vec![platform]);
+        for &(coordinate, digest, lost) in poms {
+            set_support_pom(&mut written, coordinate, digest);
+            for platform in &mut written.platforms {
+                platform.support_poms.get_mut(coordinate).unwrap().lost = lost;
+            }
+        }
+        written.to_toml().unwrap()
+    }
+
+    /// Git's merge of `ours` and `theirs` from `base` in `style`, `None`
+    /// when it has no conflict.
+    fn merged(
+        dir: &std::path::Path,
+        style: &str,
+        [base, ours, theirs]: [&str; 3],
+    ) -> Option<String> {
+        for (name, text) in [("base", base), ("ours", ours), ("theirs", theirs)] {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let mut command = std::process::Command::new("git");
+        command.current_dir(dir).args(["merge-file", "-p"]);
+        if !style.is_empty() {
+            command.arg(style);
+        }
+        let out = command.args(["ours", "base", "theirs"]).output().unwrap();
+        assert!(out.status.code().is_some_and(|code| code >= 0), "{out:?}");
+        (out.status.code() != Some(0)).then(|| String::from_utf8(out.stdout).unwrap())
+    }
+
+    /// What `lock` records of the file at `path`: the digest it pins, or
+    /// that a row was read without the POM there.
+    fn record(lock: &crate::Lockfile, path: &str) -> Option<String> {
+        if let Some((digest, _)) = lock.pinned_paths().get(path) {
+            return Some(digest.to_string());
+        }
+        let rows = (lock.platforms.iter()).flat_map(|platform| &platform.artifacts);
+        rows.filter(|row| row.pom_sha256.is_none() && row.pom_path() == path)
+            .map(|_| "no POM".to_string())
+            .next()
+    }
+
+    /// Whatever text git's merge of two locks writes, unless a conflict
+    /// cuts a row that pins files, each side read from it pins only what
+    /// one of the two locks pins, and the sides disagree only where the two
+    /// locks pin other bytes for one file. Where the two locks pin other
+    /// bytes for a file, or one a POM and the other none, the sides
+    /// disagree on it too, or git merged the lines of that file's row
+    /// outside the conflicts, so both sides read it alike, as from a merge
+    /// with no conflict.
+    #[test]
+    fn a_merge_of_two_locks_invents_no_pin_and_no_disagreement() {
+        type Rows = Vec<(&'static str, &'static str, char, char)>;
+        type Poms = Vec<(&'static str, char, bool)>;
+        let base: (Rows, Poms) = (
+            vec![
+                ("lib", "1", '1', 'a'),
+                ("other", "1", '2', 'b'),
+                ("x", "1", '3', 'c'),
+            ],
+            vec![
+                ("com.example:par:1", 'd', false),
+                ("com.example:lib:0.9", 'e', true),
+            ],
+        );
+        let edits: Vec<fn(&mut Rows, &mut Poms)> = vec![
+            |rows, _| rows[0] = ("lib", "2", '4', 'f'),
+            |rows, _| rows.push(("d2", "1", '5', '9')),
+            |rows, _| rows.insert(0, ("aa", "1", '6', '8')),
+            |rows, _| rows.retain(|row| row.0 != "other"),
+            |rows, _| rows[1] = ("other", "2", '7', '0'),
+            |rows, _| rows.last_mut().unwrap().2 = '9',
+            |_, poms| poms[0].1 = '1',
+            |_, poms| poms.push(("com.example:par:2", '2', false)),
+            |_, poms| poms[1].2 = false,
+            |_, poms| {
+                poms.remove(1);
+            },
+            |rows, _| rows[1].3 = '-',
+            |rows, _| rows[1].3 = 'e',
+            |rows, _| rows[1].2 = 'e',
+        ];
+        let mut versions: Vec<(Rows, Poms)> = Vec::new();
+        for (index, edit) in edits.iter().enumerate() {
+            for second in [None]
+                .into_iter()
+                .chain((index + 1..edits.len()).step_by(3).map(Some))
+            {
+                let (mut rows, mut poms) = base.clone();
+                edit(&mut rows, &mut poms);
+                if let Some(second) = second {
+                    edits[second](&mut rows, &mut poms);
+                }
+                versions.push((rows, poms));
+            }
+        }
+        let text = |(rows, poms): &(Rows, Poms)| rows_lock(rows, poms);
+        let pins = |text: &str| {
+            let lock = crate::Lockfile::from_toml(text).unwrap();
+            (lock.pinned_paths().into_iter())
+                .map(|(path, (digest, _))| (path, digest.to_string()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let base = text(&base);
+        let mut conflicts = 0;
+        for ours in &versions {
+            for theirs in &versions {
+                let (ours, theirs) = (text(ours), text(theirs));
+                let (a, b) = (pins(&ours), pins(&theirs));
+                for style in ["", "--diff3", "--zdiff3"] {
+                    let Some(merge) = merged(dir.path(), style, [&base, &ours, &theirs]) else {
+                        continue;
+                    };
+                    conflicts += 1;
+                    if !cut_rows(&merge).is_empty() {
+                        continue;
+                    }
+                    let sides = recover_pins(&merge).unwrap_or_else(|err| panic!("{err}\n{merge}"));
+                    for (side, lock) in &sides {
+                        for (path, (digest, _)) in lock.pinned_paths() {
+                            let digest = digest.to_string();
+                            assert!(
+                                a.get(&path) == Some(&digest) || b.get(&path) == Some(&digest),
+                                "{side:?} pins {path} {digest}, which neither lock does:\n{merge}"
+                            );
+                        }
+                    }
+                    let locks: Vec<&crate::Lockfile> = sides.iter().map(|(_, lock)| lock).collect();
+                    let found = disagreements(&locks);
+                    for found in &found {
+                        let (one, other) = (a.get(&found.path), b.get(&found.path));
+                        assert!(
+                            one.is_some() && other.is_some() && one != other,
+                            "{found:?}, though the locks agree:\n{merge}"
+                        );
+                    }
+                    let whole =
+                        [&ours, &theirs].map(|text| crate::Lockfile::from_toml(text).unwrap());
+                    for real in disagreements(&[&whole[0], &whole[1]]) {
+                        let read = [&sides[0].1, &sides[1].1].map(|lock| record(lock, &real.path));
+                        assert!(
+                            found.iter().any(|found| found.path == real.path)
+                                || (read[0].is_some() && read[0] == read[1]),
+                            "the locks disagree on {}, the sides read {read:?}:\n{merge}",
+                            real.path
+                        );
+                    }
+                }
+            }
+        }
+        assert!(conflicts > 100, "{conflicts}");
     }
 }

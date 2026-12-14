@@ -39,7 +39,7 @@ fn project(base: &str) -> TempDir {
         ),
     )
     .expect("write pom.xml");
-    write_repo_toml(dir.path(), "local", &format!("{base}/empty/"));
+    write_repo_toml(dir.path(), "here", &format!("{base}/empty/"));
     dir
 }
 
@@ -61,6 +61,73 @@ fn sync_names_the_pom_repository_that_needs_credentials() {
     assert!(stderr.contains("<id>raeva</id>"), "{stderr}");
     assert!(stderr.contains("id = \"raeva\""), "{stderr}");
     assert!(!stderr.contains("\"private\""), "{stderr}");
+}
+
+/// A download that `lock verify --download` is refused names the POM's
+/// repository by id, as the sync's search does, and so does the hint.
+#[test]
+fn lock_verify_download_names_the_repository_that_needs_credentials() {
+    let refuse = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let refusing = std::sync::Arc::clone(&refuse);
+    let server = StubServer::start(move |request| {
+        match (
+            request.path.starts_with("/maven/canary/"),
+            refusing.load(std::sync::atomic::Ordering::SeqCst),
+        ) {
+            (true, true) => Response::new(401, ""),
+            (true, false) => library_response(&request.path),
+            (false, _) => Response::new(404, ""),
+        }
+    });
+    let project = project(&format!("http://{}", server.addr()));
+    let home = tempfile::tempdir().expect("home");
+    assert_success(&run_raeva(project.path(), home.path(), &["sync"]), "sync");
+    refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    let empty = tempfile::tempdir().expect("home without the store");
+    let output = run_raeva(
+        project.path(),
+        empty.path(),
+        &["lock", "verify", "--download"],
+    );
+    assert_status(&output, 3, "lock verify --download refused");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("<id>raeva</id>")
+            && stderr.contains("${env.RAEVA_USER}")
+            && stderr.contains("id = \"raeva\"")
+            && !stderr.contains("repository-id"),
+        "{stderr}"
+    );
+}
+
+/// A pinned file no repository has any longer is NOT_FOUND, exit 5, in
+/// `lock verify --download`.
+#[test]
+fn lock_verify_download_reports_a_file_no_repository_has() {
+    let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let removed = std::sync::Arc::clone(&gone);
+    let server = StubServer::start(move |request| {
+        match (
+            request.path.starts_with("/maven/canary/"),
+            removed.load(std::sync::atomic::Ordering::SeqCst),
+        ) {
+            (true, false) => library_response(&request.path),
+            _ => Response::new(404, ""),
+        }
+    });
+    let project = project(&format!("http://{}", server.addr()));
+    let home = tempfile::tempdir().expect("home");
+    assert_success(&run_raeva(project.path(), home.path(), &["sync"]), "sync");
+    gone.store(true, std::sync::atomic::Ordering::SeqCst);
+    let empty = tempfile::tempdir().expect("home without the store");
+    let output = run_raeva(
+        project.path(),
+        empty.path(),
+        &["--json", "lock", "verify", "--download"],
+    );
+    assert_status(&output, 5, "lock verify --download of a file that is gone");
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(envelope["code"], "NOT_FOUND", "{envelope}");
 }
 
 /// Credentials from a settings.xml `<server>` that the repository refuses
@@ -884,7 +951,7 @@ fn doctor_probes_a_pom_the_lock_pins_from_a_private_repository() {
         ),
     )
     .expect("write pom.xml");
-    write_repo_toml(project.path(), "local", &format!("{base}/empty/"));
+    write_repo_toml(project.path(), "here", &format!("{base}/empty/"));
     let pom = "io/raeva/lib/1.0/lib-1.0.pom";
     let metadata = "org/apache/maven/maven-metadata.xml";
     for mirrored in [false, true] {
@@ -928,7 +995,7 @@ fn doctor_probes_a_pom_the_lock_pins_from_a_private_repository() {
                     row["details"].as_str().unwrap_or_default().to_string(),
                 )
             };
-            (row("corp"), row("local"))
+            (row("corp"), row("here"))
         };
         write_settings("s3cret");
         let _ = std::fs::remove_file(project.path().join("raeva.lock"));
@@ -950,7 +1017,7 @@ fn doctor_probes_a_pom_the_lock_pins_from_a_private_repository() {
             "{:?}",
             asked.lock().unwrap()
         );
-        // The lock pins nothing from `local`: the metadata, as before.
+        // The lock pins nothing from `here`: the metadata, as before.
         assert_eq!(local_status, "inconclusive", "{local}");
         assert!(
             local.starts_with(&format!(

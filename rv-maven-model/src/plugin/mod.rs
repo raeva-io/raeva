@@ -22,7 +22,7 @@ pub(crate) mod lifecycle;
 pub(crate) mod merge;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::Deserialize;
 
@@ -154,7 +154,7 @@ impl Plugin {
             })
             .collect();
         let runs = |execution: &&PluginExecution| {
-            (execution.phase.as_deref()).is_none_or(|phase| LIFECYCLE_PHASES.contains(&phase))
+            (execution.phase.as_deref()).is_none_or(is_lifecycle_phase)
         };
         let mut configurations = match (lifecycle, compiling.is_empty()) {
             (false, _) => Vec::new(),
@@ -193,6 +193,11 @@ impl Plugin {
         }
         found
     }
+}
+
+/// Whether Maven 3 binds this phase in a standard lifecycle.
+pub fn is_lifecycle_phase(phase: &str) -> bool {
+    LIFECYCLE_PHASES.contains(&phase)
 }
 
 /// The phases of Maven 3's `default`, `clean` and `site` lifecycles.
@@ -560,10 +565,48 @@ pub(crate) enum PluginSource {
     /// Parsed without them, or made by hand.
     #[default]
     Dropped,
-    /// The root element text, not read yet.
-    Kept(Arc<str>),
+    /// The original sections, shared by models built from the same POM.
+    Kept(Arc<DeferredPlugins>),
     /// Read into the POM.
     Read,
+}
+
+type PluginSections = (Sections, Vec<Sections>);
+
+pub(crate) struct DeferredPlugins {
+    xml: Box<str>,
+    parsed: OnceLock<Box<PluginSections>>,
+}
+
+impl PluginSource {
+    pub(crate) fn keep(xml: &str) -> Self {
+        Self::Kept(Arc::new(DeferredPlugins {
+            xml: xml.into(),
+            parsed: OnceLock::new(),
+        }))
+    }
+}
+
+impl DeferredPlugins {
+    pub(crate) fn sections(&self) -> Result<&PluginSections, PomError> {
+        if let Some(parsed) = self.parsed.get() {
+            return Ok(parsed);
+        }
+        let parsed = read_sections(&self.xml)?;
+        Ok(self.parsed.get_or_init(|| Box::new(parsed)))
+    }
+
+    /// Each model can mutate its own plugins during inheritance. Move
+    /// the sections into the last model instead of cloning them again.
+    pub(crate) fn load(self: &mut Arc<Self>) -> Result<PluginSections, PomError> {
+        if let Some(source) = Arc::get_mut(self) {
+            return match source.parsed.take() {
+                Some(parsed) => Ok(*parsed),
+                None => read_sections(&source.xml),
+            };
+        }
+        self.sections().cloned()
+    }
 }
 
 impl PartialEq for PluginSource {
@@ -582,7 +625,7 @@ impl std::fmt::Debug for PluginSource {
 
 /// The plugin sections and plugin repositories of a POM and of each of its
 /// profiles, in the order of [`crate::Pom::profiles`], read from `source`.
-pub(crate) fn read_sections(source: &str) -> Result<(Sections, Vec<Sections>), PomError> {
+fn read_sections(source: &str) -> Result<PluginSections, PomError> {
     let mut deserializer =
         quick_xml::de::Deserializer::from_str_with_resolver(source, crate::xml::MavenEntities);
     let document = PluginDocument::deserialize(&mut deserializer)?;

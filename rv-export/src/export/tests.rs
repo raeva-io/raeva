@@ -14,7 +14,7 @@ use tempfile::{TempDir, tempdir};
 use super::{
     ExportOptions, ExportStats, ExportUnit, Exporter, Replace, UnitSource, artifact_relative_path,
     folds_case, folds_case_without_writing, judge_blocking, lexical_normalize,
-    planned_destinations, write_blocking,
+    plain_support_pom_copy, planned_destinations, write_blocking,
 };
 use crate::error::{ExportError, ExportFailure};
 use crate::link::LinkStrategy;
@@ -34,6 +34,10 @@ struct Fixture {
     _store_dir: TempDir,
 }
 
+#[expect(
+    clippy::result_large_err,
+    reason = "ExportFailure exposes the error and accumulated warnings by value"
+)]
 impl Fixture {
     fn new() -> Self {
         let store_dir = tempdir().expect("store dir");
@@ -355,6 +359,72 @@ async fn a_private_export_writes_what_a_staged_one_does() {
         .await
         .expect_err("a used directory");
     assert!(!used.join("com").exists());
+}
+
+/// A copy over the symbolic link an earlier export made to other bytes
+/// drops the marker entry of the repository that served those bytes: only
+/// the repository that served the bytes now there labels the file.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_copy_over_a_link_to_other_bytes_drops_their_repository() {
+    const OTHER: &str = "https://other.example/maven2/";
+    let mut f = Fixture::new();
+    for (url, id) in [(REPO, "old"), (OTHER, "new")] {
+        f.lock.repo_ids.insert(
+            rv_lock::recorded_key(url).to_string(),
+            [id.to_string()].into(),
+        );
+    }
+    f.row(jar("com.example", "lib", "1"), b"old bytes", b"<project/>")
+        .await;
+    let mut options = f.options();
+    options.link_strategy = LinkStrategy::Symlink;
+    f.export_with(&options)
+        .await
+        .expect("export through a link");
+    let jar_path = f.m2().join("com/example/lib/1/lib-1.jar");
+    assert!(fs::symlink_metadata(&jar_path).unwrap().is_symlink());
+
+    f.lock.platforms[0].artifacts.clear();
+    let mut row = jar("com.example", "lib", "1");
+    row.repo_url = OTHER.to_string();
+    f.row(row, b"new bytes", b"<project/>").await;
+    f.export().await.expect("copy over the link");
+    assert_eq!(fs::read(&jar_path).unwrap(), b"new bytes");
+    let jar_ids: BTreeSet<_> =
+        parse_remote_repositories(&f.read("com/example/lib/1/_remote.repositories"))
+            .into_iter()
+            .filter(|(file, _)| file == "lib-1.jar")
+            .map(|(_, id)| id)
+            .collect();
+    assert_eq!(jar_ids, BTreeSet::from(["new".to_string()]));
+}
+
+/// A destination whose name is not UTF-8 gets its checksum files beside
+/// the artifacts, not in a directory named by a lossy spelling of it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_destination_named_in_other_bytes_than_utf8_holds_its_checksums() {
+    use std::os::unix::ffi::OsStrExt;
+    let mut f = Fixture::new();
+    f.row(jar("com.example", "lib", "1"), b"lib", b"<project/>")
+        .await;
+    let parent = f.m2_dir.path();
+    let raw = parent.join(std::ffi::OsStr::from_bytes(b"repo\xff"));
+    let lossy = parent.join("repo\u{FFFD}");
+    let mut options = f.options();
+    options.m2_path = raw.clone();
+    f.export_with(&options).await.expect("export");
+    let dir = raw.join("com/example/lib/1");
+    for name in [
+        "lib-1.jar.sha256",
+        "lib-1.jar.sha1",
+        "lib-1.pom.sha256",
+        "lib-1.pom.sha1",
+    ] {
+        assert!(dir.join(name).is_file(), "{name}");
+    }
+    assert!(!lossy.exists(), "checksums went to {}", lossy.display());
 }
 
 /// Maven labels a file with every repository it was resolved from: a jar
@@ -1578,6 +1648,47 @@ async fn the_latest_relocated_snapshot_build_is_listed() {
     );
 }
 
+/// The old per-coordinate helper keeps every tied latest build eligible for
+/// the plain copy and its metadata. Numeric build spellings such as `7` and
+/// `007` compare equal after Maven parses them, so the indexed lookup must
+/// retain both coordinates too.
+#[tokio::test]
+async fn indexed_plain_support_copies_keep_tied_latest_builds() {
+    let mut f = Fixture::new();
+    let builds = ["1.0-20240101.010101-7", "1.0-20240101.010101-007"];
+    for (index, build) in builds.iter().enumerate() {
+        f.support(
+            &format!("com.example:moved:{build}"),
+            "corp",
+            format!("pom {index}").as_bytes(),
+        )
+        .await;
+    }
+
+    let all = || f.lock.platforms[0].support_poms.keys().map(String::as_str);
+    for build in builds {
+        let coordinate = format!("com.example:moved:{build}");
+        assert_eq!(
+            plain_support_pom_copy(all(), &coordinate),
+            Some("1.0-SNAPSHOT".to_string()),
+            "the old helper keeps {coordinate} eligible"
+        );
+    }
+
+    let exporter = f.exporter(f.options());
+    for build in builds {
+        let coordinate = format!("com.example:moved:{build}");
+        assert_eq!(
+            exporter
+                .plain_support_pom_copies
+                .get(&coordinate)
+                .map(String::as_str),
+            Some("1.0-SNAPSHOT"),
+            "the fast index must keep {coordinate} too"
+        );
+    }
+}
+
 /// A snapshot update replaces the plain `-SNAPSHOT` copy an earlier export
 /// left, as Maven rewrites it on every update.
 #[tokio::test]
@@ -2456,6 +2567,30 @@ fn a_symlinked_directory_cannot_lead_out_of_the_destination() {
     assert!(matches!(err, ExportError::PathTraversal(_)), "{err}");
 }
 
+/// A directory linked to another inside the destination is refused by its
+/// name, so two coordinates never share one directory; a coordinate with no
+/// link on its way is written.
+#[cfg(unix)]
+#[test]
+fn a_directory_linked_inside_the_destination_is_refused() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.m2().join("com/alpha")).unwrap();
+    std::os::unix::fs::symlink("alpha", f.m2().join("com/beta")).unwrap();
+    let beta = ArtifactCoord::new("com.beta", "lib", "1", "jar", None);
+    let err = super::safe_artifact_path(&f.options(), &beta).expect_err("through the link");
+    let link = f.m2().join("com/beta");
+    assert!(
+        matches!(&err, ExportError::LinkedDirectory(at) if *at == link),
+        "{err}"
+    );
+    assert!(
+        err.to_string().contains(&link.display().to_string()),
+        "{err}"
+    );
+    let alpha = ArtifactCoord::new("com.alpha", "lib", "1", "jar", None);
+    super::safe_artifact_path(&f.options(), &alpha).expect("no link on its way");
+}
+
 /// The metadata writers and cleaners refuse a directory that a link leads
 /// out of the destination, as artifact paths do.
 #[cfg(unix)]
@@ -3219,16 +3354,23 @@ async fn an_unfinished_export_is_reported_until_one_repairs_it() {
     f.export().await.expect_err("blocked checksum");
     assert!(record.is_file());
     fs::remove_dir(&blocked).unwrap();
+    // A temp file the stopped export left, and one of another program.
+    let left = f.m2().join("com/example/demo/1.0.0/.raeva-tmp-AbCdEf");
+    let other = f.m2().join("com/example/demo/1.0.0/.tmpAbCdEf");
+    fs::write(&left, "half a file").unwrap();
+    fs::write(&other, "x").unwrap();
 
     let mut dry_run = f.options();
     dry_run.dry_run = true;
     let stats = f.export_with(&dry_run).await.expect("dry run");
     assert_eq!(unfinished(&stats), Some(false));
     assert!(record.is_file());
+    assert!(left.exists());
 
     let stats = f.export().await.expect("repair");
     assert_eq!(unfinished(&stats), Some(true));
     assert!(!record.exists());
+    assert!(!left.exists() && other.exists());
     let stats = f.export().await.expect("export");
     assert_eq!(unfinished(&stats), None);
     assert!(!record.exists());
@@ -3475,10 +3617,9 @@ async fn a_relocated_range_lists_the_version_maven_took() {
     assert_eq!(read_existing_metadata(&listed).versions, ["1", "2"]);
 }
 
-/// Each repository's relocated pick is listed where a range through it took
-/// a lower version: `a` lists 1 and 2 for `[1,4)`, whose 2 relocates, `b`
-/// lists 1 and 3, whose 3 relocates, and a `[1,2)` took 1 from `a`. `mvn -o`
-/// reads `[1,4)` through `a` as 2, as online.
+/// Both repositories listed 1, but only `a` listed the relocation at 2 and
+/// only `b` listed the one at 3. The POM for 1 came from `corp`. Restoring
+/// the lists must leave that provenance intact.
 #[tokio::test]
 async fn each_repository_lists_its_relocated_pick() {
     let mut f = Fixture::new();
@@ -3510,5 +3651,68 @@ async fn each_repository_lists_its_relocated_pick() {
         read_existing_metadata(&path).versions
     };
     assert_eq!(listed("a"), ["1", "2"]);
-    assert_eq!(listed("b"), ["3"]);
+    assert_eq!(listed("b"), ["1", "3"]);
+    let markers = f.read("com/example/old/1/_remote.repositories");
+    assert!(markers.contains("old-1.pom>corp="), "{markers}");
+    assert!(!markers.contains("old-1.pom>b="), "{markers}");
+}
+
+/// A destination that cannot be read is not said to hold other bytes: the
+/// error names it and why; `--overwrite` replaces it unread. On Windows a
+/// read-only file is replaced too, as on Unix.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unreadable_destination_is_named_as_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = Fixture::new();
+    f.row(jar("com.example", "demo", "1.0.0"), b"jar", b"<project/>")
+        .await;
+    f.export().await.expect("export");
+    let jar = f.m2().join("com/example/demo/1.0.0/demo-1.0.0.jar");
+    fs::remove_file(&jar).unwrap();
+    fs::write(&jar, "held").unwrap();
+    fs::set_permissions(&jar, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&jar).is_ok() {
+        // Root reads any file.
+        return;
+    }
+    let failure = f.export().await.expect_err("an unreadable destination");
+    let message = failure.error.to_string();
+    assert!(
+        matches!(failure.error, ExportError::UnreadableDestination { .. }),
+        "{message}"
+    );
+    assert!(
+        message.contains(&jar.display().to_string()) && !message.contains("different bytes"),
+        "{message}"
+    );
+    let mut options = f.options();
+    options.overwrite = true;
+    f.exporter(options)
+        .export(&Reactor::default(), &[])
+        .await
+        .expect("overwrite");
+    assert_eq!(fs::read(&jar).unwrap(), b"jar");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn overwrite_replaces_a_read_only_destination() {
+    let mut f = Fixture::new();
+    f.row(jar("com.example", "demo", "1.0.0"), b"jar", b"<project/>")
+        .await;
+    f.export().await.expect("export");
+    let jar = f.m2().join("com/example/demo/1.0.0/demo-1.0.0.jar");
+    fs::remove_file(&jar).unwrap();
+    fs::write(&jar, "other").unwrap();
+    let mut permissions = fs::metadata(&jar).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&jar, permissions).unwrap();
+    let mut options = f.options();
+    options.overwrite = true;
+    f.exporter(options)
+        .export(&Reactor::default(), &[])
+        .await
+        .expect("overwrite a read-only file");
+    assert_eq!(fs::read(&jar).unwrap(), b"jar");
 }

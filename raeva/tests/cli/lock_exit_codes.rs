@@ -142,10 +142,15 @@ fn a_lock_from_a_newer_raeva_asks_for_an_upgrade() {
         ],
     );
     assert_status(&output, 3, "vuln with a newer baseline");
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("JSON envelope");
+    assert_eq!(envelope["code"], "LOCKFILE_INVALID", "{envelope}");
+    let message = envelope["error"].as_str().unwrap();
+    assert!(message.contains("baseline.lock"), "{envelope}");
+    assert!(!message.contains("scan failed"), "{envelope}");
     assert!(
-        String::from_utf8_lossy(&output.stdout).contains("upgrade raeva"),
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
+        envelope["hints"].to_string().contains("Upgrade raeva"),
+        "{envelope}"
     );
 
     let older = format!(
@@ -156,7 +161,8 @@ fn a_lock_from_a_newer_raeva_asks_for_an_upgrade() {
     let frozen = project.raeva(&["sync", "--frozen", "--offline"]);
     assert_status(&frozen, 3, "frozen on an older lock");
     assert!(
-        String::from_utf8_lossy(&frozen.stderr).contains("without --frozen to regenerate"),
+        String::from_utf8_lossy(&frozen.stderr)
+            .contains("'raeva sync' to regenerate it, read 'git diff raeva.lock' and commit it"),
         "{}",
         String::from_utf8_lossy(&frozen.stderr)
     );
@@ -247,24 +253,64 @@ fn an_offline_sync_with_an_empty_store_says_to_sync_online_first() {
 "#,
     )
     .expect("write pom");
-    let output = crate::common::raeva_command(base.path(), home.path())
-        .args(["--json", "sync", "--offline"])
-        .output()
-        .expect("run raeva");
-    assert_status(&output, 5, "offline without cache");
-    let envelope: serde_json::Value =
-        serde_json::from_slice(&output.stdout).expect("JSON envelope");
-    assert_eq!(envelope["code"], "OFFLINE_NOT_CACHED", "{envelope}");
-    assert!(
-        envelope["hints"][0]
-            .as_str()
-            .is_some_and(|hint| hint.contains("sync' without --offline once")),
-        "{envelope}"
-    );
+    for (args, retry) in [
+        (&["sync"][..], "sync"),
+        (&["sync", "--no-build"], "sync --no-build"),
+        (
+            &["try", "--platforms", "linux-x86_64"],
+            "try --platforms linux-x86_64",
+        ),
+    ] {
+        let output = crate::common::raeva_command(base.path(), home.path())
+            .args(["--json", "--offline"])
+            .args(args)
+            .output()
+            .expect("run raeva");
+        assert_status(&output, 5, "offline without cache");
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("JSON envelope");
+        assert_eq!(envelope["code"], "OFFLINE_NOT_CACHED", "{envelope}");
+        assert!(
+            envelope["hints"][0].as_str().is_some_and(
+                |hint| hint.contains(&format!("raeva {retry}' without --offline once"))
+            ),
+            "{args:?} {envelope}"
+        );
+        assert!(!base.path().join("raeva.lock").exists());
+    }
 }
 
 /// POM bytes are a reuse key, not the frozen contract. Use a file repository
 /// so both resolution modes and the export run without sockets.
+/// A profile that changes no dependency passes a frozen check, whose note
+/// names the profile rather than a POM nobody edited.
+#[test]
+fn frozen_names_a_profile_that_changes_no_dependency() {
+    let project = Project::synced();
+    let pom = project.root().join("pom.xml");
+    let edited = fs::read_to_string(&pom).unwrap().replace(
+        "</project>",
+        "<profiles><profile><id>quiet</id><properties><unused>1</unused></properties>\
+         </profile></profiles></project>",
+    );
+    fs::write(&pom, edited).unwrap();
+    assert_success(&project.raeva(&["sync", "--offline"]), "record the profile");
+    let lock_path = project.root().join("raeva.lock");
+    let locked = fs::read(&lock_path).unwrap();
+    let output = project.raeva(&["sync", "--frozen", "--offline", "-Pquiet"]);
+    assert_success(&output, "frozen with -Pquiet");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(
+            "Maven profile quiet is active here and was not when raeva.lock was written \
+             (platform "
+        ) && stderr.contains("), without changing the dependencies."),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("pom.xml changed"), "{stderr}");
+    assert_eq!(fs::read(&lock_path).unwrap(), locked);
+}
+
 #[test]
 fn frozen_and_exports_accept_pom_edits_that_preserve_pins() {
     let project = Project::synced();
@@ -765,6 +811,182 @@ fn an_invalid_maven_config_stops_only_commands_that_use_repositories() {
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("chmod");
+        }
+    }
+}
+
+/// A repository that no longer serves a POM raeva.lock pins fails a frozen
+/// check with exit 5 on a home that holds the file and on an empty one,
+/// naming the file and the repository, and suggests no `--update`, which
+/// cannot fetch it either.
+#[test]
+fn a_pinned_pom_its_repository_lost_exits_5_on_any_home() {
+    let project = Project::with(&[(
+        "pom.xml",
+        r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.test</groupId><artifactId>root</artifactId><version>1</version>
+  <repositories>
+    <repository><id>project-local</id><url>file://${project.basedir}/repository/</url></repository>
+  </repositories>
+  <dependencies><dependency>
+    <groupId>org.test</groupId><artifactId>x</artifactId><version>1</version>
+  </dependency></dependencies>
+</project>
+"#,
+    )]);
+    project.publish("org.test:y:1", "");
+    project.publish(
+        "org.test:x:1",
+        "<dependencies><dependency><groupId>org.test</groupId><artifactId>y</artifactId>\
+         <version>1</version></dependency></dependencies>",
+    );
+    assert_success(&project.raeva(&["sync"]), "sync");
+    let root = project.root();
+    let empty = tempfile::TempDir::new().expect("empty home");
+    let empty_home = empty.path().to_str().expect("utf-8 path");
+    for (what, gone) in [
+        ("the POM", vec!["org/test/x/1/x-1.pom"]),
+        ("the repository", vec![""]),
+    ] {
+        let saved = root.join("saved");
+        let _ = fs::remove_dir_all(&saved);
+        copy_dir(&root.join("repository"), &saved);
+        for path in &gone {
+            let target = root.join("repository").join(path);
+            if target.is_dir() {
+                fs::remove_dir_all(&target).expect("remove the repository");
+            } else {
+                fs::remove_file(&target).expect("remove the POM");
+            }
+        }
+        for (home, env) in [
+            ("warm", &[][..]),
+            ("empty", &[("RAEVA_HOME", empty_home)][..]),
+        ] {
+            let output = project.raeva_with(env, &["sync", "--frozen"]);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_status(&output, 5, &format!("{what} gone, {home} home: {stderr}"));
+            // An empty home misses the jar first.
+            assert!(
+                stderr.contains("org/test/x/1/x-1.pom") || stderr.contains("org.test:x:1:jar"),
+                "{what}, {home}: {stderr}"
+            );
+            assert!(stderr.contains("repository/"), "{what}, {home}: {stderr}");
+            assert!(!stderr.contains("--update"), "{what}, {home}: {stderr}");
+        }
+        let _ = fs::remove_dir_all(root.join("repository"));
+        fs::rename(&saved, root.join("repository")).expect("restore the repository");
+    }
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    fs::create_dir_all(to).expect("mkdir");
+    for entry in fs::read_dir(from).expect("read dir") {
+        let entry = entry.expect("entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("type").is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), &target).expect("copy");
+        }
+    }
+}
+
+/// The messages of a run over several sections name the one they concern:
+/// the platform whose resolution failed, the section `tree` shows in place
+/// of this machine's, and, for a run with `--offline`, a frozen check that
+/// keeps it.
+#[test]
+fn messages_name_the_section_and_the_offline_mode_they_concern() {
+    let current = rv_lock::Platform::current()
+        .expect("host platform")
+        .to_string();
+    let (other, family) = if cfg!(windows) {
+        ("linux-x86_64", "unix")
+    } else {
+        ("windows-x86_64", "windows")
+    };
+    let project = Project::synced();
+    let pom = project.root().join("pom.xml");
+    let original = fs::read_to_string(&pom).unwrap();
+    let missing = format!(
+        "<profiles><profile><id>other</id><activation><os><family>{family}</family></os>\
+         </activation><dependencies><dependency><groupId>org.test</groupId>\
+         <artifactId>missing</artifactId><version>1</version></dependency></dependencies>\
+         </profile></profiles></project>"
+    );
+    fs::write(&pom, original.replace("</project>", &missing)).unwrap();
+    let both = format!("{current},{other}");
+    let failed = project.raeva(&["sync", "--offline", "--platforms", &both]);
+    assert_status(&failed, 5, "a dependency only the other platform declares");
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains(&format!("In pom.xml on {other}\n")),
+        "{stderr}"
+    );
+
+    fs::write(&pom, &original).unwrap();
+    fs::remove_file(project.root().join("raeva.lock")).unwrap();
+    assert_success(
+        &project.raeva(&["sync", "--offline", "--platforms", other]),
+        "lock only the other platform",
+    );
+    let frozen = project.raeva(&["--offline", "sync", "--frozen"]);
+    assert_status(&frozen, 3, "no section for this machine");
+    let stderr = String::from_utf8_lossy(&frozen.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "'raeva sync --frozen --offline --platforms {other}'"
+        )),
+        "{stderr}"
+    );
+
+    let tree = project.raeva(&["--offline", "tree"]);
+    assert_success(&tree, "tree from the other platform's section");
+    let stderr = String::from_utf8_lossy(&tree.stderr);
+    assert!(
+        stderr.contains(&format!(
+            "raeva.lock has no section for {current}; this shows its section for {other}"
+        )),
+        "{stderr}"
+    );
+}
+
+/// Output that cannot be written exits 2 for the commands that exit 1 for
+/// their findings alone, `raeva why` and `raeva lock diff --check`, in text
+/// and in JSON: 1 would read as a path not found or a policy violated.
+#[cfg(target_os = "linux")]
+#[test]
+fn output_that_cannot_be_written_is_no_finding() {
+    let project = Project::synced();
+    let (lock, base) = (
+        project.root().join("raeva.lock"),
+        project.root().join("base.lock"),
+    );
+    fs::copy(&lock, &base).expect("copy the lock");
+    let (lock, base) = (lock.to_str().unwrap(), base.to_str().unwrap());
+    let commands: [&[&str]; 2] = [
+        &["why", "org.test:lib"],
+        &["lock", "diff", "--check", base, lock],
+    ];
+    for args in commands {
+        assert_success(&project.raeva(args), &args.join(" "));
+        for json in [false, true] {
+            let full = fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .expect("open /dev/full");
+            let mut command = crate::common::raeva_command(&project.root(), project.raeva_home());
+            if json {
+                command.arg("--json");
+            }
+            let output = command.args(args).stdout(full).output().expect("run raeva");
+            assert_status(
+                &output,
+                2,
+                &format!("{} --json {json} into a full disk", args.join(" ")),
+            );
         }
     }
 }

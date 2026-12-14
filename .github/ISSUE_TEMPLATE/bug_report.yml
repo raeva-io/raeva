@@ -1,0 +1,59 @@
+name: Bug report
+description: raeva printed something wrong, failed, or did something you did not expect.
+body:
+  - type: input
+    id: version
+    attributes:
+      label: raeva version
+      description: What `raeva --version` prints.
+      placeholder: raeva 0.8.0
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS and CPU
+      placeholder: Ubuntu 24.04, x86_64
+    validations:
+      required: true
+  - type: textarea
+    id: maven
+    attributes:
+      label: Maven
+      description: What `mvn -v` prints, or `./mvnw -v` in a project with a Maven Wrapper.
+      render: text
+  - type: input
+    id: command
+    attributes:
+      label: Command
+      description: The raeva command you ran, with its options.
+      placeholder: raeva sync --build test
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: Everything the command printed, not only the last line. Remove tokens and passwords first.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+  - type: dropdown
+    id: public
+    attributes:
+      label: Is the project public?
+      options:
+        - "Yes: the repository URL and commit are below"
+        - "No"
+    validations:
+      required: true
+  - type: input
+    id: repository
+    attributes:
+      label: Repository URL and commit
+      description: For a public project.
+      placeholder: https://github.com/org/project at 0123abc

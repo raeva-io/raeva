@@ -541,7 +541,7 @@ mod tests {
                 "parent",
                 "1",
                 pom(r"<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version>
-                  <repositories><repository><id>parent-repo</id><url>https://parent.example/</url></repository></repositories>
+                  <packaging>pom</packaging><repositories><repository><id>parent-repo</id><url>https://parent.example/</url></repository></repositories>
                   <dependencyManagement><dependencies>
                     <dependency><groupId>g</groupId><artifactId>outer</artifactId><version>1</version>
                       <type>pom</type><scope>import</scope></dependency>

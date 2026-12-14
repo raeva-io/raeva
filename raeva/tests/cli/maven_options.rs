@@ -6,8 +6,10 @@ use std::fs;
 use std::path::Path;
 use std::process::Output;
 
+#[cfg(unix)]
+use crate::common::raeva_typed;
 use crate::common::{
-    assert_status, assert_success, raeva_command, sha256_hex, stderr, write_with_sha256,
+    assert_status, assert_success, envelope, raeva_command, sha256_hex, stderr, write_with_sha256,
 };
 
 /// A project whose dependency version is `${lib.version}`, 1.0 in the POM,
@@ -68,6 +70,35 @@ impl Project {
 
     fn frozen(&self, options: &[&str]) -> Output {
         self.raeva(&[options, &["sync", "--frozen", "--offline"]].concat())
+    }
+
+    /// raeva as typed in the project directory, without `-C`.
+    #[cfg(unix)]
+    fn typed(&self, args: &[&str]) -> Output {
+        (raeva_typed(self.home.path())
+            .current_dir(self.path())
+            .args(args))
+        .output()
+        .expect("run raeva")
+    }
+
+    /// `line`, a command raeva printed, as pasted into `sh` in the project
+    /// directory.
+    #[cfg(unix)]
+    fn paste(&self, line: &str) -> Output {
+        let raeva = raeva_typed(self.home.path());
+        let mut sh = std::process::Command::new("sh");
+        for (name, value) in raeva.get_envs() {
+            match value {
+                Some(value) => sh.env(name, value),
+                None => sh.env_remove(name),
+            };
+        }
+        let bin = Path::new(env!("CARGO_BIN_EXE_raeva"))
+            .parent()
+            .expect("bin");
+        sh.env("PATH", crate::common::test_path(&[bin]));
+        (sh.current_dir(self.path()).arg("-c").arg(line).output()).expect("run sh")
     }
 
     fn write(&self, path: &str, text: &str) -> std::path::PathBuf {
@@ -138,6 +169,76 @@ fn frozen_follows_the_define_option() {
     assert!(!project.raeva(&["sync", "--offline"]).status.success());
     project.sync(&["-Dlib.version=2.0"]);
     assert_eq!(project.locked(), ["lib:2.0"]);
+}
+
+/// The sync a failed frozen check suggests repeats the `-P`, `-D` and `-s`
+/// options of the check, so that pasted it writes the lock the check wants.
+#[cfg(unix)]
+#[test]
+fn the_sync_a_failed_check_suggests_keeps_its_options() {
+    let project = Project::new();
+    publish(&project.path().join("repository"), "extra", "2.0");
+    project.write("s.xml", &settings("2.0"));
+    let options = ["-Pextra", "-Dskip=true", "-s", "s.xml"];
+    let frozen = [&["sync", "--frozen", "--offline"][..], &options].concat();
+    assert_success(
+        &project.typed(&[&["sync", "--offline"][..], &options].concat()),
+        "sync",
+    );
+    let pom = project.path().join("pom.xml");
+    let text = fs::read_to_string(&pom).expect("pom.xml");
+    fs::write(
+        &pom,
+        text.replace(
+            "<artifactId>extra</artifactId><version>1.0",
+            "<artifactId>extra</artifactId><version>2.0",
+        ),
+    )
+    .expect("write pom.xml");
+    let stale = project.typed(&frozen);
+    assert_status(&stale, 7, "frozen after a POM edit");
+    let sync = "raeva sync -Pextra -Dskip=true -s s.xml";
+    assert!(
+        stderr(&stale).contains(&format!("Run '{sync}' to update raeva.lock")),
+        "{}",
+        stderr(&stale)
+    );
+    assert_success(&project.paste(sync), sync);
+    assert_success(&project.typed(&frozen), "frozen after the suggested sync");
+    assert_eq!(project.locked(), ["extra:2.0", "lib:2.0"]);
+}
+
+/// The command a hint gives cannot run with a `-D` value it does not print:
+/// the shell refuses `<value>`, and the hint says what to write there.
+#[cfg(unix)]
+#[test]
+fn a_hint_that_withholds_a_define_value_cannot_run_as_printed() {
+    let project = Project::new();
+    assert_success(&project.typed(&["sync", "--offline"]), "sync");
+    let lock = fs::read(project.path().join("raeva.lock")).expect("lock");
+    let output = project.typed(&["mvn", "-Dlib.version=2.0", "test"]);
+    assert_status(&output, 7, "mvn without locked plugins");
+    let said = stderr(&output);
+    let rerun = "raeva sync -Dlib.version=<value> --build test";
+    assert!(
+        said.contains(&format!("Run '{rerun}' to lock the plugins"))
+            && said.contains(
+                "Write the value this run gave -Dlib.version in place of <value>: raeva prints \
+                 a -D value only when it is true or false"
+            )
+            && !said.contains("2.0"),
+        "{said}"
+    );
+    assert!(!project.paste(rerun).status.success(), "{rerun} ran");
+    assert_eq!(
+        fs::read(project.path().join("raeva.lock")).expect("lock"),
+        lock
+    );
+
+    let json = project.typed(&["--json", "mvn", "-Dlib.version=2.0", "test"]);
+    let envelope: serde_json::Value = serde_json::from_slice(&json.stdout).expect("envelope");
+    let hints = envelope["hints"].to_string();
+    assert!(hints.contains("in place of <value>"), "{hints}");
 }
 
 #[test]
@@ -455,6 +556,32 @@ fn a_hidden_variable_in_a_profile_option_refuses() {
     );
 }
 
+/// A `-D` of `MAVEN_ARGS` raeva cannot expand is a setting of the host:
+/// the error names `MAVEN_ARGS` and exits 3, where the same `-D` given to
+/// raeva is a usage error (exit 2).
+#[test]
+fn a_define_of_maven_args_that_cannot_expand_names_maven_args() {
+    let project = Project::new();
+    let define = "-Dfoo=${session.rootDirectory}";
+    let refused = raeva_command(project.path(), project.home.path())
+        .env("MAVEN_ARGS", define)
+        .args(["--json", "sync", "--offline"])
+        .output()
+        .expect("run raeva");
+    assert_status(&refused, 3, "a -D of MAVEN_ARGS");
+    let refused = envelope(&refused);
+    assert_eq!(refused["code"], "CONFIG", "{refused}");
+    let error = refused["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("invalid environment variable MAVEN_ARGS: ")
+            && error.contains("${session.rootDirectory}"),
+        "{refused}"
+    );
+    let given = project.raeva(&["--json", "sync", "--offline", define]);
+    assert_status(&given, 2, "the -D given to raeva");
+    assert_eq!(envelope(&given)["code"], "USAGE");
+}
+
 /// `-itr` in `.mvn/maven.config` is read, as Quarkus has it; in
 /// `MAVEN_ARGS`, a host's own, it still refuses.
 #[test]
@@ -738,8 +865,8 @@ fn frozen_checks_a_settings_property_that_shadows_jvm_config() {
     assert_eq!(project.locked(), ["lib:2.0"]);
 }
 
-/// B1: a JVM option's `-D` of a name the POM, an active settings profile
-/// or an `activeByDefault` profile defines decides nothing, as the model's
+/// A JVM option's `-D` of a name the POM, an active settings profile or
+/// an `activeByDefault` profile defines decides nothing, as the model's
 /// own value ranks above a system property, so `--frozen` holds when it is
 /// added or changes. A `-D` still overrides the model's value, and a
 /// transitive POM that reads the name without defining it still takes it.
@@ -870,7 +997,7 @@ fn with_fetched_parent(project: &Project, version: &str) {
     let url = url::Url::from_directory_path(project.path().join("repository")).expect("url");
     project.write(
         "raeva.toml",
-        &format!("[[repositories]]\nid = \"local\"\nurl = \"{url}\"\n"),
+        &format!("[[repositories]]\nid = \"here\"\nurl = \"{url}\"\n"),
     );
 }
 
@@ -1008,7 +1135,7 @@ fn an_unknown_profile_warns() {
     let url = url::Url::from_directory_path(project.path().join("repository")).expect("url");
     project.write(
         "raeva.toml",
-        &format!("[[repositories]]\nid = \"local\"\nurl = \"{url}\"\n"),
+        &format!("[[repositories]]\nid = \"here\"\nurl = \"{url}\"\n"),
     );
     let inherited = project.raeva(&["-Pinherited", "sync", "--offline"]);
     assert_success(&inherited, "remote parent");
@@ -1281,6 +1408,30 @@ fn a_settings_file_that_is_not_settings_fails() {
         error.contains("pom.xml") && error.contains("root element is <project>, not <settings>"),
         "{error}"
     );
+}
+
+/// An empty `-s` is a usage error, for raeva and for `raeva mvn`, not a
+/// settings file named as the directory it would resolve against.
+#[test]
+fn an_empty_settings_path_is_refused() {
+    let project = Project::new();
+    for args in [
+        &["-s", "", "sync"][..],
+        &["--settings=", "sync"],
+        &["mvn", "-s", "", "test"],
+    ] {
+        let output = project.raeva(args);
+        assert_status(&output, 2, &format!("{args:?}"));
+        let said = stderr(&output);
+        assert!(
+            !said.contains("does not exist")
+                && (said.contains("a value is required for '--settings <FILE>'")
+                    || said.contains(
+                        "-s takes the path of a settings file, and was given an empty one"
+                    )),
+            "{args:?}: {said}"
+        );
+    }
 }
 
 /// Maven fails with "The specified user settings file does not exist" and
@@ -1827,6 +1978,15 @@ fn maven_args_read_as_the_start_of_the_command_line() {
             "{args}: {said}"
         );
     }
+    // A -D Maven cannot expand that only MAVEN_ARGS gives is MAVEN_ARGS's.
+    let _ = fs::remove_dir_all(project.path().join(".mvn"));
+    let output = run("-Dlib.version=${session.rootDirectory}", &[]);
+    assert_status(&output, 3, "MAVEN_ARGS ${session.rootDirectory}");
+    let said = stderr(&output);
+    assert!(
+        said.contains("MAVEN_ARGS") && said.contains("session.rootDirectory"),
+        "{said}"
+    );
 }
 
 impl Project {
@@ -1847,7 +2007,7 @@ impl Project {
     }
 }
 
-/// F1: a `-D` of `MAVEN_OPTS` or a JVM variable is a system property, as
+/// A `-D` of `MAVEN_OPTS` or a JVM variable is a system property, as
 /// `.mvn/jvm.config`'s is, which settings.xml takes; `--frozen` goes stale
 /// when it changes, and the JVM's order decides between channels.
 #[test]
@@ -1970,7 +2130,7 @@ fn a_jvm_config_pattern_the_shell_may_expand_refuses_where_its_name_is_read() {
     assert_eq!(project.locked(), ["lib:1.0"]);
 }
 
-/// A5: a `-D` of `MAVEN_OPTS` activates a POM profile, over the same name
+/// A `-D` of `MAVEN_OPTS` activates a POM profile, over the same name
 /// in `.mvn/jvm.config`, which the JVM reads before it; the profile follows
 /// it in `--frozen`.
 #[test]
@@ -1999,7 +2159,8 @@ fn a_maven_opts_define_activates_a_profile() {
     assert_eq!(sync(""), ["extra:1.0", "lib:1.0"]);
 }
 
-/// A5 through a mavenrc file, which sets `MAVEN_OPTS` for `mvn`.
+/// A `-D` of `MAVEN_OPTS` activates a POM profile also when a mavenrc
+/// file sets it, as that file sets `MAVEN_OPTS` for `mvn`.
 #[cfg(unix)]
 #[test]
 fn a_mavenrc_maven_opts_define_activates_a_profile() {
@@ -2189,7 +2350,7 @@ fn a_secret_named_maven_opts_define_stays_hidden() {
     }
 }
 
-/// A2 and B2: an option file reads as the JVM reads it beside a quoted
+/// An option file reads as the JVM reads it beside a quoted
 /// value, and an argument file with its `#` comments.
 #[test]
 fn option_files_read_beside_quotes_and_comments() {
@@ -2219,7 +2380,7 @@ fn option_files_read_beside_quotes_and_comments() {
     );
 }
 
-/// A1: a POM reads `.mvn/jvm.config`'s `user.home` only where the JVM
+/// A POM reads `.mvn/jvm.config`'s `user.home` only where the JVM
 /// takes it last; one a later channel sets is the host's, which a lock
 /// cannot follow.
 #[test]
@@ -2254,7 +2415,7 @@ fn a_later_user_home_hides_the_jvm_config_one_from_a_pom() {
     assert_eq!(project.locked(), ["extra:1.0", "lib:1.0"]);
 }
 
-/// B3: a `-Djava.specification.version` of the environment, which JDK 8
+/// A `-Djava.specification.version` of the environment, which JDK 8
 /// and 11 take and later JDKs ignore, fails only what reads it, naming its
 /// channel; `.mvn/jvm.config`'s fails the load, as the project's.
 #[test]

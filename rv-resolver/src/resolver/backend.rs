@@ -31,7 +31,7 @@ use crate::graph::{ExactCoord, RepoRef};
 use crate::parent_resolver::LocalParents;
 use crate::resolver::prefetch::{AHEAD_LEVELS, Ahead};
 use crate::solver::{
-    Backend, ExclusionKey, Management, PathNode, ResolvedProject, ResolvedVersion,
+    Backend, BfExpansion, ExclusionKey, Management, PathNode, ResolvedProject, ResolvedVersion,
     extend_exclusions, is_legacy_core,
 };
 use crate::util::{DynamicVersionToken, lock, parse_dynamic_version_token};
@@ -250,6 +250,13 @@ type ReleasePomRepos = HashMap<(PomGav, RepoContext), Arc<str>>;
 type LatestSnapshots = HashMap<(String, String, String, RepoContext), RepoRef>;
 /// A POM's bytes and the repository that served them, if one did.
 pub(super) type ServedPom = (BlobId, Option<Arc<str>>);
+
+/// The key of a dependency's model by its `g:a:v`, a SNAPSHOT's build
+/// under its base version.
+fn model_key(group: &str, artifact: &str, version: &str) -> String {
+    let base = rv_maven_types::snapshot_base_version(version);
+    format!("{group}:{artifact}:{}", base.as_deref().unwrap_or(version))
+}
 
 pub(super) fn pom_gav(coord: &Coord) -> PomGav {
     (
@@ -582,9 +589,6 @@ pub(super) struct ModelService {
     /// coordinate, `None` when they lacked it, which the lock pins over
     /// what another path's repositories gave.
     winner_poms: Arc<Mutex<HashMap<PomGav, Option<BlobId>>>>,
-    /// The POMs of nodes that lost mediation at the version their
-    /// declaration named, which Maven reads again offline.
-    loser_poms: Arc<Mutex<HashSet<PomGav>>>,
     /// Maven's model cache: each parent and imported BOM this module read,
     /// built or reused, which a build that does not find one in its own
     /// repositories takes.
@@ -598,6 +602,12 @@ pub(super) struct ModelService {
     /// exact blob rather than whatever the store's coordinate index points at
     /// by the time the export runs.
     pub(super) support_pom_provenance: Arc<RwLock<HashMap<String, SupportPomProvenance>>>,
+    /// By the `g:a:v` of each dependency whose model this built or reused,
+    /// the support POMs that build read.
+    model_support_poms: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    /// The `g:a:v` of each relocated dependency this read, whose POM
+    /// decides what the build takes in its place.
+    relocations: Arc<Mutex<HashSet<String>>>,
     /// By `(URL, id)`, the declared repositories that served a support POM,
     /// which a restore takes as routes the resolution read through.
     support_pom_repositories: Arc<Mutex<HashMap<RepoKey, Repository>>>,
@@ -629,6 +639,9 @@ pub(super) struct ModelService {
     reactor_reader: bool,
     /// The POM path of the module whose graph this resolves.
     own_module: Option<String>,
+    /// The POM path of the module whose recorded choices a replay offers
+    /// the ranges this reads.
+    choices_of: Option<String>,
     /// Each build of the module's own SNAPSHOT whose version names no base,
     /// such as `1.020240101.010101-1` of `1.0SNAPSHOT`, to that base.
     own_builds: Arc<Mutex<HashMap<PomGav, Version>>>,
@@ -920,9 +933,10 @@ impl ModelService {
             missing_pom_paths: Arc::default(),
             missing_poms: Arc::default(),
             winner_poms: Arc::default(),
-            loser_poms: Arc::default(),
             read_models: Arc::default(),
             support_pom_provenance: Arc::new(RwLock::new(HashMap::new())),
+            model_support_poms: Arc::default(),
+            relocations: Arc::default(),
             support_pom_repositories: Arc::default(),
             companion_pom_blobs: Arc::new(RwLock::new(HashMap::new())),
             recorded_support_poms: Arc::default(),
@@ -931,6 +945,7 @@ impl ModelService {
             workspace: None,
             reactor_reader: true,
             own_module: None,
+            choices_of: None,
             own_builds: Arc::default(),
             own_failure: Arc::default(),
             workspace_support_poms: None,
@@ -996,8 +1011,84 @@ impl ModelService {
     }
 
     pub(super) fn with_own_module(mut self, pom_path: String) -> Self {
+        self.choices_of = Some(pom_path.clone());
         self.own_module = Some(pom_path);
         self
+    }
+
+    /// Whether the module marks no POM it read lost; see
+    /// `Resolver::pinning_reads_of`.
+    pub(super) fn pins_reads(&self) -> bool {
+        (self.own_module.as_deref()).is_some_and(|module| self.ctx.pinned_reads.contains(module))
+    }
+
+    /// Whether this replays a lock that pins the support POM of `coord`
+    /// and does not mark it lost.
+    pub(super) fn replays_pin(&self, coord: &str) -> bool {
+        (self.ctx.version_caps.as_deref()).is_some_and(|caps| caps.pins_pom(coord))
+    }
+
+    /// Whether this replays the lists the ranges of a lock's modules
+    /// recorded.
+    pub(super) fn replays_lists(&self) -> bool {
+        (self.ctx.version_caps.as_deref()).is_some_and(|caps| caps.replays_lists())
+    }
+
+    /// The `groupId:artifactId:version` of each POM read that relocates.
+    pub(super) fn relocated(&self) -> Vec<String> {
+        lock(&self.relocations).iter().cloned().collect()
+    }
+
+    /// Offer the ranges this reads the choices `pom_path`'s module records.
+    pub(super) fn with_recorded_choices(mut self, pom_path: String) -> Self {
+        self.choices_of = Some(pom_path);
+        self
+    }
+
+    /// The versions a replay offers the range `req` of `group:artifact` in
+    /// each of `searched`, from the choices the lock records for this use
+    /// and not from a listing: `None` where nothing is replayed or the caps
+    /// keep no such record. Repositories whose origin recorded nothing are
+    /// left out.
+    fn recorded_lists(
+        &self,
+        (group_id, artifact_id): (&str, &str),
+        (req, reactor): (&VersionReq, Option<&Version>),
+        searched: &[Repository],
+    ) -> Option<Vec<(Repository, Vec<String>)>> {
+        let caps = self.ctx.version_caps.as_deref()?;
+        let coordinate = (group_id, artifact_id);
+        let module = self.choices_of.as_deref();
+        let Some(lists) = caps.recorded_lists(module, coordinate, (req, reactor), self.mode())
+        else {
+            // A realm records its jars alone, for no repository.
+            let held = caps.realm_versions(coordinate, req, self.mode());
+            return (!held.is_empty()).then(|| {
+                let allowed = |repo: &Repository| {
+                    (held.iter())
+                        .filter(|version| repo.allows_listed_version(version))
+                        .cloned()
+                        .collect()
+                };
+                (searched.iter())
+                    .map(|repo| (repo.clone(), allowed(repo)))
+                    .collect()
+            });
+        };
+        let mut read = Vec::new();
+        for repo in searched {
+            // Two ids may declare one URL, each with its own policy.
+            let Some(versions) = (caps.origin_key(&repo.url)).and_then(|key| lists.get(&key))
+            else {
+                continue;
+            };
+            let versions = (versions.iter())
+                .filter(|version| repo.allows_listed_version(version))
+                .cloned()
+                .collect();
+            read.push((repo.clone(), versions));
+        }
+        Some(read)
     }
 
     /// Takes nothing from the reactor's modules, as for an extension.
@@ -1550,29 +1641,116 @@ impl ModelService {
     }
 
     /// The dependency POMs this resolution read from a repository, as support
-    /// POMs, all of them or those of nodes that lost mediation.
-    pub(super) fn read_poms(
+    /// POMs: each from the repository that served it first, beside the
+    /// others that served it to another path's repositories. A SNAPSHOT is
+    /// pinned under its `-SNAPSHOT` version at the build of the POM read,
+    /// as a SNAPSHOT parent is, whichever of its builds asked for it.
+    fn note_model_support(&self, coord: &Coord, poms: &[Arc<SupportPom>]) {
+        let (group, artifact, version) = pom_gav(coord);
+        let names = poms.iter().map(|pom| pom.name.clone());
+        (lock(&self.model_support_poms).entry(model_key(&group, &artifact, &version)))
+            .or_default()
+            .extend(names);
+    }
+
+    /// The support POMs the builds of the models of `gavs` read.
+    pub(super) fn support_poms_of<'g>(
         &self,
-        losers: bool,
-    ) -> Vec<(rv_maven_types::Gav, SupportPomProvenance)> {
-        let loser_poms = lock(&self.loser_poms);
+        gavs: impl IntoIterator<Item = &'g rv_maven_types::Gav>,
+    ) -> std::collections::HashSet<String> {
+        let models = lock(&self.model_support_poms);
+        let relocations = lock(&self.relocations);
+        // A relocation's target may come from its parents and the BOMs it
+        // imports, which decide what the build takes as it does.
+        let relocating = relocations.iter().filter_map(|name| {
+            let (group, artifact, version) = rv_lock::split_support_pom_coord(name)?;
+            models.get(&model_key(group, artifact, version))
+        });
+        (gavs.into_iter())
+            .filter_map(|gav| {
+                models.get(&model_key(
+                    gav.group.as_str(),
+                    gav.artifact.as_str(),
+                    gav.version(),
+                ))
+            })
+            .chain(relocating)
+            .flatten()
+            .chain(relocations.iter())
+            .cloned()
+            .collect()
+    }
+
+    pub(super) fn read_poms(&self) -> Vec<(rv_maven_types::Gav, SupportPomProvenance)> {
+        let mut ids: HashMap<String, String> = HashMap::new();
+        for repo in self.effective_repos_snapshot() {
+            if let Some(id) = repo.id {
+                (ids.entry(rv_repo::normalize_repo_url(&repo.url))).or_insert(id);
+            }
+        }
+        let origin = |url: &str| {
+            let id = ids.get(&rv_repo::normalize_repo_url(url));
+            (url.to_string(), id.cloned().unwrap_or_default())
+        };
+        let base_of =
+            |version: &str| match rv_maven_types::resolves_through_snapshot_metadata(version) {
+                true => Some(version.to_string()),
+                false => rv_maven_types::snapshot_base_version(version),
+            };
+        let origins =
+            (self.companion_pom_origins.read()).expect("companion_pom_origins lock poisoned");
+        // The POM a SNAPSHOT build read on its own is read under that
+        // build's version too.
+        let files: HashSet<PomGav> = (origins.iter())
+            .filter_map(|((group_id, artifact_id, version), origin)| {
+                let file = origin
+                    .snapshot
+                    .as_ref()?
+                    .resolved_version(&base_of(version)?)?;
+                Some((group_id.clone(), artifact_id.clone(), file))
+            })
+            .collect();
+        let release_repos = lock(&self.release_pom_repos);
+        let mut served_by: HashMap<&PomGav, Vec<&str>> = HashMap::new();
+        for ((gav, _), url) in release_repos.iter() {
+            served_by.entry(gav).or_default().push(url);
+        }
         (self.companion_pom_blobs.read())
             .expect("companion_pom_blobs lock poisoned")
             .iter()
-            .filter(|(gav, _)| !losers || loser_poms.contains(*gav))
-            .filter_map(|((group_id, artifact_id, version), served)| {
+            .filter(|(gav, _)| !files.contains(*gav))
+            .filter_map(|(gav, served)| {
                 let (blob, Some(repo_url)) = served.as_ref()? else {
                     return None;
                 };
+                let (group_id, artifact_id, version) = gav;
+                let read = origins.get(gav);
+                let (version, snapshot) = match base_of(version) {
+                    Some(base) => {
+                        let snapshot = match read {
+                            Some(read) if read.snapshot.is_some() || read.base => {
+                                read.snapshot.clone()
+                            }
+                            _ => rv_maven_types::SnapshotStamp::of_file_version(&base, version),
+                        };
+                        (base, snapshot)
+                    }
+                    None => (version.clone(), None),
+                };
+                let (repo_url, repo_id) = origin(repo_url);
+                let other_origins = (served_by.get(gav).into_iter().flatten())
+                    .filter(|url| **url != repo_url)
+                    .map(|url| origin(url))
+                    .collect();
                 let provenance = SupportPomProvenance {
-                    repo_id: String::new(),
-                    repo_url: repo_url.to_string(),
-                    other_origins: Default::default(),
-                    snapshot: None,
+                    repo_id,
+                    repo_url,
+                    other_origins,
+                    snapshot,
                     sha256: blob.to_string(),
                 };
                 Some((
-                    rv_maven_types::Gav::new(group_id, artifact_id, version),
+                    rv_maven_types::Gav::new(group_id, artifact_id, &version),
                     provenance,
                 ))
             })
@@ -2577,22 +2755,37 @@ impl ModelService {
 
         let workspace_versions = self.workspace_versions(group_id, artifact_id, unbuilt);
         let found = !workspace_versions.is_empty();
-        let hits = match self.ctx.pom_source.as_deref() {
-            Some(source) => {
-                let searched = self.search_repos(repos);
-                self.listed_metadata(
-                    source,
-                    searched,
-                    group_id,
-                    artifact_id,
-                    true,
-                    found,
-                    rv_repo::MetadataReader::VersionRange,
-                )
-                .await?
+        let searched = self.search_repos(repos);
+        let mode = self.mode();
+        let reactor = (workspace_versions.iter())
+            .filter(|version| req.matches_in(version, mode))
+            .max_by(|a, b| a.cmp_in(b, mode));
+        let recorded = self.recorded_lists((group_id, artifact_id), (req, reactor), &searched);
+        let replayed = recorded.is_some();
+        let lists: Vec<(Repository, Vec<String>)> = match (recorded, self.ctx.pom_source.as_deref())
+        {
+            (Some(lists), _) => lists,
+            (None, Some(source)) => {
+                let hits = self
+                    .listed_metadata(
+                        source,
+                        searched,
+                        group_id,
+                        artifact_id,
+                        true,
+                        found,
+                        rv_repo::MetadataReader::VersionRange,
+                    )
+                    .await?;
+                (hits.into_iter())
+                    .map(|(repo, metadata)| {
+                        let listed = metadata.listed_versions().map(str::to_string).collect();
+                        (repo, listed)
+                    })
+                    .collect()
             }
-            None if found => Vec::new(),
-            None => return Err(ResolveError::MissingRepoClient),
+            (None, None) if found => Vec::new(),
+            (None, None) => return Err(ResolveError::MissingRepoClient),
         };
         let mode = self.mode();
         // A reactor module in the range stands in for every list.
@@ -2602,10 +2795,14 @@ impl ModelService {
         let mut listed: IndexSet<String> = (workspace_versions.iter())
             .map(|version| version.as_str().to_string())
             .collect();
+        let reactor_versions: HashSet<String> = (workspace_versions.iter())
+            .map(|version| version.as_str().to_string())
+            .collect();
         let mut versions: Vec<_> = workspace_versions;
         let mut listed_by: Vec<(&str, &str)> = Vec::new();
-        for (repo, metadata) in &hits {
-            for candidate in metadata.listed_versions() {
+        let mut first_list: HashMap<String, &Repository> = HashMap::new();
+        for (repo, spellings) in &lists {
+            for candidate in spellings {
                 // Gate each candidate on the repository that listed it, so a
                 // range cannot select a snapshot that only a mirror the
                 // consumer's policy excludes publishes.
@@ -2617,8 +2814,10 @@ impl ModelService {
                     continue;
                 };
                 if req.matches_in(&version, mode)
-                    && (self.ctx).admits_listed(group_id, artifact_id, req, &version, mode)
+                    && (replayed
+                        || (self.ctx).admits_listed(group_id, artifact_id, req, &version, mode))
                 {
+                    (first_list.entry(version.as_str().to_string())).or_insert(repo);
                     versions.push(version);
                     listed_by.push((candidate, &repo.url));
                 }
@@ -2633,15 +2832,16 @@ impl ModelService {
         let versions: Vec<_> = versions
             .into_iter()
             .map(|version| ResolvedVersion {
+                listed_by: (first_list.get(version.as_str()))
+                    .filter(|_| !reactor_versions.contains(version.as_str()))
+                    .map(|repo| RepoRef::of(repo)),
                 version,
                 repo: None,
             })
             .collect();
         if versions.is_empty() {
-            return Err(ResolveError::VersionNotFound {
-                coord: format!("{group_id}:{artifact_id}"),
-                requirement: req.to_string(),
-            });
+            let coordinate = (group_id, artifact_id);
+            return Err((self.ctx).no_version_for(coordinate, req, "range", replayed));
         }
         if matches!(req, VersionReq::Ranges(_)) {
             self.refuse_reactor_tie(group_id, artifact_id, req, None, unbuilt)?;
@@ -2661,8 +2861,19 @@ impl ModelService {
             };
             let by_origin = listings.entry(key.clone()).or_default();
             let mut read = BTreeSet::new();
+            // A version the lock records for the other resolution alone is
+            // read here as the exported repository lists it, and is a row
+            // of this one only where the range takes it.
+            let top = &versions[versions.len() - 1].version;
+            let caps = self.ctx.version_caps.as_deref().filter(|_| replayed);
+            let passed_over = |version: &str| {
+                caps.is_some_and(|caps| {
+                    let module = self.choices_of.as_deref();
+                    caps.of_the_other_resolution(module, (group_id, artifact_id), version)
+                }) && Version::parse(version).is_ok_and(|parsed| parsed.cmp_in(top, mode).is_lt())
+            };
             for (version, url) in listed_by {
-                if kept.contains(version) {
+                if kept.contains(version) && !passed_over(version) {
                     (by_origin.entry(url.to_string()).or_default()).insert(version.to_string());
                     read.insert(url.to_string());
                 }
@@ -2706,6 +2917,36 @@ impl ModelService {
             .into_iter()
             .filter(|version| token.admits(version.as_str()))
             .max_by(|a, b| a.cmp_in(b, self.mode()));
+        let kind = match token {
+            DynamicVersionToken::Release => MetadataVersionKind::Release,
+            DynamicVersionToken::Integration => MetadataVersionKind::Latest,
+        };
+        // A frozen replay takes the version the module recorded for the
+        // marker, whatever the metadata marks now, and reads none.
+        let recorded = (self.ctx.version_caps.as_deref()).and_then(|caps| {
+            let module = self.choices_of.as_deref();
+            caps.recorded_marker(module, (group_id, artifact_id), kind, self.mode())
+        });
+        if let Some(recorded) = recorded {
+            if let Some(version) = recorded {
+                lock(&self.markers).insert(rv_lock::MetadataVersion {
+                    group: group_id.to_string(),
+                    artifact: artifact_id.to_string(),
+                    kind,
+                    version: version.as_str().to_string(),
+                });
+            }
+            return (recorded.cloned().or(workspace))
+                .map(|version| ResolvedVersion {
+                    version,
+                    repo: None,
+                    listed_by: None,
+                })
+                .ok_or_else(|| ResolveError::UnrecordedChoice {
+                    coord: format!("{group_id}:{artifact_id}"),
+                    requirement: format!("the version {}", token.requirement_label()),
+                });
+        }
         let with_snapshots = token == DynamicVersionToken::Integration;
         let hits = match self.ctx.pom_source.as_deref() {
             Some(source) => {
@@ -2755,13 +2996,17 @@ impl ModelService {
         // A frozen replay keeps the version the lock chose when a newer one,
         // or another spelling of it, was marked since, and a repository still
         // lists it: the marker the lock records, which may be a SNAPSHOT,
-        // else the highest version it locks.
+        // else the highest version it locks. The version the marker names now
+        // counts as listed, as Maven takes it unlisted.
         let listed = |locked: &Version| {
-            (hits.iter()).any(|(repo, metadata)| {
-                (metadata.versions.iter()).any(|version| {
-                    version == locked.as_str() && repo.allows_listed_version(version)
+            marked
+                .as_ref()
+                .is_some_and(|(_, marked)| marked.as_str() == locked.as_str())
+                || (hits.iter()).any(|(repo, metadata)| {
+                    (metadata.versions.iter()).any(|version| {
+                        version == locked.as_str() && repo.allows_listed_version(version)
+                    })
                 })
-            })
         };
         let cap = (self.ctx.version_caps.as_deref()).and_then(|caps| {
             let admits = |locked: &Version| token.admits(locked.as_str()) && listed(locked);
@@ -2772,7 +3017,6 @@ impl ModelService {
             (Some((_, marked)), Some(cap))
                 if marked.as_str() != cap.as_str() && marked.cmp_in(cap, self.mode()).is_ge() =>
             {
-                (self.ctx.version_caps.as_deref()).inspect(|caps| caps.applied());
                 Some((kind, cap.clone()))
             }
             (marked, _) => marked.map(|(repo, marked)| {
@@ -2808,6 +3052,7 @@ impl ModelService {
             .map(|version| ResolvedVersion {
                 version,
                 repo: None,
+                listed_by: None,
             })
             .ok_or_else(|| ResolveError::VersionNotFound {
                 coord: format!("{group_id}:{artifact_id}"),
@@ -2824,6 +3069,7 @@ impl ModelService {
             let base = ResolvedVersion {
                 version: coord.version.clone(),
                 repo: None,
+                listed_by: None,
             };
             if !self.is_own_module(coord) {
                 return Ok(base);
@@ -2865,6 +3111,7 @@ impl ModelService {
             return Ok(ResolvedVersion {
                 version: Version::parse(build)?,
                 repo: None,
+                listed_by: None,
             });
         }
         self.resolve_repository_snapshot(coord, repos).await
@@ -2917,6 +3164,7 @@ impl ModelService {
                 pinned,
                 ..RepoRef::of(repo)
             }),
+            listed_by: None,
         })
     }
 
@@ -2938,6 +3186,7 @@ impl ModelService {
         // `<snapshot>` build then wins only when it is newer and comes from
         // another repository.
         let mut failure = None;
+        let mut transient = None;
         let mut specific: Option<(&'r Repository, rv_repo::SnapshotResolution)> = None;
         let mut generic: Option<(&'r Repository, rv_repo::SnapshotResolution)> = None;
         let mut bases = Vec::new();
@@ -2976,12 +3225,10 @@ impl ModelService {
                 Err(err) => {
                     let retried = err.is_transient();
                     if let Err(err) = search.failed(source, repo, coord, err) {
-                        // Another repository's build would stand in for
-                        // one this repository may have.
-                        if retried {
-                            return Err(Some(err));
-                        }
-                        failure.get_or_insert(err);
+                        match retried {
+                            true => transient.get_or_insert(err),
+                            false => failure.get_or_insert(err),
+                        };
                     }
                 }
             }
@@ -2992,6 +3239,11 @@ impl ModelService {
         // `updated` lost to it then.
         if let Some(pinned) = pinned {
             return Ok(pinned);
+        }
+        // Another repository's build would stand in for one a repository
+        // that may answer later has.
+        if let Some(err) = transient {
+            return Err(Some(err));
         }
         let best = match (specific, generic) {
             (Some(specific), Some(generic))
@@ -3245,7 +3497,7 @@ impl ModelService {
             activation.base_dir = base_dir.as_deref().map(rv_fs::plain_path);
             let mut pom = module.pom().clone();
             workspace.apply_root_maven_config(&mut activation, &mut pom);
-            let own = self.reactor_module_service();
+            let own = (self.reactor_module_service()).with_recorded_choices(pom_path.clone());
             let scope = ModelScope::root(&own, local_parents);
             let project = scope.project(pom, &activation).await;
             let reads = Arc::new(activation.environment.take_reads());
@@ -3311,6 +3563,7 @@ impl ModelService {
         let context = self.model_context(repos);
         if let Some(model) = self.reactor_model(coord, context) {
             self.note_progress();
+            self.note_model_support(coord, &model.support_poms);
             self.record_support_poms(&model.support_poms).await?;
             self.ctx.record_reads(&model.reads);
             if let Some(problem) = &model.problem {
@@ -3351,6 +3604,14 @@ impl ModelService {
                     self.note_progress();
                     let pom_blob = BlobId::from_bytes(&bytes);
                     let parsed = self.ctx.parsed_poms().parse(&pom_blob, &bytes);
+                    let lost = self.lost_pom(coord);
+                    // A relocation joins the node to its target's conflict
+                    // group, so it can decide what wins.
+                    if lost.as_ref().is_some_and(|pin| *pin != pom_blob)
+                        && !parsed.as_ref().is_ok_and(|pom| pom.relocates())
+                    {
+                        return self.lost_pom_unread(coord, repos);
+                    }
                     let mut support_poms = Vec::new();
                     let mut reads = Arc::default();
                     let mut problem = None;
@@ -3368,6 +3629,9 @@ impl ModelService {
                             environment.record_reads(&reads);
                             borrowed = scope.borrowed();
                             support_poms = scope.into_reads();
+                            if project.is_err() && lost.is_some() {
+                                return self.lost_pom_unread(coord, repos);
+                            }
                             match project? {
                                 Ok(project) => project,
                                 Err(error) => {
@@ -3410,8 +3674,10 @@ impl ModelService {
                             bytes.clone(),
                         ));
                         self.persist_support_pom(&stub).await?;
+                        lock(&self.relocations).insert(stub.name.clone());
                         support_poms.push(stub);
                     }
+                    self.note_model_support(coord, &support_poms);
                     let pom = DependencyPom {
                         bytes,
                         blob: pom_blob,
@@ -3456,19 +3722,46 @@ impl ModelService {
                     coord = %coord,
                     "the POM is missing; no dependency information is available"
                 );
-                let stub = Arc::new(invalid_descriptor(coord));
-                self.record_companion_pom_blob(pom_gav(coord), None)?;
-                lock(&self.missing_poms).insert((ExactCoord(coord.clone()), repos.clone()));
-                self.ctx
-                    .insert_missing_project(coord.clone(), repos, Arc::clone(&stub));
-                Ok(ResolvedProject {
-                    project: stub,
-                    repo_url: None,
-                    workspace_module: None,
-                })
+                self.without_descriptor(coord, repos)
             }
             error => Err(error),
         }
+    }
+
+    /// `coord` as Maven resolves an artifact whose POM no repository has:
+    /// without its dependencies.
+    fn without_descriptor(&self, coord: &Coord, repos: &RepoContext) -> Result<ResolvedProject> {
+        let stub = Arc::new(invalid_descriptor(coord));
+        self.record_companion_pom_blob(pom_gav(coord), None)?;
+        lock(&self.missing_poms).insert((ExactCoord(coord.clone()), repos.clone()));
+        self.ctx
+            .insert_missing_project(coord.clone(), repos, Arc::clone(&stub));
+        Ok(ResolvedProject {
+            project: stub,
+            repo_url: None,
+            workspace_module: None,
+        })
+    }
+
+    /// The pin of `coord`'s POM where the replayed lock records that only
+    /// nodes that lost mediation read it.
+    fn lost_pom(&self, coord: &Coord) -> Option<BlobId> {
+        let caps = self.ctx.version_caps.as_deref()?;
+        let (group, artifact, version) = pom_gav(coord);
+        caps.lost_pom(&format!("{group}:{artifact}:{version}"))
+            .cloned()
+    }
+
+    /// `coord`, a node that lost mediation whose POM, or a parent or BOM of
+    /// it, no longer reads as raeva.lock pins it: read as missing, as the
+    /// export leaves such a POM out. Nothing it read decided what wins.
+    fn lost_pom_unread(&self, coord: &Coord, repos: &RepoContext) -> Result<ResolvedProject> {
+        tracing::warn!(
+            sec_code = "POM_PROBLEM",
+            coord = %coord,
+            "the POM raeva.lock pins for this version that lost mediation is gone or changed; no dependency information is available"
+        );
+        self.without_descriptor(coord, repos)
     }
 
     /// Pins the repository's POM of the module's own coordinates, from
@@ -3764,32 +4057,43 @@ impl ModelService {
         // Maven lists a parent's versions in the repositories it would
         // fetch the parent from, the model's own among them.
         let searched = self.parent_search_list(ctx, build);
-        let hits = match self
-            .listed_metadata(
-                source,
-                searched,
-                group_id,
-                artifact_id,
-                true,
-                true,
-                rv_repo::MetadataReader::VersionRange,
-            )
-            .await
-        {
-            Ok(hits) => hits,
-            Err(ResolveError::ArtifactNotFound { .. }) => Vec::new(),
-            Err(error) => return Err(error),
+        let recorded = self.recorded_lists((group_id, artifact_id), (range, None), &searched);
+        let replayed = recorded.is_some();
+        let lists = match recorded {
+            Some(lists) => lists,
+            None => match self
+                .listed_metadata(
+                    source,
+                    searched,
+                    group_id,
+                    artifact_id,
+                    true,
+                    true,
+                    rv_repo::MetadataReader::VersionRange,
+                )
+                .await
+            {
+                Ok(hits) => (hits.into_iter())
+                    .map(|(repo, metadata)| {
+                        let listed = metadata.listed_versions().map(str::to_string).collect();
+                        (repo, listed)
+                    })
+                    .collect(),
+                Err(ResolveError::ArtifactNotFound { .. }) => Vec::new(),
+                Err(error) => return Err(error),
+            },
         };
         let mut listing = RangeListing::new();
-        for (repo, metadata) in hits {
-            for candidate in metadata.listed_versions() {
+        for (repo, spellings) in lists {
+            for candidate in &spellings {
                 if !repo.allows_listed_version(candidate) {
                     continue;
                 }
                 let first = listed.insert(candidate.trim().to_string());
                 if let Ok(version) = Version::parse(candidate)
                     && range.matches_in(&version, mode)
-                    && (self.ctx).admits_listed(group_id, artifact_id, range, &version, mode)
+                    && (replayed
+                        || (self.ctx).admits_listed(group_id, artifact_id, range, &version, mode))
                 {
                     (listing.entry(repo.url.to_string()).or_default())
                         .insert(candidate.trim().to_string());
@@ -3798,6 +4102,10 @@ impl ModelService {
                     }
                 }
             }
+        }
+        if versions.is_empty() && replayed {
+            let coordinate = (group_id, artifact_id);
+            return Err((self.ctx).no_version_for(coordinate, range, "parent range", true));
         }
         Ok((highest(versions, &listed)?, listing))
     }
@@ -3960,6 +4268,33 @@ impl ModelService {
         for repo in eligible_repos {
             self.note_progress();
             match self.read_pom(source, &repos, repo, &req).await {
+                Ok((bytes, path))
+                    if self
+                        .lost_pom(coord)
+                        .is_some_and(|pin| pin != BlobId::from_bytes(&bytes)) =>
+                {
+                    // Another repository may serve the pinned bytes. A
+                    // search that ends without them reports these, which
+                    // a node that lost reads as a missing POM.
+                    let endpoint = source.effective_repository(repo);
+                    let err = RepoError::ChecksumMismatch {
+                        subject: path.into(),
+                        artifact: None,
+                        expected: self.lost_pom(coord).expect("a lost pin").into(),
+                        actual: BlobId::from_bytes(&bytes).into(),
+                        check: rv_repo::IntegritySource::LockPin,
+                        served: Some(Box::new(rv_repo::Served {
+                            repo_id: repo.id.clone(),
+                            repo_url: rv_config::redact_repository_url(&repo.url),
+                            mirror: (endpoint.url != repo.url)
+                                .then(|| rv_config::redact_url(&endpoint.url)),
+                            unlike: None,
+                        })),
+                    };
+                    let status = RepoSearchStatus::from_fetch_error(repo, &err, |_| endpoint);
+                    search.searched.push(status);
+                    search.last_error = Some(err);
+                }
                 Ok((bytes, path)) => {
                     let endpoint = source.effective_repository(repo);
                     let pom = SupportPom {
@@ -4091,9 +4426,16 @@ impl Backend for ModelService {
         self.mode()
     }
 
-    fn expands_range_candidates(&self) -> bool {
-        (self.ctx.config.lock.maven.release)
-            .has(rv_maven_model::MavenChange::RangeCandidatesExpanded)
+    fn bf_expansion(&self) -> BfExpansion {
+        use rv_maven_model::MavenChange;
+        let release = &self.ctx.config.lock.maven.release;
+        if release.has(MavenChange::VersionedBfSkipper) {
+            BfExpansion::Versions
+        } else if release.has(MavenChange::RangeCandidatesExpanded) {
+            BfExpansion::Ranges
+        } else {
+            BfExpansion::First
+        }
     }
 
     fn order_taken(&self, coordinate: (&str, &str), versions: &mut [ResolvedVersion], first: bool) {
@@ -4166,6 +4508,30 @@ impl Backend for ModelService {
                 return Ok(());
             }
             let searched = self.search_repos(repos);
+            let pinned_at = pinned.as_str();
+            let recorded = (self.ctx.version_caps.as_deref()).and_then(|caps| {
+                let module = self.choices_of.as_deref();
+                let origins = caps.taken_origins(module, (group_id, artifact_id), pinned_at)?;
+                let listed = |repo: &&Repository| {
+                    (caps.origin_key(&repo.url)).is_some_and(|key| origins.contains(&key))
+                        && repo.allows_listed_version(pinned_at)
+                };
+                Some(searched.iter().filter(listed).cloned().collect::<Vec<_>>())
+            });
+            // A replay holds the list the lock records, and reads none.
+            if let Some(repos) = recorded {
+                let key = (
+                    group_id.to_string(),
+                    artifact_id.to_string(),
+                    pinned_at.to_string(),
+                );
+                let mut listings = lock(&self.pinned_range_listings);
+                for repo in repos {
+                    let by_origin = listings.entry(key.clone()).or_default();
+                    (by_origin.entry(repo.url).or_default()).insert(pinned_at.to_string());
+                }
+                return Ok(());
+            }
             let reader = rv_repo::MetadataReader::VersionRange;
             // `mvn -o` reads the one version from each list, so lists that
             // differ elsewhere under one id do not split it.
@@ -4265,10 +4631,6 @@ impl Backend for ModelService {
         searched: &[RepoSearchStatus],
     ) -> Vec<DroppedRepo> {
         self.collect_dropped_repos(path, version, searched)
-    }
-
-    fn note_loser(&self, coord: &Coord) {
-        lock(&self.loser_poms).insert(pom_gav(coord));
     }
 
     /// One POM pin serves every classifier of a coordinate, so winners
@@ -4408,6 +4770,10 @@ impl Backend for ModelService {
         let Ok(dummy) = dummy_coord(group_id, artifact_id) else {
             return;
         };
+        // A replayed range reads no list.
+        if (self.recorded_lists((group_id, artifact_id), (req, None), &[])).is_some() {
+            return;
+        }
         let key = (format!("{group_id}:{artifact_id}:{req}"), repos.clone());
         let repos = repos.clone();
         prefetcher.hint_range(key, |lister| {

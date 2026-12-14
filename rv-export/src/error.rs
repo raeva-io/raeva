@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
@@ -22,6 +22,32 @@ pub enum ExportError {
     /// staging a temporary file or writing metadata.
     #[error("io error: {0}")]
     IoError(#[from] std::io::Error),
+    /// A file system operation on the way to one destination file failed.
+    #[error("cannot write {}: {source}", shown(path))]
+    File {
+        /// The destination file.
+        path: PathBuf,
+        /// The underlying failure.
+        #[source]
+        source: std::io::Error,
+    },
+    /// A destination file could not be read to compare it with the locked
+    /// blob, as one another process holds on Windows, and
+    /// [`ExportOptions::overwrite`](crate::ExportOptions::overwrite) is off.
+    #[error(
+        "destination {} for {key} could not be read to compare it with what raeva.lock pins: \
+         {source}",
+        shown(path)
+    )]
+    UnreadableDestination {
+        /// The file's coordinate.
+        key: String,
+        /// The destination file.
+        path: PathBuf,
+        /// Why it could not be read.
+        #[source]
+        source: std::io::Error,
+    },
     /// The content store failed.
     #[error("store error: {0}")]
     StoreError(#[from] StoreError),
@@ -149,7 +175,8 @@ pub enum ExportError {
     },
     /// Two planned files, or a file and a directory, occupy one path.
     #[error(
-        "{first} and {second} would both use {path:?}; Maven has one local-repository path per file, so no export can write both"
+        "{first} and {second} would both use {}; Maven has one local-repository path per file, so no export can write both",
+        shown(path)
     )]
     DestinationCollision {
         /// The first file or directory's owner.
@@ -163,7 +190,8 @@ pub enum ExportError {
     /// case or Unicode normalization and the destination's file system
     /// treats them as one name, so one would overwrite the other.
     #[error(
-        "{first} and {second} differ only in letter case or Unicode normalization, and the file system holding {path:?} treats such names as one, so both would be written to the same file"
+        "{first} and {second} differ only in letter case or Unicode normalization, and the file system holding {} treats such names as one, so both would be written to the same file",
+        shown(path)
     )]
     CaseCollision {
         /// The coordinate queued first.
@@ -252,6 +280,16 @@ pub enum ExportError {
     /// destination as built, before canonicalizing.
     #[error("path traversal attempt detected: {0}")]
     PathTraversal(PathBuf),
+    /// A directory below [`ExportOptions::m2_path`](crate::ExportOptions::m2_path)
+    /// on the way to a file the export writes is a link: to another
+    /// directory there, it would give two coordinates one directory. Holds
+    /// the link.
+    #[error(
+        "{} is a link, which the export does not write through: remove it, or export into \
+         another directory",
+        .0.display()
+    )]
+    LinkedDirectory(PathBuf),
     /// The local repository directory cannot be created, or its export
     /// lock file cannot be opened there.
     #[error("cannot use the local repository {}: {source}", path.display())]
@@ -266,7 +304,8 @@ pub enum ExportError {
     /// and [`ExportOptions::overwrite`](crate::ExportOptions::overwrite) is
     /// off.
     #[error(
-        "destination {path:?} already exists with different bytes than raeva.lock pins for {key} (expected sha256 {expected}, found {actual})"
+        "destination {} already exists with different bytes than raeva.lock pins for {key} (expected sha256 {expected}, found {actual})",
+        shown(path)
     )]
     DestinationMismatch {
         /// The file's coordinate.
@@ -275,8 +314,7 @@ pub enum ExportError {
         path: PathBuf,
         /// The locked SHA-256, as hex.
         expected: String,
-        /// The destination's SHA-256, or `<unreadable>` when it could not be
-        /// hashed.
+        /// The destination's SHA-256, or `<directory>`.
         actual: String,
     },
     /// [`Exporter::layout`](crate::Exporter::layout) found a file missing
@@ -324,6 +362,27 @@ pub struct ExportFailure {
     pub warnings: Vec<ExportWarning>,
 }
 
+impl ExportError {
+    /// This error, an I/O failure on the way to the destination file `path`
+    /// named as one.
+    pub(crate) fn at(self, path: &Path) -> Self {
+        match self {
+            Self::IoError(source) => Self::File {
+                path: path.to_path_buf(),
+                source,
+            },
+            other => other,
+        }
+    }
+}
+
+/// `path` as messages show it, each separator the platform's own: a
+/// destination joins a repository path written with `/` to the local
+/// repository's.
+pub(crate) fn shown(path: &Path) -> String {
+    path.components().collect::<PathBuf>().display().to_string()
+}
+
 impl From<ExportError> for ExportFailure {
     fn from(error: ExportError) -> Self {
         Self {
@@ -339,7 +398,7 @@ impl From<ExportError> for ExportFailure {
 pub enum LinkError {
     /// The last attempt in the fallback chain failed, or the source could
     /// not be inspected.
-    #[error("{strategy} failed for {src:?} -> {dest:?}: {source}")]
+    #[error("{strategy} failed for {} -> {}: {source}", shown(src), shown(dest))]
     IoError {
         /// The strategy that failed: the last one tried, or the requested
         /// one when the source could not be inspected.
@@ -354,9 +413,35 @@ pub enum LinkError {
     },
     /// The store's file was gone before any attempt. The exporter reports
     /// this as [`ExportError::MissingBlob`].
-    #[error("source missing: {src:?}")]
+    #[error("source missing: {}", shown(src))]
     SourceMissing {
         /// The store's file.
         src: PathBuf,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{ExportError, shown};
+
+    #[test]
+    fn a_destination_error_names_the_file() {
+        let path = Path::new("m2").join("org/test/lib/2/lib-2.jar");
+        let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let message = ExportError::IoError(denied).at(&path).to_string();
+        assert!(
+            message.starts_with(&format!("cannot write {}: ", shown(&path))),
+            "{message}"
+        );
+        assert!(!message.contains('"'), "{message}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_path_is_shown_with_backslashes_only() {
+        let path = Path::new(r"C:\pl07\e\ro").join("org/test/lib/2/lib-2.jar");
+        assert_eq!(shown(&path), r"C:\pl07\e\ro\org\test\lib\2\lib-2.jar");
+    }
 }

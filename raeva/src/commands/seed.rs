@@ -311,19 +311,9 @@ fn add_plugin_origins<'a>(lock: &'a Lockfile, files: &mut PinnedFiles<'a>) {
         let Some(tables) = &platform.plugins else {
             continue;
         };
-        // As `sync --frozen` fetches them: a row's file and its POM for a
-        // set whose class path holds the row, a support POM for a set that
-        // reads it.
+        let reads = crate::commands::sync::ReadingSets::of(&tables.sets);
         for file in platform.pinned_files() {
-            let reads = |set: &&rv_lock::PluginSet| match file.row {
-                rv_lock::PinnedRow::File(row) | rv_lock::PinnedRow::Pom(row) => {
-                    set.artifacts.contains(&row.coordinate)
-                }
-                rv_lock::PinnedRow::Support(coordinate, _) => {
-                    set.poms.iter().any(|pom| pom == coordinate)
-                }
-            };
-            let mut sets = tables.sets.iter().filter(reads).peekable();
+            let mut sets = reads.of_file(&file).peekable();
             if sets.peek().is_none() {
                 continue;
             }
@@ -570,7 +560,11 @@ async fn save(
     let mut seeded = Vec::new();
     let (mut lacking, mut unadmitted, mut unnamed) = (Vec::new(), Vec::new(), Vec::new());
     let mut lacked = HashSet::new();
-    for ((key, _), (check, routes)) in files.keys().zip(checks.into_iter().zip(routes)) {
+    // No check compares a POM raeva.lock marks lost, so a seed carries one
+    // the store holds and leaves out one it lacks.
+    let only_lost = lock.lost_pins();
+    let mut lost = Vec::new();
+    for ((key, pin), (check, routes)) in files.keys().zip(checks.into_iter().zip(routes)) {
         let named: Vec<_> = (routes.iter())
             .filter_map(|route| {
                 let repo = &route.repo_url;
@@ -582,6 +576,7 @@ async fn save(
             })
             .collect();
         match check {
+            None if only_lost.contains(&(key.clone(), pin.clone())) => lost.push(key),
             None => {
                 lacking.push(key.to_string());
                 lacked.insert(key);
@@ -706,6 +701,7 @@ async fn save(
         metadata: manifest.metadata.len(),
         dir: dir.display().to_string(),
         left_out: left_out.into_iter().cloned().collect(),
+        lost: lost.into_iter().cloned().collect(),
     }))
 }
 
@@ -896,43 +892,47 @@ fn plugin_routes(
             &entry.platform,
             None,
         );
-        let mut add = |key: (ArtifactCoord, BlobId), repos: &[rv_repo::Repository]| {
-            let known = routes.entry(key).or_default();
-            known.extend(repos.iter().map(|repo| {
-                let route = client.served_route(repo);
-                ServedRoute {
-                    repo_url: rv_config::stored_repository(&repo.url).to_string(),
-                    ..route
-                }
-            }));
+        let route = |repo: &rv_repo::Repository| ServedRoute {
+            repo_url: rv_config::stored_repository(&repo.url).to_string(),
+            ..client.served_route(repo)
         };
         if let Some(tables) = &entry.plugins {
+            // A repository declared only by a plugin POM serves under the
+            // ids recorded for this platform. Admit that list once.
+            let recorded = (tables.repo_ids.iter())
+                .filter(|(url, _)| !rv_lock::is_project_relative_origin(url))
+                .flat_map(|(url, ids)| {
+                    ids.iter()
+                        .map(move |id| rv_repo::Repository::new(Some(id.clone()), url, true, false))
+                });
+            let extra = policy.admit(recorded, rv_repo::Declaration::RemoteParent);
+            let extra: BTreeSet<_> = extra.admitted.iter().map(route).collect();
             let reads = crate::commands::sync::ReadingSets::of(&tables.sets);
             for file in entry.pinned_files() {
                 if reads.of_file(&file).next().is_none() {
                     continue;
                 }
                 let candidates = repositories.candidates(policy, &tables.repo_ids, &reads, &file);
-                let key = (file.key.clone(), file.pin.clone());
-                add(key.clone(), &candidates.unwrap_or_default());
-                // A repository only a POM of a plugin's closure declares
-                // serves under the ids the tables record at its URL, as the
-                // resolution the frozen check runs reads it.
-                let recorded = (tables.repo_ids.iter())
-                    .filter(|(url, _)| !rv_lock::is_project_relative_origin(url));
-                let read = recorded.flat_map(|(url, ids)| {
-                    (ids.iter())
-                        .map(move |id| rv_repo::Repository::new(Some(id.clone()), url, true, false))
-                });
-                let admitted = policy
-                    .admit(read, rv_repo::Declaration::RemoteParent)
-                    .admitted;
-                add(key, &admitted);
+                let known = routes.entry((file.key, file.pin)).or_default();
+                known.extend(candidates.unwrap_or_default().iter().map(route));
+                known.extend(extra.iter().cloned());
             }
         }
-        let jars = (entry.modules.iter()).flat_map(|module| &module.extensions);
-        for jar in jars {
-            add((jar.coord(), jar.sha256.clone()), repositories.known());
+        // Each module can inherit the same extension and repositories.
+        // Only distinct jar/route pairs matter to the membership check.
+        let jars: BTreeSet<_> = entry
+            .modules
+            .iter()
+            .flat_map(|module| &module.extensions)
+            .collect();
+        if !jars.is_empty() {
+            let shared: BTreeSet<_> = repositories.known().iter().map(route).collect();
+            for jar in jars {
+                routes
+                    .entry((jar.coord(), jar.sha256.clone()))
+                    .or_default()
+                    .extend(shared.iter().cloned());
+            }
         }
     }
     routes
@@ -1054,6 +1054,13 @@ async fn restore(
             save_again(),
         ));
     }
+    let only_lost = lock.lost_pins();
+    let (files, lost): (PinnedFiles<'_>, PinnedFiles<'_>) = (files.iter())
+        .map(|(file, origins)| (file.clone(), origins.clone()))
+        .partition(|(file, _)| {
+            !only_lost.contains(file) || entry(&file.0, &file.1, false).is_some()
+        });
+    let files = &files;
     let store = Store::open(&config.paths.store_dir)?;
     let lock_origins = LockOrigins::for_root(&config.project_root);
     let mirrors = Mirrors::of(config);
@@ -1082,7 +1089,7 @@ async fn restore(
                     })
                     .collect();
                 let limit = config.network.max_artifact_size;
-                let restored = restore_file(store, blobs, key, pin, entry, limit).await?;
+                let restored = restore_file(store, blobs, pin, entry, limit).await?;
                 Ok(restored.map(|(blob, size)| (blob, size, served)))
             }
         })
@@ -1105,7 +1112,7 @@ async fn restore(
         let outcome = match entry(&file.key, &file.pin, file.required) {
             Some(entry) => {
                 let limit = config.network.max_artifact_size;
-                restore_file(&store, &blobs, &file.key, &file.pin, entry, limit).await?
+                restore_file(&store, &blobs, &file.pin, entry, limit).await?
             }
             None if file.required => Err(Refused::Missing),
             None => {
@@ -1114,12 +1121,24 @@ async fn restore(
             }
         };
         match outcome {
-            Ok((blob, size)) => bare.push((blob, size)),
+            Ok((blob, size)) => bare.push((&file.key, blob, size)),
             Err(Refused::Missing) => missing.push(file.key.to_string()),
             Err(Refused::Mismatch) => mismatched.push(file.key.to_string()),
             Err(Refused::TooLarge) => too_large.push(file.key.to_string()),
         }
     }
+    let artifact_rows = restored
+        .iter()
+        .map(|(key, blob, ..)| ((*key).clone(), blob.clone()))
+        .chain(
+            bare.iter()
+                .map(|(key, blob, _)| ((*key).clone(), blob.clone())),
+        )
+        .collect();
+    // Index every content match before reporting a later mismatch, as the
+    // old per-file restore did; provenance is still recorded only below once
+    // admission accepts every route.
+    store.add_artifacts(artifact_rows).await?;
     if !too_large.is_empty() {
         return Err(not_held(
             format!(
@@ -1204,7 +1223,7 @@ async fn restore(
     }
     let sizes: BTreeMap<_, _> = (restored.iter())
         .map(|(_, blob, size, _)| (blob, *size))
-        .chain(bare.iter().map(|(blob, size)| (blob, *size)))
+        .chain(bare.iter().map(|(_, blob, size)| (blob, *size)))
         .collect();
     let (blobs, bytes) = (sizes.len(), sizes.values().sum());
     crate::commands::util::record_use(config, &store, lock, []).await?;
@@ -1217,6 +1236,7 @@ async fn restore(
         metadata: rows,
         dir: dir.display().to_string(),
         left_out: left_out.into_iter().cloned().collect(),
+        lost: lost.into_keys().map(|(key, _)| key).collect(),
     }))
 }
 
@@ -1398,12 +1418,11 @@ async fn write_metadata(config: &Config, rows: Vec<CheckedRow>) -> Result<()> {
     Ok(())
 }
 
-/// Put the seed's copy of `key` into the store, which takes it only when it
-/// matches `pin`, reading no more than `limit` bytes and one chunk.
+/// Put the seed's copy into the store, which takes it only when it matches
+/// `pin`, reading no more than `limit` bytes and one chunk.
 async fn restore_file(
     store: &Store,
     blobs: &Path,
-    key: &ArtifactCoord,
     pin: &BlobId,
     entry: &SeedFile,
     limit: u64,
@@ -1443,7 +1462,7 @@ async fn restore_file(
         sidecar: None,
         pin: Some(pin),
     };
-    match store.put_stream_verified(chunks, expect, Some(key)).await {
+    match store.put_stream_verified(chunks, expect, None).await {
         Ok(verified) if verified.blob == blob => Ok(Ok((verified.blob, verified.size))),
         Ok(_) | Err(PutError::Mismatch { .. }) => Ok(Err(Refused::Mismatch)),
         Err(PutError::Stream(_)) if over.load(std::sync::atomic::Ordering::Relaxed) => {
@@ -1479,6 +1498,8 @@ struct SeedReport {
     /// The jars of a Maven release whose data raeva carries that the seed
     /// does not hold, which `raeva mvn` counts among the lock's files.
     left_out: Vec<ArtifactCoord>,
+    /// The POMs raeva.lock pins only as `lost` that the seed does not hold.
+    lost: Vec<ArtifactCoord>,
 }
 
 /// How a report names `left_out`, the `[maven_release]` jars a seed does
@@ -1499,6 +1520,24 @@ fn left_out_note(left_out: &[ArtifactCoord]) -> Option<String> {
     ))
 }
 
+/// How a report names `lost`, the POMs raeva.lock marks lost that the seed
+/// does not hold.
+fn lost_note(lost: &[ArtifactCoord]) -> Option<String> {
+    let first = lost.first()?;
+    let names: Vec<String> = lost.iter().map(ToString::to_string).collect();
+    Some(match lost.len() {
+        1 => format!(
+            "the seed leaves out {first}, a POM raeva.lock marks lost that the store does not \
+             hold: no check compares it"
+        ),
+        n => format!(
+            "the seed leaves out {n} POMs raeva.lock marks lost that the store does not hold \
+             ({}): no check compares them",
+            listed(&names)
+        ),
+    })
+}
+
 impl CommandOutput for SeedReport {
     fn to_json(&self) -> serde_json::Result<serde_json::Value> {
         Ok(serde_json::json!({
@@ -1509,6 +1548,7 @@ impl CommandOutput for SeedReport {
             "metadata": self.metadata,
             "path": self.dir,
             "left_out": (self.left_out.iter()).map(ToString::to_string).collect::<Vec<_>>(),
+            "left_out_lost": (self.lost.iter()).map(ToString::to_string).collect::<Vec<_>>(),
         }))
     }
 
@@ -1522,6 +1562,9 @@ impl CommandOutput for SeedReport {
             ),
         )?;
         human.line(&self.key)?;
+        if let Some(note) = lost_note(&self.lost) {
+            human.note(note)?;
+        }
         match left_out_note(&self.left_out) {
             Some(note) => human.note(note),
             None => Ok(()),

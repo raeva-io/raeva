@@ -68,8 +68,9 @@ pub(super) struct Preflight {
 
 /// The project checks for the project at `config.project_root`, none
 /// outside a Maven project. `offline` makes a reactor that cannot be read
-/// a failure, which the repository probes report otherwise.
-pub(super) fn check(config: &Config, offline: bool) -> Preflight {
+/// a failure, which the repository probes report otherwise. `module_of` is
+/// the reactor the project is a module of, which `raeva sync` there locks.
+pub(super) fn check(config: &Config, offline: bool, module_of: Option<&Path>) -> Preflight {
     let root = &config.project_root;
     let mut found = Preflight::default();
     let pom = root.join("pom.xml").is_file();
@@ -95,7 +96,22 @@ pub(super) fn check(config: &Config, offline: bool) -> Preflight {
         read => Some(read),
     };
     let mut plugins = plugins_row(config.plugins.is_some(), lock.as_ref());
-    if let Some(Err(err)) =
+    if let (None, Some(reactor)) = (&lock, module_of) {
+        let doctor = crate::output::command_line_at(reactor, "doctor");
+        let details = match reactor.join("raeva.lock").is_file() {
+            true => format!(
+                "this directory is a module of the Maven project in {}, whose raeva.lock covers \
+                 every module: run '{doctor}'",
+                reactor.display()
+            ),
+            false => format!(
+                "this directory is a module of the Maven project in {}, which has no raeva.lock \
+                 yet: run '{doctor}'",
+                reactor.display()
+            ),
+        };
+        plugins = Row::new("plugins", details, Outcome::Info);
+    } else if let Some(Err(err)) =
         (config.plugin_launcher()).map(|mvn| rv_config::project_launcher(root, Some(mvn)))
     {
         plugins = Row::new("plugins", err.to_string(), Outcome::Config);
@@ -168,12 +184,22 @@ fn plugins_row(wanted: bool, lock: Option<&LockRead>) -> Row {
              lock = true",
         ),
         _ => {
+            let (what, lock) = match platforms {
+                None => (
+                    "there is no raeva.lock yet",
+                    "the dependencies and the build's plugins",
+                ),
+                Some(_) => (
+                    "raeva.lock holds no plugin tables, so it pins no Maven plugins, and build \
+                     extensions only for a module that resolves a dependency type Maven's core \
+                     does not define",
+                    "them",
+                ),
+            };
             let details = format!(
-                "raeva.lock holds no plugin tables, so it pins no Maven plugins, and build \
-                 extensions only for a module that resolves a dependency type Maven's core \
-                 does not define: run '{}' to lock them, which writes [plugins] lock = true \
-                 and the launcher's Maven release into raeva.toml, and add --record to pin \
-                 what the plugins fetch while they run ({DOCS}offline-builds.md)",
+                "{what}: run '{}' to lock {lock}, which writes [plugins] lock = true and the \
+                 launcher's Maven release into raeva.toml, and add --record to pin what the \
+                 plugins fetch while they run ({DOCS}offline-builds.md)",
                 crate::output::command_line("sync --build test")
             );
             Row::new(CHECK, details, Outcome::Info).with_code(WarningCode::PluginsNotLocked)
@@ -183,8 +209,8 @@ fn plugins_row(wanted: bool, lock: Option<&LockRead>) -> Row {
 
 /// A warning when `raeva sync --frozen` refuses `lock`'s plugin tables
 /// without resolving, as it does tables from other inputs or a trace of
-/// another build, or, with `[plugins] record`, an OS and architecture with
-/// no trace of that build: this machine's first, then the others.
+/// another build, or, with `[plugins] record`, a section with no trace of
+/// that build: this machine's first, then the others.
 fn trace_row(config: &Config, lock: &rv_lock::Lockfile) -> Option<Row> {
     let stale = |details: String| {
         Row::new("plugins", details, Outcome::Warn).with_code(WarningCode::PluginTablesStale)
@@ -208,28 +234,28 @@ fn trace_row(config: &Config, lock: &rv_lock::Lockfile) -> Option<Row> {
         )));
     }
     config.plugin_trace()?;
-    let host = Platform::current().ok()?.os_arch();
-    let systems: BTreeSet<String> = (lock.platforms.iter())
-        .map(|entry| entry.platform.os_arch())
+    let host_jdk = config.host().named_java_version();
+    let sections = lock.platforms.iter().map(|entry| &entry.platform);
+    let here = crate::commands::util::host_section(sections, host_jdk).ok()?;
+    let untraced: Vec<(usize, String)> = (lock.platforms.iter().enumerate())
+        .filter(|(_, entry)| !crate::commands::sync::traced(config, entry))
+        .map(|(at, entry)| (at, entry.platform.to_string()))
         .collect();
-    let untraced =
-        |os_arch: &&String| !crate::commands::sync::traced_on(config, &lock.platforms, os_arch);
-    if systems.get(&host).filter(untraced).is_some() {
+    if let Some((_, host)) = untraced.iter().find(|(at, _)| Some(*at) == here) {
         return Some(stale(format!(
             "raeva.toml's [plugins] record or mvn has no matching recording in raeva.lock for \
              {host}, so raeva sync --frozen fails; run {} online",
             crate::output::command_line("sync")
         )));
     }
-    let others: Vec<&str> = (systems.iter())
-        .filter(|os_arch| **os_arch != host)
-        .filter(untraced)
-        .map(String::as_str)
+    let others: Vec<&str> = (untraced.iter())
+        .filter(|(at, _)| Some(*at) != here)
+        .map(|(_, name)| name.as_str())
         .collect();
     (!others.is_empty()).then(|| {
         stale(format!(
             "raeva.lock has no recording for {} of the build [plugins] record names, so raeva sync \
-             --frozen there fails until an online raeva sync runs on that OS",
+             --frozen there fails until an online raeva sync runs on that OS, architecture and JDK",
             others.join(", ")
         ))
     })
@@ -567,15 +593,15 @@ fn platforms_row(lock: &LockRead, config: &Config) -> Row {
             )
         }
         Some(host) if recorded.len() == 1 => {
-            let other = if host == "linux-x86_64" {
-                "macos-aarch64"
+            let (other, such_as) = if host == "linux-x86_64" {
+                ("macos-aarch64", "a developer's Mac")
             } else {
-                "linux-x86_64"
+                ("linux-x86_64", "an x86_64 Linux CI runner")
             };
             warn(
                 format!(
                     "raeva.lock records only {host}, this machine's platform, so raeva sync \
-                     --frozen fails on any other, such as a CI runner; lock each platform \
+                     --frozen fails on any other, such as {such_as}; lock each platform \
                      CI and developers use, such as with {} ({DOCS}ci.md)",
                     crate::output::command_line(&format!("sync --platforms {host},{other}"))
                 ),
@@ -670,7 +696,10 @@ fn ci_check(root: &Path, git_root: &Path, found: &mut Preflight) {
     // A CI job starts at the git root.
     let project = match shown_path(git_root, root) {
         dir if dir.is_empty() => String::new(),
-        dir => format!("-C {} ", crate::commands::util::quote_word(&dir, false)),
+        dir => format!(
+            "-C {} ",
+            crate::commands::util::quote_word(&dir, crate::commands::util::Shell::Posix)
+        ),
     };
     found.snippets.push(Snippet {
         file: "CI",

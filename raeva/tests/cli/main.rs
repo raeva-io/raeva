@@ -3,6 +3,7 @@
 
 mod common;
 
+mod argument_secrets;
 mod artifact_provenance;
 mod artifact_types;
 mod fixture_inventory;
@@ -13,6 +14,7 @@ mod cause_diffs;
 mod command_help;
 mod doctor_redaction;
 mod early_jar;
+mod effective_models;
 mod env_proxies;
 mod export_destination;
 mod export_plan;

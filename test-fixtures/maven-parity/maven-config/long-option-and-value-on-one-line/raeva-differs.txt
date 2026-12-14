@@ -1,0 +1,4 @@
+# raeva prints the name of an option it does not know, but not the text
+# after it, which may be a secret.
+result=failure
+error=Unrecognized option: --activate-profiles <value>

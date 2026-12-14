@@ -218,7 +218,8 @@ pub(crate) fn replace_file(path: &Path, contents: &[u8]) -> io::Result<()> {
         .unwrap_or_else(|| Path::new("."));
     let mut temp = rv_fs::temp_file_in(parent, rv_fs::NewFileAccess::Shared)?;
     io::Write::write_all(temp.as_file_mut(), contents)?;
-    temp.persist(path).map_err(|err| err.error)?;
+    temp.persist(rv_fs::long_path(path))
+        .map_err(|err| err.error)?;
     Ok(())
 }
 

@@ -9,7 +9,7 @@ repository.workspace = true
 homepage.workspace = true
 description = "Raeva CLI - lockfile companion for Maven projects"
 readme = "README.md"
-documentation = "https://github.com/raeva-io/raeva/tree/v0.7.0/docs"
+documentation = "https://github.com/raeva-io/raeva/tree/v0.8.0/docs"
 keywords.workspace = true
 categories.workspace = true
 exclude = ["tests/", "benches/"]
@@ -19,6 +19,7 @@ default-run = "raeva"
 workspace = true
 
 [dependencies]
+bytes.workspace = true
 rv-config.workspace = true
 rv-export.workspace = true
 rv-fs.workspace = true
@@ -62,11 +63,15 @@ tracing-subscriber.workspace = true
 url.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+libc.workspace = true
 rustix = { workspace = true, features = ["process"] }
+
+[target.'cfg(all(target_env = "musl", target_pointer_width = "64"))'.dependencies]
+libmimalloc-sys.workspace = true
+mimalloc.workspace = true
 
 [dev-dependencies]
 rv-config = { workspace = true, features = ["testing"] }
-bytes.workspace = true
 h2.workspace = true
 http.workspace = true
 rusqlite.workspace = true

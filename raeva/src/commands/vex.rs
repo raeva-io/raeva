@@ -533,8 +533,7 @@ pub(crate) fn record(
         .push(new);
     let mut text = serde_json::to_string_pretty(&document)?;
     text.push('\n');
-    rv_fs::write_file_atomic(path, text.as_bytes(), rv_fs::NewFileAccess::Shared)
-        .map_err(CliError::io_at(path))?;
+    crate::commands::util::write_output(path, text.as_bytes())?;
     Ok(Recorded {
         written: true,
         version,

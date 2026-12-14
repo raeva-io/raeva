@@ -627,6 +627,341 @@ fn a_bom_without_imports_keeps_entries_sharing_a_key() {
     assert_eq!(summary(&project.dependencies), ["foo:1.0:runtime"]);
 }
 
+/// Maven's `ModelMerger` dedupes a POM's managed entries only when it merges
+/// managed entries into them: the target keeps the last of a repeated key,
+/// the source the first. A parent repeating `lib` hands its first entry to
+/// a child whatever the child manages, through a parent that manages
+/// nothing, and to a BOM; the child's own repeat keeps its last when the
+/// parent manages something, or when its own active profile does, and its
+/// first, as written, when nothing is merged in. Maven 3.9.16 and 3.10.2
+/// lock these versions.
+#[test]
+fn repeated_managed_entries_merge_as_maven_merges_models() {
+    const POM: &str = "<packaging>pom</packaging>";
+    let managed = |entries: &[(&str, &str)]| {
+        let entries: String = (entries.iter())
+            .map(|(artifact, version)| dep("g", artifact, &format!("<version>{version}</version>")))
+            .collect();
+        format!(
+            "<dependencyManagement><dependencies>{entries}</dependencies></dependencyManagement>"
+        )
+    };
+    let parent_of = |parent: &str| {
+        format!(
+            "<parent><groupId>g</groupId><artifactId>{parent}</artifactId><version>1</version></parent>"
+        )
+    };
+    let repeated = managed(&[("lib", "1"), ("lib", "2")]);
+    let other = managed(&[("other", "1")]);
+    let uses_lib = format!("<dependencies>{}</dependencies>", dep("g", "lib", ""));
+    let active = |body: &str| {
+        format!(
+            "<profiles><profile><id>on</id><activation><activeByDefault>true</activeByDefault>\
+             </activation>{body}</profile></profiles>"
+        )
+    };
+    let source = || {
+        MemorySource::new()
+            .with_parent(
+                "g",
+                "dups",
+                "1",
+                project_pom("dups", &format!("{POM}{repeated}")),
+            )
+            .with_parent("g", "plain", "1", project_pom("plain", POM))
+            .with_parent(
+                "g",
+                "manages",
+                "1",
+                project_pom("manages", &format!("{POM}{other}")),
+            )
+            .with_parent(
+                "g",
+                "through",
+                "1",
+                pom(&format!(
+                    "<project>{}<artifactId>through</artifactId>{POM}</project>",
+                    parent_of("dups")
+                )),
+            )
+            .with_parent(
+                "g",
+                "profiled",
+                "1",
+                project_pom("profiled", &format!("{POM}{repeated}{}", active(&other))),
+            )
+            .with_import(
+                "g",
+                "bom",
+                "1",
+                pom(&format!(
+                    "<project>{}<artifactId>bom</artifactId>{other}</project>",
+                    parent_of("dups")
+                )),
+            )
+    };
+    let empty = "<dependencyManagement><dependencies/></dependencyManagement>";
+    let cases = [
+        (parent_of("dups"), other.clone(), "lib:1"),
+        (parent_of("dups"), empty.to_string(), "lib:1"),
+        (parent_of("dups"), String::new(), "lib:1"),
+        (parent_of("through"), other.clone(), "lib:1"),
+        (parent_of("profiled"), other.clone(), "lib:2"),
+        (parent_of("manages"), repeated.clone(), "lib:2"),
+        (parent_of("plain"), repeated.clone(), "lib:1"),
+        (String::new(), repeated.clone(), "lib:1"),
+        (
+            String::new(),
+            format!("{repeated}{}", active(&other)),
+            "lib:2",
+        ),
+        (
+            String::new(),
+            format!(
+                "<dependencyManagement><dependencies>{}</dependencies></dependencyManagement>",
+                import("bom", "1")
+            ),
+            "lib:1",
+        ),
+    ];
+    for (parent, own, expected) in cases {
+        let child = pom(&format!(
+            "<project>{parent}<groupId>g</groupId><artifactId>app</artifactId>\
+             <version>1</version>{own}{uses_lib}</project>"
+        ));
+        let project = build(child, source(), &ActivationContext::default()).unwrap();
+        assert_eq!(summary(&project.dependencies), [expected], "{parent} {own}");
+    }
+}
+
+/// Maven refuses a parent whose packaging, as written, is not `pom`, at any
+/// depth of a project's lineage and of an imported BOM's, whatever the
+/// packaging would interpolate to. Maven 3.9.16 and 3.10.2 fail these
+/// builds with this message.
+#[test]
+fn a_parent_must_be_written_with_pom_packaging() {
+    let parent_of = |parent: &str| {
+        format!(
+            "<parent><groupId>g</groupId><artifactId>{parent}</artifactId><version>1</version>\
+             </parent>"
+        )
+    };
+    let source = || {
+        MemorySource::new()
+            .with_parent(
+                "g",
+                "jar",
+                "1",
+                project_pom("jar", "<packaging>jar</packaging>"),
+            )
+            .with_parent("g", "unset", "1", project_pom("unset", ""))
+            .with_parent(
+                "g",
+                "expr",
+                "1",
+                project_pom(
+                    "expr",
+                    "<properties><kind>pom</kind></properties><packaging>${kind}</packaging>",
+                ),
+            )
+            .with_parent(
+                "g",
+                "pom",
+                "1",
+                project_pom("pom", "<packaging>pom</packaging>"),
+            )
+            .with_parent(
+                "g",
+                "over-jar",
+                "1",
+                pom(&format!(
+                    "<project>{}<artifactId>over-jar</artifactId><packaging>pom</packaging>\
+                     </project>",
+                    parent_of("jar")
+                )),
+            )
+            .with_import(
+                "g",
+                "bom",
+                "1",
+                pom(&format!(
+                    "<project>{}<artifactId>bom</artifactId><packaging>pom</packaging>\
+                     </project>",
+                    parent_of("unset")
+                )),
+            )
+    };
+    let import = format!(
+        "<dependencyManagement><dependencies>{}</dependencies></dependencyManagement>",
+        import("bom", "1")
+    );
+    for (parent, body, refused, packaging) in [
+        (parent_of("jar"), "", "g:jar:1", "jar"),
+        (parent_of("unset"), "", "g:unset:1", "jar"),
+        (parent_of("expr"), "", "g:expr:1", "${kind}"),
+        (parent_of("over-jar"), "", "g:jar:1", "jar"),
+        (String::new(), import.as_str(), "g:unset:1", "jar"),
+    ] {
+        let child = pom(&format!(
+            "<project>{parent}<groupId>g</groupId><artifactId>app</artifactId>\
+             <version>1</version>{body}</project>"
+        ));
+        let error = build(child, source(), &ActivationContext::default()).unwrap_err();
+        assert!(
+            model_error(error).contains(&format!(
+                "Invalid packaging for parent POM {refused}, must be \"pom\" but is \"{packaging}\""
+            )),
+            "{parent}{body}"
+        );
+    }
+    let child = pom(&format!(
+        "<project>{}<artifactId>app</artifactId></project>",
+        parent_of("pom")
+    ));
+    build(child, source(), &ActivationContext::default()).unwrap();
+}
+
+/// Of the dependencies that share a key once interpolated, Maven manages
+/// only the last, and its project build hands each the exclusions of the
+/// last. A dependency's POM keeps each one's own exclusions. Maven 3.9.16
+/// and 3.10.2 lock `common:2` without `extra` for the parent's pair, and
+/// refuse the own pair whose versionless `common` comes first. The pair
+/// in an active profile, or managed by an imported BOM, is managed alike.
+#[test]
+fn only_the_last_dependency_of_a_key_is_managed() {
+    let excluding = "<exclusions><exclusion><groupId>g</groupId><artifactId>extra</artifactId>\
+                     </exclusion></exclusions>";
+    let managed = format!(
+        "<dependencyManagement><dependencies>{}</dependencies></dependencyManagement>",
+        dep(
+            "g",
+            "common",
+            &format!("<version>1</version><scope>runtime</scope>{excluding}")
+        )
+    );
+    let written = dep("${project.groupId}", "common", "<version>2</version>");
+    let shown = |dependencies: &[Dependency]| -> Vec<String> {
+        (dependencies.iter())
+            .map(|dep| {
+                let excluded: Vec<&str> = (dep.exclusions.iter())
+                    .map(|exclusion| exclusion.artifact_id.as_str())
+                    .collect();
+                format!(
+                    "{}:{}:{} {excluded:?}",
+                    dep.artifact_id,
+                    dep.version.as_deref().unwrap_or("?"),
+                    dep.scope.as_deref().unwrap_or("-")
+                )
+            })
+            .collect()
+    };
+    let parent = project_pom(
+        "parent",
+        &format!(
+            "<packaging>pom</packaging>{managed}<dependencies>{}</dependencies>",
+            dep("g", "common", "")
+        ),
+    );
+    let child = pom(&format!(
+        "<project><parent><groupId>g</groupId><artifactId>parent</artifactId>\
+         <version>1</version></parent><artifactId>app</artifactId>\
+         <dependencies>{written}</dependencies></project>"
+    ));
+    let source = MemorySource::new().with_parent("g", "parent", "1", parent);
+    let project = build_with(
+        child,
+        &source,
+        ModelPolicy::PROJECT,
+        &ActivationContext::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        shown(&project.dependencies),
+        ["common:2:- [\"extra\"]", "common:1:runtime [\"extra\"]"]
+    );
+
+    let bom = project_pom("bom", &format!("<packaging>pom</packaging>{managed}"));
+    let pair = format!("{written}{}", dep("g", "common", ""));
+    let imported = project_pom(
+        "app",
+        &format!(
+            "<dependencyManagement><dependencies>{}</dependencies></dependencyManagement>\
+             <dependencies>{pair}</dependencies>",
+            import("bom", "1")
+        ),
+    );
+    let profiled = project_pom(
+        "app",
+        &format!(
+            "{managed}<profiles><profile><id>p</id><activation><activeByDefault>true\
+             </activeByDefault></activation><dependencies>{pair}</dependencies></profile>\
+             </profiles>"
+        ),
+    );
+    let source = MemorySource::new().with_import("g", "bom", "1", bom);
+    for app in [imported, profiled] {
+        let project = build_with(
+            app,
+            &source,
+            ModelPolicy::PROJECT,
+            &ActivationContext::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            shown(&project.dependencies),
+            ["common:2:- [\"extra\"]", "common:1:runtime [\"extra\"]"]
+        );
+    }
+
+    let own = |deps: &str| {
+        project_pom(
+            "app",
+            &format!("{managed}<dependencies>{deps}</dependencies>"),
+        )
+    };
+    let reversed = own(&format!("{}{written}", dep("g", "common", "")));
+    let error = build_with(
+        reversed,
+        &MemorySource::new(),
+        ModelPolicy::PROJECT,
+        &ActivationContext::default(),
+    )
+    .unwrap_err();
+    assert!(
+        model_error(error)
+            .contains("'dependencies.dependency.version' for g:common:jar is missing"),
+    );
+
+    let excluding_first = project_pom(
+        "app",
+        &format!(
+            "<dependencies>{}{}</dependencies>",
+            dep(
+                "${project.groupId}",
+                "common",
+                &format!("<version>2</version>{excluding}")
+            ),
+            dep("g", "common", "<version>1</version><scope>test</scope>")
+        ),
+    );
+    for (policy, expected) in [
+        (ModelPolicy::PROJECT, ["common:2:- []", "common:1:test []"]),
+        (
+            ModelPolicy::DEPENDENCY,
+            ["common:2:- [\"extra\"]", "common:1:test []"],
+        ),
+    ] {
+        let project = build_with(
+            excluding_first.clone(),
+            &MemorySource::new(),
+            policy,
+            &ActivationContext::default(),
+        )
+        .unwrap();
+        assert_eq!(shown(&project.dependencies), expected);
+    }
+}
+
 /// An active profile's management replaces the POM's entry of the same key,
 /// while its dependencies take the POM's management before the profile's
 /// own. An inactive profile is not interpolated, so its system dependency
@@ -1219,7 +1554,12 @@ fn active_profile_repositories_serve_the_parent_lookup() {
     };
     let source = || {
         MemorySource::new()
-            .with_parent("g", "par", "1", project_pom("par", ""))
+            .with_parent(
+                "g",
+                "par",
+                "1",
+                project_pom("par", "<packaging>pom</packaging>"),
+            )
             .with_gate("par", "https://snap.example/")
     };
     let explicit = ActivationContext {
@@ -2239,7 +2579,7 @@ fn an_imported_boms_repositories_are_observed_in_its_scope() {
 fn repository_provenance_survives_inheritance_without_trusting_remote_parents() {
     let parent = pom(
         r#"<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version>
-        <repositories><repository><id>remote</id><url>https://remote.example/</url><root_declared>true</root_declared><rootDeclared>true</rootDeclared></repository></repositories>
+        <packaging>pom</packaging><repositories><repository><id>remote</id><url>https://remote.example/</url><root_declared>true</root_declared><rootDeclared>true</rootDeclared></repository></repositories>
         </project>"#,
     );
     let pom = Pom::parse(r#"<project><parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version></parent><artifactId>root</artifactId>
@@ -2416,7 +2756,7 @@ fn coordinates_and_model_values_interpolate_like_maven() {
     ctx.set_platform("macos", "aarch64");
     let parent = pom(
         "<project><groupId>g</groupId><artifactId>parent</artifactId>\
-         <version>${os.arch}</version></project>",
+         <version>${os.arch}</version><packaging>pom</packaging></project>",
     );
     let source = MemorySource::new().with_parent("g", "parent", "${os.arch}", parent);
     let project = build(pom(&pom_xml), source, &ctx).unwrap();

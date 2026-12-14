@@ -10,7 +10,9 @@ use rv_store::metadata_cache::CacheTable;
 use rv_store::{Origin, Staged, Store};
 
 use super::models::{Miss, PomRead, share_unanswered};
-use super::requests::{DeferredWarnings, wrong_sha256 as wrong_sha256_warning};
+use super::requests::{
+    DeferredWarnings, Sha256AfterSha1, sha1_without_sha256, wrong_sha256 as wrong_sha256_warning,
+};
 use super::{RepoClient, file_path, filter_path};
 use crate::artifact::ArtifactRequest;
 use crate::error::{IntegritySource, RepoError, Result};
@@ -233,7 +235,7 @@ impl RepoClient {
                     Some(&repository_root),
                     auth,
                     &self.fetch,
-                    None,
+                    self.unseen.as_ref(),
                     store,
                     None,
                     true,
@@ -914,9 +916,12 @@ impl RepoClient {
         }
 
         // A `.sha256` that disagrees leaves the bytes to the `.sha1`, else
-        // the `.md5`, as for a POM ([`RepoClient::maven_vouches`]); when
-        // that disagrees too, the `.sha256` mismatch is the error.
+        // the `.md5`, and a `.sha1` asked for in place of the `.sha256` that
+        // disagrees leaves them to the `.sha256`, as for a POM
+        // ([`RepoClient::vouched`]); when that disagrees too, the `.sha256`
+        // mismatch is the error.
         let mut wrong_sha256 = None;
+        let mut sha256_unanswered = false;
         let checksum = match checksum {
             Some(sha256 @ Digest::Sha256(_)) if sha256 != Digest::Sha256(staged.blob().clone()) => {
                 match self.maven_checksum(route, path).await {
@@ -925,6 +930,16 @@ impl RepoClient {
                         Some(maven)
                     }
                     _ => Some(sha256),
+                }
+            }
+            Some(Digest::Sha1(sha1)) if staged.sha1().is_some_and(|actual| *actual != sha1) => {
+                match self.sha256_after_sha1(route, path).await {
+                    Some(Sha256AfterSha1::Digest(sha256)) => Some(sha256),
+                    Some(Sha256AfterSha1::Unanswered) => {
+                        sha256_unanswered = true;
+                        Some(Digest::Sha1(sha1))
+                    }
+                    Some(Sha256AfterSha1::Absent) | None => Some(Digest::Sha1(sha1)),
                 }
             }
             checksum => checksum,
@@ -958,6 +973,7 @@ impl RepoClient {
                     served: None,
                 });
             }
+            (Err(err), None) if sha256_unanswered => return Err(sha1_without_sha256(err)),
             (verified, _) => verified?,
         };
         if wrong_sha256.is_some()

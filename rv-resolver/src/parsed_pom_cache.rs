@@ -13,6 +13,7 @@ const MAX_PARSED_POM_SOURCE_BYTES: usize = 32 * 1024 * 1024;
 struct Entry {
     pom: Arc<Pom>,
     source_bytes: usize,
+    strict: bool,
 }
 
 struct Cache {
@@ -76,6 +77,35 @@ impl ParsedPomCache {
         self.parse_keeping(blob, bytes, true)
     }
 
+    pub(crate) fn checked_project(&self, bytes: &[u8]) -> Result<Pom, PomError> {
+        let blob = BlobId::from_bytes(bytes);
+        let pom = self.parse_project(&blob, bytes)?;
+        self.check_strictly(&blob, bytes, None)?;
+        Ok(Arc::unwrap_or_clone(pom))
+    }
+
+    /// A local parent is checked even if its coordinates will not match.
+    /// Only success is independent of the path used in the diagnostic.
+    pub(crate) fn check_strictly(
+        &self,
+        blob: &BlobId,
+        bytes: &[u8],
+        name: Option<&str>,
+    ) -> Result<(), PomError> {
+        if lock(&self.inner)
+            .entries
+            .peek(blob)
+            .is_some_and(|entry| entry.strict)
+        {
+            return Ok(());
+        }
+        rv_maven_model::check_project_pom(bytes, name)?;
+        if let Some(entry) = lock(&self.inner).entries.peek_mut(blob) {
+            entry.strict = true;
+        }
+        Ok(())
+    }
+
     fn parse_keeping(
         &self,
         blob: &BlobId,
@@ -105,7 +135,14 @@ impl ParsedPomCache {
 
     fn insert(&self, blob: BlobId, pom: Arc<Pom>, source_bytes: usize) {
         let mut cache = lock(&self.inner);
-        if let Some((_, previous)) = cache.entries.push(blob, Entry { pom, source_bytes }) {
+        if let Some((_, previous)) = cache.entries.push(
+            blob,
+            Entry {
+                pom,
+                source_bytes,
+                strict: false,
+            },
+        ) {
             cache.source_bytes -= previous.source_bytes;
         }
         cache.source_bytes += source_bytes;

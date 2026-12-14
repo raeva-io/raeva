@@ -10,40 +10,6 @@ use crate::commands::mvn::distribution::{self, SelectedDistribution};
 use crate::error::{CliError, Result};
 use crate::session::Session;
 
-/// The phases of Maven 3's `clean`, `default` and `site` lifecycles.
-pub(crate) const PHASES: [&str; 30] = [
-    "pre-clean",
-    "clean",
-    "post-clean",
-    "validate",
-    "initialize",
-    "generate-sources",
-    "process-sources",
-    "generate-resources",
-    "process-resources",
-    "compile",
-    "process-classes",
-    "generate-test-sources",
-    "process-test-sources",
-    "generate-test-resources",
-    "process-test-resources",
-    "test-compile",
-    "process-test-classes",
-    "test",
-    "prepare-package",
-    "package",
-    "pre-integration-test",
-    "integration-test",
-    "post-integration-test",
-    "verify",
-    "install",
-    "deploy",
-    "pre-site",
-    "site",
-    "post-site",
-    "site-deploy",
-];
-
 /// Whether `arg` is a plugin goal, as `prefix:goal` or
 /// `group:artifact[:version]:goal[@execution]`: what Maven runs when an
 /// argument holds a `:`.
@@ -76,7 +42,7 @@ pub(super) fn goals(targets: &[String]) -> Result<Vec<String>> {
                  itself, as in 'raeva sync -Pci --build test', or list profiles in raeva.toml"
             )));
         }
-        if PHASES.contains(&target.as_str()) {
+        if rv_maven_model::is_lifecycle_phase(target) {
             continue;
         }
         if !is_goal(target) {
@@ -249,6 +215,7 @@ pub(super) async fn apply(
     refuse_offline_record(record.is_some(), session)?;
     let launcher = distribution::project_launcher(&config)?;
     let selected = distribution::selected_distribution(&config, launcher).await?;
+    distribution::warn_of_global_settings(&selected, session.output());
     let maven = distribution::lock_maven_value(&selected)?;
     // The launcher's `--version` can take minutes, as a wrapper's first
     // download; a save made meanwhile is the user's, which the edit of what
@@ -423,8 +390,28 @@ fn edit(
         }
     }
 
-    let mut doc: DocumentMut = text.parse().map_err(|error| format!("{error}"))?;
+    // What is added starts on a line of its own, after a last line without
+    // a line break too.
+    let ended = match (
+        text.is_empty() || text.ends_with('\n'),
+        text.contains("\r\n"),
+    ) {
+        (true, _) => text.to_string(),
+        (false, true) => format!("{text}\r\n"),
+        (false, false) => format!("{text}\n"),
+    };
+    let mut doc: DocumentMut = ended.parse().map_err(|error| format!("{error}"))?;
     let mut changed = !(doc.contains_key("plugins") && doc.contains_key("lock"));
+    // A file of comments alone, such as a license header, holds them after
+    // its last table, below the tables added here.
+    if doc.is_empty() {
+        let comments = doc.trailing().clone();
+        doc.set_trailing("");
+        let plugins = doc.entry("plugins").or_insert_with(toml_edit::table);
+        if let Some(plugins) = plugins.as_table_mut() {
+            plugins.decor_mut().set_prefix(comments);
+        }
+    }
     let plugins = table(&mut doc, "plugins")?;
     if plugins.get("lock").and_then(Item::as_bool) != Some(true) {
         set(plugins, "lock", Value::from(true));
@@ -530,6 +517,61 @@ mod tests {
         assert_eq!(edit(&edited, &goals, None, "3.9").unwrap(), None);
         let crlf = "[plugins]\r\nlock = true\r\n[lock]\r\nmaven = \"3.9\"";
         assert_eq!(edit(crlf, &[], None, "3.9").unwrap(), None);
+    }
+
+    /// A raeva.toml of a license header alone keeps it at the top.
+    #[test]
+    fn an_edit_of_comments_alone_keeps_them_first() {
+        let header = "# Licensed under the Apache License, Version 2.0\n#\n";
+        let edited = edit(header, &[], None, "3.9").unwrap().unwrap();
+        assert_eq!(
+            edited,
+            format!("{header}[plugins]\nlock = true\n\n[lock]\nmaven = \"3.9\"\n")
+        );
+    }
+
+    /// Whatever shape raeva.toml has, the edit parses, keeps each of its
+    /// lines, and changes nothing a second time.
+    #[test]
+    fn an_edit_of_any_shape_of_file_keeps_its_lines() {
+        for text in [
+            "",
+            "# licensed",
+            "# licensed\n",
+            "# a\r\n# b",
+            "# a\r\n# b\r\n",
+            "\u{feff}# licensed\n",
+            "\u{feff}# licensed",
+            "[plugins]",
+            "[plugins]\n",
+            "[plugins]\r\n",
+            "# head\n[plugins]\n# tail",
+            "[lock]\njdks = [\"17\"]",
+            "[lock]\njdks = [\"17\"] # the CI JDK",
+            "[plugins]\nlock = true\n[lock]\nmaven = \"3.8\"",
+        ] {
+            let goals = ["a:b".to_string()];
+            let edited = edit(text, &goals, None, "3.9").unwrap().unwrap();
+            let read: toml::Table = (edited.trim_start_matches('\u{feff}').parse())
+                .unwrap_or_else(|error| panic!("{text:?} -> {edited:?}: {error}"));
+            assert_eq!(read["plugins"]["lock"].as_bool(), Some(true), "{edited:?}");
+            assert_eq!(read["lock"]["maven"].as_str(), Some("3.9"), "{edited:?}");
+            let lines: Vec<&str> = (edited.trim_start_matches('\u{feff}').lines())
+                .map(|line| line.trim_end_matches('\r'))
+                .collect();
+            for line in text.trim_start_matches('\u{feff}').lines() {
+                let line = line.trim_end_matches('\r');
+                assert!(
+                    line.starts_with("maven =") || lines.contains(&line),
+                    "{text:?} -> {edited:?} lost {line:?}"
+                );
+            }
+            assert_eq!(
+                edit(&edited, &goals, None, "3.9").unwrap(),
+                None,
+                "{text:?}"
+            );
+        }
     }
 
     #[test]

@@ -2,12 +2,19 @@ use rv_test_support::{fixtures, golden};
 
 use crate::common::{
     DOCS_OF_THIS_VERSION, assert_status, assert_success, cli_command_dirs, cli_global_flags,
-    raeva_command, run_raeva, temp_project,
+    raeva_command, raeva_typed, run_raeva, temp_project,
 };
 
 #[test]
 fn help_keeps_its_quick_start() {
     let (project, home) = temp_project();
+    let bare = raeva_typed(home.path())
+        .current_dir(project.path())
+        .output()
+        .expect("run bare raeva");
+    assert_status(&bare, 2, "no command");
+    let short = String::from_utf8(bare.stderr).unwrap();
+    assert!(short.contains("raeva sync --build test"), "{short}");
     let mut command = raeva_command(project.path(), home.path());
     // Exercise Windows' argv[0] on Unix too.
     #[cfg(unix)]
@@ -19,6 +26,8 @@ fn help_keeps_its_quick_start() {
     assert_success(&output, "help");
     let help = String::from_utf8(output.stdout).expect("UTF-8 help");
     assert!(help.contains("Usage: raeva [OPTIONS] <COMMAND>"), "{help}");
+    // The export-m2 recipe for a build without plugin locking is the docs'.
+    assert!(!help.contains("mktemp"), "{help}");
     let quick = help
         .split("Quick start:")
         .nth(1)
@@ -482,7 +491,11 @@ fn help_matches_the_snapshots() {
         ("sync", &["sync", "--help"]),
         ("export-m2", &["export-m2", "--help"]),
         ("lock", &["lock", "--help"]),
+        ("cloud-find", &["cloud", "find", "--help"]),
+        ("cloud-versions", &["cloud", "versions", "--help"]),
         ("lock-diff", &["lock", "diff", "--help"]),
+        ("lock-find", &["lock", "find", "--help"]),
+        ("lock-check-versions", &["lock", "check-versions", "--help"]),
         ("sbom", &["sbom", "--help"]),
         ("vuln", &["vuln", "--help"]),
         ("vuln-triage", &["vuln", "triage", "--help"]),

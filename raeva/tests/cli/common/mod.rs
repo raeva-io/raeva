@@ -170,16 +170,21 @@ pub(crate) fn isolate_maven_user_home(cmd: &mut Command, home: &Path, opts: &str
 }
 
 /// `word` as raeva writes it in a command it suggests: bare when it holds
-/// only path characters, quoted for a POSIX shell, or for PowerShell on
-/// Windows, otherwise.
+/// only path characters, else quoted for a POSIX shell, or on Windows in
+/// double quotes where cmd and PowerShell both read it so, and for
+/// PowerShell where they do not.
 pub(crate) fn shell_word(word: &str) -> String {
     let safe = if cfg!(windows) {
-        "\\/._-:=+@,"
+        "\\/._-:=+@"
     } else {
         "/._-:=+@,%"
     };
     if (word.chars()).all(|c| c.is_ascii_alphanumeric() || safe.contains(c)) {
         return word.to_string();
+    }
+    let differs = |c: char| "$`%^\"\u{201C}\u{201D}\u{201E}".contains(c);
+    if cfg!(windows) && !word.chars().any(differs) && !word.ends_with('\\') {
+        return format!("\"{word}\"");
     }
     let quoted: String = (word.chars())
         .map(|c| match c {
@@ -625,13 +630,11 @@ pub(crate) fn cli_global_flags() -> Vec<(String, Option<char>)> {
     flags
 }
 
-/// Top-level commands, and `lock` and `seed` subcommands as `lock-<sub>`
-/// and `seed-<sub>`, matching `json-payloads/` directory names and the
-/// README command list.
+/// Commands with one JSON contract per directory, including subcommands.
 pub(crate) fn cli_command_dirs() -> Vec<String> {
     let mut names = Vec::new();
     for command in cli_commands(&["--help"]) {
-        if command == "lock" || command == "seed" || command == "store" {
+        if matches!(command.as_str(), "lock" | "seed" | "store" | "cloud") {
             for sub in cli_commands(&[&command, "--help"]) {
                 names.push(format!("{command}-{sub}"));
             }

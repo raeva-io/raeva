@@ -427,12 +427,27 @@ pub enum MavenChange {
     /// as Maven caches the imports of builds that track locations apart:
     /// from 3.10.2.
     DependencyImportsApart,
+    /// The breadth-first dependency collector keys its skipper by the full
+    /// artifact coordinate, including the version, so a conflicting version
+    /// remains available to conflict resolution (Maven #14155). This
+    /// release also orders conflict cycles by strongly connected component
+    /// (Resolver 2.0.27, #2325). Both apply from 3.10.3.
+    VersionedBfSkipper,
+    /// A BOM whose POM comes from this reactor is built as a project when a
+    /// project imports it, rather than as an external model (Maven #14124):
+    /// from 3.10.3.
+    ReactorBomAsProject,
     /// A packaging core maps takes core's lifecycle mapping over a build
     /// extension's (#13582): 3.10.1 only. Otherwise the extension's wins.
     CoreMappingsBeatExtensions,
     /// `${rootDirectory}` is no longer `${project.rootDirectory}`, so a
     /// property of that name answers it (#13883): from 3.10.1.
     RootDirectoryPrefixedOnly,
+    /// `mvn` takes one `?` off a `-P` id after its `!`, `-` or `+`, as
+    /// Maven 4 marks an optional profile, and skips an id left empty: in
+    /// 3.10.2, not in 3.10.0; 3.10.1 is not checked. Before, the `?` is
+    /// part of the id.
+    OptionalProfileIds,
 }
 
 impl MavenChange {
@@ -472,7 +487,10 @@ impl MavenChange {
             | Self::RepositoryProfilesWithoutOwnProperties
             | Self::FullInterpolationActivatesProfiles
             | Self::RootDirectoryPrefixedOnly => ((10, 1), None),
-            Self::UninheritedPluginNeedsExecution | Self::DependencyImportsApart => ((10, 2), None),
+            Self::UninheritedPluginNeedsExecution
+            | Self::DependencyImportsApart
+            | Self::OptionalProfileIds => ((10, 2), None),
+            Self::VersionedBfSkipper | Self::ReactorBomAsProject => ((10, 3), None),
             Self::CoreMappingsBeatExtensions => ((10, 1), Some((10, 2))),
         }
     }
@@ -988,6 +1006,7 @@ pub(crate) mod tests {
                 "UninheritedPluginNeedsExecution",
                 "DependencyImportsApart",
                 "RootDirectoryPrefixedOnly",
+                "OptionalProfileIds",
             ]
         );
     }
@@ -997,7 +1016,7 @@ pub(crate) mod tests {
         use MavenChange::*;
         // Each change with the last release without it and the first with
         // it, then the first without it again where it ended.
-        let bounds: [(MavenChange, &[&str]); 22] = [
+        let bounds: [(MavenChange, &[&str]); 25] = [
             (BuildsFollowed, &["3.9.0", "3.9.1"]),
             (MavenConfigUtf8, &["3.9.11", "3.9.12"]),
             (RootDirectoryPrefixedOnly, &["3.10.0", "3.10.1"]),
@@ -1025,6 +1044,9 @@ pub(crate) mod tests {
             (FullInterpolationActivatesProfiles, &["3.10.0", "3.10.1"]),
             (UninheritedPluginNeedsExecution, &["3.10.1", "3.10.2"]),
             (DependencyImportsApart, &["3.10.1", "3.10.2"]),
+            (VersionedBfSkipper, &["3.10.2", "3.10.3"]),
+            (ReactorBomAsProject, &["3.10.2", "3.10.3"]),
+            (OptionalProfileIds, &["3.10.1", "3.10.2"]),
             (PluginJavaPrerequisite, &["3.8.6", "3.10.0-rc-1"]),
         ];
         let has = |version: &str, change| MavenRelease::of_version(version).unwrap().has(change);
@@ -1045,6 +1067,12 @@ pub(crate) mod tests {
         }
         for change in [ProjectBasedirInFileActivation, PrefixNamedPluginsFirst] {
             assert!(!has("3.8.6", change) && has("3.10.2", change), "{change:?}");
+        }
+        for change in [VersionedBfSkipper, ReactorBomAsProject] {
+            assert!(
+                !has("3.10.2", change) && has("3.10.3", change),
+                "{change:?}"
+            );
         }
         // A project that names only the line follows 3.9.16 or 3.10.2.
         assert_eq!(
@@ -1096,6 +1124,14 @@ pub(crate) mod tests {
         assert!(!release.has_data());
         assert_eq!(release.build_version(), None);
         assert_eq!(release.bound_version("maven-jar-plugin"), None);
+        let release = MavenRelease::of_version("3.10.3").unwrap();
+        assert_eq!(
+            (release.mode(), release.version()),
+            (MavenMode::Maven310, "3.10.3")
+        );
+        assert!(!release.has_data());
+        assert!(release.has(MavenChange::VersionedBfSkipper));
+        assert!(release.has(MavenChange::ReactorBomAsProject));
         assert!(MavenRelease::of_version("4.0.0").is_none());
     }
 

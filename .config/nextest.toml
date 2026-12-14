@@ -22,6 +22,13 @@ test(=fetch::tests::artifact_idle_timeout_applies_between_chunks)
 """
 threads-required = "num-test-threads"
 
+# With no name server to reach, as in CI's network namespace, musl's
+# resolver waits out its 5 second timeout where glibc fails at once, so
+# tests that look up names take up to two minutes on musl.
+[[profile.default.overrides]]
+platform = 'cfg(target_env = "musl")'
+slow-timeout = { period = "60s", terminate-after = 4 }
+
 [profile.ci]
 # Run every test and print each failure in full at the end, so one CI run
 # shows all failures at once.

@@ -54,10 +54,13 @@ pub(crate) struct SbomDependencies {
     /// Each selected module's path, purl, and the components of its
     /// packages: each one's reference, with its purl.
     pub modules: Vec<(String, String, BTreeMap<String, String>)>,
-    /// The model of each component, the root's included, by reference: a
-    /// module and a repository file of its coordinates have their own.
-    pub models: BTreeMap<String, ComponentModel>,
+    /// Each module's license inputs, keyed by its path. The same file can
+    /// be a module's own artifact and another module's dependency.
+    pub models: BTreeMap<String, ModuleModels>,
 }
+
+/// The module itself, then its packages in component reference order.
+pub(crate) type ModuleModels = Vec<(String, ComponentModel)>;
 
 /// Where a component's model comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,12 +68,12 @@ pub(crate) enum ComponentModel {
     /// The reactor module's POM at this path.
     Module(String),
     /// The POM raeva.lock pins for a repository file.
-    Pinned,
+    Pinned(String),
     /// The POM raeva.lock pins for the repository file of the coordinates
     /// of the module that reads it. Maven builds that file with the
     /// module's model, so the lock holds neither the POM's parents nor
     /// their range selections.
-    OwnPinned,
+    OwnPinned(String),
     /// None: a system-scoped file has no POM.
     System,
 }
@@ -119,10 +122,7 @@ pub(crate) fn adapt_sbom_modules_listing(
         .or_else(|| modules.first().copied());
     let root_module = root_module.ok_or(LockAdapterError::NoModule)?;
     let mut root = module_component(root_module)?;
-    let mut models = BTreeMap::from([(
-        root.reference().to_string(),
-        ComponentModel::Module(root_module.path.clone()),
-    )]);
+    let mut module_models = BTreeMap::new();
 
     let artifact_by_coordinate = platform
         .artifacts
@@ -144,8 +144,11 @@ pub(crate) fn adapt_sbom_modules_listing(
     for module in modules {
         let graph_module = module_component(module)?;
         let module_purl = graph_module.purl.clone();
-        (models.entry(graph_module.reference().to_string()))
-            .or_insert_with(|| ComponentModel::Module(module.path.clone()));
+        let mut models = Vec::with_capacity(module.packages.len() + 1);
+        models.push((
+            module_purl.clone(),
+            ComponentModel::Module(module.path.clone()),
+        ));
         insert_component(&mut components, graph_module)?;
         let package_purls = module
             .packages
@@ -164,9 +167,11 @@ pub(crate) fn adapt_sbom_modules_listing(
             let model = match package.source() {
                 PackageSource::Module(path) => ComponentModel::Module(path.to_string()),
                 PackageSource::Repository if module.owns(&package.coordinate.gav) => {
-                    ComponentModel::OwnPinned
+                    ComponentModel::OwnPinned(package.coordinate.gav.to_string())
                 }
-                PackageSource::Repository => ComponentModel::Pinned,
+                PackageSource::Repository => {
+                    ComponentModel::Pinned(package.coordinate.gav.to_string())
+                }
                 PackageSource::System(_) => ComponentModel::System,
             };
             // A file of a module's coordinates, such as the repository's
@@ -177,7 +182,9 @@ pub(crate) fn adapt_sbom_modules_listing(
                 component.bom_ref = Some(format!("{}#file", component.purl));
             }
             let reference = component.reference().to_string();
-            models.entry(reference.clone()).or_insert(model);
+            if reference != module_purl {
+                models.push((reference.clone(), model));
+            }
             package_components.insert(reference.clone(), component.purl.clone());
             insert_component(&mut components, component)?;
             scopes.entry(reference.clone()).or_default().insert((
@@ -187,6 +194,10 @@ pub(crate) fn adapt_sbom_modules_listing(
             ));
             package_refs.push(reference);
         }
+        // Keep the first source for each reference, as in the document.
+        models[1..].sort_by(|a, b| a.0.cmp(&b.0));
+        models.dedup_by(|a, b| a.0 == b.0);
+        module_models.insert(module.path.clone(), models);
         module_packages.push((module.path.clone(), module_purl.clone(), package_components));
 
         let mut incoming = vec![0; module.packages.len()];
@@ -231,7 +242,7 @@ pub(crate) fn adapt_sbom_modules_listing(
         root,
         components: components.into_values().collect(),
         modules: module_packages,
-        models,
+        models: module_models,
     })
 }
 
@@ -523,6 +534,33 @@ mod tests {
         );
         package.workspace_module = workspace_module.map(str::to_string);
         package
+    }
+
+    #[test]
+    fn one_file_can_require_different_models_in_different_modules() {
+        let file = package("com.example", "lib", None, true);
+        let mut platform = LockPlatform::new(
+            Platform::new("linux", "x86_64").expect("platform"),
+            "a".repeat(64),
+        );
+        platform.modules = vec![
+            scoped_module("app/pom.xml", vec![file.clone()], &[]),
+            scoped_module("lib/pom.xml", vec![file], &[]),
+        ];
+        let modules = platform.modules.iter().collect::<Vec<_>>();
+        let adapted = adapt_sbom_modules(&platform, &modules).expect("adapt");
+        let file = |path: &str| {
+            let inputs = &adapted.models[path];
+            assert_eq!(inputs.len(), 2);
+            assert_eq!(inputs[1].0, "pkg:maven/com.example/lib@1#file");
+            &inputs[1].1
+        };
+        let gav = "com.example:lib:1".to_string();
+        assert_eq!(
+            file("app/pom.xml"),
+            &super::ComponentModel::Pinned(gav.clone())
+        );
+        assert_eq!(file("lib/pom.xml"), &super::ComponentModel::OwnPinned(gav));
     }
 
     #[test]

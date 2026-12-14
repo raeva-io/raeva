@@ -72,8 +72,8 @@ mod xml;
 pub use activation::{
     Activation, ActivationContext, ActivationFile, ActivationOs, ActivationProperty, HostProperty,
     PLATFORM_PROPERTIES, PropertySource, answered_host_properties, expand_host_properties,
-    fixed_over_jvm_config, host_property, jvm_config_by_jdk, jvm_owned, unread_host_reference,
-    unread_property_fix,
+    fixed_over_jvm_config, host_property, jdk_matches, jvm_config_by_jdk, jvm_owned,
+    unread_host_reference, unread_property_fix,
 };
 pub use dependency::{
     Dependency, DependencyManagement, Exclusion, ManagedOrigin, ProjectDirectory,
@@ -102,7 +102,7 @@ pub use metadata::EffectiveMetadata;
 pub use plugin::{
     ConfigNode, CoreExtension, DEFAULT_PLUGIN_GROUP, EffectivePlugins, Extension, LifecycleMapping,
     MappedMojo, Plugin, PluginDescriptor, PluginExecution, ProcessorPath, ProcessorPaths,
-    parse_core_extensions, parse_exported_artifacts, parse_lifecycle_mappings,
+    is_lifecycle_phase, parse_core_extensions, parse_exported_artifacts, parse_lifecycle_mappings,
     parse_plugin_descriptor,
 };
 pub use pom::{Coordinate, License, Parent, Pom, Relocation, UnversionedPlugins};

@@ -37,9 +37,12 @@ or in `raeva.toml`:
 [[repositories]]
 id = "raeva"
 url = "https://repo.example/maven/"
+snapshots = true
 ```
 
-Either one adds to Maven Central. Maven does not read `raeva.toml`: a
+Either one adds to Maven Central. A POM `<repository>` serves SNAPSHOTs
+unless it turns them off, but a `raeva.toml` entry serves them only with
+`snapshots = true`; leave that line out for a registry of releases only. Maven does not read `raeva.toml`: a
 repository declared only there is available to raeva alone. Declare it in
 `pom.xml` or a `settings.xml` profile when `mvn` must use it. A `<server>`
 whose id no declared repository or mirror has is never used.
@@ -85,10 +88,12 @@ first source that has one:
 4. The first `[[auth]]` entry without an id whose `urls` take the URL,
    from `raeva.toml`, then `config.toml`.
 
-A Basic entry needs a username and a password, a bearer entry a token. A
-partly filled entry is an error, except a `<server>` with a username
-whose password was dropped (above); fields are never combined across
-sources.
+An `[[auth]]` entry holds a `username` and a `password` (Basic), a `token`
+alone (bearer), or none of the three; any other mix, or an empty value,
+is an error (exit 3) when raeva reads the file, which the error names
+with the entry. A `<server>` with only some of them fails the request
+that would use it, except one with a username whose password was dropped
+(above). Fields are never combined across sources.
 An entry with an id but no credential fields, such as a `<server>` with
 only deploy settings, is skipped.
 
@@ -133,6 +138,16 @@ file carries no `config.toml` entry, with or without an id or `urls`, and
 nothing takes its place; raeva warns `ID_CREDENTIAL_WITHHELD`, naming the
 proxy. Over `https://` that proxy sees only the `CONNECT`, and a proxy of
 your own and a credential of the project's `raeva.toml` are unchanged.
+Three narrow cases fall outside this rule. A `-s` you pass yourself whose
+path holds `${user.home}` names a file the checkout chose when its
+`.mvn/maven.config` or `.mvn/jvm.config` moves `user.home`, but raeva
+takes the file for yours. A proxy in your own `settings.xml` with a
+`${...}` that the checkout's `.mvn` files fill in still counts as yours.
+On Windows, a checkout whose `raeva.toml` is a hard link to your
+`config.toml` makes its entries count as the project's. Then neither this
+rule nor the binding of an id to your `config.toml` origins above applies
+to them. A symbolic link, and either kind of link on Linux and macOS, is
+refused.
 
 Review the repositories of a project you cloned before you sync it with
 credentials. A pull request can change the project's POMs, so give a

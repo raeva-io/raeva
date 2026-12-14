@@ -292,6 +292,37 @@ fn win32_entry(entry: &str) -> String {
     normalized.join("/")
 }
 
+/// `path` in the form every Windows file call reads whatever its length:
+/// the `\\?\` form of its absolute path. std adds that prefix itself to a
+/// long path, but tempfile's rename does not, so a write past 260
+/// characters failed (os error 3) where long paths are not enabled. Other
+/// platforms get `path` back.
+pub fn long_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(verbatim) = (std::path::absolute(path).ok())
+        .and_then(|absolute| absolute.to_str().and_then(verbatim_text))
+    {
+        return PathBuf::from(verbatim);
+    }
+    path.to_path_buf()
+}
+
+/// The `\\?\` form of `absolute`, a Windows path as `GetFullPathNameW`
+/// gives it: `\\?\C:\..` for a drive path, `\\?\UNC\server\share\..` for
+/// a share. `None` for one already in a device form, or another shape.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn verbatim_text(absolute: &str) -> Option<String> {
+    if absolute.starts_with(r"\\?\") || absolute.starts_with(r"\\.\") {
+        return None;
+    }
+    if let Some(share) = absolute.strip_prefix(r"\\") {
+        return (!share.is_empty()).then(|| format!(r"\\?\UNC\{share}"));
+    }
+    let drive = absolute.as_bytes();
+    (drive.len() >= 3 && drive[0].is_ascii_alphabetic() && drive[1] == b':' && drive[2] == b'\\')
+        .then(|| format!(r"\\?\{absolute}"))
+}
+
 /// `dunce` keeps the `\\?\` prefix on paths longer than `MAX_PATH`, so a
 /// short root and a long path below it would canonicalize to different
 /// forms. Comparisons only need one form, so drop the prefix for local
@@ -318,8 +349,29 @@ fn strip_verbatim_disk(path: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::{
-        canonicalize_existing_prefix, is_short_name_alias, plain_name_is_safe, win32_entry,
+        canonicalize_existing_prefix, is_short_name_alias, plain_name_is_safe, verbatim_text,
+        win32_entry,
     };
+
+    #[test]
+    fn a_windows_path_reads_in_its_verbatim_form() {
+        for (absolute, verbatim) in [
+            (r"C:\work\raeva.lock", Some(r"\\?\C:\work\raeva.lock")),
+            (r"d:\", Some(r"\\?\d:\")),
+            (
+                r"\\server\share\p\raeva.lock",
+                Some(r"\\?\UNC\server\share\p\raeva.lock"),
+            ),
+            (r"\\?\C:\work\raeva.lock", None),
+            (r"\\?\UNC\server\share\x", None),
+            (r"\\.\pipe\x", None),
+            (r"\\", None),
+            (r"C:work", None),
+            ("/work/raeva.lock", None),
+        ] {
+            assert_eq!(verbatim_text(absolute).as_deref(), verbatim, "{absolute}");
+        }
+    }
     use std::path::Path;
 
     #[test]

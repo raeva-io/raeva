@@ -168,6 +168,7 @@ impl<B: Backend> Solver<'_, B> {
                 inherited = Some(ResolvedVersion {
                     version: build.version,
                     repo: None,
+                    listed_by: None,
                 });
                 cacheable = false;
             }

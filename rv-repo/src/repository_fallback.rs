@@ -130,7 +130,10 @@ pub fn reason(error: &RepoError) -> String {
         RepoError::Http(http) => rv_http::transient::transport_detail(http)
             .unwrap_or_else(|| "repository unreachable".to_string()),
         RepoError::TooLarge { .. } => "answer too large".to_string(),
-        RepoError::RedirectRejected { kind, .. } => kind.summary().to_string(),
+        RepoError::RedirectRejected { kind, target, .. } => match target {
+            Some(target) => format!("{}, to {target}", kind.summary()),
+            None => kind.summary().to_string(),
+        },
         RepoError::NonGlobalAddress { .. } => "address not public".to_string(),
         RepoError::InvalidMetadata(_) => "invalid metadata".to_string(),
         // Not its text, which may hold a path with a secret in it.

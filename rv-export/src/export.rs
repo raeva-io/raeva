@@ -177,6 +177,28 @@ pub(crate) struct SupportPomPin {
     pub(crate) build: Option<String>,
     /// That build's stamp.
     pub(crate) snapshot: Option<SnapshotStamp>,
+    /// Whether every pin marks it as read only by a node that lost
+    /// mediation: it is written only where the store holds it whole.
+    pub(crate) lost: bool,
+}
+
+/// A parsed support-POM version, grouped by its `groupId:artifactId`.
+///
+/// Parent ranges are uncommon, but when a lock contains one the old lookup
+/// scanned and reparsed every support POM for every parent in the closure.
+/// Keep the parsed candidates once so a large reactor does work proportional
+/// to the candidates for that group instead of to the whole lock.
+struct SupportPomVersion {
+    coordinate: String,
+    version: String,
+    parsed: Version,
+}
+
+struct TimestampedSupportPom {
+    coordinate: String,
+    base: String,
+    timestamp: String,
+    build: Option<u32>,
 }
 
 /// Which pass of the queueing phase produced a unit. Two passes can name the
@@ -394,26 +416,52 @@ pub struct Exporter<'a> {
     /// The lock's pins and repository ids. Unknown repository URLs fall back
     /// to `central` in the `_remote.repositories` markers.
     plan: ExportPlan,
+    /// Support-POM candidates grouped by `groupId:artifactId` for parent
+    /// version-range lookups.
+    support_pom_versions: HashMap<String, Vec<SupportPomVersion>>,
+    /// The timestamped support-POM build, if any, that also gets a plain
+    /// `-SNAPSHOT` copy. Built once because metadata and queueing both need it.
+    plain_support_pom_copies: HashMap<String, String>,
     optional_destinations: Vec<(ArtifactCoord, Vec<String>)>,
     /// Ceiling on unique support-POM nodes for one export. Resolved once at
     /// construction so every pass of a run shares one stable budget.
     max_support_pom_nodes: usize,
     /// Warnings found while constructing, reported with the first export.
     startup_warnings: Mutex<Vec<ExportWarning>>,
+    /// [`Self::layout`] refuses names that differ only in case.
+    layout_folds_case: bool,
 }
 
+#[expect(
+    clippy::result_large_err,
+    reason = "ExportFailure exposes the error and accumulated warnings by value"
+)]
 impl<'a> Exporter<'a> {
     /// An exporter that writes `plan` from `store` as `options` say, with the
     /// default support-POM limit of 10,000 unique POMs.
-    pub fn new(options: ExportOptions, store: &'a Store, plan: ExportPlan) -> Self {
+    pub fn new(options: ExportOptions, store: &'a Store, mut plan: ExportPlan) -> Self {
+        keep_whole_lost_poms(&mut plan, store);
+        let support_pom_versions = index_support_pom_versions(&plan);
+        let plain_support_pom_copies = index_plain_support_pom_copies(&plan);
         Self {
             options,
             store,
             plan,
+            support_pom_versions,
+            plain_support_pom_copies,
             optional_destinations: Vec::new(),
             max_support_pom_nodes: MAX_SUPPORT_POM_NODES,
             startup_warnings: Mutex::new(Vec::new()),
+            layout_folds_case: true,
         }
+    }
+
+    /// A [`Self::layout`] that judges names as a case-sensitive volume does:
+    /// for a layout compared with others and rebuilt nowhere, where the
+    /// export that follows judges them on its own destination.
+    pub fn with_layout_keeping_case(mut self) -> Self {
+        self.layout_folds_case = false;
+        self
     }
 
     /// Override the support-POM node budget with `raw`, the value of
@@ -691,19 +739,12 @@ impl<'a> Exporter<'a> {
                     version.clone(),
                 )),
                 None => TimestampedSnapshot::parse(file_version)
-                    .zip(rv_maven_types::snapshot_base_version(file_version))
-                    .filter(|_| {
-                        plain_support_pom_copy(
-                            self.plan.support_poms.keys().map(String::as_str),
-                            coord,
-                        )
-                        .is_some()
-                    })
+                    .zip(self.plain_support_pom_copies.get(coord))
                     .map(|(snapshot, base)| {
                         (
                             snapshot.timestamp().to_string(),
                             snapshot.build_number(),
-                            base,
+                            base.clone(),
                         )
                     }),
             };
@@ -783,7 +824,8 @@ impl<'a> Exporter<'a> {
                 pom_gav.version().to_string(),
             );
 
-            if key.extension() != "pom" {
+            // Maven reads a classified POM's coordinate POM beside it.
+            if key.extension() != "pom" || key.classifier().is_some() {
                 let pom_key = ArtifactCoord::of(pom_gav, "pom", None);
                 // A sibling classifier may have queued this g:a:v POM
                 // already; re-queuing it hashes and writes the same
@@ -817,7 +859,7 @@ impl<'a> Exporter<'a> {
                     && let Some(pom_blob) =
                         self.companion_pom_blob(&pom_coord, &queue.blobs).await?
                 {
-                    queue.enqueued_poms.insert(pom_coord);
+                    queue.enqueued_poms.insert(pom_coord.clone());
                     // `mvn -o` fails with "Non-resolvable parent POM" unless
                     // this POM's `<parent>` ancestry is exported alongside it.
                     let refs = queue
@@ -838,7 +880,9 @@ impl<'a> Exporter<'a> {
                         optional: false,
                     })?;
                 }
-            } else {
+            }
+            // Maven reads a classified `.pom` as a file, never its parent.
+            if key.extension() == "pom" && key.classifier().is_none() {
                 // A lockfile package that is itself a POM still needs its
                 // parent ancestry materialized for offline builds.
                 // This package IS the `.pom` at that path, so the row's own
@@ -847,11 +891,8 @@ impl<'a> Exporter<'a> {
                 // during resolution, and `raeva sync` and `Lockfile::read` both
                 // reject a disagreement; failing here as well means no export
                 // can silently write the payload while the lockfile claims the
-                // other digest is what was resolved. A classified `.pom` is a
-                // separate file from the coordinate's companion POM and keeps
-                // its own bytes.
-                if key.classifier().is_none()
-                    && let Some(pinned) = self.plan.pom_digests.get(&pom_coord)
+                // other digest is what was resolved.
+                if let Some(pinned) = self.plan.pom_digests.get(&pom_coord)
                     && *pinned != blob
                 {
                     return Err(ExportError::ConflictingPomPackagedPin {
@@ -889,6 +930,7 @@ impl<'a> Exporter<'a> {
             }
         }
 
+        self.mark_relocated_versions(&mut meta);
         self.list_range_versions(&mut meta);
         let losing = self.list_losing_ranges(&mut meta)?;
         if !losing.is_empty() {
@@ -996,10 +1038,19 @@ impl<'a> Exporter<'a> {
             }
             let turn = turn.clone();
             let unfinished = unfinished.clone();
+            // The temp files a stopped export left in the directories this
+            // one writes, which, under the turn, no export still writes.
+            let left: BTreeSet<PathBuf> = (judged.iter())
+                .filter(|_| found_unfinished)
+                .filter_map(|judged| judged.dest.parent().map(Path::to_path_buf))
+                .collect();
             spawn_blocking(move || {
                 let _turn = turn;
                 if !found_unfinished {
                     crate::metadata::replace_file(&unfinished, UNFINISHED_EXPORT_TEXT)?;
+                }
+                for dir in &left {
+                    rv_fs::remove_dead_temp_files(dir, std::time::Duration::ZERO);
                 }
                 stale.write_all(false)
             })
@@ -1134,7 +1185,8 @@ impl<'a> Exporter<'a> {
     }
 
     /// The [`RepositoryLayout`] of `units` and `meta`. Names that differ only
-    /// in case are refused on every volume, since the plan's is unknown. The
+    /// in case are refused on every volume, since the plan's is unknown,
+    /// unless [`Self::with_layout_keeping_case`] says otherwise. The
     /// sidecars, markers and metadata are what the export's own writers put
     /// into an empty directory.
     async fn lay_out(
@@ -1143,7 +1195,11 @@ impl<'a> Exporter<'a> {
         mut meta: MetadataAccumulator,
     ) -> Result<RepositoryLayout> {
         let prefixes = self.plan.group_prefixes.clone();
-        for folds_case in [false, true] {
+        let folds: &[bool] = match self.layout_folds_case {
+            true => &[false, true],
+            false => &[false],
+        };
+        for &folds_case in folds {
             planned_destinations(
                 units,
                 &self.optional_destinations,
@@ -1213,6 +1269,31 @@ impl<'a> Exporter<'a> {
         Ok(layout)
     }
 
+    /// Mark the version a `RELEASE`, a `LATEST` or a plugin without a
+    /// version took where the lock pins its POM and no artifact row, as it
+    /// does for a POM that relocates, under the ids of the repositories
+    /// that served the POM: `mvn -o` resolves the marker before it reads
+    /// the relocation.
+    fn mark_relocated_versions(&self, meta: &mut MetadataAccumulator) {
+        for (group, artifact, version) in &self.plan.marker_versions {
+            let row = (group.clone(), artifact.clone(), version.clone());
+            let coordinate = format!("{group}:{artifact}:{version}");
+            let Some(pin) = (self.plan.support_poms.get(&coordinate))
+                .filter(|pin| !pin.lost && !self.plan.pom_digests.contains_key(&row))
+            else {
+                continue;
+            };
+            let key = ArtifactMetaKey {
+                group_id: group.clone(),
+                artifact_id: artifact.clone(),
+            };
+            let lists = meta.artifacts.entry(key).or_default();
+            for id in self.origin_ids(pin.origins.iter().map(String::as_str)) {
+                lists.entry(version_list_repo_id(&id)).or_default();
+            }
+        }
+    }
+
     /// List each version a range took under the ids of the repository whose
     /// list named it, so that `mvn -o` takes it where Maven did: the
     /// export lists no version a list did not name.
@@ -1231,13 +1312,12 @@ impl<'a> Exporter<'a> {
         }
     }
 
-    /// For each repository that listed an evicted range, list the highest
-    /// version it listed in the range whose POM the export writes, as a
-    /// relocation's, whose POM names the artifact the graph holds. Where
-    /// there is none and no version the export lists for its
-    /// `group:artifact` under that repository's ids is in the range, list
-    /// the lowest version that repository listed for it there. Return the
-    /// `g:a:v` of those without a POM.
+    /// Combine the versions each module needs from a losing range.
+    /// Prefer its held version, then the highest with a POM, as for a
+    /// relocation. Breadth-first collection can need higher candidates
+    /// to mediate later requests. If the list would still be empty,
+    /// use the lowest version the repository listed. Return coordinates
+    /// without POMs.
     ///
     /// Maven 3.9's and 3.10's collectors list a range in the POM of a
     /// version that later loses, and a range without a listed version fails
@@ -1254,6 +1334,9 @@ impl<'a> Exporter<'a> {
     /// modules that recorded the range hold is listed, and two they hold
     /// are refused: see [`ExportError::EqualSpellings`].
     fn list_losing_ranges(&self, meta: &mut MetadataAccumulator) -> Result<Vec<String>> {
+        if self.plan.evicted_ranges.is_empty() {
+            return Ok(Vec::new());
+        }
         let mode = self.plan.mode;
         let base = |version: &str| {
             rv_maven_types::snapshot_base_version(version).unwrap_or_else(|| version.to_string())
@@ -1274,6 +1357,9 @@ impl<'a> Exporter<'a> {
         // listed.
         let mut chosen: HashMap<(ArtifactMetaKey, String), Vec<String>> = HashMap::new();
         for range in &self.plan.evicted_ranges {
+            let Ok(req) = VersionReq::parse_in(&range.range, mode) else {
+                continue;
+            };
             let key = ArtifactMetaKey {
                 group_id: range.group.clone(),
                 artifact_id: range.artifact.clone(),
@@ -1282,17 +1368,17 @@ impl<'a> Exporter<'a> {
                 .map(|id| version_list_repo_id(id))
                 .collect();
             let in_range = |version: &&str| {
-                Version::parse(version).is_ok_and(|version| range.range.matches_in(&version, mode))
+                Version::parse(version).is_ok_and(|version| req.matches_in(&version, mode))
             };
-            let held = |version: &&str| {
+            let has_pom = |version: &str| {
                 poms.contains(&(range.group.as_str(), range.artifact.as_str(), base(version)))
             };
             // Of listed spellings that compare equal to `pick`, the one the
             // modules that recorded the range hold, which Maven took for
             // them; a losing version's POM may be pinned under the other.
-            let holds: HashSet<String> = range.held.iter().map(|version| base(version)).collect();
+            let holds = &range.held;
             let spelling = |pick: &'_ str| -> Result<String> {
-                let same: BTreeSet<&str> = (range.versions.iter().map(String::as_str))
+                let same: BTreeSet<&str> = (range.listed.iter().map(String::as_str))
                     .filter(|version| order(version, &pick).is_eq())
                     .filter(|version| holds.contains(&base(version)))
                     .collect();
@@ -1306,20 +1392,28 @@ impl<'a> Exporter<'a> {
                     }),
                 }
             };
-            let candidates = (range.versions.iter().map(String::as_str)).filter(in_range);
-            // Every list names only versions its repository listed, so the
-            // pinned one is safe to list where another is listed already.
-            if let Some(pinned) = candidates.clone().filter(held).max_by(order) {
-                let pinned = spelling(pinned)?;
-                let pinned = pinned.as_str();
-                for id in ids {
-                    if !self.options.shared {
-                        (meta.artifacts.entry(key.clone()).or_default())
-                            .entry(id.clone())
-                            .or_default()
-                            .add_losing_version(pinned);
+            let candidates = (range.listed.iter().map(String::as_str)).filter(in_range);
+            let selected = range.selected(&req, mode, has_pom);
+            if !selected.is_empty() {
+                for version in selected {
+                    let listed = spelling(version)?;
+                    if !has_pom(&listed) && !holds.contains(&base(&listed)) {
+                        coordinates.insert(format!("{}:{}:{listed}", range.group, range.artifact));
                     }
-                    (chosen.entry((key.clone(), id)).or_default()).push(pinned.to_string());
+                    for id in &ids {
+                        if !self.options.shared {
+                            meta.artifacts
+                                .entry(key.clone())
+                                .or_default()
+                                .entry(id.clone())
+                                .or_default()
+                                .add_losing_version(&listed);
+                        }
+                        chosen
+                            .entry((key.clone(), id.clone()))
+                            .or_default()
+                            .push(listed.clone());
+                    }
                 }
                 continue;
             }
@@ -1441,14 +1535,16 @@ impl<'a> Exporter<'a> {
         };
         let repo_ids = self.repo_ids_for(artifact);
         // A `LATEST` names the SNAPSHOT, whose build may sit in a directory
-        // of its own.
-        let marked = [&base, &metadata_version].into_iter().any(|version| {
-            (self.plan.marker_versions).contains(&(
-                coordinate.group_id().to_string(),
-                coordinate.artifact_id().to_string(),
-                version.clone(),
-            ))
-        });
+        // of its own, or the build itself.
+        let marked = [&base, &metadata_version, &file_version]
+            .into_iter()
+            .any(|version| {
+                (self.plan.marker_versions).contains(&(
+                    coordinate.group_id().to_string(),
+                    coordinate.artifact_id().to_string(),
+                    version.clone(),
+                ))
+            });
         if version_lists && marked {
             // A `RELEASE`, `LATEST` or plugin without a version reads the
             // markers of a list under each id the files' markers name, the
@@ -1548,7 +1644,12 @@ impl<'a> Exporter<'a> {
         let blob_id = unit.blob.clone();
         spawn_blocking(move || {
             let _turn = turn;
-            judge_blocking(&store, &options, replace, &key, &blob_id, trust_sidecars)
+            judge_blocking(&store, &options, replace, &key, &blob_id, trust_sidecars).map_err(
+                |err| match artifact_relative_path(&key) {
+                    Ok(relative) => err.at(&options.m2_path.join(relative)),
+                    Err(_) => err,
+                },
+            )
         })
         .await
         .map_err(|e| ExportError::IoError(std::io::Error::other(e.to_string())))?
@@ -1568,7 +1669,9 @@ impl<'a> Exporter<'a> {
         let blob_id = unit.blob.clone();
         spawn_blocking(move || {
             let _turn = turn;
+            let dest = judged.dest.clone();
             write_blocking(&store, judged, &options, replace, &key_str, &blob_id)
+                .map_err(|err| err.at(&dest))
         })
         .await
         .map_err(|e| ExportError::IoError(std::io::Error::other(e.to_string())))?
@@ -1597,9 +1700,11 @@ impl<'a> Exporter<'a> {
     ///
     /// Both failures are raised here, during queueing, so nothing has been
     /// written to `~/.m2` when the export aborts.
-    /// Exact support pin, or the highest recorded pin whose version matches
-    /// a parent version range. Soft versions that are not recorded stay
-    /// unresolved so the caller can treat them as reactor modules.
+    /// Exact support pin, or for a parent version range the pin of the parent
+    /// raeva.lock records it selected, else the highest pin it matches: the
+    /// lock may pin versions above the selected one that the range matches.
+    /// Soft versions that are not recorded stay unresolved so the caller can
+    /// treat them as reactor modules.
     fn support_pom_for(
         &self,
         group_id: &str,
@@ -1616,21 +1721,21 @@ impl<'a> Exporter<'a> {
         if matches!(req, VersionReq::Soft(_)) {
             return None;
         }
-        let (_, pinned, pin) = self
-            .plan
-            .support_poms
+        let selected = self.plan.parent_picks.get(&exact);
+        let group = format!("{group_id}:{artifact_id}");
+        let candidates = self.support_pom_versions.get(&group)?;
+        let candidate = candidates
             .iter()
-            .filter_map(|(coord, pin)| {
-                let (group, artifact, pinned) = parse_gav(coord)?;
-                if group != group_id || artifact != artifact_id {
-                    return None;
-                }
-                let parsed = Version::parse(&pinned).ok()?;
-                req.matches_in(&parsed, mode)
-                    .then_some((parsed, pinned, pin))
-            })
-            .max_by(|a, b| a.0.cmp_in(&b.0, mode))?;
-        Some((pinned, pin))
+            .filter(|candidate| req.matches_in(&candidate.parsed, mode))
+            .max_by(|a, b| {
+                let a_picked = selected.is_some_and(|selected| selected.contains(&a.coordinate));
+                let b_picked = selected.is_some_and(|selected| selected.contains(&b.coordinate));
+                a_picked
+                    .cmp(&b_picked)
+                    .then_with(|| a.parsed.cmp_in(&b.parsed, mode))
+            })?;
+        let pin = self.plan.support_poms.get(&candidate.coordinate)?;
+        Some((candidate.version.clone(), pin))
     }
 
     /// The remote parent `parent` names, as the store holds the bytes its
@@ -1740,15 +1845,17 @@ impl<'a> Exporter<'a> {
             // A relocated SNAPSHOT dependency is recorded by its build. With
             // no snapshot metadata, `mvn -o` reads the plain `-SNAPSHOT`
             // file, which Maven rewrites on every update.
-            let plain = plain_support_pom_copy(
-                self.plan.support_poms.keys().map(String::as_str),
-                &coord_key,
-            )
-            .filter(|base| {
-                queue
-                    .enqueued_poms
-                    .insert((group_id.clone(), artifact_id.clone(), base.clone()))
-            });
+            let plain = self
+                .plain_support_pom_copies
+                .get(&coord_key)
+                .cloned()
+                .filter(|base| {
+                    queue.enqueued_poms.insert((
+                        group_id.clone(),
+                        artifact_id.clone(),
+                        base.clone(),
+                    ))
+                });
             let repo_ids = recorded.repo_ids.clone();
             queue.push(ExportUnit {
                 remote: key.clone(),
@@ -2397,9 +2504,8 @@ fn remove_metadata_file(path: &Path) -> Result<()> {
 }
 
 fn remove_checksums(path: &Path) -> Result<()> {
-    let path = path.as_os_str().to_string_lossy();
     for extension in ["md5", "sha1", "sha256", "sha512"] {
-        match fs::remove_file(format!("{path}.{extension}")) {
+        match fs::remove_file(checksum_path(path, extension)) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
@@ -2435,11 +2541,29 @@ fn safe_artifact_path(options: &ExportOptions, key: &ArtifactCoord) -> Result<Pa
 }
 
 /// Whether `dir`, after the links that exist on its way, stays below
-/// `m2_path`.
+/// `m2_path`. One that does but through a link below `m2_path` fails, as a
+/// link to another directory there would give two coordinates one.
 fn is_confined(m2_path: &Path, dir: &Path) -> Result<bool> {
     let m2 = lexical_normalize(&rv_fs::canonicalize_existing_prefix(m2_path)?);
-    let dir = lexical_normalize(&rv_fs::canonicalize_existing_prefix(dir)?);
-    Ok(dir.starts_with(&m2))
+    let canonical = lexical_normalize(&rv_fs::canonicalize_existing_prefix(dir)?);
+    if !canonical.starts_with(&m2) {
+        return Ok(false);
+    }
+    if let Ok(relative) = dir.strip_prefix(m2_path) {
+        let mut at = m2_path.to_path_buf();
+        for part in relative.components() {
+            at.push(part);
+            match fs::symlink_metadata(&at) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(ExportError::LinkedDirectory(at));
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// `dir`, a metadata directory below `m2_path`, refused like an artifact
@@ -2573,6 +2697,14 @@ impl DestinationPaths {
             .map(|component| component.as_os_str().to_string_lossy())
             .collect::<Vec<_>>()
             .join("/");
+        // ASCII needs neither Unicode normalization nor alternate case mappings.
+        if name.is_ascii() {
+            let mut name = name;
+            if self.folds_case {
+                name.make_ascii_lowercase();
+            }
+            return vec![name];
+        }
         let mut names = if self.folds_case {
             let decomposed = icu_normalizer::DecomposingNormalizer::new_nfd().normalize(&name);
             [&*name, &*decomposed]
@@ -2675,7 +2807,7 @@ impl DestinationPaths {
         // Replacing metadata removes every checksum Maven may have saved.
         for extension in ["md5", "sha1", "sha256", "sha512"] {
             self.file(
-                &PathBuf::from(format!("{}.{}", path.display(), extension)),
+                &checksum_path(&path, extension),
                 &format!("{owner} .{extension} checksum"),
                 depth,
             )?;
@@ -2743,7 +2875,7 @@ fn planned_destinations(
         paths.file(&relative, &owner, depth)?;
         for extension in ["sha1", "sha256"] {
             paths.file(
-                &PathBuf::from(format!("{}.{}", relative.display(), extension)),
+                &checksum_path(&relative, extension),
                 &format!("{owner} .{extension} checksum"),
                 depth,
             )?;
@@ -3107,13 +3239,18 @@ enum Existing {
     UpToDate {
         sha1: String,
     },
-    /// Nothing worth keeping: a link into the store where a copy was asked
-    /// for, or a link to anything else.
+    /// The locked bytes, though not as the export keeps them: a link into
+    /// the store where a copy was asked for, or a file other names share.
     Replace,
+    /// A symbolic link to anything but the blob: other bytes, unread.
+    Foreign,
     /// Other bytes, with their SHA-256 for the error.
     Differs {
         actual: String,
     },
+    /// A file that could not be read, as one another process holds on
+    /// Windows, with why.
+    Unreadable(std::io::Error),
     /// A directory, not a link to one.
     Directory,
 }
@@ -3149,12 +3286,10 @@ fn existing_file(
         _ => false,
     };
     if is_link && !same_target {
-        return Ok(Existing::Replace);
+        return Ok(Existing::Foreign);
     }
-    if fs::metadata(dest).is_err() {
-        return Ok(Existing::Differs {
-            actual: "<unreadable>".to_string(),
-        });
+    if let Err(err) = fs::metadata(dest) {
+        return Ok(Existing::Unreadable(err));
     }
     let shares_blob = is_link || same_file::is_same_file(src, dest).unwrap_or(false);
     if shares_blob {
@@ -3177,11 +3312,8 @@ fn existing_file(
     }
     let (sha256, sha1) = match hash_file(dest) {
         Ok(digests) => digests,
-        Err(_) => {
-            return Ok(Existing::Differs {
-                actual: "<unreadable>".to_string(),
-            });
-        }
+        Err(ExportError::IoError(err)) => return Ok(Existing::Unreadable(err)),
+        Err(err) => return Err(err),
     };
     if sha256 != blob_id.as_str() {
         return Ok(Existing::Differs { actual: sha256 });
@@ -3226,8 +3358,8 @@ fn has_other_names(path: &Path, meta: &std::fs::Metadata) -> bool {
 /// `.sha256` names `blob_id`.
 fn exported_sha1(dest: &Path, blob_id: &BlobId) -> Option<String> {
     let sidecar = |extension: &str| {
-        let path = format!("{}.{extension}", dest.as_os_str().to_string_lossy());
-        crate::metadata::read_regular_text(Path::new(&path)).map(|text| text.trim().to_string())
+        crate::metadata::read_regular_text(&checksum_path(dest, extension))
+            .map(|text| text.trim().to_string())
     };
     if sidecar("sha256")? != blob_id.as_str() {
         return None;
@@ -3295,8 +3427,7 @@ impl Replace {
 /// a Maven download that writes SHA-256 checksums, leaves it. `mvn install`
 /// writes none and leaves the one an export wrote naming other bytes.
 fn exported_earlier(dest: &Path, actual: &str) -> bool {
-    let sidecar = format!("{}.sha256", dest.as_os_str().to_string_lossy());
-    crate::metadata::read_regular_text(Path::new(&sidecar))
+    crate::metadata::read_regular_text(&checksum_path(dest, "sha256"))
         .is_some_and(|text| text.trim().eq_ignore_ascii_case(actual))
 }
 
@@ -3313,6 +3444,9 @@ fn decide(
 ) -> Result<Verdict> {
     match existing {
         Existing::Absent | Existing::Replace => Ok(Verdict::Write { replaced: false }),
+        // The repositories that served the bytes it named stop naming the
+        // file, as for other bytes replaced.
+        Existing::Foreign => Ok(Verdict::Write { replaced: true }),
         Existing::UpToDate { .. } => Ok(Verdict::Keep),
         Existing::Directory if options.overwrite => Ok(Verdict::Write { replaced: true }),
         Existing::Differs { actual }
@@ -3321,6 +3455,14 @@ fn decide(
         {
             Ok(Verdict::Write { replaced: true })
         }
+        Existing::Unreadable(_) if replace == Replace::Always => {
+            Ok(Verdict::Write { replaced: true })
+        }
+        Existing::Unreadable(err) => Err(ExportError::UnreadableDestination {
+            key: key_str.to_string(),
+            path: dest.to_path_buf(),
+            source: std::io::Error::new(err.kind(), err.to_string()),
+        }),
         Existing::Directory => Err(ExportError::DestinationMismatch {
             key: key_str.to_string(),
             path: dest.to_path_buf(),
@@ -3453,7 +3595,7 @@ fn write_blocking(
         }
         (None, false)
     } else {
-        let temp_path = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
+        let temp_path = rv_fs::temp_file_in(parent, rv_fs::NewFileAccess::Shared)?.into_temp_path();
         let _ = fs::remove_file(&temp_path);
         (Some(temp_path), false)
     };
@@ -3530,16 +3672,15 @@ fn write_blocking(
         // No directory sync: an entry a crash loses is written again by the
         // next export.
         temp_path
-            .persist(&dest)
+            .persist(rv_fs::long_path(&dest))
             .map_err(|e| ExportError::IoError(e.error))?;
     }
     // The sidecars follow the artifact. An export stopped in between leaves
     // the locked bytes under stale sidecars, which the next one repairs,
     // never the old bytes under a `.sha256` that names the new ones, which
     // would make an earlier export's file look like someone else's.
-    let dest_str = dest.as_os_str().to_string_lossy();
     for (extension, digest) in [("sha256", blob_id.as_str()), ("sha1", sha1.as_str())] {
-        let path = PathBuf::from(format!("{dest_str}.{extension}"));
+        let path = checksum_path(&dest, extension);
         if options.private {
             write_new(&path, digest.as_bytes())?;
         } else {
@@ -3637,7 +3778,26 @@ fn clear_directory(options: &ExportOptions, dest: &Path) -> Result<()> {
     if options.overwrite && fs::symlink_metadata(dest).is_ok_and(|meta| meta.file_type().is_dir()) {
         fs::remove_dir_all(dest).map_err(ExportError::IoError)?;
     }
+    #[cfg(windows)]
+    if options.overwrite {
+        clear_read_only(dest)?;
+    }
     Ok(())
+}
+
+/// Clear the read-only attribute of the file at `dest`, which Windows,
+/// unlike Unix, keeps a rename from replacing.
+#[cfg(windows)]
+fn clear_read_only(dest: &Path) -> Result<()> {
+    match fs::symlink_metadata(dest) {
+        Ok(meta) if meta.is_file() && meta.permissions().readonly() => {
+            let mut permissions = meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            fs::set_permissions(dest, permissions).map_err(ExportError::IoError)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Refuse a private export into `m2` unless the directory is missing or
@@ -3666,16 +3826,15 @@ fn reject_used_directory(m2: &Path) -> Result<()> {
 
 /// Write a single sidecar file so observers never see partial content.
 fn write_sidecar_atomic(path: &Path, content: &str) -> Result<()> {
-    crate::metadata::replace_file(path, content.as_bytes())?;
-    Ok(())
+    crate::metadata::replace_file(path, content.as_bytes())
+        .map_err(|err| ExportError::IoError(err).at(path))
 }
 
 /// Make sure the `.sha256` and `.sha1` sidecars next to `dest` exist and hold
 /// the expected digests. Repairs missing or stale sidecars in-place.
 fn ensure_sidecars(dest: &Path, blob_id: &BlobId, sha1_hex: &str) -> Result<()> {
-    let dest_str = dest.as_os_str().to_string_lossy();
     for (extension, digest) in [("sha256", blob_id.as_str()), ("sha1", sha1_hex)] {
-        let path = PathBuf::from(format!("{dest_str}.{extension}"));
+        let path = checksum_path(dest, extension);
         if crate::metadata::read_regular_text(&path).is_none_or(|s| s.trim() != digest) {
             write_sidecar_atomic(&path, digest)?;
         }
@@ -3747,6 +3906,81 @@ fn parse_gav(coord: &str) -> Option<(String, String, String)> {
     rv_lock::split_support_pom_coord(coord).map(|(group, artifact, version)| {
         (group.to_string(), artifact.to_string(), version.to_string())
     })
+}
+
+fn index_support_pom_versions(plan: &ExportPlan) -> HashMap<String, Vec<SupportPomVersion>> {
+    let mut index = HashMap::new();
+    for coordinate in plan.support_poms.keys() {
+        let Some((group, artifact, version)) = parse_gav(coordinate) else {
+            continue;
+        };
+        let Ok(parsed) = Version::parse(&version) else {
+            continue;
+        };
+        index
+            .entry(format!("{group}:{artifact}"))
+            .or_insert_with(Vec::new)
+            .push(SupportPomVersion {
+                coordinate: coordinate.clone(),
+                version,
+                parsed,
+            });
+    }
+    index
+}
+
+fn index_plain_support_pom_copies(plan: &ExportPlan) -> HashMap<String, String> {
+    let coordinates: HashSet<&str> = plan.support_poms.keys().map(String::as_str).collect();
+    let mut builds: HashMap<(String, String, String), Vec<TimestampedSupportPom>> = HashMap::new();
+    for coordinate in plan.support_poms.keys() {
+        let Some((group, artifact, version)) = rv_lock::split_support_pom_coord(coordinate) else {
+            continue;
+        };
+        let Some(snapshot) = TimestampedSnapshot::parse(version) else {
+            continue;
+        };
+        let Some(base) = rv_maven_types::snapshot_base_version(version) else {
+            continue;
+        };
+        builds
+            .entry((group.to_string(), artifact.to_string(), base.clone()))
+            .or_default()
+            .push(TimestampedSupportPom {
+                coordinate: coordinate.clone(),
+                base,
+                timestamp: snapshot.timestamp().to_string(),
+                build: snapshot.build_number(),
+            });
+    }
+
+    let mut copies = HashMap::new();
+    for ((group, artifact, base), builds) in builds {
+        let plain = format!("{group}:{artifact}:{base}");
+        if coordinates.contains(plain.as_str()) {
+            continue;
+        }
+        let Some((latest_timestamp, latest_build)) = builds
+            .iter()
+            .max_by(|a, b| {
+                a.timestamp
+                    .cmp(&b.timestamp)
+                    .then_with(|| a.build.cmp(&b.build))
+            })
+            .map(|latest| (latest.timestamp.clone(), latest.build))
+        else {
+            continue;
+        };
+        // Keep every spelling tied for the latest build. The old lookup was
+        // per coordinate, so equal numeric build spellings all contributed
+        // their metadata and remained eligible for the plain copy.
+        for latest in builds
+            .into_iter()
+            .filter(|build| build.timestamp == latest_timestamp && build.build == latest_build)
+        {
+            copies.insert(latest.coordinate, latest.base);
+        }
+    }
+    copies
 }
 
 /// The ids of the repositories and plugin repositories each reactor POM's
@@ -3892,6 +4126,64 @@ fn reactor_repository_ids(
     ids
 }
 
+/// Leave out of `plan` each POM only a losing node read that `store` does
+/// not hold whole: its bytes, every parent's and those of each BOM it
+/// imports. `mvn -o` warns of a missing POM and takes the same versions,
+/// but fails on one whose parent or BOM is missing.
+fn keep_whole_lost_poms(plan: &mut ExportPlan, store: &Store) {
+    loop {
+        let held = |(group, artifact, version): &(String, String, String)| {
+            let coordinate = format!("{group}:{artifact}:{version}");
+            plan.support_poms.contains_key(&coordinate)
+                || (plan.pom_digests).contains_key(&(
+                    group.clone(),
+                    artifact.clone(),
+                    version.clone(),
+                ))
+                // A SNAPSHOT is pinned as its build.
+                || plan.support_poms.keys().any(|pinned| {
+                    parse_gav(pinned).is_some_and(|(of_group, of_artifact, build)| {
+                        of_group == *group
+                            && of_artifact == *artifact
+                            && rv_maven_types::snapshot_base_version(&build).as_ref()
+                                == Some(version)
+                    })
+                })
+                || (VersionReq::parse_in(version, plan.mode).ok())
+                    .filter(|req| !matches!(req, VersionReq::Soft(_)))
+                    .is_some_and(|req| {
+                        // As `support_pom_for` finds the parent a range took.
+                        plan.support_poms.keys().any(|pinned| {
+                            parse_gav(pinned).is_some_and(|(of_group, of_artifact, pinned)| {
+                                of_group == *group
+                                    && of_artifact == *artifact
+                                    && (Version::parse(&pinned))
+                                        .is_ok_and(|pinned| req.matches_in(&pinned, plan.mode))
+                            })
+                        })
+                    })
+        };
+        let gone: Vec<String> = (plan.support_poms.iter())
+            .filter(|(_, pin)| pin.lost)
+            .filter(
+                |(_, pin)| match store.read_blob(&pin.sha256).ok().flatten() {
+                    Some(bytes) => {
+                        (stored_supports(&bytes, &pin.sha256).iter()).any(|support| !held(support))
+                    }
+                    None => true,
+                },
+            )
+            .map(|(coordinate, _)| coordinate.clone())
+            .collect();
+        if gone.is_empty() {
+            return;
+        }
+        for coordinate in gone {
+            plan.support_poms.remove(&coordinate);
+        }
+    }
+}
+
 /// The literal `<parent>` coordinates of the POM at `path`. A POM that
 /// cannot be read or parsed has none, which ends that branch of the walk
 /// rather than failing the export. A parent whose GAV still contains
@@ -3907,6 +4199,28 @@ fn stored_parent(bytes: &[u8], blob: &BlobId) -> Option<(String, String, String)
     (BlobId::from_bytes(bytes) == *blob)
         .then(|| pom_parent(bytes))
         .flatten()
+}
+
+/// [`stored_parent`] and the BOMs the POM imports by literal coordinates.
+fn stored_supports(bytes: &[u8], blob: &BlobId) -> Vec<(String, String, String)> {
+    if BlobId::from_bytes(bytes) != *blob {
+        return Vec::new();
+    }
+    let literal = |text: &str| !text.is_empty() && !text.contains("${");
+    let pom = (rv_maven_model::decode_pom(bytes).ok())
+        .and_then(|text| rv_maven_model::Pom::parse(&text).ok());
+    let managed = pom.and_then(|pom| pom.dependency_management);
+    let imports = (managed.into_iter())
+        .flat_map(|managed| managed.dependencies)
+        .filter(|import| {
+            import.scope.as_deref() == Some("import") && import.type_.as_deref() == Some("pom")
+        })
+        .filter_map(|import| {
+            let version = import.version?;
+            (literal(&import.group_id) && literal(&import.artifact_id) && literal(&version))
+                .then_some((import.group_id, import.artifact_id, version))
+        });
+    pom_parent(bytes).into_iter().chain(imports).collect()
 }
 
 fn pom_parent(bytes: &[u8]) -> Option<(String, String, String)> {
@@ -3934,6 +4248,15 @@ fn push_snapshot_entry(entries: &mut Vec<SnapshotVersionEntry>, entry: SnapshotV
     } else {
         entries.push(entry);
     }
+}
+
+/// The checksum file `path.extension` beside `path`, built from its bytes
+/// as they are: a name that is not UTF-8 stays the same name.
+fn checksum_path(path: &Path, extension: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".");
+    name.push(extension);
+    PathBuf::from(name)
 }
 
 /// `relative`, a path below the local repository, with `/` separators.

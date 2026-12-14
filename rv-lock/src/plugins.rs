@@ -628,17 +628,26 @@ impl PluginFiles {
     pub fn pin_poms_rows_lack(&mut self, platform: &LockPlatform) -> Result<(), String> {
         let used = platform.module_rows();
         let read_ids = &self.tables.repo_ids;
-        let ids = |url: &str| -> BTreeSet<&String> {
-            (read_ids.iter())
-                .filter(|(origin, _)| normalize_repo_url(origin) == normalize_repo_url(url))
-                .flat_map(|(_, ids)| ids)
-                .collect()
-        };
-        // `mvn -o` takes a file under any id of its repository.
+        // Several spellings can contribute ids for one normalized origin.
+        let mut ids_by_origin: BTreeMap<String, BTreeSet<&String>> = BTreeMap::new();
+        for (origin, ids) in read_ids {
+            ids_by_origin
+                .entry(normalize_repo_url(origin))
+                .or_default()
+                .extend(ids);
+        }
+        // Maven offline reads a file under any id of its repository.
         let searches = |set: &PluginSet, url: &str| {
-            let held = ids(url);
+            let url = normalize_repo_url(url);
+            let held = ids_by_origin.get(&url);
             (set.repo_urls.iter()).any(|read| {
-                normalize_repo_url(read) == normalize_repo_url(url) || !ids(read).is_disjoint(&held)
+                let read = normalize_repo_url(read);
+                read == url
+                    || held.is_some_and(|held| {
+                        ids_by_origin
+                            .get(&read)
+                            .is_some_and(|ids| !ids.is_disjoint(held))
+                    })
             })
         };
         let mut added: BTreeMap<String, SupportPom> = BTreeMap::new();
@@ -1066,7 +1075,9 @@ pub fn unrecorded_origins<'a>(
 
 /// One URL, or Maven Central's two names.
 fn same_or_central(a: &str, b: &str) -> bool {
-    normalize_repo_url(a) == normalize_repo_url(b) || is_central_origin(a) && is_central_origin(b)
+    a == b
+        || normalize_repo_url(a) == normalize_repo_url(b)
+        || is_central_origin(a) && is_central_origin(b)
 }
 
 fn records(row: &LockArtifact, origin: &str, row_ids: &RepoIds, read_ids: &RepoIds) -> bool {
@@ -1079,6 +1090,9 @@ fn records(row: &LockArtifact, origin: &str, row_ids: &RepoIds, read_ids: &RepoI
 /// so `mvn -o` reads a file `held` labels under an id `read` is searched
 /// with.
 pub fn same_origin(held: &str, read: &str, held_ids: &RepoIds, read_ids: &RepoIds) -> bool {
+    if held == read {
+        return true;
+    }
     let ids = |all: &'_ RepoIds, url: &str| {
         let url = normalize_repo_url(url);
         (all.iter())

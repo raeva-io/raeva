@@ -258,14 +258,15 @@ pub(crate) async fn apply_inheritance_tracked<S: ModelSource>(
                 false => MavenMode::Maven39,
             };
             // The model keeps the declared range, as Maven's does.
-            if parent_version_range(&parent, range_mode).is_some() {
+            let ranged = parent_version_range(&parent, range_mode).is_some();
+            if ranged {
                 require_constant_version(&current_pom, &parent)?;
                 if requested.version == parent.version {
                     requested.version = version_in_range(&parent, &parent_pom)?;
                 }
             }
             // A dependency's range can also select a reactor module.
-            if parent_version_range(&parent, range_mode).is_some()
+            if ranged
                 && (is_fetched(&parent_pom) || (!policy.root && is_reactor_module(&parent_pom)))
             {
                 parent_ranges.insert(
@@ -312,6 +313,19 @@ pub(crate) async fn apply_inheritance_tracked<S: ModelSource>(
                     }
                 }
                 reject_incomplete_repositories(&parent_pom, Some(&parent))?;
+            }
+            // Maven's `DefaultModelBuilder.readParent` compares the packaging
+            // as written, for every model it builds.
+            let packaging = parent_pom.packaging.as_deref().unwrap_or("jar");
+            if packaging != "pom" {
+                return Err(PomError::InvalidModel(format!(
+                    "Invalid packaging for parent POM {}:{}:{}, must be \"pom\" but is \"{}\"",
+                    bounded(&parent.group_id),
+                    bounded(&parent.artifact_id),
+                    bounded(&parent.version),
+                    bounded(packaging)
+                ))
+                .into());
             }
             // Maven uses each ancestor's repositories, as written, to find the
             // next parent; the source observes the full set after model
@@ -360,7 +374,7 @@ pub(crate) async fn apply_inheritance_tracked<S: ModelSource>(
     // Maven keeps the last of a POM's repeated dependency declarations, in
     // the place of the first, whether or not the POM has a parent.
     for pom in &mut chain {
-        pom.dependencies = merge_dependency_levels([&pom.dependencies]);
+        pom.dependencies = unique_dependencies(std::mem::take(&mut pom.dependencies));
     }
     // Only a project build that asks for its plugin model, or that Maven
     // 3.10 validates, reads the plugin sections. Sections that do not parse
@@ -452,6 +466,19 @@ pub(crate) async fn apply_inheritance_tracked<S: ModelSource>(
         note_property_origins(&mut chain, ctx);
     }
 
+    // Profiles and origins are settled. Inherit each dependency list once,
+    // from the project outward, before folding the other fields inward.
+    let dependencies = inherit_dependencies(
+        chain
+            .iter_mut()
+            .map(|pom| Some(std::mem::take(&mut pom.dependencies))),
+    );
+    let management = inherit_dependencies(
+        chain
+            .iter_mut()
+            .map(|pom| pom.dependency_management.take().map(|m| m.dependencies)),
+    );
+
     let mut effective_pom = chain.pop().ok_or_else(|| {
         PomError::InvalidModel("empty inheritance chain: no root POM".to_string())
     })?;
@@ -503,12 +530,8 @@ pub(crate) async fn apply_inheritance_tracked<S: ModelSource>(
         if child_fetched {
             child_pom.fetched_fields = written_fields(&child_pom).collect();
         }
-        // Move the parent's property map out instead of cloning it: the
-        // parent (`effective_pom`) is overwritten by `child_pom` at the end of
-        // this iteration, and none of the merges below read `parent.properties`,
-        // so taking it here avoids a full-map clone at every inheritance level.
-        let parent_properties = std::mem::take(&mut effective_pom.properties);
-        let parent = &effective_pom;
+        let parent = effective_pom;
+        let parent_properties = parent.properties;
 
         for (field, own, inherited) in [
             ("groupId", &mut child_pom.group_id, &parent.group_id),
@@ -547,20 +570,8 @@ pub(crate) async fn apply_inheritance_tracked<S: ModelSource>(
         properties.remove("project.directory");
         properties.extend(&child_pom.properties);
         child_pom.properties = properties;
-        child_pom
-            .active_profiles
-            .extend(parent.active_profiles.iter().cloned());
-        (child_pom.selected_profiles).extend(parent.selected_profiles.iter().cloned());
-
-        // Maven keeps child dependencies first, then appends unmatched parent entries.
-        // An override keeps the child's position.
-        child_pom.dependencies =
-            merge_dependency_levels([&child_pom.dependencies, &parent.dependencies]);
-
-        child_pom.dependency_management = merge_dependency_management(
-            parent.dependency_management.clone(),
-            child_pom.dependency_management,
-        );
+        child_pom.active_profiles.extend(parent.active_profiles);
+        (child_pom.selected_profiles).extend(parent.selected_profiles);
 
         child_pom.repositories = merge_repositories(child_pom.repositories, &parent.repositories);
         if plugins {
@@ -591,7 +602,7 @@ pub(crate) async fn apply_inheritance_tracked<S: ModelSource>(
             parent.distribution_management.as_ref(),
         );
         if child_pom.licenses.is_empty() {
-            child_pom.licenses.clone_from(&parent.licenses);
+            child_pom.licenses = parent.licenses;
         }
 
         effective_pom = child_pom;
@@ -612,6 +623,9 @@ pub(crate) async fn apply_inheritance_tracked<S: ModelSource>(
     if plugins {
         effective_pom.plugins.get_or_insert_default().error = plugin_error;
     }
+    effective_pom.dependencies = dependencies.unwrap_or_default();
+    effective_pom.dependency_management =
+        management.map(|dependencies| DependencyManagement { dependencies });
     effective_pom.unread_parent = unread_parent;
     if let Some(ctx) = ctx {
         effective_pom.properties.set_input_context(ctx);
@@ -729,23 +743,26 @@ pub(crate) fn observe_lineage_repositories(
 ) -> Result<(), PomError> {
     // Maven interpolates activation before selecting a raw model's profiles
     // and exposing their repositories for the next parent lookup.
-    let mut interpolated = Pom::default();
     let mut active = Vec::new();
-    if let Some(ctx) = ctx {
-        interpolated.profiles = pom.profiles.clone();
-        interpolated.properties = pom.declared_properties().clone();
-        crate::project::profiles::interpolate_lineage_activations(&mut interpolated, ctx)
+    if let Some(ctx) = ctx
+        && !pom.profiles.is_empty()
+    {
+        // With explicit selection alone there is no activation to expand.
+        let mut interpolated;
+        let profiles = if pom.profiles.iter().any(|p| p.activation.is_some()) {
+            interpolated = Pom::default();
+            interpolated.profiles = pom.profiles.clone();
+            interpolated.properties = pom.declared_properties().clone();
+            crate::project::profiles::interpolate_lineage_activations(&mut interpolated, ctx)
+                .map_err(|error| in_pom(pom, error))?;
+            &interpolated.profiles
+        } else {
+            &pom.profiles
+        };
+        // Injection repeats this selection and records its host reads.
+        let selection = select_profiles(profiles, pom.declared_properties(), ctx)
             .map_err(|error| in_pom(pom, error))?;
-        // The host reads of this selection are not recorded: injection selects
-        // the same profiles again, in the same context, and records them there.
-        let selection = select_profiles(&interpolated.profiles, pom.declared_properties(), ctx)
-            .map_err(|error| in_pom(pom, error))?;
-        active.extend(
-            selection
-                .active
-                .into_iter()
-                .map(|index| &interpolated.profiles[index]),
-        );
+        active.extend(selection.active.into_iter().map(|i| &pom.profiles[i]));
     }
     // Maven looks the next parent up in these repositories before it
     // interpolates the model. A URL holding an expression has no scheme
@@ -1223,10 +1240,9 @@ pub(crate) fn inject_active_profiles(
         }
         pom.build.inject_profile(&profile.build);
     }
-    pom.dependencies = merge_keyed(
+    pom.dependencies = inject_dependencies(
         std::mem::take(&mut pom.dependencies),
         active.iter().map(|profile| profile.dependencies.as_slice()),
-        Dependency::raw_key,
     );
     let managed: Vec<&[Dependency]> = active
         .iter()
@@ -1236,7 +1252,7 @@ pub(crate) fn inject_active_profiles(
     if !managed.is_empty() {
         let own = pom.dependency_management.take().unwrap_or_default();
         pom.dependency_management = Some(DependencyManagement {
-            dependencies: merge_keyed(own.dependencies, managed, Dependency::raw_key),
+            dependencies: inject_dependencies(own.dependencies, managed),
         });
     }
     pom.repositories = inject_repositories(std::mem::take(&mut pom.repositories), &active);
@@ -1299,26 +1315,21 @@ pub(crate) fn inject_active_profiles(
 /// `target` with the entries of each list in `sources`, in order, replacing
 /// the entry with their key in place or appended when there is none. The
 /// target is returned as it is when no source has an entry.
-fn merge_keyed<'a, T: Clone + 'a, K: std::hash::Hash + Eq>(
-    target: Vec<T>,
-    sources: impl IntoIterator<Item = &'a [T]>,
-    key: impl Fn(&T) -> K,
-) -> Vec<T> {
-    let mut sources = sources
-        .into_iter()
-        .filter(|source| !source.is_empty())
-        .peekable();
+fn inject_dependencies<'a>(
+    target: Vec<Dependency>,
+    sources: impl IntoIterator<Item = &'a [Dependency]>,
+) -> Vec<Dependency> {
+    let mut sources = sources.into_iter().flatten().peekable();
     if sources.peek().is_none() {
         return target;
     }
-    let mut merged: IndexMap<K, T> = IndexMap::with_capacity(target.len());
-    for item in target {
-        merged.insert(key(&item), item);
-    }
-    for source in sources {
-        for item in source {
-            merged.insert(key(item), item.clone());
-        }
+    unique_dependencies(target.into_iter().chain(sources.cloned()))
+}
+
+fn unique_dependencies(deps: impl IntoIterator<Item = Dependency>) -> Vec<Dependency> {
+    let mut merged = IndexMap::new();
+    for dep in deps {
+        merged.insert(dep.raw_key(), dep);
     }
     merged.into_values().collect()
 }
@@ -1639,19 +1650,36 @@ fn verify_pom_coord_with(
     Ok(())
 }
 
-/// Merge dependency lists from child to ancestor, preserving declaration order.
-/// Later lists contribute only unseen keys; duplicates within a list replace in place.
-pub(crate) fn merge_dependency_levels<'a>(
-    levels: impl IntoIterator<Item = &'a Vec<Dependency>>,
-) -> Vec<Dependency> {
-    let mut merged = IndexMap::new();
-    for level in levels {
-        let own: IndexMap<_, _> = level.iter().map(|dep| (dep.raw_key(), dep)).collect();
-        for (key, dep) in own {
-            merged.entry(key).or_insert_with(|| dep.clone());
+/// Fold Maven's child-dominant merges in one pass. With no parent entries,
+/// a child keeps its declarations unchanged. The outermost nonempty list
+/// only ever contributes as a parent, so its first occurrence of a key wins.
+/// Each nearer level first acts as a child and replaces repeats in place.
+fn inherit_dependencies(
+    mut levels: impl Iterator<Item = Option<Vec<Dependency>>>,
+) -> Option<Vec<Dependency>> {
+    let child = levels.next()?;
+    let mut parents = levels.flatten().filter(|deps| !deps.is_empty()).peekable();
+    if parents.peek().is_none() {
+        return child;
+    }
+    let mut merged: IndexMap<_, _> = child
+        .into_iter()
+        .flatten()
+        .map(|dep| (dep.raw_key(), dep))
+        .collect();
+    while let Some(level) = parents.next() {
+        let start = merged.len();
+        let dominant = parents.peek().is_some();
+        for dep in level {
+            let slot = merged.entry(dep.raw_key());
+            if dominant && slot.index() >= start {
+                slot.insert_entry(dep);
+            } else {
+                slot.or_insert(dep);
+            }
         }
     }
-    merged.into_values().collect()
+    Some(merged.into_values().collect())
 }
 
 /// Tag each managed entry `pom` declares with the POM, by its coordinates
@@ -1771,19 +1799,6 @@ fn note_property_origins(chain: &mut [Pom], ctx: Option<&ActivationContext>) {
 /// first, a repeated one replacing the earlier in place, then the parent's
 /// the child does not override, in the parent's order. Order matters because
 /// imported BOM payloads expand later against a first-wins index.
-fn merge_dependency_management(
-    parent: Option<DependencyManagement>,
-    child: Option<DependencyManagement>,
-) -> Option<DependencyManagement> {
-    match (child, parent) {
-        (None, parent) => parent,
-        (child, None) => child,
-        (Some(child), Some(parent)) => Some(DependencyManagement {
-            dependencies: merge_dependency_levels([&child.dependencies, &parent.dependencies]),
-        }),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1814,7 +1829,7 @@ mod tests {
         };
         pom(&format!(
             "<project><groupId>g</groupId><artifactId>{artifact}</artifactId>\
-             <version>1</version>{parent}{body}</project>"
+             <version>1</version><packaging>pom</packaging>{parent}{body}</project>"
         ))
     }
 
@@ -1956,6 +1971,47 @@ mod tests {
             FetchedProperties::default().blame(other),
             PomError::InvalidSystemPath(_)
         ));
+    }
+
+    #[test]
+    fn inherited_repeats_keep_the_dominant_declaration_in_its_first_position() {
+        let layer = |name, parent, values: &[(&str, &str)]| {
+            let deps: String = values
+                .iter()
+                .map(|(id, v)| {
+                    format!(
+                        "<dependency><groupId>g</groupId><artifactId>{id}</artifactId>\
+                     <version>{v}</version></dependency>"
+                    )
+                })
+                .collect();
+            pom_of(
+                name,
+                parent,
+                &format!(
+                    "<dependencies>{deps}</dependencies><dependencyManagement>\
+                 <dependencies>{deps}</dependencies></dependencyManagement>"
+                ),
+            )
+        };
+        let base = layer("base", "", &[("b", "0"), ("d", "1"), ("d", "2")]);
+        let parent = layer("parent", "base", &[("a", "0"), ("c", "1"), ("c", "2")]);
+        let child = layer("child", "parent", &[("a", "1"), ("b", "1"), ("a", "2")]);
+        let source = MemorySource::new()
+            .with_parent("g", "base", "1", base)
+            .with_parent("g", "parent", "1", parent);
+        let model = apply_inheritance(child, &source).unwrap();
+        // A POM's direct dependencies were already deduplicated before inheritance.
+        for (deps, d) in [
+            (model.dependencies, "2"),
+            (model.dependency_management.unwrap().dependencies, "1"),
+        ] {
+            let ordered: Vec<_> = deps
+                .iter()
+                .map(|dep| (dep.artifact_id.as_str(), dep.version.as_deref().unwrap()))
+                .collect();
+            assert_eq!(ordered, [("a", "2"), ("b", "1"), ("c", "2"), ("d", d)]);
+        }
     }
 
     /// The child inherits the parent's coordinates, properties, dependencies
@@ -3021,14 +3077,14 @@ mod tests {
             );
             let mut parent = pom(&format!(
                 "<project><parent><groupId>g</groupId><artifactId>top</artifactId>\
-                 <version>1</version></parent>{coordinates}</project>"
+                 <version>1</version></parent>{coordinates}<packaging>pom</packaging></project>"
             ));
             parent.set_provenance(crate::Provenance::LocalParent {
                 path: "../pom.xml".into(),
             });
             let mut top = pom(
                 "<project><groupId>g</groupId><artifactId>top</artifactId><version>1</version>\
-                 <properties><chosen>remote</chosen></properties></project>",
+                 <packaging>pom</packaging><properties><chosen>remote</chosen></properties></project>",
             );
             top.set_provenance(crate::Provenance::RemoteParentOfRoot);
             let source = MemorySource::new()
@@ -3125,8 +3181,8 @@ mod tests {
         };
         let unflattened = pom(
             "<project><groupId>com.base</groupId><artifactId>parent</artifactId>\
-             <version>${revision}</version><properties><revision>0.0.20</revision>\
-             </properties></project>",
+             <version>${revision}</version><packaging>pom</packaging><properties>\
+             <revision>0.0.20</revision></properties></project>",
         );
         let source =
             MemorySource::new().with_parent("com.base", "parent", "0.0.20", unflattened.clone());
@@ -3140,7 +3196,7 @@ mod tests {
 
         let inheriting = pom("<project><parent><groupId>com.base</groupId>\
              <artifactId>grandparent</artifactId><version>1</version><relativePath/></parent>\
-             <artifactId>parent</artifactId></project>");
+             <artifactId>parent</artifactId><packaging>pom</packaging></project>");
         let source = MemorySource::new()
             .with_parent("com.base", "parent", "1", inheriting)
             .with_parent(
@@ -3148,7 +3204,8 @@ mod tests {
                 "grandparent",
                 "1",
                 pom("<project><groupId>com.base\
-                </groupId><artifactId>grandparent</artifactId><version>1</version></project>"),
+                </groupId><artifactId>grandparent</artifactId><version>1</version>\
+                <packaging>pom</packaging></project>"),
             );
         apply_inheritance(child("1"), &source).unwrap();
 
@@ -3195,14 +3252,14 @@ mod tests {
             pom(&format!(
                 "<project><parent><groupId>corp</groupId><artifactId>gp</artifactId>\
                  <version>1.0</version><relativePath/></parent>{coordinates}{artifact}\
-                 <properties><id>mid</id></properties></project>"
+                 <packaging>pom</packaging><properties><id>mid</id></properties></project>"
             ))
         };
         let gp = |revision: &str| {
             pom(&format!(
                 "<project><groupId>corp</groupId><artifactId>gp</artifactId>\
-                 <version>1.0</version><properties><revision>{revision}</revision>\
-                 </properties></project>"
+                 <version>1.0</version><packaging>pom</packaging><properties>\
+                 <revision>{revision}</revision></properties></project>"
             ))
         };
         let source = |mid: Pom, revision: &str| {
@@ -3235,8 +3292,8 @@ mod tests {
                 true => gp("1.0"),
                 false => pom(
                     "<project><groupId>corp</groupId><artifactId>gp</artifactId>\
-                     <version>1.0</version><properties><parent.version>2.0</parent.version>\
-                     </properties></project>",
+                     <version>1.0</version><packaging>pom</packaging><properties>\
+                     <parent.version>2.0</parent.version></properties></project>",
                 ),
             };
             let source = MemorySource::new()
@@ -3276,14 +3333,15 @@ mod tests {
         );
         let gp = pom(
             "<project><groupId>corp</groupId><artifactId>gp</artifactId>\
-             <version>${revision}</version><properties><revision>1.0</revision>\
-             </properties></project>",
+             <version>${revision}</version><packaging>pom</packaging><properties>\
+             <revision>1.0</revision></properties></project>",
         );
         for (revision, accepted) in [("2.0", true), ("3.0", false)] {
             let mid = pom(&format!(
                 "<project><parent><groupId>corp</groupId><artifactId>gp</artifactId>\
                  <version>1.0</version><relativePath/></parent><artifactId>mid</artifactId>\
-                 <properties><revision>{revision}</revision></properties></project>"
+                 <packaging>pom</packaging><properties><revision>{revision}</revision>\
+                 </properties></project>"
             ));
             let source = MemorySource::new()
                 .with_parent("corp", "mid", "2.0", mid)
@@ -3332,11 +3390,12 @@ mod tests {
             let mid = pom(
                 "<project><parent><groupId>corp</groupId><artifactId>gp</artifactId>\
                  <version>1.0</version><relativePath/></parent><version>${revision}</version>\
-                 <artifactId>mid</artifactId></project>",
+                 <artifactId>mid</artifactId><packaging>pom</packaging></project>",
             );
             let gp = pom(&format!(
                 "<project><groupId>corp</groupId><artifactId>gp</artifactId>\
-                 <version>1.0</version><properties>{properties}</properties></project>"
+                 <version>1.0</version><packaging>pom</packaging><properties>{properties}\
+                 </properties></project>"
             ));
             let source = MemorySource::new()
                 .with_parent("corp", "mid", version, mid)

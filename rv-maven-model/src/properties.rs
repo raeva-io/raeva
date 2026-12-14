@@ -430,6 +430,13 @@ impl PropertyMap {
         self.interpolate_str_with(input, Lookup::new(Some(project), None, None, true))
     }
 
+    /// Starts the budget of this map's interpolations again, as a copy of
+    /// the map would, for a caller that expands many separate values over
+    /// one map: copying it for each costs time in the number of entries.
+    pub fn renew_budget(&self) {
+        self.expanded.0.store(0, Ordering::Relaxed);
+    }
+
     /// Interpolate `${...}` references in `input` using only the entries in this
     /// map. No `${project.*}`, system property or environment variable is
     /// substituted.

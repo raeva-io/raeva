@@ -116,6 +116,9 @@ pub struct ActivationContext {
     /// Whether `settings.xml`, `config.toml` or `raeva.toml` names a
     /// repository `central`, which Maven 3.10 keeps over the super POM's.
     pub configured_central: bool,
+    /// The goals `[plugins] goals` gives the build: a plugin one of them
+    /// may name runs, as a plugin the POMs bind does.
+    pub goals: Vec<String>,
     /// The `env.*` entries of the `<properties>` of a model Maven 3.10
     /// reads from a repository, which a `<property>` condition sees when
     /// the variable is unset.
@@ -785,7 +788,7 @@ impl ActivationContext {
     fn expanded_value(&self, name: &str) -> Option<&str> {
         let expanded = self.expanded_properties.contains(name);
         let value = match self.properties.get(name) {
-            Some(value) => Some(value).filter(|_| expanded),
+            Some(value) => expanded.then_some(value),
             None => (self.settings_properties.get(name))
                 .or_else(|| (self.system_properties.get(name)).filter(|_| expanded)),
         };
@@ -2203,8 +2206,10 @@ fn jdk_active(
     }
 }
 
-/// Maven compares `java.version` as it is set, spaces included.
-pub(crate) fn jdk_matches(req: &str, found: &str) -> bool {
+/// Whether a `<jdk>` condition `req` holds on the JDK whose `java.version`
+/// is `found`, as Maven decides it: on `java.version` as it is set, spaces
+/// included.
+pub fn jdk_matches(req: &str, found: &str) -> bool {
     if let Some(negated) = req.strip_prefix('!') {
         return !found.starts_with(negated);
     }

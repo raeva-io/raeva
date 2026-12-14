@@ -9,14 +9,14 @@ use futures_core::Stream;
 use futures_util::StreamExt;
 use rv_maven_types::{ArtifactCoord, BlobId, Digest, HashAlgorithm, Sha1, Sha256};
 use sha2::Digest as _;
-use tempfile::NamedTempFile;
 use tokio::fs as tokio_fs;
 use tokio::io::AsyncWriteExt;
 
 use crate::error::{IoResultExt, StoreError};
 use crate::index;
 use crate::store::{
-    Store, TMP_DIR, blocking, is_regular_file, publish_blob, root_shared, set_blob_readonly,
+    Store, TMP_DIR, TempBlob, blocking, is_regular_file, publish_blob, root_shared,
+    set_blob_readonly,
 };
 
 /// The checksums a stream's bytes must match before they enter the store.
@@ -77,7 +77,7 @@ pub struct Verified {
 /// open descriptor, so any number can wait.
 #[derive(Debug)]
 pub struct Staged {
-    temp_path: tempfile::TempPath,
+    pub(crate) temp: TempBlob,
     blob: BlobId,
     sha1: Option<Sha1>,
     size: u64,
@@ -103,7 +103,7 @@ impl Staged {
     /// file.
     pub async fn ends(&self, head: u64, tail: u64) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
         use tokio::io::{AsyncReadExt, AsyncSeekExt};
-        let mut file = tokio::fs::File::open(&self.temp_path).await?;
+        let mut file = tokio::fs::File::open(&self.temp.path).await?;
         let mut start = Vec::new();
         (&mut file).take(head).read_to_end(&mut start).await?;
         file.seek(std::io::SeekFrom::Start(self.size.saturating_sub(tail)))
@@ -147,12 +147,9 @@ impl Store {
         tokio_fs::create_dir_all(&tmp_dir)
             .await
             .io_context(|| format!("failed to create temp directory {}", tmp_dir.display()))?;
-        let temp_file = blocking(&self.hold, move || {
-            NamedTempFile::new_in(&tmp_dir).io_context(|| "failed to create temp file".to_string())
-        })
-        .await?;
-        let (std_file, temp_path) = temp_file.into_parts();
-        let mut file = tokio_fs::File::from_std(std_file);
+        let TempBlob { path, held } =
+            blocking(&self.hold, move || TempBlob::new_in(&tmp_dir)).await?;
+        let mut file = tokio_fs::File::from_std(held);
 
         let mut sha256 = sha2::Sha256::new();
         let mut sha1 = sha1.then(sha1::Sha1::new);
@@ -180,8 +177,12 @@ impl Store {
                 .await
                 .io_context(|| "failed to sync blob".to_string())?;
         }
-        // Closed before it is published, which Windows needs to rename it.
-        drop(file.into_std().await);
+        // Held on until it is published, with a shared lock, which still
+        // tells a sweep its writer lives: on Windows an exclusive one keeps
+        // other handles, such as those of `ends`, from reading.
+        let held = file.into_std().await;
+        let _ = held.unlock();
+        let _ = held.try_lock_shared();
 
         let blob =
             BlobId::from_str(&hex::encode(sha256.finalize())).map_err(StoreError::InvalidBlobId)?;
@@ -190,7 +191,7 @@ impl Store {
             .transpose()
             .map_err(StoreError::InvalidBlobId)?;
         Ok(Staged {
-            temp_path,
+            temp: TempBlob { path, held },
             blob,
             sha1,
             size,
@@ -207,7 +208,7 @@ impl Store {
         index: Option<&ArtifactCoord>,
     ) -> Result<Verified, PutError<E>> {
         let Staged {
-            temp_path,
+            temp,
             blob,
             sha1,
             size,
@@ -230,7 +231,7 @@ impl Store {
                 // An algorithm not hashed while staging, such as the MD5 of
                 // a rare `.md5`-only sidecar, is hashed from the file.
                 (algorithm, _) => {
-                    let path = temp_path.to_path_buf();
+                    let path = temp.path.to_path_buf();
                     blocking(&self.hold, move || {
                         Digest::of_file(algorithm, &path)
                             .io_context(|| format!("failed to hash {}", path.display()))
@@ -248,13 +249,13 @@ impl Store {
             }
         }
 
-        set_blob_readonly(&temp_path);
+        set_blob_readonly(&temp.path);
         let root = self.root.clone();
         let pool = Arc::clone(&self.pool);
         let key = index.cloned();
         let id = blob.clone();
         blocking(&self.hold, move || {
-            let (ticket, _) = publish_blob(&root, temp_path, &id)?;
+            let (ticket, _) = publish_blob(&root, temp, &id)?;
             let Some(key) = key else {
                 return Ok(());
             };

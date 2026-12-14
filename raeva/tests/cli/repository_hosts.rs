@@ -567,7 +567,7 @@ fn a_file_repository_under_an_expression_is_read_once_interpolated() {
         project.path().join("pom.xml"),
         pom(
             "app",
-            "<repositories><repository><id>local</id><url>file://${project.basedir}</url>\
+            "<repositories><repository><id>here</id><url>file://${project.basedir}</url>\
 </repository></repositories><dependencies><dependency><groupId>com.corp</groupId>\
 <artifactId>lib</artifactId><version>1.0</version></dependency></dependencies>",
         ),

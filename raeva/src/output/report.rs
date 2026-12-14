@@ -23,6 +23,9 @@ pub(crate) struct Report {
     /// The exit status of a run that succeeded, when it is not 0: that of
     /// the Maven `raeva mvn` ran.
     pub(super) exit: Option<u8>,
+    /// Whether the command exits 1 for its findings alone, so that output
+    /// it cannot write exits 2.
+    pub(super) findings_exit_one: bool,
 }
 
 impl std::fmt::Debug for Report {
@@ -50,6 +53,7 @@ impl Report {
             body: Body::Data(Box::new(output)),
             failure: None,
             exit: None,
+            findings_exit_one: false,
         }
     }
 
@@ -58,6 +62,7 @@ impl Report {
             body: Body::Document(text),
             failure: None,
             exit: None,
+            findings_exit_one: false,
         }
     }
 
@@ -66,6 +71,13 @@ impl Report {
     /// last line of text output come from it.
     pub(crate) fn failed(mut self, error: CliError) -> Self {
         self.failure = Some(error);
+        self
+    }
+
+    /// The report of a command that exits 1 for its findings alone, as
+    /// `raeva why` and `raeva lock diff --check` do.
+    pub(crate) fn finding_exits_one(mut self) -> Self {
+        self.findings_exit_one = true;
         self
     }
 
@@ -84,6 +96,7 @@ impl Report {
             body: Body::Empty,
             failure: Some(error),
             exit: None,
+            findings_exit_one: false,
         }
     }
 }
@@ -125,10 +138,11 @@ pub(super) fn envelope(
             ),
         );
         if let Some(location) = &diagnostic.location {
-            envelope.insert(
-                "location".to_string(),
-                serde_json::json!({"module": location.module, "via": location.via}),
-            );
+            let mut value = serde_json::json!({"module": location.module, "via": location.via});
+            if let Some(platform) = &location.platform {
+                value["platform"] = platform.clone().into();
+            }
+            envelope.insert("location".to_string(), value);
         }
     }
     envelope.insert("data".to_string(), Value::Object(data));

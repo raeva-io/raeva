@@ -1505,6 +1505,8 @@ fn separator_conditions_follow_each_locked_platform() {
         ),
     ]
     .concat();
+    // Every frozen check names these: with none named, `--frozen` also needs
+    // a section for the host's own platform, which may be none of them.
     let platforms = ["--platforms", "linux-x86_64,macos-aarch64,windows-x86_64"];
     for mode in ["3.9", "3.10"] {
         fs::write(
@@ -1569,7 +1571,10 @@ fn separator_conditions_follow_each_locked_platform() {
             assert_success(&project.raeva(&set), value);
             let locked = locked_artifacts(&root).contains(&"org.test:unix:1.0".to_string());
             assert_eq!(locked, active, "{mode} {name}={value}");
-            assert_success(&project.raeva(&[&set[..], &["--frozen"]].concat()), value);
+            assert_success(
+                &project.raeva(&[&set[..], &["--frozen"], &platforms].concat()),
+                value,
+            );
         }
         // Maven 3.9.12 and 3.10.0 test the path with the JVM's vendor in it.
         fs::write(root.join("m-Acme"), "").unwrap();
@@ -1588,7 +1593,10 @@ fn separator_conditions_follow_each_locked_platform() {
             assert_success(&project.raeva(&set), file);
             let locked = locked_artifacts(&root).contains(&"org.test:unix:1.0".to_string());
             assert_eq!(locked, active, "{mode} {file}");
-            assert_success(&project.raeva(&[&set[..], &["--frozen"]].concat()), file);
+            assert_success(
+                &project.raeva(&[&set[..], &["--frozen"], &platforms].concat()),
+                file,
+            );
         }
         fs::write(root.join("pom.xml"), pom_text("")).unwrap();
         let settings = |body: &str| {
@@ -3226,7 +3234,9 @@ fn a_missing_likes_classifier_hints_at_the_override() {
     let stderr = String::from_utf8_lossy(&failed.stderr);
     assert!(
         stderr.contains(&format!("org.test:native:1.0::linux-x86_64-{like}"))
-            && stderr.contains("raeva sync -Dos.detected.classifier=linux-x86_64"),
+            && stderr.contains(
+                "raeva sync --platforms linux-x86_64 -Dos.detected.classifier=linux-x86_64"
+            ),
         "{stderr}"
     );
     assert_success(
@@ -4775,7 +4785,7 @@ fn a_hash_or_question_mark_in_a_file_url_is_refused() {
             fs::write(
                 home.join(".m2/settings.xml"),
                 format!(
-                    "<settings><mirrors><mirror><id>local</id><mirrorOf>central</mirrorOf>\
+                    "<settings><mirrors><mirror><id>here</id><mirrorOf>central</mirrorOf>\
                      <url>{url}</url></mirror></mirrors></settings>"
                 ),
             )
@@ -5040,7 +5050,7 @@ fn a_project_directory_in_a_user_property_is_recorded_relative() {
                   <version>1</version><scope>system</scope><systemPath>${vendor.dir}/a.jar\
                   </systemPath></dependency></dependencies></project>";
     let by_url = project_pom(
-        "<repositories><repository><id>local</id><url>${local.repo}</url></repository>\
+        "<repositories><repository><id>here</id><url>${local.repo}</url></repository>\
          </repositories><dependencies><dependency><groupId>org.test</groupId>\
          <artifactId>lib</artifactId><version>1.0</version></dependency></dependencies>",
     );
@@ -5727,7 +5737,8 @@ fn a_plain_sync_in_a_copy_resolves_what_frozen_refuses() {
 /// at another level above the project, or whose `.mvn/maven.config` reads
 /// otherwise, fails `--frozen` and a plain sync there resolves again, with
 /// the home that wrote the lock. A project whose values name no host
-/// directory keeps its lock on a fresh home without resolving.
+/// directory keeps its lock on a fresh home, which resolves it once to
+/// check it.
 #[test]
 fn the_markers_keep_a_change_in_the_layout_or_the_bytes() {
     let pom = "<project><modelVersion>4.0.0</modelVersion><groupId>org.test</groupId>\
@@ -5774,13 +5785,18 @@ fn the_markers_keep_a_change_in_the_layout_or_the_bytes() {
     }
     let plain = Project::synced();
     let fresh = tempfile::tempdir().unwrap();
-    let output = sync(&plain.root(), fresh.path(), &[]);
-    assert_success(&output, "a fresh home");
-    assert!(
-        !resolved(&output),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let written = fs::read(plain.root().join("raeva.lock")).unwrap();
+    for checks in [true, false] {
+        let output = sync(&plain.root(), fresh.path(), &[]);
+        assert_success(&output, "a fresh home");
+        assert_eq!(
+            resolved(&output),
+            checks,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read(plain.root().join("raeva.lock")).unwrap(), written);
+    }
 }
 
 /// Maven 3.10.0's `${project.rootDirectory}` is the nearest directory from

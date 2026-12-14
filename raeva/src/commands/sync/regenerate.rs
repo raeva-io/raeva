@@ -49,12 +49,21 @@ impl Unreadable {
             )
         })?;
         let platforms = recover_platforms(&text);
-        let head_text = head_text(path);
-        let head = (head_text.as_deref()).map(Lockfile::from_toml);
+        let head_text = git_blob(path, "HEAD:");
+        let staged = git_blob(path, ":2:").zip(git_blob(path, ":3:"));
+        // HEAD is used for the change list only. Keep the pins from the
+        // original text below, even for a schema we can compare.
+        let head = head_text
+            .as_deref()
+            .map(|text| Lockfile::parse_baseline(text, path).map(|(lock, _)| lock));
         // A lock at HEAD that is this text adds no pins of its own.
         let other_head = head_text.as_deref().filter(|head| *head != text);
         let pins = (!update)
-            .then(|| keep_pins(&text, other_head, refuse))
+            .then(|| {
+                let staged =
+                    (staged.as_ref()).map(|(ours, theirs)| (ours.as_str(), theirs.as_str()));
+                keep_pins(&text, staged, other_head, refuse)
+            })
             .transpose()?;
         let kept = if platforms.is_empty() {
             "it names no platform this raeva supports".to_string()
@@ -65,26 +74,68 @@ impl Unreadable {
             Some((_, names)) => format!("keeping the pins of {}", join_and(names.clone())),
             None => "keeping none of its pins, as --update asks".to_string(),
         };
+        let against_pins = match pins.is_some() {
+            true => ", so the changes listed are against the pins kept",
+            false => "",
+        };
         let compared = match &head {
             Some(Ok(_)) => "the changes listed are against raeva.lock at git HEAD".to_string(),
             Some(Err(LockError::UnsupportedSchema { found, expected })) if found < expected => {
                 format!(
                     "raeva.lock at git HEAD is from an older raeva (schema {found}) and cannot \
-                     be read to list the changes against; this sync writes raeva.lock anew"
+                     be read to list the changes against{against_pins}; this sync writes \
+                     raeva.lock anew"
                 )
             }
             Some(Err(error)) => format!(
-                "raeva.lock at git HEAD cannot be read to list the changes against: {}",
+                "raeva.lock at git HEAD cannot be read to list the changes against{against_pins}: {}",
                 crate::output::inline_text(error.to_string().lines().next().unwrap_or_default())
             ),
-            None => {
-                "git has no readable raeva.lock at HEAD to list the changes against".to_string()
-            }
+            None => format!(
+                "git has no readable raeva.lock at HEAD to list the changes against{against_pins}"
+            ),
         };
-        tracing::warn!(
-            sec_code = "LOCKFILE_REGENERATED",
-            "regenerating raeva.lock, which this raeva cannot use: {reason}; {kept}; {pinned}; {compared}"
-        );
+        let older = Lockfile::from_toml(&text)
+            .err()
+            .and_then(|error| error.older_schema());
+        match older {
+            Some((schema, writer)) => {
+                let mut keeping = Vec::new();
+                if !platforms.is_empty() {
+                    let list = super::platform_list(&platforms);
+                    keeping.push(format!("its platforms {list}"));
+                }
+                keeping.push(match &pins {
+                    Some((_, names)) if names == &["raeva.lock"] => {
+                        "the checksums it pins".to_string()
+                    }
+                    Some((_, names)) => format!("the checksums {} pin", join_and(names.clone())),
+                    None => "none of its checksums, as --update asks".to_string(),
+                });
+                let next = match &head {
+                    Some(Err(error)) if error.older_schema().is_some() => {
+                        ": read 'git diff raeva.lock' and commit it".to_string()
+                    }
+                    _ => format!("; {compared}"),
+                };
+                tracing::warn!(
+                    sec_code = "LOCKFILE_REGENERATED",
+                    "raeva.lock was written by {} (schema {schema}), and this sync writes it \
+                     again as schema {}, keeping {}{}{next}",
+                    writer.unwrap_or("an older raeva"),
+                    rv_lock::LOCKFILE_SCHEMA_VERSION,
+                    join_and(keeping),
+                    match platforms.is_empty() {
+                        true => "; it names no platform this raeva supports",
+                        false => "",
+                    },
+                );
+            }
+            None => tracing::warn!(
+                sec_code = "LOCKFILE_REGENERATED",
+                "regenerating raeva.lock, which this raeva cannot use: {reason}; {kept}; {pinned}; {compared}"
+            ),
+        }
         Ok(Self {
             platforms,
             head: head.and_then(std::result::Result::ok),
@@ -95,32 +146,60 @@ impl Unreadable {
 
 /// The pins of every version of `text` and of `head`, the lock at git
 /// `HEAD`, in one lock, with the name of each version. The text's must all
-/// read; `head`'s are kept when they do.
+/// read; `head`'s are kept when they do. `staged` is our and their version
+/// of a merge git has in progress, read in place of the sides of the text's
+/// conflicts when both read. Without them, a row of pins that a conflict
+/// cuts stops it, as its lines outside the conflict may be either branch's.
 fn keep_pins(
     text: &str,
+    staged: Option<(&str, &str)>,
     head: Option<&str>,
     refuse: impl FnOnce(String, String) -> CliError,
 ) -> Result<(Lockfile, Vec<String>)> {
     let name = |side: Option<rv_lock::conflict::Side>| {
         side.map_or("raeva.lock".to_string(), |side| side.to_string())
     };
-    let recovered = rv_lock::conflict::recover_pins(text).map_err(|lost| {
-        // Without conflict markers there is no side to take.
-        let next = match rv_lock::conflict::sides(text) {
-            Sides::Clean => "Run",
-            Sides::Conflicted { .. } | Sides::Malformed { .. } => {
-                "Resolve the conflict or take one side's lock ('git checkout --ours raeva.lock' \
-                 or '--theirs'), run"
-            }
-        };
-        refuse(
-            format!("a sync cannot keep its pins, since {lost}"),
+    // While git merges the file, its index holds both versions whole, which
+    // the markers' text can only approximate.
+    let staged = match rv_lock::conflict::sides(text) {
+        Sides::Conflicted { .. } => {
+            staged.and_then(|(ours, theirs)| rv_lock::conflict::recover_pins_of(ours, theirs).ok())
+        }
+        _ => None,
+    };
+    let cut = match staged {
+        Some(_) => Vec::new(),
+        None => rv_lock::conflict::cut_rows(text),
+    };
+    if !cut.is_empty() {
+        return Err(CliError::lockfile_mismatch_with(
             format!(
-                "{next} '{}' to lock the bytes the repositories serve now, or delete raeva.lock \
+                "the versions of raeva.lock cannot be told apart: a merge conflict cuts {}, \
+                 whose lines outside it may be either branch's, so a sync cannot read which \
+                 bytes each side pins there",
+                join_and(cut)
+            ),
+            format!(
+                "Take one side's lock ('git checkout --ours raeva.lock' or '--theirs') and run \
+                 '{}', or merge again with git, which holds both versions whole while the \
+                 conflict is open",
+                command_line("sync")
+            ),
+        ));
+    }
+    let recovered = staged.map_or_else(|| rv_lock::conflict::recover_pins(text), Ok);
+    let recovered = recovered.map_err(|lost| {
+        let hint = match rv_lock::conflict::sides(text) {
+            Sides::Clean => format!(
+                "Run '{}' to lock the bytes the repositories serve now, or delete raeva.lock \
                  to start again without its pins",
                 command_line("sync --update")
             ),
-        )
+            Sides::Conflicted { .. } | Sides::Malformed { .. } => {
+                crate::commands::util::conflict_hint()
+            }
+        };
+        refuse(format!("a sync cannot keep its pins, since {lost}"), hint)
     })?;
     let mut versions: Vec<(String, Lockfile)> = (recovered.into_iter())
         .map(|(side, lock)| (name(side), lock))
@@ -243,10 +322,23 @@ fn side_platforms(text: &str, platforms: &mut Vec<Platform>) {
     }
 }
 
-/// The text of the lock committed at `HEAD` of the git work tree holding
-/// `path`, when git is installed and it is UTF-8 within raeva.lock's size
-/// limit.
-fn head_text(path: &Path) -> Option<String> {
+/// Whether a plain sync keeps the pins of raeva.lock at `path`, which holds
+/// `text` it cannot read as a lock, as [`Unreadable::read`] reads them.
+pub(crate) fn keeps_pins(path: &Path, text: &str) -> bool {
+    let head_text = git_blob(path, "HEAD:");
+    let staged = git_blob(path, ":2:").zip(git_blob(path, ":3:"));
+    let staged = (staged.as_ref()).map(|(ours, theirs)| (ours.as_str(), theirs.as_str()));
+    let other_head = head_text.as_deref().filter(|head| *head != text);
+    keep_pins(text, staged, other_head, |reason, hint| {
+        CliError::LockfileUnreplaced { reason, hint }
+    })
+    .is_ok()
+}
+
+/// The text git holds for the file at `path` in `object`, a revision and a
+/// colon, such as `HEAD:`, or an index stage, such as `:2:`, when git is
+/// installed and it is UTF-8 within raeva.lock's size limit.
+fn git_blob(path: &Path, object: &str) -> Option<String> {
     let dir = path.parent()?;
     let name = path.file_name()?.to_str()?;
     // `cat-file blob` applies no textconv or filter and reads no index. A
@@ -255,7 +347,7 @@ fn head_text(path: &Path) -> Option<String> {
     let mut child = Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["cat-file", "blob", &format!("HEAD:./{name}")])
+        .args(["cat-file", "blob", &format!("{object}./{name}")])
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())

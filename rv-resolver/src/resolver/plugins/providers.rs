@@ -1,7 +1,6 @@
-//! What Surefire and Failsafe 3 resolve while they run: the test framework
-//! provider their `AbstractSurefireMojo` picks for the module's test class
-//! path, each piece resolved as `SurefireDependencyResolver` resolves it, a
-//! root-less request for one artifact at `runtime`.
+//! Test providers that Surefire and Failsafe 2.19–2.22 and 3.x
+//! resolve at execution time. Each module can select a different provider and
+//! plugin version, even within the same reactor.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,6 +16,33 @@ use crate::error::{ResolveError, Result};
 const SUREFIRE_GROUP: &str = "org.apache.maven.surefire";
 /// `junit.version` in Surefire 3.6.x's `surefire.junit.version.properties`.
 const SUREFIRE_36_JUNIT: &str = "5.14.4";
+
+/// How a plugin release discovers and loads its test providers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProviderModel {
+    Classic,
+    Platform222,
+    Platform3,
+    Unified36,
+}
+
+impl ProviderModel {
+    fn for_version(version: &str) -> Option<Self> {
+        let parsed = Version::parse(version).ok()?;
+        let since = |release| parsed >= Version::parse(release).expect("a version");
+        if since("3.6.0-M1") {
+            Some(Self::Unified36)
+        } else if since("3.0.0-M1") {
+            Some(Self::Platform3)
+        } else if !since("2.19") || since("2.23") {
+            None
+        } else if since("2.22") {
+            Some(Self::Platform222)
+        } else {
+            Some(Self::Classic)
+        }
+    }
+}
 
 impl Planner<'_> {
     /// The keys of the provider sets the plugin of `plugin_set`, Surefire
@@ -42,11 +68,9 @@ impl Planner<'_> {
         let Some(version) = plugin.version.as_deref() else {
             return Ok(Vec::new());
         };
-        if !Version::parse(version)
-            .is_ok_and(|parsed| parsed >= Version::parse("3.0.0-M1").expect("a version"))
-        {
+        let Some(model) = ProviderModel::for_version(version) else {
             return Ok(Vec::new());
-        }
+        };
         let Some(module) = self.test_classpaths.get(pom_path) else {
             return Ok(Vec::new());
         };
@@ -59,7 +83,7 @@ impl Planner<'_> {
         } else {
             self.plugin_realm(plugin_set).await?
         };
-        let pieces = provider_pieces(plugin, version, &classpath, &realm);
+        let pieces = provider_pieces(plugin, model, &classpath, &realm);
         // Refused only where the version Maven takes would change them.
         let mut choices = vec![classpath];
         let read = (unordered.iter()).filter(|(key, _)| PROVIDER_KEYS.contains(&key.as_str()));
@@ -74,7 +98,7 @@ impl Planner<'_> {
                 })
                 .collect();
             if (choices.iter())
-                .any(|choice| provider_pieces(plugin, version, choice, &realm) != pieces)
+                .any(|choice| provider_pieces(plugin, model, choice, &realm) != pieces)
             {
                 return Err(ResolveError::Plugin {
                     plugin: format!("plugin {}:{version}", plugin.key()),
@@ -113,12 +137,13 @@ impl Planner<'_> {
 
 /// The `groupId:artifactId` of each artifact of the test class path whose
 /// version or presence picks the providers.
-const PROVIDER_KEYS: [&str; 9] = [
+const PROVIDER_KEYS: [&str; 10] = [
     "junit:junit",
     "junit:junit-dep",
     "org.junit.jupiter:junit-jupiter-api",
     "org.junit.jupiter:junit-jupiter-engine",
     "org.junit.platform:junit-platform-commons",
+    "org.junit.platform:junit-platform-engine",
     "org.junit.platform:junit-platform-runner",
     "org.junit.support:testng-engine",
     "org.junit.vintage:junit-vintage-engine",
@@ -250,13 +275,13 @@ fn test_classpath(
     (classpath, unordered)
 }
 
-/// Each artifact the providers of `plugin` at `version` resolve, with
+/// Each artifact the providers of `plugin` resolve, with
 /// whether it comes from the plugin repositories rather than the project's:
 /// those of each execution that runs the tests, with its configuration,
 /// or of the plugin's configuration when none does.
 fn provider_pieces(
     plugin: &Plugin,
-    version: &str,
+    model: ProviderModel,
     classpath: &BTreeMap<String, String>,
     realm: &BTreeMap<String, String>,
 ) -> Vec<(Dependency, bool)> {
@@ -273,7 +298,7 @@ fn provider_pieces(
     }
     let mut pieces = Vec::new();
     for (index, configuration) in runs.into_iter().enumerate() {
-        for piece in run_pieces(plugin, version, classpath, realm, configuration) {
+        for piece in run_pieces(plugin, model, classpath, realm, configuration) {
             if index == 0 || !pieces.contains(&piece) {
                 pieces.push(piece);
             }
@@ -286,7 +311,7 @@ fn provider_pieces(
 /// resolves.
 fn run_pieces(
     plugin: &Plugin,
-    version: &str,
+    model: ProviderModel,
     classpath: &BTreeMap<String, String>,
     realm: &BTreeMap<String, String>,
     configuration: Option<&ConfigNode>,
@@ -295,11 +320,12 @@ fn run_pieces(
         debug_assert!(PROVIDER_KEYS.contains(&ga), "{ga} is no provider key");
         classpath.get(ga).map(String::as_str)
     };
+    let version = plugin.version.as_deref().expect("modeled plugin version");
     let provider = |artifact_id: &str| (piece(SUREFIRE_GROUP, artifact_id, version), true);
     // From 3.6 the JUnit Platform provider is Surefire's only one: it also
     // runs JUnit 4 and TestNG tests, through engines it adds.
-    let since_36 = Version::parse(version)
-        .is_ok_and(|parsed| parsed >= Version::parse("3.6.0-M1").expect("a version"));
+    let since_36 = model == ProviderModel::Unified36;
+    let two = matches!(model, ProviderModel::Classic | ProviderModel::Platform222);
     let within = |ga: &str, floor: &str, ceiling: Option<&str>| {
         let bound = |text| Version::parse(text).expect("a version");
         (get(ga).and_then(|found| Version::parse(found).ok())).is_some_and(|found| {
@@ -325,18 +351,16 @@ fn run_pieces(
         .map(|dependency| dependency.artifact_id.as_str())
         .collect();
     let declared_platform = declared.contains(&"surefire-junit-platform");
-    let known = |artifact_id: &str| {
-        !since_36
-            && matches!(
-                artifact_id,
-                "surefire-junit3" | "surefire-junit4" | "surefire-junit47" | "surefire-testng"
-            )
+    let known = |artifact_id: &str| match artifact_id {
+        "surefire-junit-platform" => model == ProviderModel::Platform222,
+        "surefire-junit3" | "surefire-junit4" | "surefire-junit47" | "surefire-testng" => !since_36,
+        _ => false,
     };
     let known_declared: Vec<_> = (declared.iter().copied())
         .filter(|id| known(id))
         .map(provider)
         .collect();
-    if !declared.is_empty() && !declared_platform {
+    if !declared.is_empty() && (two || !declared_platform) {
         let mut pieces = known_declared;
         if !declared.iter().all(|id| known(id)) {
             pieces
@@ -344,7 +368,19 @@ fn run_pieces(
         }
         return pieces;
     }
-    // Surefire's platform is the plugin realm's `junit-platform-engine`,
+    // Surefire 2.22 tries TestNG first and detects the platform by its
+    // engine. Its provider brings its own launcher. JUnit 3 and 4 use
+    // the same fallback below as in Surefire 3.
+    let testng = get("org.testng:testng").is_some();
+    if model == ProviderModel::Platform222 {
+        if testng {
+            return vec![provider("surefire-testng")];
+        }
+        if get("org.junit.platform:junit-platform-engine").is_some() {
+            return vec![provider("surefire-junit-platform")];
+        }
+    }
+    // Surefire 3's platform is the plugin realm's `junit-platform-engine`,
     // which only a plugin dependency brings, else the test class path's
     // `junit-platform-commons`. With the former it adds no engine.
     let in_realm = |ga: &str| realm.get(ga).map(String::as_str);
@@ -352,9 +388,8 @@ fn run_pieces(
     let platform = plugin_platform.or_else(|| get("org.junit.platform:junit-platform-commons"));
     // Surefire 3.6 runs JUnit 4 from 4.12 on.
     let junit4 = within("junit:junit", "4.12", None);
-    let testng = get("org.testng:testng").is_some();
     if declared_platform
-        || (platform.is_some() && get("org.junit.platform:junit-platform-runner").is_none())
+        || (!two && platform.is_some() && get("org.junit.platform:junit-platform-runner").is_none())
         || (since_36 && (junit4 || testng))
     {
         let mut pieces = vec![provider("surefire-junit-platform")];
@@ -499,8 +534,8 @@ mod tests {
                 .map(|(ga, version)| (ga.to_string(), version.to_string()))
                 .collect()
         };
-        let version = plugin.version.as_deref().expect("a version");
-        provider_pieces(plugin, version, &map(classpath), &map(realm))
+        let model = ProviderModel::for_version(plugin.version.as_deref().unwrap()).unwrap();
+        provider_pieces(plugin, model, &map(classpath), &map(realm))
             .into_iter()
             .map(|(dependency, plugin_repos)| {
                 format!(
@@ -658,6 +693,71 @@ mod tests {
             let (classpath, unordered) = test_classpath(&twice, &declared, &types);
             assert!(unordered.is_empty(), "{first}");
             assert_eq!(classpath[api], "5.10.0", "{first}");
+        }
+    }
+
+    #[test]
+    fn surefire_222_uses_the_platform_engine_and_never_adds_a_launcher() {
+        let plugin = Plugin::new(
+            "org.apache.maven.plugins",
+            "maven-surefire-plugin",
+            Some("2.22.2"),
+        );
+        let engine = ("org.junit.platform:junit-platform-engine", "1.10.0");
+        let commons = ("org.junit.platform:junit-platform-commons", "1.10.0");
+        let junit = ("junit:junit", "4.13.2");
+        assert_eq!(
+            summary(&plugin, &[junit, commons]),
+            ["surefire-junit4:2.22.2 plugin"]
+        );
+        assert_eq!(
+            summary(&plugin, &[junit, commons, engine]),
+            ["surefire-junit-platform:2.22.2 plugin"]
+        );
+        assert_eq!(
+            summary(&plugin, &[("org.testng:testng", "6.11"), engine, commons]),
+            ["surefire-testng:2.22.2 plugin"]
+        );
+    }
+
+    #[test]
+    fn models_only_known_provider_generations() {
+        for version in ["2.18.1", "2.23", "3.0.0-alpha-1"] {
+            assert_eq!(ProviderModel::for_version(version), None);
+        }
+        assert_eq!(
+            ProviderModel::for_version("2.19"),
+            Some(ProviderModel::Classic)
+        );
+        assert_eq!(
+            ProviderModel::for_version("2.22.0"),
+            Some(ProviderModel::Platform222)
+        );
+    }
+
+    #[test]
+    fn surefire_before_222_uses_junit4_even_with_platform_artifacts_present() {
+        for artifact_id in ["maven-surefire-plugin", "maven-failsafe-plugin"] {
+            for version in ["2.19.1", "2.20", "2.20.1", "2.21.0"] {
+                let plugin = Plugin::new("org.apache.maven.plugins", artifact_id, Some(version));
+                let platform = [
+                    ("org.junit.platform:junit-platform-commons", "1.10.0"),
+                    ("org.junit.platform:junit-platform-engine", "1.10.0"),
+                    ("junit:junit", "4.13.2"),
+                ];
+                assert_eq!(
+                    summary(&plugin, &platform),
+                    [format!("surefire-junit4:{version} plugin")]
+                );
+                assert_eq!(
+                    summary(&plugin, &[("junit:junit", "4.13.2")]),
+                    [format!("surefire-junit4:{version} plugin")]
+                );
+                assert_eq!(
+                    summary(&plugin, &[("org.testng:testng", "6.11")]),
+                    [format!("surefire-testng:{version} plugin")]
+                );
+            }
         }
     }
 

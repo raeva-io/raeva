@@ -1,10 +1,11 @@
 //! The graphs of `test-fixtures/maven-modes/cases.txt`, solved in each
-//! mode and compared with what Maven 3.9.12, 3.10.0 and 3.10.1 resolved for
-//! them; `differential.py` there checks the expected lines against real
-//! Maven.
+//! mode and compared with what Maven 3.9.12, 3.10.0, 3.10.1 and 3.10.3
+//! resolved for them; `differential.py` there checks the expected lines
+//! against real Maven.
 
 use super::*;
 
+#[derive(Default)]
 struct ModeCase {
     name: String,
     projects: Vec<String>,
@@ -19,9 +20,12 @@ struct ModeCase {
     /// What Maven 3.10 resolves with `-Daether.dependencyCollector.impl=df`
     /// where that is not the 3.9 result.
     df_310: Option<String>,
-    /// What Maven 3.10.1 and later resolve where that is not the 3.10.0
-    /// result.
+    df_3103: Option<String>,
+    /// What Maven 3.10.1 through 3.10.2 resolve where that is not the
+    /// 3.10.0 result.
     maven_3101: Option<String>,
+    /// What Maven 3.10.3 resolves where Resolver 2.0.27 differs from 3.10.2.
+    maven_3103: Option<String>,
 }
 
 fn cases() -> Vec<ModeCase> {
@@ -35,14 +39,7 @@ fn cases() -> Vec<ModeCase> {
         if let Some(name) = raw.strip_prefix("## ") {
             cases.push(ModeCase {
                 name: name.trim().to_string(),
-                projects: Vec::new(),
-                root: String::new(),
-                manage: String::new(),
-                expect: Vec::new(),
-                raeva_39: None,
-                bf_39: None,
-                df_310: None,
-                maven_3101: None,
+                ..ModeCase::default()
             });
             continue;
         }
@@ -61,8 +58,12 @@ fn cases() -> Vec<ModeCase> {
             case.bf_39 = Some(bf_39.trim().to_string());
         } else if let Some(df_310) = line.strip_prefix("expect 3.10-df:") {
             case.df_310 = Some(df_310.trim().to_string());
+        } else if let Some(df_3103) = line.strip_prefix("expect 3.10.3-df:") {
+            case.df_3103 = Some(df_3103.trim().to_string());
         } else if let Some(maven_3101) = line.strip_prefix("expect 3.10.1:") {
             case.maven_3101 = Some(maven_3101.trim().to_string());
+        } else if let Some(maven_3103) = line.strip_prefix("expect 3.10.3:") {
+            case.maven_3103 = Some(maven_3103.trim().to_string());
         } else if let Some(expect) = line.strip_prefix("expect ") {
             let (mode, value) = expect.split_once(':').unwrap();
             let mode = MavenMode::parse(mode.trim()).unwrap();
@@ -110,15 +111,22 @@ async fn each_mode_resolves_as_its_maven_line() {
             assert_ne!(raeva_39, maven_39, "{}", case.name);
         }
         let df_310 = case.df_310.as_ref().unwrap_or(maven_39);
+        let df_3103 = case.df_3103.as_ref().unwrap_or(df_310);
         let maven_3101 = (case.maven_3101.as_ref()).unwrap_or(&maven_310.expect("a 3.10 result").1);
-        let runs = (case.expect.iter())
-            .map(|(mode, expected)| (*mode, *mode == MavenMode::Maven310, false, expected))
+        let maven_3103 = case.maven_3103.as_ref().unwrap_or(maven_3101);
+        use BfExpansion::{First, Ranges, Versions};
+        let runs = case
+            .expect
+            .iter()
+            .map(|(mode, expected)| (*mode, *mode == MavenMode::Maven310, First, expected))
             .chain([
-                (MavenMode::Maven39, true, false, bf_39),
-                (MavenMode::Maven310, false, false, df_310),
-                (MavenMode::Maven310, true, true, maven_3101),
+                (MavenMode::Maven39, true, First, bf_39),
+                (MavenMode::Maven310, false, First, df_310),
+                (MavenMode::Maven310, false, Versions, df_3103),
+                (MavenMode::Maven310, true, Ranges, maven_3101),
+                (MavenMode::Maven310, true, Versions, maven_3103),
             ]);
-        for (mode, breadth_first, expands_ranges, expected) in runs {
+        for (mode, breadth_first, expansion, expected) in runs {
             let overflows = expected == "ERR java.lang.StackOverflowError";
             let expected = match &case.raeva_39 {
                 Some(raeva_39) if mode == MavenMode::Maven39 && (!breadth_first || overflows) => {
@@ -136,7 +144,7 @@ async fn each_mode_resolves_as_its_maven_line() {
             let projects: Vec<&str> = case.projects.iter().map(String::as_str).collect();
             let backend = MockBackend {
                 mode,
-                expands_ranges,
+                expansion,
                 ..backend(&projects)
             };
             let solved = Solver::new(&backend)
@@ -154,10 +162,12 @@ async fn each_mode_resolves_as_its_maven_line() {
                 None => actual == *expected,
             };
             if !matches {
-                let bf = match (mode, breadth_first, expands_ranges) {
+                let bf = match (mode, breadth_first, expansion) {
                     (MavenMode::Maven39, true, _) => " bf",
+                    (MavenMode::Maven310, false, Versions) => " df from 3.10.3",
                     (MavenMode::Maven310, false, _) => " df",
-                    (_, _, true) => " from 3.10.1",
+                    (_, _, Versions) => " from 3.10.3",
+                    (_, _, Ranges) => " from 3.10.1",
                     _ => "",
                 };
                 failures.push(format!(

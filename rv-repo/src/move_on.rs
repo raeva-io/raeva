@@ -164,6 +164,7 @@ mod tests {
                 RepoError::RedirectRejected {
                     kind: RedirectRejectionKind::InsecureOrigin,
                     details: "hop".into(),
+                    target: None,
                 },
                 None,
             ),

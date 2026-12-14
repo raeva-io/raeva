@@ -97,6 +97,27 @@ fn same_key(a: &str, b: &str) -> bool {
     }
 }
 
+/// Whether `goal`, as `[plugins] goals` writes it, may run `plugin`: one
+/// that names its group and artifact, or a prefix the plugin may answer to.
+/// Its descriptor gives that prefix, unread here, so an artifactId of
+/// neither of Maven's conventions, or written with `${...}`, may answer to
+/// any.
+fn goal_runs(goal: &str, plugin: &Plugin) -> bool {
+    let parts: Vec<&str> = goal.split(':').collect();
+    match parts[..] {
+        [group, artifact, _, ..] => same_key(&format!("{group}:{artifact}"), &plugin.key()),
+        [prefix, _] => {
+            let artifact = plugin.artifact_id.as_str();
+            let conventional = (artifact.strip_prefix("maven-"))
+                .and_then(|rest| rest.strip_suffix("-plugin"))
+                .or_else(|| artifact.strip_suffix("-maven-plugin"));
+            artifact.contains("${") || conventional.is_none_or(|own| own == prefix)
+        }
+        // A phase.
+        _ => false,
+    }
+}
+
 impl ResolutionKeys {
     fn new(role: LineageRole) -> Self {
         Self {
@@ -437,6 +458,12 @@ impl ResolutionKeys {
         let super_pom =
             crate::plugin::lifecycle::super_pom_plugin_management(ctx.environment.maven_release());
         self.versioned.extend(super_pom.iter().map(Plugin::key));
+        // A goal runs the plugin it names, wherever the POMs declare or
+        // manage it, as their profiles' too.
+        let goal_plugins = (chain.iter().flat_map(sections))
+            .flat_map(|sections| sections.plugins.iter().chain(&sections.plugin_management))
+            .filter(|plugin| (ctx.goals.iter()).any(|goal| goal_runs(goal, plugin)));
+        known.extend(goal_plugins.map(Plugin::key));
         for pom in chain {
             let own = pom.plugins.as_deref();
             known.extend((own.into_iter()).flat_map(|own| own.plugins.iter().map(Plugin::key)));
@@ -2026,6 +2053,54 @@ mod tests {
             ..ActivationContext::default()
         };
         assert_eq!(relevant(&disabled), [true, true, false, false]);
+    }
+
+    /// With the plugins locked, a profile that manages a plugin at another
+    /// version is an input where a `[plugins] goals` goal runs that plugin,
+    /// by its key or by a prefix it may answer to, though no POM binds it.
+    #[test]
+    fn managing_a_plugin_a_goal_runs_is_a_plugin_build_input() {
+        let mut pom = Pom::parse_with_plugins(
+            "<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version>\
+             <build><pluginManagement><plugins><plugin><groupId>t</groupId>\
+             <artifactId>echo-maven-plugin</artifactId><version>1</version></plugin>\
+             </plugins></pluginManagement></build><profiles><profile><id>v2</id>\
+             <activation><file><exists>use-v2</exists></file></activation><build>\
+             <pluginManagement><plugins><plugin><groupId>t</groupId>\
+             <artifactId>echo-maven-plugin</artifactId><version>2</version></plugin>\
+             </plugins></pluginManagement></build></profile></profiles></project>",
+        )
+        .unwrap();
+        pom.load_plugins().unwrap();
+        let relevant = |goals: &[&str]| {
+            let ctx = ActivationContext {
+                goals: goals.iter().map(|goal| goal.to_string()).collect(),
+                ..ActivationContext::default()
+            };
+            let keys = super::ResolutionKeys::of_lineage(
+                std::slice::from_ref(&pom),
+                &ctx,
+                super::LineageRole::Project,
+                PluginModel::All,
+            );
+            keys.is_relevant(&pom.profiles[0])
+        };
+        for goals in [
+            &["echo:run"][..],
+            &["t:echo-maven-plugin:run"],
+            &["t:echo-maven-plugin:1:run"],
+            &["validate", "echo:run"],
+        ] {
+            assert!(relevant(goals), "{goals:?}");
+        }
+        for goals in [
+            &[][..],
+            &["validate"],
+            &["other:run"],
+            &["t:other-maven-plugin:run"],
+        ] {
+            assert!(!relevant(goals), "{goals:?}");
+        }
     }
 
     /// A profile that manages a plugin without a version changes nothing

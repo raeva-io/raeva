@@ -21,6 +21,9 @@ Options:
       --record
           Also record the build --build names: run it once, online, in a clean copy of the project, and pin what its plugins download while they run, writing [plugins] record into raeva.toml (e.g., --build package --record)
 
+      --no-build
+          Update the lock without launching Maven. Refuse projects that set [plugins] record
+
   -h, --help
           Print help (see a summary with '-h')
 

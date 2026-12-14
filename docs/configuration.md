@@ -236,7 +236,7 @@ allow_env_substitution = ["BUILD_NUMBER"]
 transitive_repository_allowlist = ["https://repo.example/"]
 allow_transitive_repositories = false
 
-[cloud] # only raeva lock push reads it
+[cloud] # raeva cloud and raeva lock push read it
 url = "https://cloud.example"
 org = "acme"
 
@@ -244,7 +244,7 @@ org = "acme"
 lock = true
 goals = ["spotless:check"]
 record = ["clean", "package"]
-mvn = "./mvnw"
+mvn = "./mvnw" # the file must exist; left out, ./mvnw if there is one, else mvn on PATH
 ```
 
 Search order is the project `raeva.toml`, then the user `config.toml`, then
@@ -270,8 +270,10 @@ in `[lock]`, and each `[network]` key (`timeout`, `retries`, `concurrency`,
 An `[[auth]]` entry without an `id` lists in `urls` the URLs it may be
 sent to ([Authentication](authentication.md#precedence)).
 `[cloud]` names the raeva Cloud API (`url`) and org (`org`) that `raeva
-lock push` sends to, each key from the project file, else the user file; `--url` and `--org`,
-then `RAEVA_CLOUD_URL` and `RAEVA_CLOUD_ORG`, come first. It holds no
+cloud` reads from and `raeva lock push` sends to, each key from the project file, else the user file; `--url` and `--org`,
+then `RAEVA_CLOUD_URL` and `RAEVA_CLOUD_ORG`, come first. The project's
+`url` is used only where the user file's names the same origin, as the
+token goes only where the user names raeva Cloud. It holds no
 token, and resolution and the configuration hash do not read it. An org
 invited to raeva Cloud gets its URL and org id by hand with its account
 ([CI](ci.md#send-the-inventory-to-raeva-cloud)).
@@ -358,6 +360,12 @@ Model building and collection follow the release too:
   reads a property of that name, no longer `${project.rootDirectory}`.
 - From 3.10.2 a parent's `<inherited>false</inherited>` plugin reaches a
   child only through an execution marked inherited.
+- From 3.10.3 the breadth-first collector follows each distinct version
+  of a dependency. This can restore transitive dependencies when a later
+  version wins. It also resolves incoming conflicts before breaking a
+  cycle. A project importing a BOM from the same reactor can activate
+  profiles in that BOM with the project's command-line properties. This
+  also applies to nested reactor imports until an external BOM intervenes.
 
 Where a release builds models or graphs otherwise than 3.9.12 or 3.10.0,
 in the changes above, that is part of the lock's configuration hash: `raeva
@@ -433,16 +441,25 @@ The 3.10 mode also reads what Maven 3.10 adds:
 - A project whose effective model has a repository, plugin repository or
   `<distributionManagement>` repository with the id `local`, or with one
   of `\/:"<>|?*` in its id, fails with exit 3 in Maven's words, as Maven
-  3.10 refuses it. The 3.9 mode warns in the same words (`POM_PROBLEM`) and
-  locks, as Maven 3.9 builds it. `local` names the local repository's own
-  `maven-metadata-local.xml`. Maven only warns of such an id in
-  `settings.xml`, and raeva does not refuse it there.
+  3.10 refuses it. The 3.9 mode, where Maven 3.9 warns and builds, refuses
+  it too for a repository or plugin repository, and warns in Maven's words
+  (`POM_PROBLEM`) of a `<distributionManagement>` one. `local` names the
+  local repository's own `maven-metadata-local.xml`, which Maven reads for
+  every repository, and the other characters no file name can carry
+  everywhere, so no export could keep that repository's version lists
+  apart. For the same reason a sync refuses such an id on a mirror or a
+  profile's repository in `settings.xml`, where Maven only warns, and on
+  a repository or mirror of `raeva.toml` or `config.toml`.
 
 In either line, `maven.versionRangeResolutionNature` is refused the same
 way unless it is `release_or_snapshot`, Maven's default, and
 `aether.dependencyCollector.impl` is read from `-D`, `.mvn/maven.config`
 and `.mvn/jvm.config`; a `settings.xml` profile that sets another collector
 than the line's default, and that none of those override, is refused.
+With the breadth-first collector (the 3.10 default or an explicit
+`impl=bf`), remove any `aether.dependencyCollector.bf.skipper` override
+before syncing. Raeva follows the selected release's default. Overriding
+it can change which dependencies Maven includes.
 
 In either line, a dependency keeps a scope Maven's resolver does not know,
 such as `compile-only`, `RUNTIME`, `optional`, `foo:bar`, or `import` outside
@@ -518,9 +535,14 @@ raeva runs in, as `mvn` takes it from its own. That file brings its
 mirrors, proxies and credentials, so review a cloned project's before a
 sync. A plain `http://` request through one of its proxies, or those of a
 settings file a `-Duser.home` in `.mvn/` reaches, carries no credential
-of your `config.toml` ([Authentication](authentication.md#precedence)). `export-m2` does not write to its `<localRepository>`. Raeva reads
+of your `config.toml`, except in three narrow cases
+([Authentication](authentication.md#precedence)). `export-m2` does not write to its `<localRepository>`. Raeva reads
 no global settings file, so `-gs`
-there fails the load (exit 3). It ignores the reactor selection there,
+there fails the load (exit 3). Maven reads its home's
+`conf/settings.xml` as one: where it sets more than the stock file does,
+such as a mirror, a server or an active profile, `raeva sync --build` and
+`raeva mvn` warn (`GLOBAL_SETTINGS_UNREAD`), naming the file and what it
+sets, and a failed `raeva mvn` names it again. It ignores the reactor selection there,
 `-pl`, `-am`, `-amd`, `-rf` and `-N`, with a `SETTING_IGNORED` warning,
 and locks the whole reactor, so a module the build skips can still fail
 the sync. With `[plugins] record` set, a `raeva sync` that is neither
@@ -673,9 +695,21 @@ profile activation; dependency and imported BOM POMs do not see them.
 
 A `[[repositories]]` entry has `url` and optionally `id`, `releases`,
 `snapshots`, `releases-update-policy`, `snapshots-update-policy`,
-`releases-checksum-policy`, and `snapshots-checksum-policy`. Both update
+`releases-checksum-policy`, and `snapshots-checksum-policy`. `releases`
+defaults to `true` and `snapshots` to `false`, unlike a POM or
+`settings.xml` `<repository>`, where both default to true: an entry for a
+repository that serves SNAPSHOTs needs `snapshots = true`, or `raeva sync`
+finds no snapshot-enabled repository for them (exit 3). Both update
 policies default to `daily`, as in Maven, and so does an `<updatePolicy>`
 a POM or `settings.xml` `<repository>` leaves out.
+
+A jar is asked of the declared repositories in order, as Maven asks it.
+A project that declares a repository of its own has it before Maven
+Central, so a cold run asks that repository for every jar first and waits
+for each miss there. On spring-petclinic with Google's Maven repository
+declared before Central, that made about 10% more requests on a first
+sync and 20% more on a cold `raeva sync --frozen` than asking first the
+repository the jar's POM came from. A warm run asks for nothing it holds.
 
 - A `raeva.toml` or `config.toml` repository or mirror URL must be an
   `http`, `https` or `file` URL (exit 3). A `settings.xml` repository of a
@@ -698,15 +732,19 @@ a POM or `settings.xml` `<repository>` leaves out.
   fails the same way, as Maven reads the `\` as part of a file name. A dependency's POM's is ignored with a
   `REPO_URL_BACKSLASH` warning, as its requests fail in Maven.
 - Some URLs that are no absolute `file:` URL name a directory, in a
-  `settings.xml` or a POM repository alike. A relative `file:` URL, such as
-  `file:repo`, reads as that directory under the project, where `mvn`
-  runs. In the Maven 3.10 mode a `symlink+file:` or `hardlink+file:` URL
+  `settings.xml`, a POM or a `raeva.toml` repository alike. A relative
+  `file:` URL, such as `file:repo` or `file:../repo`, reads as that
+  directory under the project, where `mvn` runs. The user `config.toml`
+  belongs to no project and refuses one (exit 3), naming it. In the Maven 3.10 mode a `symlink+file:` or `hardlink+file:` URL
   reads as the `file:` URL after the prefix, a URL without a scheme as a
   path, and one whose scheme is a single uppercase letter, such as
   `C:/srv/repo` or `C:repo`, as the path after the letter, `/srv/repo` or
   `repo`, on the project's drive on Windows, as Maven 3.10's file transport
-  reads them. `raeva.lock` records the `file:` URL, a project-relative one
-  for a directory in the project, and mirror patterns such as `external:*`
+  reads them. `raeva.lock` records the `file:` URL, or for a directory in
+  or beside the project its path from the directory of `raeva.lock`, such
+  as `./repo/` or `../shared/`
+  ([Repositories in or beside the project](offline-builds.md#repositories-in-or-beside-the-project)),
+  and mirror patterns such as `external:*`
   and repository filters still read the URL as written. `bundle:` URLs
   stay skipped, as Maven cannot read them either.
 - A settings.xml or POM repository whose URL does not parse, such as a
@@ -1065,7 +1103,8 @@ Java networking properties and a global settings file are not read.
 - Proxy credentials go only to the proxy, in `Proxy-Authorization`.
 - A proxy of a settings file the checkout selects, with `-s` or a
   `-Duser.home` in `.mvn/`, gets a plain `http://` request without the
-  credential of your `config.toml`, with `ID_CREDENTIAL_WITHHELD`.
+  credential of your `config.toml`, with `ID_CREDENTIAL_WITHHELD`, except
+  in three narrow cases ([Authentication](authentication.md#precedence)).
   `raeva sync`, `raeva vuln`, and `raeva doctor` use these proxies.
 
 When neither `config.toml` nor `settings.xml` names a proxy, `raeva` reads
@@ -1244,6 +1283,9 @@ merge here ([Check a pull request](ci.md#check-a-pull-request)).
   a fragment, with a trailing `/` added where it has none, or a
   project-relative origin such as `./repo/` or `../shared/m2/`, ending in
   `/`, with each directory name percent-encoded as `raeva.lock` writes it.
+  A `file:` repository in or beside the project is allowed by that relative
+  spelling only, not by the URL the POM declares it with
+  ([Repositories in or beside the project](offline-builds.md#repositories-in-or-beside-the-project)).
   A repository id is not accepted, since a lock can give any URL any id.
   Either of Maven Central's two names allows both, as the check compares
   them as one origin.
@@ -1266,9 +1308,9 @@ merge here ([Check a pull request](ci.md#check-a-pull-request)).
 | `RAEVA_LOW_SPEED_LIMIT` | Minimum bytes per second (default 1024; 0 disables). |
 | `RAEVA_LOW_SPEED_TIME` | Seconds below the limit before a retry (default 30; must be positive). |
 | `RAEVA_MAX_ARTIFACT_SIZE` | Maximum bytes of one artifact (default 16 GiB). |
-| `RAEVA_WORKSPACE_STALL_TIMEOUT_SECS` | Seconds without progress before a sync stops (default 900; 0 disables). |
-| `RAEVA_EXPORT_M2_MAX_SUPPORT_POMS` | Maximum parent and BOM POMs `raeva export-m2` writes (default 10000). |
-| `RAEVA_CLOUD_URL`, `RAEVA_CLOUD_ORG`, `RAEVA_CLOUD_TOKEN` | The raeva Cloud API, org and API token `raeva lock push` uses ([CI](ci.md#send-the-inventory-to-raeva-cloud)). The token is read only from here and never printed. |
+| `RAEVA_WORKSPACE_STALL_TIMEOUT_SECS` | Seconds without progress before a sync stops (default 900; 0 disables). Each chunk of a download is progress, so a long, slow download does not stop it. |
+| `RAEVA_EXPORT_M2_MAX_SUPPORT_POMS` | Maximum support POMs `raeva export-m2` writes (default 10000). |
+| `RAEVA_CLOUD_URL`, `RAEVA_CLOUD_ORG`, `RAEVA_CLOUD_TOKEN` | The raeva Cloud API, org and API token `raeva cloud` reads and `raeva lock push` uses ([CI](ci.md#send-the-inventory-to-raeva-cloud)). The token is read only from here and never printed. |
 | `RAEVA_OSV_BASE_URL` | OSV API base URL for `raeva vuln` (default `https://api.osv.dev/v1`). |
 | `HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY`, `http_proxy`, `NO_PROXY`, `no_proxy` | Proxies, when `config.toml` and `settings.xml` name none ([Proxies](#proxies)). |
 | `SSL_CERT_FILE`, `SSL_CERT_DIR` | PEM roots to trust instead of the OS store, when either is set, even if empty. |
@@ -1442,7 +1484,12 @@ own `java.version` property overrides it only for `${java.version}` in that
 model.
 
 `[lock] jdks = ["17", "21"]` resolves and locks each platform once per listed
-JDK version. Each entry sets `java.version` for that section (including
+JDK version. When only this list changes, by adding, removing or reordering
+entries, a plain `raeva sync` resolves only the JDKs added and keeps what the
+sections of the JDKs that stay chose, as a `--platforms` sync keeps the
+platforms it does not name; the sections of the JDKs removed leave the lock.
+A list that changes with any other input, or a change from no list to one
+or from one to none, resolves every section again. Each entry sets `java.version` for that section (including
 `settings.xml` profile activation), and JDK version reads are not recorded in
 `ambient_inputs`. Each host the entry covers reports its own full
 `java.version`, so a test that every one of them answers alike holds, such
@@ -1759,7 +1806,23 @@ the hex after `= ` in a `SHA256(file)= <hex>` line, and one whose word is
 no checksum, such as an HTML error page, counts as missing. So does a
 `.sha256` the repository answers with an error, such as a 429 or a 5xx:
 Maven never reads one, so the `.sha1` and `.md5` decide, and a long
-`Retry-After` on it holds back only other `.sha256` requests.
+`Retry-After` on it holds back only other `.sha256` requests. A `.sha256`
+request that gets no answer, or no more of its body, within `timeout` is
+not retried, and for the rest of the run that repository is asked for no
+`.sha256` file before the `.sha1`, with one `SHA256_UNANSWERED` warning
+naming the repository. A matching `.sha1` accepts the file without asking
+for its `.sha256`, so a `.sha256` that would refuse the file at any other
+repository, such as one a proxy answers with 407, does not refuse it
+there. A file there whose `.sha1` does not match it, or has no digest,
+still has its `.sha256` asked for, with retries, and is accepted or
+refused as at any other repository. If that `.sha256` gets no answer
+either, a `.sha1` that does not match refuses the file, and the error says
+the `.sha256` went unanswered. A file with no `.sha1` digest then falls to
+its `.md5`, as anywhere else, so a repository that publishes `.md5` files
+and no `.sha1` waits out the `.sha256` of each file, with retries. So the
+timeout can decide which checksum file a download is checked against,
+never whether bytes that fail that check are accepted, and `raeva.lock`
+is the same either way: it pins the SHA-256 raeva computes of the bytes.
 
 A file whose `.sha256` does not match while the `.sha1`, else the `.md5`,
 of the same repository does is used under any policy, with a

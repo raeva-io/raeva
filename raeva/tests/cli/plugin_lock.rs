@@ -234,6 +234,188 @@ fn an_overridden_settings_property_leaves_the_plugin_tables_current() {
     assert_success(&raeva(&["sync", "--frozen"]), "frozen sync");
 }
 
+/// After a plain sync exits 0, `sync --frozen` with the same options exits
+/// 0. A profile that manages, at another version, the plugin a
+/// `[plugins] goals` goal runs and no POM binds is an input of the plugin
+/// tables, whatever turns it on: a file, a variable, a `.mvn/maven.config`
+/// `-D` or the settings' active profiles. A plain sync after it turns on
+/// locks that version, and the check passes; one that changed nothing
+/// keeps the version.
+#[test]
+fn a_profile_managing_a_goals_plugin_is_an_input_whatever_activates_it() {
+    let server = repository();
+    let url = format!("http://{}/", server.addr());
+    for (kind, activation) in [
+        (
+            "file",
+            "<activation><file><exists>use-v2</exists></file></activation>",
+        ),
+        (
+            "env",
+            "<activation><property><name>env.RAEVA_USE_V2</name></property></activation>",
+        ),
+        (
+            "define",
+            "<activation><property><name>use.v2</name></property></activation>",
+        ),
+        ("settings", ""),
+    ] {
+        let (project, home) = plugin_project(&url);
+        fs::write(
+            project.path().join("pom.xml"),
+            pom(
+                "app",
+                &format!(
+                    "<packaging>pom</packaging><build><pluginManagement><plugins><plugin>\
+                     <groupId>t.x</groupId><artifactId>demo-maven-plugin</artifactId>\
+                     <version>1</version></plugin></plugins></pluginManagement></build>\
+                     <profiles><profile><id>v2</id>{activation}<build><pluginManagement>\
+                     <plugins><plugin><groupId>t.x</groupId>\
+                     <artifactId>demo-maven-plugin</artifactId><version>2</version></plugin>\
+                     </plugins></pluginManagement></build></profile></profiles>"
+                ),
+            ),
+        )
+        .unwrap();
+        fs::write(
+            project.path().join("raeva.toml"),
+            "[plugins]\nlock = true\ngoals = ['t.x:demo-maven-plugin:run']\n",
+        )
+        .unwrap();
+        fs::write(
+            home.path().join("config.toml"),
+            "[security]\nallow_env_substitution = ['RAEVA_USE_V2']\n",
+        )
+        .unwrap();
+        let on = Arc::new(AtomicBool::new(false));
+        let raeva = |args: &[&str]| {
+            let mut command = raeva_command(project.path(), home.path());
+            if on.load(Ordering::SeqCst) && kind == "env" {
+                command.env("RAEVA_USE_V2", "1");
+            }
+            command.args(args).output().expect("run raeva")
+        };
+        let locked = |version: &str| {
+            let lock = fs::read_to_string(project.path().join("raeva.lock")).unwrap();
+            assert!(
+                lock.contains(&format!("t.x:demo-maven-plugin:{version}")),
+                "{kind}: {lock}"
+            );
+        };
+        assert_success(&raeva(&["sync"]), kind);
+        locked("1");
+        assert_success(&raeva(&["sync"]), kind);
+        assert_success(&raeva(&["sync", "--frozen"]), kind);
+        locked("1");
+        match kind {
+            "file" => fs::write(project.path().join("use-v2"), "").unwrap(),
+            "define" => fs::write(
+                project.path().join(".mvn/maven.config"),
+                "-Dext.version=2\n-Duse.v2\n",
+            )
+            .unwrap(),
+            "settings" => {
+                let settings = home.path().join(".m2/settings.xml");
+                let text = fs::read_to_string(&settings).unwrap().replace(
+                    "</settings>",
+                    "<activeProfiles><activeProfile>v2</activeProfile></activeProfiles>\
+                     </settings>",
+                );
+                fs::write(&settings, text).unwrap();
+            }
+            _ => {}
+        }
+        on.store(true, Ordering::SeqCst);
+        assert_success(&raeva(&["sync"]), kind);
+        locked("2");
+        assert_success(&raeva(&["sync", "--frozen"]), kind);
+    }
+}
+
+#[test]
+fn a_plugin_mismatch_cannot_hide_new_project_drift_or_vice_versa() {
+    let server = repository();
+    let (project, home) = plugin_project(&format!("http://{}/", server.addr()));
+    let root = project.path();
+    fs::write(root.join("raeva.toml"), "[plugins]\nlock = true\n").unwrap();
+    let pom = root.join("pom.xml");
+    let original = fs::read_to_string(&pom).unwrap();
+    let dependency = |version: &str| {
+        format!(
+            "<dependencies><dependency><groupId>t</groupId>\
+                 <artifactId>helper</artifactId><version>{version}</version>\
+                 </dependency></dependencies>"
+        )
+    };
+    let sync = |app, plugin| {
+        let contents = original
+            .replace("<build>", &format!("{}<build>", dependency(app)))
+            .replace("</plugin>", &format!("{}</plugin>", dependency(plugin)));
+        fs::write(&pom, contents).unwrap();
+        assert_success(&run_raeva(root, home.path(), &["sync"]), "sync");
+    };
+    let check = || {
+        run_raeva(
+            root,
+            home.path(),
+            &[
+                "lock",
+                "check-versions",
+                "--base",
+                "main.lock",
+                "t:helper:3",
+            ],
+        )
+    };
+    for (app, plugin) in [("3", "1"), ("1", "3")] {
+        sync(app, plugin);
+        fs::copy(root.join("raeva.lock"), root.join("main.lock")).unwrap();
+        assert_success(&check(), "existing mismatch");
+        sync("1", "1");
+        assert_status(&check(), 1, "new mismatch on the other classpath");
+    }
+    sync("2", "3");
+    assert_success(&check(), "staged upgrade on the same classpath");
+}
+
+/// A plugin's `system` dependency is a file raeva.lock does not pin: a sync
+/// and a check name the plugin, the dependency and the path.
+#[test]
+fn a_system_scoped_plugin_dependency_is_named() {
+    let server = repository();
+    let url = format!("http://{}/", server.addr());
+    let (project, home) = plugin_project(&url);
+    fs::write(
+        project.path().join("raeva.toml"),
+        "[plugins]\nlock = true\n",
+    )
+    .unwrap();
+    let pom_path = project.path().join("pom.xml");
+    let text = fs::read_to_string(&pom_path).unwrap().replace(
+        "</executions>",
+        "</executions><dependencies><dependency><groupId>t</groupId>\
+         <artifactId>helper</artifactId><version>1</version><scope>system</scope>\
+         <systemPath>${project.basedir}/lib/helper.jar</systemPath></dependency>\
+         </dependencies>",
+    );
+    fs::write(&pom_path, text).unwrap();
+    fs::create_dir_all(project.path().join("lib")).unwrap();
+    fs::write(project.path().join("lib/helper.jar"), JAR).unwrap();
+    for args in [&["sync"][..], &["sync", "--frozen"]] {
+        let output = run_raeva(project.path(), home.path(), args);
+        assert_success(&output, &args.join(" "));
+        let said = stderr(&output);
+        assert!(
+            said.contains(
+                "the plugin t:demo-maven-plugin in pom.xml depends on t:helper, the \
+                 system-scoped file ${project.basedir}/lib/helper.jar, which raeva.lock does \
+                 not pin"
+            ),
+            "{said}"
+        );
+    }
+}
+
 /// A plugin repository on Central's URL under another id is a repository of
 /// its own, which Maven searches before the super POM's `central`, also on
 /// the URL raeva takes for Central: the set lists it first, and the plugin's
@@ -501,6 +683,42 @@ fn a_check_of_one_platform_keeps_the_record_of_another() {
     );
 }
 
+/// After a POM edit a frozen check of one platform resolves every recorded
+/// one, and compares their plugin tables as their dependencies: a plugin
+/// version only a macOS profile binds, edited, fails the check of linux.
+#[test]
+fn a_check_of_one_platform_after_a_pom_edit_compares_the_plugins_of_every_one() {
+    let server = repository();
+    let (project, home) = plugin_project(&format!("http://{}/", server.addr()));
+    let root = project.path();
+    fs::write(root.join("raeva.toml"), "[plugins]\nlock = true\n").unwrap();
+    let mac = |version: &str| {
+        pom(
+            "app",
+            &format!(
+                "<packaging>pom</packaging><profiles><profile><id>mac</id><activation><os>\
+                 <family>mac</family></os></activation><build><plugins><plugin>\
+                 <groupId>t</groupId><artifactId>mac-maven-plugin</artifactId>\
+                 <version>{version}</version><executions><execution><phase>validate</phase>\
+                 <goals><goal>run</goal></goals></execution></executions></plugin></plugins>\
+                 </build></profile></profiles>"
+            ),
+        )
+    };
+    fs::write(root.join("pom.xml"), mac("1")).unwrap();
+    let raeva = |args: &[&str]| run_raeva(root, home.path(), args);
+    let both = "linux-x86_64,macos-aarch64";
+    assert_success(&raeva(&["sync", "--platforms", both]), "sync");
+    fs::write(root.join("pom.xml"), mac("2")).unwrap();
+    let frozen = raeva(&["sync", "--frozen", "--platforms", "linux-x86_64"]);
+    assert_status(&frozen, 7, "frozen check of linux after the edit");
+    assert!(
+        stderr(&frozen).contains("macos-aarch64"),
+        "{}",
+        stderr(&frozen)
+    );
+}
+
 /// A sync of some platforms keeps another only with plugin tables that
 /// hold, so `--frozen` accepts every platform the lock it writes records:
 /// one without tables, once `[plugins]` asks for them, and one whose tables
@@ -643,8 +861,9 @@ fn a_partial_sync_traces_on_the_platforms_it_synced() {
     )
     .unwrap();
     let host = rv_lock::Platform::current().unwrap().os_arch();
-    let (other, activation) = match host.as_str() {
-        "linux-x86_64" => ("macos-aarch64", "<os><family>mac</family></os>"),
+    // Another platform, whose profile is not active on the host.
+    let (other, activation) = match std::env::consts::OS {
+        "linux" => ("macos-aarch64", "<os><family>mac</family></os>"),
         _ => ("linux-x86_64", "<os><name>linux</name></os>"),
     };
     fs::write(
@@ -721,8 +940,9 @@ fn a_partial_traced_update_exports_without_another_platforms_repository() {
     )
     .unwrap();
     let host = rv_lock::Platform::current().unwrap().os_arch();
-    let (other, activation) = match host.as_str() {
-        "linux-x86_64" => ("macos-aarch64", "<os><family>mac</family></os>"),
+    // Another platform, whose profile is not active on the host.
+    let (other, activation) = match std::env::consts::OS {
+        "linux" => ("macos-aarch64", "<os><family>mac</family></os>"),
         _ => ("linux-x86_64", "<os><name>linux</name></os>"),
     };
     fs::write(
@@ -793,8 +1013,9 @@ fn a_traced_pom_another_platform_pins_outlives_that_platform() {
     )
     .unwrap();
     let host = rv_lock::Platform::current().unwrap().os_arch();
-    let (other, activation) = match host.as_str() {
-        "linux-x86_64" => ("macos-aarch64", "<os><family>mac</family></os>"),
+    // Another platform, whose profile is not active on the host.
+    let (other, activation) = match std::env::consts::OS {
+        "linux" => ("macos-aarch64", "<os><family>mac</family></os>"),
         _ => ("linux-x86_64", "<os><name>linux</name></os>"),
     };
     let project_pom = |dependencies: &str| {
@@ -3001,8 +3222,8 @@ fn a_failed_trace_names_only_the_goal_and_module_raeva_holds() {
         assert!(shown.is_empty(), "{shown:?}\n{said}");
         assert_eq!(trace_leftovers(home.path()), Vec::<String>::new());
     }
-    // The options raeva forwards are named without their values, and so
-    // are the sync's to run again.
+    // The options raeva forwards are named without their values, and the
+    // sync to run again shows the value as one to write in.
     let failed = run_raeva(root, home.path(), &["sync", "-Pzz", "-Dflavor=zqVALUEzq"]);
     let said = format!(
         "{}{}",
@@ -3011,7 +3232,8 @@ fn a_failed_trace_names_only_the_goal_and_module_raeva_holds() {
     );
     assert!(
         said.contains("raeva ran it with -B, -Dflavor, -Pzz, -s with the settings file")
-            && said.contains("then run 'raeva sync -Pzz'\nwith your -D options again: -Dflavor"),
+            && said.contains("then run 'raeva sync -Pzz -Dflavor=<value>' again")
+            && said.contains("Write the value this run gave -Dflavor in place of <value>"),
         "{said}"
     );
     let shown: Vec<String> = crate::common::markers_in(&said).collect();
@@ -3051,8 +3273,40 @@ fn a_failed_trace_names_the_failures_its_output_shows() {
         )),
         "{said}"
     );
+    assert!(!said.contains("Maven ignores mirrors"), "{said}");
     let shown: Vec<String> = crate::common::markers_in(&said).collect();
     assert!(shown.is_empty(), "{shown:?}\n{said}");
+}
+
+#[test]
+fn a_rate_limited_recording_points_to_the_mirror_maven_reads() {
+    let server = repository();
+    let url = format!("http://{}/", server.addr());
+    let (project, home) = plugin_project(&url);
+    fs::remove_file(home.path().join(".m2/settings.xml")).unwrap();
+    fs::write(
+        home.path().join("config.toml"),
+        format!("[[mirrors]]\nid = 'stub'\nurl = '{url}'\nmirror_of = ['*']\n"),
+    )
+    .unwrap();
+    let launcher = |root: &std::path::Path| {
+        tool_mvnw(root)
+            .then(Step::Stderr(
+                "[ERROR] Could not transfer artifact t:x:jar:1 from/to central (zqURLzq): \
+                 status code: 429, reason phrase: Too Many Requests (429)\n"
+                    .to_string(),
+            ))
+            .then(Step::Exit(1))
+            .write(&root.join("mvnw"));
+    };
+    let said = failed_trace(&project, &home, "['verify']", launcher, &[]);
+    assert!(said.contains("rate limit (429)"), "{said}");
+    assert!(
+        said.contains("Maven ignores mirrors in config.toml"),
+        "{said}"
+    );
+    assert!(said.contains("settings.xml"), "{said}");
+    assert!(!said.contains("zqURLzq"), "{said}");
 }
 
 /// A trace that runs again holds the files the old trace pinned to their
@@ -3249,20 +3503,24 @@ fn an_update_that_traces_the_same_files_changes_nothing() {
     );
 }
 
-/// A lock of two JDKs holds one trace, from the host's JDK, which a
-/// --frozen check on either accepts.
+/// A lock of two JDKs holds a trace for each, from a sync on that JDK; a
+/// --frozen check on a JDK whose section has none refuses, and a trace
+/// made again on one JDK keeps the other's.
 #[test]
-fn one_trace_serves_every_jdk_the_lock_holds() {
+fn each_jdk_the_lock_holds_has_its_own_trace() {
     let server = repository();
     let url = format!("http://{}/", server.addr());
     let (project, home) = plugin_project(&url);
     let root = project.path();
     fake_mvnw(root);
-    fs::write(
-        root.join("raeva.toml"),
-        "[lock]\njdks = ['17', '21']\n\n[plugins]\nlock = true\nrecord = ['verify']\nmvn = './mvnw'\n",
-    )
-    .unwrap();
+    let toml = |record: &str| {
+        let text = format!(
+            "[lock]\njdks = ['17', '21']\n\n[plugins]\nlock = true\nrecord = [{record}]\n\
+             mvn = './mvnw'\n"
+        );
+        fs::write(root.join("raeva.toml"), text).unwrap();
+    };
+    toml("'verify'");
     let raeva = |jdk: &str, args: &[&str]| {
         (raeva_command(root, home.path()))
             .env("JAVA_VERSION", jdk)
@@ -3270,49 +3528,51 @@ fn one_trace_serves_every_jdk_the_lock_holds() {
             .output()
             .expect("run raeva")
     };
-    assert_success(&raeva("21", &["sync"]), "traced sync");
-    let lock = fs::read_to_string(root.join("raeva.lock")).unwrap();
-    assert_eq!(lock.matches("role = \"record\"").count(), 1, "{lock}");
-    for jdk in ["21", "17"] {
-        assert_success(
-            &raeva(jdk, &["sync", "--frozen"]),
-            &format!("frozen sync on {jdk}"),
-        );
-    }
-    assert_success(&raeva("17", &["sync"]), "sync on the other JDK");
+    // Each trace runs the launcher twice: `--version`, for the JDK it runs
+    // Maven on, and the build.
     let ran = || {
         (fs::read_to_string(root.join("ran")).unwrap())
             .lines()
             .count()
+            / 2
     };
+    let frozen = |jdk: &str, traced: bool| {
+        let output = raeva(jdk, &["sync", "--frozen"]);
+        match traced {
+            true => assert_success(&output, &format!("frozen sync on {jdk}")),
+            false => {
+                assert_status(&output, 7, &format!("frozen sync on {jdk}"));
+                assert!(
+                    stderr(&output).contains(&format!("(JDK {jdk}) of the build")),
+                    "{}",
+                    stderr(&output)
+                );
+            }
+        }
+    };
+    assert_success(&raeva("21", &["sync"]), "traced sync on 21");
     assert_eq!(ran(), 1);
-    // A trace made stale and run again on the other JDK replaces the one
-    // the first JDK's platform holds.
-    fs::write(
-        root.join("raeva.toml"),
-        "[lock]\njdks = ['17', '21']\n\n[plugins]\nlock = true\nrecord = ['validate', 'verify']\nmvn = './mvnw'\n",
-    )
-    .unwrap();
-    assert_success(&raeva("17", &["sync"]), "trace again on the other JDK");
+    frozen("21", true);
+    frozen("17", false);
+    assert_success(&raeva("17", &["sync"]), "traced sync on 17");
     assert_eq!(ran(), 2);
-    let lock = fs::read_to_string(root.join("raeva.lock")).unwrap();
-    assert_eq!(lock.matches("role = \"record\"").count(), 1, "{lock}");
-    for jdk in ["21", "17"] {
-        assert_success(
-            &raeva(jdk, &["sync", "--frozen"]),
-            &format!("frozen sync on {jdk} of the new trace"),
-        );
-    }
-    // A JDK the lock does not list traces the build on a listed JDK's
-    // tables, which only an export of this machine's build refuses.
-    fs::write(
-        root.join("raeva.toml"),
-        "[lock]\njdks = ['17', '21']\n\n[plugins]\nlock = true\nrecord = ['verify']\nmvn = './mvnw'\n",
-    )
-    .unwrap();
-    assert_success(&raeva("25", &["sync"]), "trace on an unlisted JDK");
+    frozen("21", true);
+    frozen("17", true);
+    // A trace made stale and run again on one JDK drops the other's, which
+    // only a sync on that JDK records again.
+    toml("'validate', 'verify'");
+    assert_success(&raeva("17", &["sync"]), "trace again on 17");
     assert_eq!(ran(), 3);
-    assert_success(&raeva("21", &["sync", "--frozen"]), "frozen sync on 21");
+    frozen("17", true);
+    frozen("21", false);
+    assert_success(&raeva("21", &["sync"]), "trace again on 21");
+    assert_eq!(ran(), 4);
+    frozen("17", true);
+    frozen("21", true);
+    // A JDK the lock does not list has no section to trace the build in.
+    assert_success(&raeva("25", &["sync"]), "sync on an unlisted JDK");
+    assert_eq!(ran(), 4);
+    frozen("17", true);
 }
 
 /// The password of the settings.xml `<server>` the private plugin
@@ -5065,6 +5325,52 @@ fn a_goal_takes_the_configuration_that_picks_its_test_provider() {
     let tables = lock(&[goal], lifecycle, false);
     assert!(tables.contains("surefire-junit47:3.5.0"), "{tables}");
     assert!(tables.contains("surefire-junit4:3.5.0"), "{tables}");
+}
+
+/// A pom-packaged module that declares Surefire in its build plugins runs
+/// no test goal through its lifecycle, as Maven binds none for `pom`, so the
+/// lock holds no test provider for it; an execution that binds the goal
+/// runs one.
+#[test]
+fn a_pom_module_whose_lifecycle_runs_no_tests_locks_no_test_provider() {
+    let server = repository();
+    let url = format!("http://{}/", server.addr());
+    let (project, home) = plugin_project(&url);
+    let root = project.path();
+    fs::remove_file(root.join(".mvn/extensions.xml")).unwrap();
+    fs::write(
+        root.join("raeva.toml"),
+        "[plugins]\nlock = true\ngoals = [\"test\"]\n",
+    )
+    .unwrap();
+    let lock = |version: &str, executions: &str| {
+        fs::write(
+            root.join("pom.xml"),
+            pom(
+                "app",
+                &format!(
+                    "<packaging>pom</packaging><dependencies><dependency><groupId>junit\
+                     </groupId><artifactId>junit</artifactId><version>4.13.2</version>\
+                     <scope>test</scope></dependency></dependencies><build><plugins><plugin>\
+                     <artifactId>maven-surefire-plugin</artifactId><version>{version}</version>\
+                     {executions}</plugin></plugins></build>"
+                ),
+            ),
+        )
+        .unwrap();
+        assert_success(&run_raeva(root, home.path(), &["sync"]), "sync");
+        fs::read_to_string(root.join("raeva.lock")).unwrap()
+    };
+    let tables = lock("3.5.0", "");
+    assert!(!tables.contains("surefire-junit"), "{tables}");
+    let bound = "<executions><execution><goals><goal>test</goal></goals></execution></executions>";
+    for version in ["3.5.0", "2.22.2", "2.22.1"] {
+        let tables = lock(version, bound);
+        assert!(
+            tables.contains(&format!("surefire-junit4:{version}")),
+            "{version}"
+        );
+    }
 }
 
 /// A processor path and a test engine resolve from the project's
@@ -7210,6 +7516,116 @@ fn frozen_holds_a_plugin_without_a_version_at_the_one_the_tables_took() {
     assert_eq!(fs::read_to_string(&lock_path).unwrap(), locked);
 }
 
+/// Once no repository lists the version the tables took for a plugin the
+/// POM gives no version, and the one listed instead needs a newer Maven,
+/// `--frozen` on a fresh home still holds the version the lock records: it
+/// reads no listing. A versionless plugin the lock records nothing for
+/// exits 7, naming it.
+#[test]
+fn a_frozen_check_holds_the_version_of_a_plugin_without_one_that_no_repository_lists() {
+    let moved = Arc::new(AtomicBool::new(false));
+    let server = StubServer::start({
+        let moved = Arc::clone(&moved);
+        move |request| {
+            let path = request.path.trim_start_matches('/');
+            if path.starts_with("t/v-maven-plugin/2/v-maven-plugin-2.pom") {
+                return serve_sha256(path, |_| {
+                    Some(
+                        "<project><modelVersion>4.0.0</modelVersion><groupId>t</groupId>\
+                         <artifactId>v-maven-plugin</artifactId><version>2</version>\
+                         <packaging>maven-plugin</packaging><prerequisites><maven>99</maven>\
+                         </prerequisites></project>"
+                            .to_string(),
+                    )
+                });
+            }
+            // Maven checks the prerequisites of a version whose jar has a
+            // descriptor naming it.
+            if path.starts_with("t/v-maven-plugin/2/v-maven-plugin-2.jar") {
+                return serve_sha256(path, |_| {
+                    Some(plugin_jar(
+                        "<plugin><groupId>t</groupId><artifactId>v-maven-plugin</artifactId>\
+                         <version>2</version></plugin>",
+                    ))
+                });
+            }
+            if !path.starts_with("t/v-maven-plugin/maven-metadata.xml") {
+                return serve(request, None, |_| (JAR, true), |_| false);
+            }
+            let version = if moved.load(Ordering::SeqCst) {
+                "2"
+            } else {
+                "1"
+            };
+            serve_sha256(path, |_| {
+                Some(format!(
+                    "<metadata><groupId>t</groupId><artifactId>v-maven-plugin</artifactId>\
+                     <versioning><release>{version}</release><versions><version>{version}\
+                     </version></versions><lastUpdated>20240101000000</lastUpdated>\
+                     </versioning></metadata>"
+                ))
+            })
+        }
+    });
+    let url = format!("http://{}/", server.addr());
+    let (project, home) = plugin_project(&url);
+    let root = project.path();
+    fs::remove_dir_all(root.join(".mvn")).unwrap();
+    fs::write(
+        root.join("pom.xml"),
+        pom(
+            "app",
+            "<packaging>pom</packaging><build><plugins><plugin><groupId>t</groupId>\
+             <artifactId>v-maven-plugin</artifactId><executions><execution>\
+             <phase>validate</phase><goals><goal>run</goal></goals></execution>\
+             </executions></plugin></plugins></build>",
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("raeva.toml"), "[plugins]\nlock = true\n").unwrap();
+    let sync = (raeva_command(root, home.path()))
+        .arg("sync")
+        .output()
+        .expect("run raeva");
+    assert_success(&sync, "sync");
+    let lock_path = root.join("raeva.lock");
+    let locked = fs::read_to_string(&lock_path).unwrap();
+
+    moved.store(true, Ordering::SeqCst);
+    let other = TempDir::new().unwrap();
+    fs::create_dir_all(other.path().join(".m2")).unwrap();
+    fs::copy(
+        home.path().join(".m2/settings.xml"),
+        other.path().join(".m2/settings.xml"),
+    )
+    .unwrap();
+    let frozen = (raeva_command(root, other.path()))
+        .args(["sync", "--frozen"])
+        .output()
+        .expect("run raeva");
+    assert_success(&frozen, "1 no longer listed");
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), locked);
+
+    let pom_path = root.join("pom.xml");
+    let declared = fs::read_to_string(&pom_path).unwrap();
+    let added = declared.replace(
+        "</plugins>",
+        "<plugin><groupId>t</groupId><artifactId>w-maven-plugin</artifactId></plugin></plugins>",
+    );
+    fs::write(&pom_path, added).unwrap();
+    let frozen = (raeva_command(root, other.path()))
+        .args(["sync", "--frozen"])
+        .output()
+        .expect("run raeva");
+    assert_status(&frozen, 7, "a plugin added without a version");
+    assert!(
+        stderr(&frozen).contains("w-maven-plugin"),
+        "{}",
+        stderr(&frozen)
+    );
+    assert_eq!(fs::read_to_string(&lock_path).unwrap(), locked);
+}
+
 /// A plugin only plugin management names, without a version, takes the
 /// version its metadata leads to, as Maven gives one to each such entry:
 /// the lock pins the POM, its parent and the jar Maven reads to check it,
@@ -7235,6 +7651,11 @@ fn a_managed_plugin_without_a_version_is_locked_at_the_version_maven_takes() {
                          <artifactId>missing</artifactId><version>1</version></dependency>\
                          </dependencies>",
                     ))
+                });
+            }
+            if path.starts_with("t/m-parent/1/m-parent-1.pom") {
+                return serve_sha256(path, |_| {
+                    Some(pom("m-parent", "<packaging>pom</packaging>"))
                 });
             }
             if !path.starts_with("t/m-maven-plugin/maven-metadata.xml") {
@@ -7388,12 +7809,14 @@ fn fresh_home(home: &std::path::Path) -> TempDir {
 }
 
 /// The tables hold a plugin without a version at the version they took
-/// only while the inputs match. Once `mod-b` drops the version it gave
-/// the plugin after the `<release>` moved, a plain sync, as Maven 3.9.12
-/// and 3.10.0, takes the new release for both modules, so `--frozen`
-/// refuses the lock it would change.
+/// through a POM edit that leaves their sets as they are. `mod-b` drops the
+/// version it gave the plugin, the one `mod-a` took, after the `<release>`
+/// moved: the tables record no module's declaration, so the recorded
+/// choice stands for both, `--frozen` passes and a plain sync writes only
+/// the new hashes. Maven 3.9.12 and 3.10.0 take the new release for both
+/// modules, as `sync --update` does.
 #[test]
-fn frozen_refuses_a_plugin_version_a_pom_edit_frees() {
+fn a_plugin_version_a_pom_edit_frees_stays_at_the_one_recorded() {
     for maven in ["3.9", "3.10"] {
         let moved = Arc::new(AtomicBool::new(false));
         let server = moving_release(&moved);
@@ -7414,24 +7837,31 @@ fn frozen_refuses_a_plugin_version_a_pom_edit_frees() {
         assert_success(&control, &format!("{maven}: frozen on the unedited POMs"));
         write_release_module(root, "mod-b", None, "");
         let frozen = raeva(fresh_home(home.path()).path(), &["sync", "--frozen"]);
-        assert_status(&frozen, 7, &format!("{maven}: frozen after the edit"));
+        assert_success(&frozen, &format!("{maven}: frozen after the edit"));
         assert!(
-            stderr(&frozen).contains("the plugin sets differ"),
+            stderr(&frozen).contains("a plain 'raeva sync' records its new hash"),
             "{maven}: {}",
             stderr(&frozen)
         );
         assert_eq!(fs::read_to_string(&lock_path).unwrap(), locked, "{maven}");
-        let plain = raeva(fresh_home(home.path()).path(), &["sync"]);
-        assert_success(&plain, &format!("{maven}: plain sync after the edit"));
-        let synced = fs::read_to_string(&lock_path).unwrap();
-        assert!(
-            synced.contains("t:v-maven-plugin:2\\t") && !synced.contains("t:v-maven-plugin:1\\t"),
-            "{maven}: {synced}"
-        );
-        assert_success(
-            &raeva(fresh_home(home.path()).path(), &["sync", "--frozen"]),
-            &format!("{maven}: frozen after the plain sync"),
-        );
+        let took = |version: &str| {
+            let synced = fs::read_to_string(&lock_path).unwrap();
+            let other = if version == "1" { "2" } else { "1" };
+            assert!(
+                synced.contains(&format!("t:v-maven-plugin:{version}\\t"))
+                    && !synced.contains(&format!("t:v-maven-plugin:{other}\\t")),
+                "{maven}: {synced}"
+            );
+        };
+        for (args, version) in [(&["sync"][..], "1"), (&["sync", "--update"], "2")] {
+            let sync = raeva(fresh_home(home.path()).path(), args);
+            assert_success(&sync, &format!("{maven}: {args:?} after the edit"));
+            took(version);
+            assert_success(
+                &raeva(fresh_home(home.path()).path(), &["sync", "--frozen"]),
+                &format!("{maven}: frozen after {args:?}"),
+            );
+        }
     }
 }
 
@@ -7879,6 +8309,78 @@ fn a_plugin_version_meets_the_java_prerequisite_of_the_host_jdk() {
     }
     let frozen = raeva(&jdk17, &["sync", "--frozen"]);
     assert_eq!(frozen.status.code(), Some(7), "{}", stderr(&frozen));
+}
+
+/// Plugin tables that read the JDK's full version are refused on a patch
+/// release of that JDK, naming `java.version` and `[lock] jdks`, with which
+/// they hold for each patch release.
+#[test]
+fn plugin_tables_that_read_java_version_name_it_and_lock_jdks() {
+    let server = java_prerequisite_repository();
+    let url = format!("http://{}/", server.addr());
+    let (project, home) = plugin_project(&url);
+    let root = project.path();
+    fs::remove_dir_all(root.join(".mvn")).unwrap();
+    fs::write(
+        root.join("pom.xml"),
+        pom(
+            "app",
+            "<packaging>pom</packaging><build><plugins><plugin><groupId>t</groupId>\
+             <artifactId>j-maven-plugin</artifactId><executions><execution>\
+             <phase>validate</phase><goals><goal>run</goal></goals></execution>\
+             </executions></plugin></plugins></build>",
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("raeva.toml"), "[plugins]\nlock = true\n").unwrap();
+    let jdks = TempDir::new().unwrap();
+    let jdk = |version: &str| {
+        let bin = jdks.path().join(version).join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let java = bin.join(if cfg!(windows) { "java.exe" } else { "java" });
+        fs::write(&java, "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&java, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let release = format!("JAVA_VERSION=\"{version}\"\n");
+        fs::write(jdks.path().join(version).join("release"), release).unwrap();
+        bin.to_str().unwrap().to_string()
+    };
+    let (locked, patched) = (jdk("21.0.4"), jdk("21.0.5"));
+    let raeva = |path: &str, args: &[&str]| {
+        (raeva_command(root, home.path()))
+            .env(rv_maven_model::JAVA_PATH_TEST_ENV, path)
+            .args(args)
+            .output()
+            .expect("run raeva")
+    };
+    assert_success(&raeva(&locked, &["sync"]), "sync on 21.0.4");
+    let frozen = raeva(&patched, &["sync", "--frozen"]);
+    assert_eq!(frozen.status.code(), Some(7), "{}", stderr(&frozen));
+    let said = stderr(&frozen);
+    assert!(
+        said.contains(
+            "or other values of what they read from this host (java.version), which raeva.lock \
+             names without recording their values\n"
+        ) && said.contains(
+            "The plugin tables read this JDK's full version (java.version), which a patch \
+             release changes: list the JDKs in [lock] jdks in raeva.toml, such as jdks = \
+             [\"21\"], and they hold for every patch release of those"
+        ),
+        "{said}"
+    );
+    fs::write(
+        root.join("raeva.toml"),
+        "[plugins]\nlock = true\n\n[lock]\njdks = [\"21\"]\n",
+    )
+    .unwrap();
+    assert_success(&raeva(&locked, &["sync"]), "sync with [lock] jdks");
+    assert_success(
+        &raeva(&patched, &["sync", "--frozen"]),
+        "--frozen on a patch release with [lock] jdks",
+    );
 }
 
 /// Maven 3.9.11 checks no `requiredJavaVersion` when it takes a plugin
@@ -8971,6 +9473,26 @@ fn a_prefix_resolves_in_the_settings_plugin_groups() {
     settings("<pluginGroup>com.example</pluginGroup><pluginGroup>org.other</pluginGroup>");
     let frozen = raeva(&["sync", "--frozen"]);
     assert_eq!(frozen.status.code(), Some(7), "{}", stderr(&frozen));
+    assert!(
+        stderr(&frozen).contains(
+            "were resolved from other inputs, such as other [plugins] goals in raeva.toml or \
+             other <pluginGroups> in settings.xml (this host's: com.example, org.other)\n"
+        ),
+        "{}",
+        stderr(&frozen)
+    );
+    // The plugin groups count without a goal by prefix too, and are named
+    // where this host has none.
+    fs::write(root.join("raeva.toml"), "[plugins]\nlock = true\n").unwrap();
+    assert_success(&raeva(&["sync"]), "sync without a goal by prefix");
+    settings("");
+    let frozen = raeva(&["sync", "--frozen"]);
+    assert_eq!(frozen.status.code(), Some(7), "{}", stderr(&frozen));
+    assert!(
+        stderr(&frozen).contains("or other <pluginGroups> in settings.xml (this host has none)\n"),
+        "{}",
+        stderr(&frozen)
+    );
 }
 
 /// In a reactor each module resolves a prefix from its own plugins: a
@@ -9464,7 +9986,7 @@ fn a_jdk_profile_that_adds_a_plugin_is_an_input() {
     let frozen = raeva("21", &["sync", "--frozen"]);
     assert_eq!(frozen.status.code(), Some(7), "{}", stderr(&frozen));
     assert!(
-        stderr(&frozen).contains("jdk:[21,) is false"),
+        stderr(&frozen).contains("; jdk:[21,) is now true"),
         "{}",
         stderr(&frozen)
     );
@@ -10190,15 +10712,11 @@ fn an_offline_frozen_sync_says_how_to_ready_the_plugin_check() {
 
     assert_success(&run_on_17(root, fresh.path(), &["sync"]), "plain sync");
     assert_success(&offline(), "offline frozen sync after a plain sync");
-    // Without the version listings the check reads, the home is not ready.
+    // The check reads no version listing: without any, the home is ready.
     let cache = rusqlite::Connection::open(fresh.path().join("metadata.db")).unwrap();
     cache.execute("DELETE FROM version_list_cache", []).unwrap();
     drop(cache);
-    let plain = offline();
-    let stderr = String::from_utf8_lossy(&plain.stderr);
-    assert_eq!(plain.status.code(), Some(5), "{stderr}");
-    assert!(stderr.contains("maven-metadata.xml"), "{stderr}");
-    assert!(stderr.contains(hint), "{stderr}");
+    assert_success(&offline(), "offline frozen sync without listings");
 
     assert_success(
         &run_on_17(root, fresh.path(), &["sync", "--frozen"]),
@@ -11838,7 +12356,7 @@ fn split_id_project(
     (project, home, server)
 }
 
-/// Wave 4 F1: an extension reads `t:shared:1` with its POM under the id
+/// An extension reads `t:shared:1` with its POM under the id
 /// `plug`, and the module reads the jar from its own repository `plug`,
 /// which serves no POM. Maven 3.10.0 gives the module the POM the extension
 /// read, by the id, so `t:needed:1` too; the 3.10 mode refuses it (exit 5)
@@ -12833,7 +13351,9 @@ fn build_extensions_take_no_reactor_module() {
         "frozen sync",
     );
 
-    // A hand edit of the version a range took is refused.
+    // A hand edit of the version a range took is refused: the module's
+    // range, which the reactor answers, reads that version in the same
+    // list.
     let lock_path = project.path().join("raeva.lock");
     let held = fs::read_to_string(&lock_path).unwrap();
     let line = format!("range_versions = \"t:lib\\t1\\t{central}\"");
@@ -12844,9 +13364,9 @@ fn build_extensions_take_no_reactor_module() {
     )
     .unwrap();
     let frozen = run_raeva(project.path(), home.path(), &["sync", "--frozen"]);
-    assert!(!frozen.status.success(), "{}", stderr(&frozen));
+    assert_status(&frozen, 7, "frozen after the edit of the lock");
     assert!(
-        stderr(&frozen).contains("ranges took differ"),
+        stderr(&frozen).contains("range versions listed for t:lib in app/pom.xml: none -> 2"),
         "{}",
         stderr(&frozen)
     );
@@ -13098,6 +13618,188 @@ fn a_module_shares_its_own_row_with_an_extension() {
         fs::read_to_string(m2.join("t/lib/2/lib-2.pom")).unwrap(),
         lib_pom
     );
+}
+
+/// The module reaches `t:tr:1.0` through `t:lib`, at `1.0` or by the range
+/// `[1.0,1.5]`, and takes `t:tr:2.0` itself, so `t:tr:1.0` loses mediation
+/// there, while a core extension or a build extension takes `t:tr:1.0`. Its
+/// POM is then a pin the build takes, not a lost one, in either Maven mode,
+/// and the lock the sync writes is one the reader takes.
+#[test]
+fn an_extension_takes_a_version_the_dependencies_lose() {
+    let release = |artifact: &str, version: &str, body: &str| {
+        format!(
+            "<project><modelVersion>4.0.0</modelVersion><groupId>t</groupId>\
+             <artifactId>{artifact}</artifactId><version>{version}</version>{body}</project>"
+        )
+    };
+    let depends = |artifact: &str, version: &str| {
+        format!(
+            "<dependency><groupId>t</groupId><artifactId>{artifact}</artifactId>\
+             <version>{version}</version></dependency>"
+        )
+    };
+    let lib = |version: &str, range: &str| {
+        let dependencies = format!("<dependencies>{}</dependencies>", depends("tr", range));
+        release("lib", version, &dependencies)
+    };
+    let metadata = "<metadata><groupId>t</groupId><artifactId>tr</artifactId><versioning>\
+                    <versions><version>1.0</version><version>2.0</version></versions>\
+                    </versioning></metadata>";
+    let files: std::collections::HashMap<String, Vec<u8>> = [
+        ("t/lib/1/lib-1.pom", lib("1", "1.0")),
+        ("t/lib/2/lib-2.pom", lib("2", "[1.0,1.5]")),
+        ("t/tr/maven-metadata.xml", metadata.to_string()),
+        ("t/tr/1.0/tr-1.0.pom", release("tr", "1.0", "")),
+        ("t/tr/2.0/tr-2.0.pom", release("tr", "2.0", "")),
+    ]
+    .into_iter()
+    .map(|(path, body)| (path.to_string(), body.into_bytes()))
+    .chain([
+        ("t/lib/1/lib-1.jar".to_string(), JAR.to_vec()),
+        ("t/lib/2/lib-2.jar".to_string(), JAR.to_vec()),
+        ("t/tr/1.0/tr-1.0.jar".to_string(), OTHER_JAR.to_vec()),
+        ("t/tr/2.0/tr-2.0.jar".to_string(), JAR.to_vec()),
+    ])
+    .collect();
+    let republished = Arc::new(AtomicBool::new(false));
+    let state = republished.clone();
+    let server = StubServer::start(move |request| {
+        let path = request.path.trim_start_matches('/');
+        let (file, sidecar) = match path.strip_suffix(".sha256") {
+            Some(file) => (file, true),
+            None => (path, false),
+        };
+        let other = b"<project><modelVersion>4.0.0</modelVersion><groupId>t</groupId>\
+                      <artifactId>tr</artifactId><version>1.0</version><name>other</name></project>";
+        let body = match file {
+            "t/tr/1.0/tr-1.0.pom" if state.load(Ordering::SeqCst) => Some(other.to_vec()),
+            file => files.get(file).cloned(),
+        };
+        match body.as_ref() {
+            Some(body) if sidecar => Response::new(200, sha256_hex(body)),
+            Some(body) => Response::new(200, body.clone()),
+            None => serve(request, None, |_| (JAR, true), |_| false),
+        }
+    });
+    let url = format!("http://{}/", server.addr());
+    let extension = "<extension><groupId>t</groupId><artifactId>tr</artifactId>\
+                     <version>1.0</version></extension>";
+    for (maven, core, lib) in [
+        ("3.9", true, "1"),
+        ("3.9", false, "1"),
+        ("3.10", true, "1"),
+        ("3.10", false, "1"),
+        ("3.10", true, "2"),
+        ("3.10", false, "2"),
+    ] {
+        let dependencies = format!(
+            "<dependencies>{}{}</dependencies>",
+            depends("lib", lib),
+            depends("tr", "2.0")
+        );
+        let project = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        fs::create_dir_all(home.path().join(".m2")).unwrap();
+        fs::write(
+            home.path().join(".m2/settings.xml"),
+            format!(
+                "<settings><mirrors><mirror><id>stub</id><url>{url}</url>\
+                 <mirrorOf>*</mirrorOf></mirror></mirrors></settings>"
+            ),
+        )
+        .unwrap();
+        let build = if core {
+            fs::create_dir_all(project.path().join(".mvn")).unwrap();
+            fs::write(
+                project.path().join(".mvn/extensions.xml"),
+                format!("<extensions>{extension}</extensions>"),
+            )
+            .unwrap();
+            String::new()
+        } else {
+            format!("<build><extensions>{extension}</extensions></build>")
+        };
+        fs::write(
+            project.path().join("pom.xml"),
+            release("app", "1", &format!("{dependencies}{build}")),
+        )
+        .unwrap();
+        fs::write(
+            project.path().join("raeva.toml"),
+            format!("[lock]\nmaven = \"{maven}\"\n\n[plugins]\nlock = true\n"),
+        )
+        .unwrap();
+        let case = format!("Maven {maven}, core extension {core}, t:lib:{lib}");
+        assert_success(
+            &run_raeva(project.path(), home.path(), &["sync"]),
+            &format!("sync, {case}"),
+        );
+        let lock: toml::Value =
+            toml::from_str(&fs::read_to_string(project.path().join("raeva.lock")).unwrap())
+                .unwrap();
+        let platform = &lock["platforms"][0];
+        let lost: Vec<&str> = (platform["support_poms"].as_array().unwrap().iter())
+            .filter(|pom| pom.get("lost").is_some())
+            .filter_map(|pom| pom["coordinate"].as_str())
+            .collect();
+        assert!(!lost.contains(&"t:tr:1.0"), "{case}: {lost:?}");
+        let row = (platform["artifacts"].as_array().unwrap().iter())
+            .find(|row| {
+                row["coordinate"]["artifact"].as_str() == Some("tr")
+                    && row["coordinate"]["version"].as_str() == Some("1.0")
+            })
+            .unwrap_or_else(|| panic!("{case}: {platform:?}"));
+        assert!(row.get("pom_sha256").is_some(), "{case}: {row:?}");
+        if lib == "2" {
+            let ranges = platform["modules"][0]["range_versions"].as_str();
+            assert!(
+                ranges.is_some_and(|ranges| ranges.starts_with("t:tr\t1.0\t")),
+                "{case}: {ranges:?}"
+            );
+        }
+        assert_success(
+            &run_raeva(project.path(), home.path(), &["sync", "--frozen"]),
+            &format!("frozen sync, {case}"),
+        );
+        assert_success(
+            &run_raeva(project.path(), home.path(), &["sync", "--update"]),
+            &format!("sync --update, {case}"),
+        );
+        fs::remove_file(project.path().join("raeva.lock")).unwrap();
+        assert_success(
+            &run_raeva(project.path(), home.path(), &["sync"]),
+            &format!("sync without a lock, {case}"),
+        );
+        let empty = TempDir::new().unwrap();
+        fs::create_dir_all(empty.path().join(".m2")).unwrap();
+        fs::copy(
+            home.path().join(".m2/settings.xml"),
+            empty.path().join(".m2/settings.xml"),
+        )
+        .unwrap();
+        assert_success(
+            &run_raeva(project.path(), empty.path(), &["sync", "--frozen"]),
+            &format!("frozen sync in an empty home, {case}"),
+        );
+        // Other bytes for that POM meet its pin, as for any pinned POM.
+        republished.store(true, Ordering::SeqCst);
+        let empty = TempDir::new().unwrap();
+        fs::create_dir_all(empty.path().join(".m2")).unwrap();
+        fs::copy(
+            home.path().join(".m2/settings.xml"),
+            empty.path().join(".m2/settings.xml"),
+        )
+        .unwrap();
+        let frozen = run_raeva(project.path(), empty.path(), &["sync", "--frozen"]);
+        assert_status(&frozen, 7, &format!("other bytes for t:tr:1.0, {case}"));
+        assert!(
+            stderr(&frozen).contains("t:tr:1.0:pom: expected sha256"),
+            "{case}: {}",
+            stderr(&frozen)
+        );
+        republished.store(false, Ordering::SeqCst);
+    }
 }
 
 /// The module `t:lib:2` asks for `t:lib:[2,2]`, whose jar its repository
@@ -14590,18 +15292,67 @@ fn frozen_refuses_a_plugin_support_pom_moved_to_another_repository() {
         "frozen",
     );
     let lock = fs::read_to_string(root.join("raeva.lock")).unwrap();
-    // A plain sync keeps the lock, offline too once the metadata cache is
-    // gone.
-    for offline in [false, false, true] {
+    let seed = home.path().join("seed");
+    let seed = seed.to_str().unwrap();
+    assert_success(
+        &run_raeva(root, home.path(), &["seed", "save", seed]),
+        "seed save",
+    );
+    // A plain sync keeps the lock. Offline with the metadata cache gone,
+    // and with it the record of this home's check and the 404 that proves
+    // the POM missing, it makes the frozen check and fails as that does,
+    // naming the two ways on: a seed saved after an online check, restored
+    // into a home, and one online check here. Online it checks the lock
+    // once more and keeps it.
+    let offline_checks = [
+        &["sync", "--offline", "--frozen"][..],
+        &["sync", "--offline"],
+    ];
+    for offline in [false, false, true, false] {
         if offline {
             remove_metadata_cache(home.path());
+            for args in offline_checks {
+                let refused = run_raeva(root, home.path(), args);
+                assert_status(&refused, 7, &args.join(" "));
+                let told = stderr(&refused);
+                assert!(
+                    told.contains("no repository answer kept offline confirms it"),
+                    "{told}"
+                );
+                assert!(
+                    told.contains("Run 'raeva sync --frozen' online once, or restore a seed"),
+                    "{told}"
+                );
+                assert_eq!(fs::read_to_string(root.join("raeva.lock")).unwrap(), lock);
+            }
+            let restored = TempDir::new().unwrap();
+            fs::create_dir_all(restored.path().join(".m2")).unwrap();
+            fs::copy(
+                home.path().join(".m2/settings.xml"),
+                restored.path().join(".m2/settings.xml"),
+            )
+            .unwrap();
+            assert_success(
+                &run_raeva(root, restored.path(), &["seed", "restore", seed]),
+                "seed restore",
+            );
+            for args in offline_checks {
+                assert_success(&run_raeva(root, restored.path(), args), "from the seed");
+            }
+            assert_success(
+                &run_raeva(root, home.path(), &["sync", "--frozen"]),
+                "frozen, online",
+            );
+            for args in offline_checks {
+                assert_success(
+                    &run_raeva(root, home.path(), args),
+                    "after one online check",
+                );
+            }
+            remove_metadata_cache(home.path());
+            continue;
         }
-        let args: &[&str] = if offline {
-            &["sync", "--offline"]
-        } else {
-            &["sync"]
-        };
-        let plain = run_raeva(root, home.path(), args);
+        let plain = run_raeva(root, home.path(), &["sync"]);
         assert_success(&plain, "plain sync of the lock as written");
         assert!(
             stderr(&plain).contains("raeva.lock is up to date"),
@@ -14628,6 +15379,183 @@ fn frozen_refuses_a_plugin_support_pom_moved_to_another_repository() {
         &run_raeva(root, home.path(), &["sync", "--frozen"]),
         "frozen",
     );
+}
+
+/// A project that takes `t:rng` by a range, `t:rel` as `RELEASE` and
+/// `t:v-maven-plugin` without a version, under plugin locking, from its
+/// `repo` directory, which the POM names as a `file:` repository or, with
+/// `http`, at the server returned. Version 1 of each is published.
+fn floating_project(home: &std::path::Path, http: bool) -> (TempDir, StubServer, StubServer) {
+    let project = TempDir::new().unwrap();
+    let central = stub_central(home);
+    let repo = project.path().join("repo");
+    let server = StubServer::start({
+        let repo = repo.clone();
+        move |request| match fs::read(repo.join(request.path.trim_start_matches('/'))) {
+            Ok(bytes) => Response::new(200, bytes),
+            Err(_) => Response::new(404, ""),
+        }
+    });
+    publish_floating(project.path(), "1");
+    let url = match http {
+        true => format!("http://{}/", server.addr()),
+        false => "file://${project.basedir}/repo/".to_string(),
+    };
+    fs::write(
+        project.path().join("pom.xml"),
+        pom(
+            "app",
+            &format!(
+                "<packaging>pom</packaging><repositories><repository><id>own</id><url>{url}</url>\
+                 </repository></repositories><pluginRepositories><pluginRepository><id>own</id>\
+                 <url>{url}</url></pluginRepository></pluginRepositories><dependencies>\
+                 <dependency><groupId>t</groupId><artifactId>rng</artifactId>\
+                 <version>[1,3)</version></dependency><dependency><groupId>t</groupId>\
+                 <artifactId>rel</artifactId><version>RELEASE</version></dependency>\
+                 </dependencies><build><plugins><plugin><groupId>t</groupId>\
+                 <artifactId>v-maven-plugin</artifactId><executions><execution>\
+                 <phase>validate</phase><goals><goal>run</goal></goals></execution></executions>\
+                 </plugin></plugins></build>"
+            ),
+        ),
+    )
+    .unwrap();
+    fs::write(
+        project.path().join("raeva.toml"),
+        "[plugins]\nlock = true\n",
+    )
+    .unwrap();
+    (project, central, server)
+}
+
+/// Publish `version` of each artifact of [`floating_project`] in the
+/// project at `root`, as the newest its repository lists.
+fn publish_floating(root: &std::path::Path, version: &str) {
+    let repo = root.join("repo");
+    for artifact in ["rng", "rel", "v-maven-plugin"] {
+        let dir = repo.join("t").join(artifact);
+        let packaging = match artifact {
+            "v-maven-plugin" => "<packaging>maven-plugin</packaging>",
+            _ => "",
+        };
+        let pom = format!(
+            "<project><modelVersion>4.0.0</modelVersion><groupId>t</groupId>\
+             <artifactId>{artifact}</artifactId><version>{version}</version>{packaging}</project>"
+        );
+        let file = dir.join(version).join(format!("{artifact}-{version}"));
+        write_with_sha256(&file.with_extension("pom"), pom.as_bytes());
+        write_with_sha256(&file.with_extension("jar"), JAR);
+        let versions: String = (1..=version.parse::<u8>().unwrap())
+            .map(|version| format!("<version>{version}</version>"))
+            .collect();
+        let listing = format!(
+            "<metadata><groupId>t</groupId><artifactId>{artifact}</artifactId><versioning>\
+             <release>{version}</release><versions>{versions}</versions>\
+             <lastUpdated>2026010{version}000000</lastUpdated></versioning></metadata>"
+        );
+        write_with_sha256(&dir.join("maven-metadata.xml"), listing.as_bytes());
+    }
+}
+
+/// The versions the lock of the project at `root` holds of `t:rng`,
+/// `t:rel` and `t:v-maven-plugin`.
+fn floating_versions(root: &std::path::Path) -> [String; 3] {
+    let lock = fs::read_to_string(root.join("raeva.lock")).unwrap();
+    ["rng", "rel", "v-maven-plugin"].map(|artifact| {
+        let versions: std::collections::BTreeSet<&str> = (lock.split(&format!("t:{artifact}:")))
+            .skip(1)
+            .map(|rest| rest.split(|c: char| !c.is_ascii_digit()).next().unwrap())
+            .collect();
+        versions.into_iter().collect::<Vec<_>>().join(" and ")
+    })
+}
+
+/// An edit of a POM that changes no dependency and no plugin, with newer
+/// versions published since the lock was written: in a home that holds
+/// nothing, the frozen check passes and says a plain sync records the new
+/// hash, and that sync does only that. The range, the `RELEASE` and the
+/// plugin without a version stay where the lock has them, from a `file:`
+/// repository, which keeps no list, and over HTTP. An edit that adds a
+/// dependency is one the frozen check refuses, and the sync then chooses
+/// every floating version anew, the plugin's too, whose tables are
+/// resolved from the modules' dependencies.
+#[test]
+fn a_sync_after_an_edit_that_changes_no_dependency_keeps_the_locks_choices() {
+    for http in [false, true] {
+        let home = TempDir::new().unwrap();
+        let (project, _central, _server) = floating_project(home.path(), http);
+        let root = project.path();
+        assert_success(&run_raeva(root, home.path(), &["sync"]), "sync");
+        let one = ["1", "1", "1"].map(str::to_string);
+        assert_eq!(floating_versions(root), one, "http {http}");
+        let lock = fs::read_to_string(root.join("raeva.lock")).unwrap();
+        publish_floating(root, "2");
+        let pom_path = root.join("pom.xml");
+        let text = fs::read_to_string(&pom_path).unwrap();
+        fs::write(
+            &pom_path,
+            text.replace("</project>", "<!-- an edit --></project>"),
+        )
+        .unwrap();
+
+        let empty = TempDir::new().unwrap();
+        fs::create_dir_all(empty.path().join(".m2")).unwrap();
+        fs::copy(
+            home.path().join(".m2/settings.xml"),
+            empty.path().join(".m2/settings.xml"),
+        )
+        .unwrap();
+        let raeva = |args: &[&str]| run_raeva(root, empty.path(), args);
+        let frozen = raeva(&["sync", "--frozen"]);
+        assert_success(&frozen, "frozen after the edit");
+        assert!(
+            stderr(&frozen).contains("a plain 'raeva sync' records its new hash"),
+            "http {http}: {}",
+            stderr(&frozen)
+        );
+        let sync = raeva(&["sync"]);
+        assert_success(&sync, "sync after the edit");
+        assert_eq!(
+            floating_versions(root),
+            one,
+            "http {http}: {}",
+            stderr(&sync)
+        );
+        let recorded = fs::read_to_string(root.join("raeva.lock")).unwrap();
+        let changed: Vec<(&str, &str)> = (lock.lines().zip(recorded.lines()))
+            .filter(|(before, after)| before != after)
+            .collect();
+        assert_eq!(lock.lines().count(), recorded.lines().count());
+        let hashes = ["inputs = ", "sha256 = ", "graph = "];
+        assert!(
+            !changed.is_empty()
+                && (changed.iter())
+                    .all(|(_, after)| hashes.iter().any(|key| after.starts_with(key))),
+            "http {http}: {changed:#?}"
+        );
+        let frozen = raeva(&["sync", "--frozen"]);
+        assert_success(&frozen, "frozen after the sync");
+        assert!(!stderr(&frozen).contains("records its new hash"));
+
+        crate::common::publish(&root.join("repo"), "t:added:1", "");
+        let text = fs::read_to_string(&pom_path).unwrap();
+        let added = "<dependencies><dependency><groupId>t</groupId><artifactId>added</artifactId>\
+                     <version>1</version></dependency>";
+        fs::write(&pom_path, text.replace("<dependencies>", added)).unwrap();
+        let frozen = raeva(&["sync", "--frozen"]);
+        assert_status(&frozen, 7, "frozen after a dependency is added");
+        assert!(!stderr(&frozen).contains("records its new hash"));
+        let sync = raeva(&["sync"]);
+        assert_success(&sync, "sync after a dependency is added");
+        let moved = ["2", "2", "2"].map(str::to_string);
+        assert_eq!(
+            floating_versions(root),
+            moved,
+            "http {http}: {}",
+            stderr(&sync)
+        );
+        assert_success(&raeva(&["sync", "--frozen"]), "frozen after that sync");
+    }
 }
 
 /// A plain sync checks the plugin tables of a lock another home wrote as
@@ -14850,6 +15778,519 @@ fn a_frozen_plugin_range_replays_its_tie_once_the_listing_reorders_it() {
             "{maven}"
         );
     }
+}
+
+/// Deploys the build `stamp` of `t:<artifact>:<base>-SNAPSHOT`, a jar with
+/// `body` in its POM, and the snapshot listing of that version naming it.
+fn deploy_snapshot(repo: &std::path::Path, artifact: &str, base: &str, stamp: &str, body: &str) {
+    let version = format!("{base}-SNAPSHOT");
+    let file = format!("{base}-{stamp}");
+    let dir = repo.join("t").join(artifact).join(&version);
+    let pom = format!(
+        "<project><modelVersion>4.0.0</modelVersion><groupId>t</groupId>\
+         <artifactId>{artifact}</artifactId><version>{version}</version>{body}</project>"
+    );
+    write_with_sha256(&dir.join(format!("{artifact}-{file}.pom")), pom.as_bytes());
+    write_with_sha256(&dir.join(format!("{artifact}-{file}.jar")), JAR);
+    let (timestamp, build) = stamp.rsplit_once('-').unwrap();
+    let entries: String = ["pom", "jar"]
+        .map(|extension| {
+            format!(
+                "<snapshotVersion><extension>{extension}</extension><value>{file}</value>\
+                 </snapshotVersion>"
+            )
+        })
+        .concat();
+    fs::write(
+        dir.join("maven-metadata.xml"),
+        format!(
+            "<metadata><groupId>t</groupId><artifactId>{artifact}</artifactId>\
+             <version>{version}</version><versioning><snapshot><timestamp>{timestamp}\
+             </timestamp><buildNumber>{build}</buildNumber></snapshot><snapshotVersions>\
+             {entries}</snapshotVersions></versioning></metadata>"
+        ),
+    )
+    .unwrap();
+}
+
+/// The plugin tables pin the POM of each version a plugin's range read below
+/// the one it took, a SNAPSHOT at the build it read, so a frozen check offers
+/// the range only those: releases above and below the locked version and a
+/// new build of the SNAPSHOT move nothing, offline and online, and online from
+/// an empty home. An update takes them.
+#[test]
+fn a_frozen_plugin_range_holds_the_versions_it_read_below_the_one_it_took() {
+    let cases = [
+        ("1", "3.9"),
+        ("1", "3.10"),
+        ("1.5-SNAPSHOT", "3.9"),
+        ("1.5-SNAPSHOT", "3.10"),
+    ];
+    for (lower, maven) in cases {
+        let case = format!("{lower} {maven}");
+        let project = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let _central = stub_central(home.path());
+        let root = project.path();
+        let repo = root.join("repo");
+        let list = |listed: &[&str]| {
+            let versions: String = (listed.iter())
+                .map(|version| format!("<version>{version}</version>"))
+                .collect();
+            write_with_sha256(
+                &repo.join("t/sub/maven-metadata.xml"),
+                format!(
+                    "<metadata><groupId>t</groupId><artifactId>sub</artifactId>\
+                     <versioning><versions>{versions}</versions>\
+                     <lastUpdated>20240101000000</lastUpdated></versioning></metadata>"
+                )
+                .as_bytes(),
+            );
+        };
+        crate::common::publish(
+            &repo,
+            "t:demo-maven-plugin:1",
+            "<packaging>maven-plugin</packaging><dependencies><dependency>\
+             <groupId>t</groupId><artifactId>sub</artifactId>\
+             <version>[1,3)</version></dependency></dependencies>",
+        );
+        crate::common::publish(&repo, "t:subp:1", "<packaging>pom</packaging>");
+        crate::common::publish(&repo, "t:subp2:1", "<packaging>pom</packaging>");
+        let parent = |artifact: &str| {
+            format!(
+                "<parent><groupId>t</groupId><artifactId>{artifact}</artifactId><version>1</version></parent>"
+            )
+        };
+        match lower {
+            "1" => crate::common::publish(&repo, "t:sub:1", &parent("subp")),
+            _ => deploy_snapshot(&repo, "sub", "1.5", "20240101.120000-1", &parent("subp")),
+        }
+        crate::common::publish(&repo, "t:sub:2", "");
+        list(&[lower, "2"]);
+        fs::write(
+            root.join("pom.xml"),
+            pom(
+                "app",
+                "<packaging>pom</packaging><pluginRepositories><pluginRepository>\
+                 <id>local-repo</id><url>file://${project.basedir}/repo/</url>\
+                 </pluginRepository></pluginRepositories><build><plugins><plugin>\
+                 <groupId>t</groupId><artifactId>demo-maven-plugin</artifactId>\
+                 <version>1</version><executions><execution><phase>validate</phase>\
+                 <goals><goal>run</goal></goals></execution></executions></plugin>\
+                 </plugins></build>",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("raeva.toml"),
+            format!("[lock]\nmaven = \"{maven}\"\n\n[plugins]\nlock = true\n"),
+        )
+        .unwrap();
+        assert_success(&run_raeva(root, home.path(), &["sync"]), &case);
+        let lock = fs::read_to_string(root.join("raeva.lock")).unwrap();
+        let pin = match lower {
+            "1" => "coordinate = \"t:sub:1\"\n",
+            _ => "coordinate = \"t:sub:1.5-SNAPSHOT\"\n",
+        };
+        assert!(lock.contains(pin), "{case}: {lock}");
+        assert!(
+            lock.contains("coordinate = \"t:subp:1\"\n"),
+            "{case}: {lock}"
+        );
+
+        crate::common::publish(&repo, "t:sub:2.5", "");
+        match lower {
+            "1" => {
+                crate::common::publish(&repo, "t:sub:1.5", &parent("subp2"));
+                list(&["1", "1.5", "2", "2.5"]);
+            }
+            _ => {
+                deploy_snapshot(&repo, "sub", "1.5", "20240202.020202-2", &parent("subp2"));
+                list(&[lower, "2", "2.5"]);
+            }
+        }
+        let empty = TempDir::new().unwrap();
+        let _empty_central = stub_central(empty.path());
+        let offline = &["sync", "--frozen", "--offline"][..];
+        let runs = [
+            (home.path(), offline),
+            (home.path(), &["sync", "--frozen"]),
+            (empty.path(), &["sync", "--frozen"]),
+        ];
+        for (home, args) in runs {
+            {
+                let frozen = run_raeva(root, home, args);
+                assert_success(&frozen, &format!("{case} {args:?} after newer releases"));
+                let now = fs::read_to_string(root.join("raeva.lock")).unwrap();
+                assert_eq!(now, lock, "{case} {args:?}");
+            }
+        }
+        assert_success(
+            &run_raeva(root, home.path(), &["sync", "--update"]),
+            &format!("{case} update"),
+        );
+        let updated = fs::read_to_string(root.join("raeva.lock")).unwrap();
+        let took = "range_versions = \"t:sub\\t2.5\\t./repo/\"";
+        assert!(updated.contains(took), "{case}: {updated}");
+    }
+}
+
+/// A range in a plugin's closure that only `w:1`, which `w [1,3)` passed
+/// over, declares records the highest version it listed, `sub:2`, which no
+/// repository serves a POM for, so a frozen check offers it only that one:
+/// releases published since in the range are not read, with a POM or
+/// without, nor one whose parent no repository serves. (A plugin's range
+/// that a reactor module's version is in is refused.)
+#[test]
+fn a_frozen_plugin_range_below_a_version_that_lost_reads_no_release_since() {
+    let project = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let _central = stub_central(home.path());
+    let root = project.path();
+    let repo = root.join("repo");
+    let list = |artifact: &str, listed: &[&str]| {
+        let versions: String = (listed.iter())
+            .map(|version| format!("<version>{version}</version>"))
+            .collect();
+        write_with_sha256(
+            &repo.join(format!("t/{artifact}/maven-metadata.xml")),
+            format!(
+                "<metadata><groupId>t</groupId><artifactId>{artifact}</artifactId>\
+                 <versioning><versions>{versions}</versions></versioning></metadata>"
+            )
+            .as_bytes(),
+        );
+    };
+    let range = |artifact: &str, range: &str| {
+        format!(
+            "<dependencies><dependency><groupId>t</groupId><artifactId>{artifact}\
+             </artifactId><version>{range}</version></dependency></dependencies>"
+        )
+    };
+    let without_pom = |version: &str| {
+        let dir = repo.join("t/sub").join(version);
+        write_with_sha256(&dir.join(format!("sub-{version}.jar")), JAR);
+    };
+    crate::common::publish(
+        &repo,
+        "t:demo-maven-plugin:1",
+        &format!("<packaging>maven-plugin</packaging>{}", range("w", "[1,3)")),
+    );
+    crate::common::publish(&repo, "t:w:1", &range("sub", "[2,3)"));
+    crate::common::publish(&repo, "t:w:2", "");
+    list("w", &["1", "2"]);
+    without_pom("2");
+    list("sub", &["2"]);
+    fs::write(
+        root.join("pom.xml"),
+        pom(
+            "app",
+            "<packaging>pom</packaging><pluginRepositories><pluginRepository>\
+             <id>local-repo</id><url>file://${project.basedir}/repo/</url>\
+             </pluginRepository></pluginRepositories><build><plugins><plugin>\
+             <groupId>t</groupId><artifactId>demo-maven-plugin</artifactId>\
+             <version>1</version><executions><execution><phase>validate</phase>\
+             <goals><goal>run</goal></goals></execution></executions></plugin>\
+             </plugins></build>",
+        ),
+    )
+    .unwrap();
+    // Maven 3.9 refuses a plugin's read of a version without a POM.
+    let toml = "[lock]\nmaven = \"3.10\"\n\n[plugins]\nlock = true\n";
+    fs::write(root.join("raeva.toml"), toml).unwrap();
+    assert_success(&run_raeva(root, home.path(), &["sync"]), "sync");
+    let lock = fs::read_to_string(root.join("raeva.lock")).unwrap();
+    assert!(lock.contains("t:sub\\t2\\t./repo/"), "{lock}");
+
+    without_pom("2.4");
+    crate::common::publish(&repo, "t:sub:2.5", "");
+    crate::common::publish(
+        &repo,
+        "t:sub:2.6",
+        "<parent><groupId>t</groupId><artifactId>gone</artifactId>\
+         <version>1</version></parent>",
+    );
+    list("sub", &["2", "2.4", "2.5", "2.6"]);
+    for args in [
+        &["sync", "--frozen"][..],
+        &["sync", "--frozen", "--offline"],
+    ] {
+        assert_success(&run_raeva(root, home.path(), args), &format!("{args:?}"));
+        assert_eq!(fs::read_to_string(root.join("raeva.lock")).unwrap(), lock);
+    }
+}
+
+/// Once no repository lists the version the plugin tables record for a
+/// range, `--frozen` still holds it: the check reads no listing, and the
+/// version's files are still served. The release listed in its place, whose
+/// parent no repository serves, is never read.
+#[test]
+fn a_frozen_plugin_check_holds_the_locked_version_no_repository_lists() {
+    let project = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let _central = stub_central(home.path());
+    let root = project.path();
+    let repo = root.join("repo");
+    let list = |versions: &str| {
+        write_with_sha256(
+            &repo.join("t/sub/maven-metadata.xml"),
+            format!(
+                "<metadata><groupId>t</groupId><artifactId>sub</artifactId>\
+                 <versioning><versions>{versions}</versions></versioning></metadata>"
+            )
+            .as_bytes(),
+        );
+    };
+    crate::common::publish(
+        &repo,
+        "t:demo-maven-plugin:1",
+        "<packaging>maven-plugin</packaging><dependencies><dependency>\
+         <groupId>t</groupId><artifactId>sub</artifactId><version>[1,3)</version>\
+         </dependency></dependencies>",
+    );
+    crate::common::publish(&repo, "t:sub:2", "");
+    list("<version>2</version>");
+    fs::write(
+        root.join("pom.xml"),
+        pom(
+            "app",
+            "<packaging>pom</packaging><pluginRepositories><pluginRepository>\
+             <id>local-repo</id><url>file://${project.basedir}/repo/</url>\
+             </pluginRepository></pluginRepositories><build><plugins><plugin>\
+             <groupId>t</groupId><artifactId>demo-maven-plugin</artifactId>\
+             <version>1</version><executions><execution><phase>validate</phase>\
+             <goals><goal>run</goal></goals></execution></executions></plugin>\
+             </plugins></build>",
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("raeva.toml"), "[plugins]\nlock = true\n").unwrap();
+    assert_success(&run_raeva(root, home.path(), &["sync"]), "sync");
+    let lock = fs::read_to_string(root.join("raeva.lock")).unwrap();
+    crate::common::publish(
+        &repo,
+        "t:sub:2.5",
+        "<parent><groupId>t</groupId><artifactId>gone</artifactId><version>1</version></parent>",
+    );
+    list("<version>2.5</version>");
+    let frozen = run_raeva(root, home.path(), &["sync", "--frozen"]);
+    assert_success(&frozen, "2 no longer listed");
+    assert_eq!(fs::read_to_string(root.join("raeva.lock")).unwrap(), lock);
+}
+
+/// Two processor paths that maven-compiler-plugin 3.10.1 collects apart
+/// read the parent `pp:1` each from a repository of its own POM, as two
+/// modules can: the plugin tables pin it once, with both origins, which a
+/// frozen check reproduces, and other bytes from the second are refused,
+/// as for the modules.
+#[test]
+fn processor_paths_that_read_one_pom_from_two_repositories_pin_it_as_modules_do() {
+    for same in [true, false] {
+        let parent = |note: &str| {
+            format!(
+                "<project><modelVersion>4.0.0</modelVersion><groupId>t</groupId>\
+                 <artifactId>pp</artifactId><version>1</version><packaging>pom</packaging>\
+                 {note}</project>"
+            )
+        };
+        let serve = |body: String| {
+            StubServer::start(move |request| {
+                serve_sha256(request.path.trim_start_matches('/'), |path| {
+                    (path == "t/pp/1/pp-1.pom").then(|| body.clone())
+                })
+            })
+        };
+        let first = serve(parent(""));
+        let second = serve(parent(if same { "" } else { "<name>other</name>" }));
+        let urls = [first.addr(), second.addr()].map(|addr| format!("http://{addr}/"));
+        let declared = urls.clone();
+        let main = StubServer::start(move |request| {
+            serve_sha256(request.path.trim_start_matches('/'), |path| {
+                let [group @ .., artifact, version, file] =
+                    &path.split('/').collect::<Vec<_>>()[..]
+                else {
+                    return None;
+                };
+                if *file == format!("{artifact}-{version}.jar") && *artifact != "pp" {
+                    return Some(JAR.to_vec());
+                }
+                if *file != format!("{artifact}-{version}.pom") || *artifact == "pp" {
+                    return None;
+                }
+                let body = match *artifact {
+                    "pa" | "pb" => {
+                        let (id, url) = match *artifact {
+                            "pa" => ("ra", &declared[0]),
+                            _ => ("rb", &declared[1]),
+                        };
+                        format!(
+                            "<parent><groupId>t</groupId><artifactId>pp</artifactId>\
+                             <version>1</version></parent><repositories><repository>\
+                             <id>{id}</id><url>{url}</url></repository></repositories>"
+                        )
+                    }
+                    _ => String::new(),
+                };
+                Some(
+                    format!(
+                        "<project><modelVersion>4.0.0</modelVersion><groupId>{}</groupId>\
+                         <artifactId>{artifact}</artifactId><version>{version}</version>\
+                         {body}</project>",
+                        group.join(".")
+                    )
+                    .into_bytes(),
+                )
+            })
+        });
+        let project = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let root = project.path();
+        fs::create_dir_all(home.path().join(".m2")).unwrap();
+        fs::write(
+            home.path().join(".m2/settings.xml"),
+            format!(
+                "<settings><mirrors><mirror><id>stub</id><url>http://{}/</url>\
+                 <mirrorOf>*,!ra,!rb</mirrorOf></mirror></mirrors></settings>",
+                main.addr()
+            ),
+        )
+        .unwrap();
+        let paths: String = ["pa", "pb"]
+            .map(|artifact| {
+                format!(
+                    "<path><groupId>t</groupId><artifactId>{artifact}</artifactId>\
+                     <version>1</version></path>"
+                )
+            })
+            .concat();
+        fs::write(
+            root.join("pom.xml"),
+            pom(
+                "app",
+                &format!(
+                    "<packaging>pom</packaging><build><plugins><plugin>\
+                     <artifactId>maven-compiler-plugin</artifactId><version>3.10.1</version>\
+                     <configuration><annotationProcessorPaths>{paths}\
+                     </annotationProcessorPaths></configuration></plugin></plugins></build>"
+                ),
+            ),
+        )
+        .unwrap();
+        fs::write(root.join("raeva.toml"), "[plugins]\nlock = true\n").unwrap();
+        let security = "[security]\nallow_transitive_repositories = true\n";
+        fs::write(home.path().join("config.toml"), security).unwrap();
+        let sync = run_raeva(root, home.path(), &["sync"]);
+        if !same {
+            assert_status(&sync, 5, "other bytes for t:pp:1");
+            assert!(stderr(&sync).contains("t:pp:1"), "{}", stderr(&sync));
+            continue;
+        }
+        assert_success(&sync, "sync");
+        let lock = fs::read_to_string(root.join("raeva.lock")).unwrap();
+        let pin = |[kept, other]: &[String; 2]| {
+            format!(
+                "coordinate = \"t:pp:1\"\nrepo_url = \"{kept}\"\n\
+                 other_repo_urls = [\"{other}\"]\n"
+            )
+        };
+        let [first, second] = urls.clone();
+        let pins = [pin(&urls), pin(&[second, first])];
+        assert!(pins.iter().any(|pin| lock.contains(pin)), "{lock}");
+        let frozen = run_raeva(root, home.path(), &["sync", "--frozen"]);
+        assert_success(&frozen, "frozen");
+        assert_eq!(fs::read_to_string(root.join("raeva.lock")).unwrap(), lock);
+    }
+}
+
+/// export-m2 reads the parent a `<parent>` range selected, as raeva.lock
+/// records it, also where the plugin tables pin a version above it that the
+/// range matches: the repository ids only that version's POM declares are
+/// not the module's.
+#[test]
+fn export_reads_the_parent_a_parent_range_selected() {
+    let project = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let _central = stub_central(home.path());
+    let root = project.path();
+    let list = |repo: &std::path::Path, listed: &[&str]| {
+        let versions: String = (listed.iter())
+            .map(|version| format!("<version>{version}</version>"))
+            .collect();
+        write_with_sha256(
+            &repo.join("t/par/maven-metadata.xml"),
+            format!(
+                "<metadata><groupId>t</groupId><artifactId>par</artifactId>\
+                 <versioning><versions>{versions}</versions></versioning></metadata>"
+            )
+            .as_bytes(),
+        );
+    };
+    let (deps, plugins) = (root.join("D"), root.join("P"));
+    for version in ["1", "2"] {
+        crate::common::publish(
+            &deps,
+            &format!("t:par:{version}"),
+            "<packaging>pom</packaging>",
+        );
+    }
+    list(&deps, &["1", "2"]);
+    for version in ["1", "2", "3"] {
+        crate::common::publish(
+            &plugins,
+            &format!("t:par:{version}"),
+            "<packaging>pom</packaging>",
+        );
+    }
+    crate::common::publish(
+        &plugins,
+        "t:par:2.5",
+        "<packaging>pom</packaging><repositories><repository><id>bad${x}</id>\
+         <url>file:///nonexistent/</url></repository></repositories>",
+    );
+    list(&plugins, &["1", "2", "3", "2.5"]);
+    crate::common::publish(
+        &plugins,
+        "t:demo-maven-plugin:1",
+        "<packaging>maven-plugin</packaging><dependencies><dependency>\
+         <groupId>t</groupId><artifactId>par</artifactId><version>[1,4)</version>\
+         <type>pom</type></dependency></dependencies>",
+    );
+    fs::write(
+        root.join("pom.xml"),
+        "<project><modelVersion>4.0.0</modelVersion><parent><groupId>t</groupId>\
+         <artifactId>par</artifactId><version>[1,3)</version><relativePath/></parent>\
+         <artifactId>app</artifactId><version>1</version><packaging>pom</packaging>\
+         <repositories><repository><id>D</id><url>file://${project.basedir}/D/</url>\
+         </repository></repositories><pluginRepositories><pluginRepository><id>P</id>\
+         <url>file://${project.basedir}/P/</url></pluginRepository></pluginRepositories>\
+         <build><plugins><plugin><groupId>t</groupId><artifactId>demo-maven-plugin</artifactId>\
+         <version>1</version><executions><execution><phase>validate</phase><goals>\
+         <goal>run</goal></goals></execution></executions></plugin></plugins></build>\
+         </project>",
+    )
+    .unwrap();
+    let toml = format!(
+        "[plugins]\nlock = true\n\n[[repositories]]\nid = \"D\"\nurl = \"{}\"\n",
+        url::Url::from_directory_path(&deps).unwrap()
+    );
+    fs::write(root.join("raeva.toml"), toml).unwrap();
+    assert_success(&run_raeva(root, home.path(), &["sync"]), "sync");
+    let lock = fs::read_to_string(root.join("raeva.lock")).unwrap();
+    assert!(lock.contains("selected = \"t:par:2\""), "{lock}");
+    assert!(lock.contains("coordinate = \"t:par:2.5\""), "{lock}");
+    let m2 = root.join("m2");
+    let output = run_raeva(
+        root,
+        home.path(),
+        &["--json", "export-m2", "--m2-path", m2.to_str().unwrap()],
+    );
+    assert_success(&output, "export");
+    let envelope = crate::common::envelope(&output);
+    let warnings = envelope["data"]["warnings"].as_array().expect("warnings");
+    assert!(
+        !(warnings.iter()).any(|warning| warning["code"] == "EXPORT_REPOSITORY_ID_UNUSABLE"),
+        "{envelope}"
+    );
 }
 
 /// A plugin's parent range replays the spelling it took among equal ones,
@@ -16568,8 +18009,9 @@ fn a_cached_plugin_listing_older_than_the_lock_still_passes() {
 /// The listing this home cached of a `RELEASE` dependency names the
 /// version the lock records, but marks an older one as the release. A lock
 /// another home wrote once the repository marked the newer one passes this
-/// home's frozen check while the repository is up: the check from what
-/// raeva holds disagrees, so it checks again as a plain frozen check does.
+/// home's frozen check: the check holds the version the lock records and
+/// reads no marker, so it needs the repository only for a file this home
+/// lacks.
 #[test]
 fn a_cached_listing_whose_release_marker_lags_still_passes_a_valid_lock() {
     let (newer, busy) = (
@@ -16635,10 +18077,10 @@ fn a_cached_listing_whose_release_marker_lags_still_passes_a_valid_lock() {
     );
     let lock = fs::read_to_string(root.join("raeva.lock")).unwrap();
     assert!(lock.contains("\"t:lib\\trelease\\t2\""), "{lock}");
-    // Where the check made again cannot reach the repository, it says
-    // what the check from what raeva holds found, before this home holds
-    // the jar and after, through a project that names its version.
-    let down = || {
+    // With the repository down, the check fails only on the jar this home
+    // lacks, and passes once it holds it through a project that names its
+    // version.
+    let down = |status: i32| {
         busy.store(true, Ordering::SeqCst);
         let frozen = raeva_command(root, home.path())
             .env("RAEVA_RETRIES", "0")
@@ -16646,14 +18088,12 @@ fn a_cached_listing_whose_release_marker_lags_still_passes_a_valid_lock() {
             .output()
             .unwrap();
         busy.store(false, Ordering::SeqCst);
-        assert_status(&frozen, 4, "frozen with the repository down");
-        let text = stderr(&frozen);
-        assert!(
-            text.contains("From what raeva holds, the check found: raeva.lock is out of date"),
-            "{text}"
-        );
+        assert_status(&frozen, status, "frozen with the repository down");
+        frozen
     };
-    down();
+    let text = stderr(&down(4));
+    assert!(text.contains("t/lib/2/lib-2.jar"), "{text}");
+    assert!(!text.contains("out of date"), "{text}");
     let warm = TempDir::new().unwrap();
     let named = fs::read_to_string(root.join("pom.xml"))
         .unwrap()
@@ -16663,7 +18103,7 @@ fn a_cached_listing_whose_release_marker_lags_still_passes_a_valid_lock() {
         &run_raeva(warm.path(), home.path(), &["sync"]),
         "sync of version 2",
     );
-    down();
+    down(0);
     let frozen = run_raeva(root, home.path(), &["sync", "--frozen"]);
     assert_success(&frozen, "frozen in the first home");
 }
@@ -17024,4 +18464,548 @@ fn an_offline_check_seeds_a_plugin_pom_under_a_fetched_parents_id_at_a_declared_
         &["--offline", "sync", "--frozen"],
     );
     assert_success(&frozen, "sync --frozen");
+}
+
+/// A plugin that names no version takes the release the repository marks,
+/// and where a module of the reactor has those coordinates at that version
+/// Maven builds with the module, so the tables hold the marker and no set
+/// for it. A frozen check answers the plugin's version from that marker.
+#[test]
+fn frozen_holds_a_plugin_without_a_version_that_the_reactor_builds() {
+    let server = StubServer::start(|request| {
+        let path = request.path.trim_start_matches('/');
+        if !path.starts_with("t/demo-maven-plugin/maven-metadata.xml") {
+            return serve(request, None, |_| (JAR, true), |_| false);
+        }
+        serve_sha256(path, |_| {
+            Some(
+                "<metadata><groupId>t</groupId><artifactId>demo-maven-plugin</artifactId>\
+                 <versioning><release>5</release><versions><version>5</version></versions>\
+                 <lastUpdated>20240101000000</lastUpdated></versioning></metadata>",
+            )
+        })
+    });
+    let url = format!("http://{}/", server.addr());
+    let (project, home) = plugin_project(&url);
+    let root = project.path();
+    let pom = fs::read_to_string(root.join("pom.xml")).unwrap();
+    let pom = pom.replacen("<version>1</version><executions>", "<executions>", 1);
+    let pom = pom.replacen(
+        "<build>",
+        "<modules><module>plugin</module></modules><build>",
+        1,
+    );
+    fs::write(root.join("pom.xml"), pom).unwrap();
+    fs::create_dir_all(root.join("plugin")).unwrap();
+    fs::write(
+        root.join("plugin/pom.xml"),
+        "<project><modelVersion>4.0.0</modelVersion><groupId>t</groupId>\
+         <artifactId>demo-maven-plugin</artifactId><version>5</version>\
+         <packaging>maven-plugin</packaging></project>",
+    )
+    .unwrap();
+    fs::write(root.join("raeva.toml"), "[plugins]\nlock = true\n").unwrap();
+    assert_success(&run_raeva(root, home.path(), &["sync"]), "sync");
+    let lock = fs::read_to_string(root.join("raeva.lock")).unwrap();
+    assert!(lock.contains("t:demo-maven-plugin\\trelease\\t5"), "{lock}");
+    let frozen = run_raeva(root, home.path(), &["sync", "--frozen"]);
+    assert_success(&frozen, "sync --frozen");
+    assert_eq!(fs::read_to_string(root.join("raeva.lock")).unwrap(), lock);
+}
+
+/// A frozen check takes the plugin a goal's prefix names from the prefix
+/// raeva.lock records, and reads no group metadata: the check passes, from
+/// a warm home and an empty one, after the repository stops serving it.
+#[test]
+fn frozen_takes_a_goal_prefix_from_the_lock() {
+    let gone = Arc::new(AtomicBool::new(false));
+    let server = StubServer::start({
+        let gone = Arc::clone(&gone);
+        move |request| {
+            let path = request.path.trim_start_matches('/');
+            if path.starts_with("com/example/maven-metadata.xml") {
+                if gone.load(Ordering::SeqCst) {
+                    return Response::new(404, "");
+                }
+                return serve_sha256(path, |_| {
+                    Some(
+                        "<metadata><plugins><plugin><prefix>ex</prefix>\
+                         <artifactId>ex-maven-plugin</artifactId></plugin></plugins></metadata>",
+                    )
+                });
+            }
+            if path.starts_with("com/example/ex-maven-plugin/maven-metadata.xml") {
+                return serve_sha256(path, |_| {
+                    Some(
+                        "<metadata><versioning><release>1</release><versions>\
+                         <version>1</version></versions></versioning></metadata>",
+                    )
+                });
+            }
+            serve(request, None, |_| (JAR, true), |_| false)
+        }
+    });
+    let url = format!("http://{}/", server.addr());
+    let (project, home) = binding_project(&url, "demo-maven-plugin");
+    let root = project.path();
+    fs::write(
+        root.join("raeva.toml"),
+        "[plugins]\nlock = true\ngoals = ['ex:run']\n",
+    )
+    .unwrap();
+    let settings = format!(
+        "<settings><pluginGroups><pluginGroup>com.example</pluginGroup></pluginGroups>\
+         <mirrors><mirror><id>stub</id><url>{url}</url><mirrorOf>*</mirrorOf></mirror>\
+         </mirrors></settings>"
+    );
+    fs::write(home.path().join(".m2/settings.xml"), &settings).unwrap();
+    assert_success(&run_raeva(root, home.path(), &["sync"]), "sync");
+    let lock = fs::read_to_string(root.join("raeva.lock")).unwrap();
+    assert!(lock.contains("\\tex\\tex-maven-plugin"), "{lock}");
+    gone.store(true, Ordering::SeqCst);
+    let empty = TempDir::new().unwrap();
+    fs::create_dir_all(empty.path().join(".m2")).unwrap();
+    fs::write(empty.path().join(".m2/settings.xml"), &settings).unwrap();
+    for home in [home.path(), empty.path()] {
+        let frozen = run_raeva(root, home, &["sync", "--frozen"]);
+        assert_success(&frozen, "sync --frozen");
+        assert_eq!(fs::read_to_string(root.join("raeva.lock")).unwrap(), lock);
+    }
+}
+
+/// A repository of `t:lib` `1`, `2`, `2.5` and `3`, which relocates to
+/// `t:moved:1`, whose list names the versions `listed` holds at each
+/// request, and of the build extension `t:ext:1`, which depends on `t:lib`
+/// in `range`.
+fn repository_with_a_ranged_extension(
+    range: &str,
+    listed: Arc<std::sync::Mutex<Vec<&'static str>>>,
+) -> StubServer {
+    let release = |artifact: &str, version: &str, body: &str| {
+        format!(
+            "<project><modelVersion>4.0.0</modelVersion><groupId>t</groupId>\
+             <artifactId>{artifact}</artifactId><version>{version}</version>{body}</project>"
+        )
+        .into_bytes()
+    };
+    let depends = format!(
+        "<dependencies><dependency><groupId>t</groupId><artifactId>lib</artifactId>\
+         <version>{range}</version></dependency></dependencies>"
+    );
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "t/ext/1/ext-1.pom".to_string(),
+        release("ext", "1", &depends),
+    );
+    for (artifact, version) in [("lib", "1"), ("lib", "2"), ("lib", "2.5"), ("moved", "1")] {
+        let file = format!("t/{artifact}/{version}/{artifact}-{version}");
+        files.insert(format!("{file}.pom"), release(artifact, version, ""));
+        files.insert(format!("{file}.jar"), JAR.to_vec());
+    }
+    let relocation = "<distributionManagement><relocation><artifactId>moved</artifactId>\
+                      <version>1</version></relocation></distributionManagement>";
+    files.insert(
+        "t/lib/3/lib-3.pom".to_string(),
+        release("lib", "3", relocation),
+    );
+    StubServer::start(move |request| {
+        let path = request.path.trim_start_matches('/');
+        let (file, sidecar) = match path.strip_suffix(".sha256") {
+            Some(file) => (file, true),
+            None => (path, false),
+        };
+        let body = match file {
+            "t/lib/maven-metadata.xml" => {
+                let versions: String = (listed.lock().unwrap().iter())
+                    .map(|version| format!("<version>{version}</version>"))
+                    .collect();
+                Some(
+                    format!(
+                        "<metadata><groupId>t</groupId><artifactId>lib</artifactId><versioning>\
+                         <versions>{versions}</versions></versioning></metadata>"
+                    )
+                    .into_bytes(),
+                )
+            }
+            file => files.get(file).cloned(),
+        };
+        match body {
+            Some(body) if sidecar => Response::new(200, sha256_hex(&body)),
+            Some(body) => Response::new(200, body),
+            None => serve(request, None, |_| (JAR, true), |_| false),
+        }
+    })
+}
+
+/// A project that depends on `t:lib` at `version` and builds with the
+/// extension `t:ext:1`, with plugin locking on.
+fn write_project_with_a_ranged_extension(root: &std::path::Path, version: &str) {
+    let pom = format!(
+        "<project><modelVersion>4.0.0</modelVersion><groupId>t</groupId>\
+         <artifactId>app</artifactId><version>1</version><dependencies><dependency>\
+         <groupId>t</groupId><artifactId>lib</artifactId><version>{version}</version>\
+         </dependency></dependencies><build><extensions><extension><groupId>t</groupId>\
+         <artifactId>ext</artifactId><version>1</version></extension></extensions></build>\
+         </project>"
+    );
+    fs::write(root.join("pom.xml"), pom).unwrap();
+    let toml = "[lock]\nmaven = \"3.10\"\n\n[plugins]\nlock = true\n";
+    fs::write(root.join("raeva.toml"), toml).unwrap();
+}
+
+/// A home whose settings mirror every repository to `url`.
+fn home_mirroring(url: &str) -> TempDir {
+    let home = TempDir::new().unwrap();
+    fs::create_dir_all(home.path().join(".m2")).unwrap();
+    let settings = format!(
+        "<settings><mirrors><mirror><id>stub</id><url>{url}</url><mirrorOf>*</mirrorOf>\
+         </mirror></mirrors></settings>"
+    );
+    fs::write(home.path().join(".m2/settings.xml"), settings).unwrap();
+    home
+}
+
+/// The versions the lock's range rows name for `t:lib`: the module's and
+/// the plugin tables'.
+fn ranged_lib_rows(root: &std::path::Path) -> (Vec<String>, Vec<String>) {
+    let lock: toml::Value =
+        toml::from_str(&fs::read_to_string(root.join("raeva.lock")).unwrap()).unwrap();
+    let platform = &lock["platforms"][0];
+    let versions = |rows: Option<&toml::Value>| {
+        (rows
+            .and_then(toml::Value::as_str)
+            .unwrap_or_default()
+            .lines())
+        .filter_map(|row| row.strip_prefix("t:lib\t"))
+        .map(|row| row.split('\t').next().unwrap().to_string())
+        .collect()
+    };
+    (
+        versions(platform["modules"][0].get("range_versions")),
+        versions(platform["plugins"].get("range_versions")),
+    )
+}
+
+/// A module's range, widened by an edit, takes in the version a build
+/// extension's range recorded from the same repository. `export-m2` writes
+/// both into one list, so `mvn -o` would give the module that version, and
+/// the frozen check fails.
+#[test]
+fn a_module_s_range_is_held_to_what_a_build_extension_s_range_listed_above_it() {
+    let listed = Arc::new(std::sync::Mutex::new(vec!["1", "2"]));
+    let server = repository_with_a_ranged_extension("[2,3)", listed);
+    let home = home_mirroring(&format!("http://{}/", server.addr()));
+    let project = TempDir::new().unwrap();
+    let root = project.path();
+    write_project_with_a_ranged_extension(root, "[1,2)");
+    assert_success(&run_raeva(root, home.path(), &["sync"]), "sync");
+    assert_eq!(
+        ranged_lib_rows(root),
+        (vec!["1".to_string()], vec!["2".to_string()])
+    );
+    let frozen = run_raeva(root, home.path(), &["sync", "--frozen"]);
+    assert_success(&frozen, "sync --frozen");
+    write_project_with_a_ranged_extension(root, "[1,3)");
+    for check in [
+        &["sync", "--frozen"][..],
+        &["--offline", "sync", "--frozen"],
+    ] {
+        let frozen = run_raeva(root, home.path(), check);
+        assert_eq!(frozen.status.code(), Some(7), "{}", stderr(&frozen));
+        assert!(
+            stderr(&frozen).contains("the graph of module pom.xml changed"),
+            "{}",
+            stderr(&frozen)
+        );
+    }
+}
+
+/// A build extension's range and the module's take other versions of one
+/// list: each range row names what its own side holds, and the lock the
+/// sync writes passes the reader and the frozen checks, from the home and
+/// from an empty one.
+#[test]
+fn an_extension_s_range_and_the_module_s_take_other_versions() {
+    for (extension, module, rows) in [
+        ("[1,3)", "[1,2]", (vec!["2"], vec!["2.5"])),
+        ("[1,2]", "[1,3)", (vec!["2.5"], vec!["2"])),
+        ("[1,3)", "1", (vec![], vec!["2.5"])),
+    ] {
+        let listed = Arc::new(std::sync::Mutex::new(vec!["1", "2", "2.5"]));
+        let server = repository_with_a_ranged_extension(extension, listed);
+        let url = format!("http://{}/", server.addr());
+        let home = home_mirroring(&url);
+        let project = TempDir::new().unwrap();
+        let root = project.path();
+        write_project_with_a_ranged_extension(root, module);
+        assert_success(&run_raeva(root, home.path(), &["sync"]), "sync");
+        let strings = |rows: Vec<&str>| rows.into_iter().map(str::to_string).collect();
+        assert_eq!(ranged_lib_rows(root), (strings(rows.0), strings(rows.1)));
+        for home in [home.path(), home_mirroring(&url).path()] {
+            let frozen = run_raeva(root, home, &["sync", "--frozen"]);
+            assert_success(&frozen, &format!("sync --frozen, {extension} {module}"));
+        }
+    }
+}
+
+/// A plain sync from another home, after `t:lib:2.5` is published and the
+/// module's exact version became a range that takes it, resolves the plugin
+/// tables again. The build extension's range, which took `2`, reads the
+/// same list in the exported repository: both record `2.5`, and the frozen
+/// check of what the sync wrote passes.
+#[test]
+fn a_sync_moves_a_build_extension_s_range_with_the_module_s_range_on_its_list() {
+    let listed = Arc::new(std::sync::Mutex::new(vec!["1", "2"]));
+    let server = repository_with_a_ranged_extension("[1,3)", listed.clone());
+    let url = format!("http://{}/", server.addr());
+    let home = home_mirroring(&url);
+    let project = TempDir::new().unwrap();
+    let root = project.path();
+    write_project_with_a_ranged_extension(root, "1");
+    assert_success(&run_raeva(root, home.path(), &["sync"]), "sync");
+    assert_eq!(ranged_lib_rows(root), (vec![], vec!["2".to_string()]));
+    listed.lock().unwrap().push("2.5");
+    write_project_with_a_ranged_extension(root, "[1,3)");
+    let home = home_mirroring(&url);
+    let sync = run_raeva(root, home.path(), &["sync"]);
+    assert_success(&sync, "sync");
+    let rows = ranged_lib_rows(root);
+    let frozen = run_raeva(root, home.path(), &["sync", "--frozen"]);
+    assert_eq!(
+        frozen.status.code(),
+        Some(0),
+        "{rows:?} {}",
+        stderr(&frozen)
+    );
+    assert_eq!(rows, (vec!["2.5".to_string()], vec!["2.5".to_string()]));
+}
+
+/// A build extension's range over a version that relocates and a lower
+/// one holds the lower: Maven holds the relocation's target to the range.
+/// The tables record both versions, so that `export-m2` lists both and
+/// `mvn -o` reads the relocation and takes the lower version again.
+#[test]
+fn a_plugin_range_over_a_relocation_records_the_version_it_holds_beside_it() {
+    let listed = Arc::new(std::sync::Mutex::new(vec!["2", "3"]));
+    let server = repository_with_a_ranged_extension("[2,4)", listed);
+    let home = home_mirroring(&format!("http://{}/", server.addr()));
+    let project = TempDir::new().unwrap();
+    let root = project.path();
+    write_project_with_a_ranged_extension(root, "1");
+    assert_success(&run_raeva(root, home.path(), &["sync"]), "sync");
+    let lock = fs::read_to_string(root.join("raeva.lock")).unwrap();
+    assert!(
+        lock.contains(r"t:lib:2\tjar") && !lock.contains(r"t:moved:1\tjar"),
+        "{lock}"
+    );
+    assert_eq!(
+        ranged_lib_rows(root),
+        (vec![], vec!["2".to_string(), "3".to_string()])
+    );
+    assert_success(
+        &run_raeva(root, home.path(), &["sync", "--frozen"]),
+        "sync --frozen",
+    );
+}
+
+/// A later sync of a second platform can select a newer release. Each
+/// section must replay on its own. A combined export would give both
+/// platforms the same version list and must refuse before writing it.
+#[test]
+fn separate_platform_exports_keep_their_own_range_choices() {
+    let listed = Arc::new(std::sync::Mutex::new(vec!["1", "2"]));
+    let server = repository_with_a_ranged_extension("[1,2)", listed.clone());
+    let home = home_mirroring(&format!("http://{}/", server.addr()));
+    let project = TempDir::new().unwrap();
+    let root = project.path();
+    write_project_with_a_ranged_extension(root, "[2,3)");
+    let first = run_raeva(root, home.path(), &["sync", "--platforms", "linux-x86_64"]);
+    assert_success(&first, "sync of linux");
+    listed.lock().unwrap().push("2.5");
+    // A home that holds no list of the repository.
+    let home = home_mirroring(&format!("http://{}/", server.addr()));
+    let second = run_raeva(
+        root,
+        home.path(),
+        &["sync", "--platforms", "windows-x86_64"],
+    );
+    assert_success(&second, "sync of windows");
+    let path = root.join("raeva.lock");
+    let lock = fs::read(&path).unwrap();
+    for args in [&["sync", "--frozen"][..], &["sync"]] {
+        assert_success(&run_raeva(root, home.path(), args), "sync of both");
+        assert_eq!(fs::read(&path).unwrap(), lock);
+    }
+    for (platform, version) in [("linux-x86_64", "2"), ("windows-x86_64", "2.5")] {
+        let target = TempDir::new().unwrap();
+        let export = run_raeva(
+            root,
+            home.path(),
+            &[
+                "export-m2",
+                "--offline",
+                "--platforms",
+                platform,
+                "--m2-path",
+                target.path().to_str().unwrap(),
+            ],
+        );
+        assert_success(&export, platform);
+        assert!(
+            target
+                .path()
+                .join(format!("t/lib/{version}/lib-{version}.jar"))
+                .is_file()
+        );
+    }
+    let target = TempDir::new().unwrap();
+    let export = run_raeva(
+        root,
+        home.path(),
+        &[
+            "export-m2",
+            "--offline",
+            "--platforms",
+            "linux-x86_64,windows-x86_64",
+            "--m2-path",
+            target.path().to_str().unwrap(),
+        ],
+    );
+    assert_status(&export, 2, "incompatible combined export");
+    assert!(
+        stderr(&export).contains("an export writes that file once"),
+        "{}",
+        stderr(&export)
+    );
+}
+
+/// A reactor of `t:lib:1` and `app`, which depends on `t:lib` at `version`
+/// and builds with the extension `t:ext:1`, with plugin locking on.
+fn write_reactor_with_a_ranged_extension(root: &std::path::Path, version: &str) {
+    let module = |artifact: &str, body: &str| {
+        format!(
+            "<project><modelVersion>4.0.0</modelVersion><parent><groupId>t</groupId>\
+             <artifactId>root</artifactId><version>1</version></parent>\
+             <artifactId>{artifact}</artifactId>{body}</project>"
+        )
+    };
+    fs::write(
+        root.join("pom.xml"),
+        "<project><modelVersion>4.0.0</modelVersion><groupId>t</groupId>\
+         <artifactId>root</artifactId><version>1</version><packaging>pom</packaging>\
+         <modules><module>lib</module><module>app</module></modules></project>",
+    )
+    .unwrap();
+    for name in ["lib", "app"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    fs::write(root.join("lib/pom.xml"), module("lib", "")).unwrap();
+    let body = format!(
+        "<dependencies><dependency><groupId>t</groupId><artifactId>lib</artifactId>\
+         <version>{version}</version></dependency></dependencies><build><extensions>\
+         <extension><groupId>t</groupId><artifactId>ext</artifactId><version>1</version>\
+         </extension></extensions></build>"
+    );
+    fs::write(root.join("app/pom.xml"), module("app", &body)).unwrap();
+    let toml = "[lock]\nmaven = \"3.10\"\n\n[plugins]\nlock = true\n";
+    fs::write(root.join("raeva.toml"), toml).unwrap();
+}
+
+/// The versions of `t:lib` and `t:moved` among the packages of the module
+/// at `path` in raeva.lock.
+fn lib_packages(root: &std::path::Path, path: &str) -> Vec<String> {
+    let lock: toml::Value =
+        toml::from_str(&fs::read_to_string(root.join("raeva.lock")).unwrap()).unwrap();
+    let modules = lock["platforms"][0]["modules"].as_array().unwrap();
+    let module = (modules.iter())
+        .find(|module| module["path"].as_str() == Some(path))
+        .unwrap();
+    (module.get("packages").and_then(toml::Value::as_str))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|row| row.split('\t').next())
+        .filter(|coordinate| coordinate.starts_with("t:lib:") || coordinate.starts_with("t:moved:"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// What a frozen check and then a plain sync do once an edit lets a
+/// module's range read a version the lock records for a build extension's
+/// range alone: `export-m2` writes one list for both, where `mvn -o` takes
+/// `taken` for the module, so the check exits 7 and names the artifact and
+/// both uses, and the sync resolves anew and writes a lock that holds it.
+fn assert_a_widened_range_reads_the_other_use(
+    root: &std::path::Path,
+    home: &std::path::Path,
+    (path, taken): (&str, &str),
+) {
+    for check in [
+        &["sync", "--frozen"][..],
+        &["--offline", "sync", "--frozen"],
+    ] {
+        let frozen = run_raeva(root, home, check);
+        assert_eq!(frozen.status.code(), Some(7), "{}", stderr(&frozen));
+        let said = stderr(&frozen);
+        assert!(
+            said.contains(&format!("the graph of module {path} changed"))
+                && said.contains(&format!(
+                    "t:lib: {path} now takes 2, the version raeva.lock records for a range of \
+                     the plugins"
+                )),
+            "{said}"
+        );
+    }
+    let sync = run_raeva(root, home, &["sync"]);
+    assert_success(&sync, "sync after the edit");
+    assert!(
+        stderr(&sync).contains("Resolving dependencies...")
+            && !stderr(&sync).contains("changed inputs"),
+        "{}",
+        stderr(&sync)
+    );
+    assert_eq!(lib_packages(root, path), [taken], "{}", stderr(&sync));
+    let frozen = run_raeva(root, home, &["sync", "--frozen"]);
+    assert_success(&frozen, "frozen after the sync");
+}
+
+/// A module's range that a reactor module answers, widened over the
+/// version a build extension's range took from the repository: Maven reads
+/// the reactor's versions beside the list's and takes the higher one.
+#[test]
+fn a_range_widened_over_a_reactor_module_reads_what_a_build_extension_s_range_listed() {
+    let listed = Arc::new(std::sync::Mutex::new(vec!["2"]));
+    let server = repository_with_a_ranged_extension("[2,3)", listed);
+    let home = home_mirroring(&format!("http://{}/", server.addr()));
+    let project = TempDir::new().unwrap();
+    let root = project.path();
+    write_reactor_with_a_ranged_extension(root, "[1,2)");
+    assert_success(&run_raeva(root, home.path(), &["sync"]), "sync");
+    assert_eq!(lib_packages(root, "app/pom.xml"), ["t:lib:1"]);
+    assert_success(
+        &run_raeva(root, home.path(), &["sync", "--frozen"]),
+        "sync --frozen",
+    );
+    write_reactor_with_a_ranged_extension(root, "[1,3)");
+    assert_a_widened_range_reads_the_other_use(root, home.path(), ("app/pom.xml", "t:lib:2"));
+}
+
+/// A module's range whose one version relocates, widened down over the
+/// version a build extension's range took: Maven holds the relocation's
+/// target to the range, which the lower version alone satisfies.
+#[test]
+fn a_range_widened_below_a_relocation_reads_what_a_build_extension_s_range_listed() {
+    let listed = Arc::new(std::sync::Mutex::new(vec!["2", "3"]));
+    let server = repository_with_a_ranged_extension("[2,3)", listed);
+    let home = home_mirroring(&format!("http://{}/", server.addr()));
+    let project = TempDir::new().unwrap();
+    let root = project.path();
+    write_project_with_a_ranged_extension(root, "[3,4)");
+    assert_success(&run_raeva(root, home.path(), &["sync"]), "sync");
+    assert_eq!(lib_packages(root, "pom.xml"), ["t:moved:1"]);
+    assert_success(
+        &run_raeva(root, home.path(), &["sync", "--frozen"]),
+        "sync --frozen",
+    );
+    write_project_with_a_ranged_extension(root, "[2,4)");
+    assert_a_widened_range_reads_the_other_use(root, home.path(), ("pom.xml", "t:lib:2"));
 }

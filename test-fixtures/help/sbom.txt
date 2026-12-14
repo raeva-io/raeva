@@ -15,6 +15,9 @@ Options:
   -o, --output <FILE>
           Write the SBOM to a file instead of stdout
 
+      --artifact <FILE>
+          Include the SHA-256 of a built file for one module and the exact lockfile hash
+
       --vex <FILE>
           Add the analyses an OpenVEX file records (repeatable)
 
@@ -65,4 +68,5 @@ Examples:
   raeva sbom --module app/pom.xml
   raeva sbom --module com.acme:app
   raeva sbom -o bom.json
+  raeva sbom --module app/pom.xml --artifact app/target/app.jar -o app.cdx.json
   raeva sbom --module app/pom.xml --vex vex.json

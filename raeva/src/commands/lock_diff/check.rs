@@ -1,8 +1,10 @@
 //! `raeva lock diff --check`: the rules a new lock is held to against the
 //! base lock, over every file each target of the new lock pins.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
+use std::rc::Rc;
 
 use rv_config::{LockPolicy, PolicyRule, Repinned};
 use rv_lock::{
@@ -35,7 +37,7 @@ impl CheckReport {
     }
 }
 
-#[derive(Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 struct Place {
     platform: String,
     /// The module's POM path, for a file a module reads.
@@ -120,7 +122,7 @@ struct Hint {
 }
 
 /// One file a target pins, as the check compares it.
-struct Pin {
+struct Pin<'a> {
     path: String,
     /// The row: an artifact row's coordinate, with the `-SNAPSHOT` version
     /// of a snapshot build, a support POM's `group:artifact:version`, a
@@ -147,6 +149,11 @@ struct Pin {
     /// Whether the file's name can be redeployed: a plain `-SNAPSHOT`
     /// file. A timestamped build names one file for good.
     snapshot: bool,
+    /// Build reader lists and package URLs only when reporting a violation.
+    details: &'a dyn Fn() -> Details,
+}
+
+struct Details {
     places: Vec<Place>,
     /// The module packages that read the row.
     packages: Vec<PackageRead>,
@@ -166,7 +173,7 @@ struct PackageRead {
 }
 
 /// What the base lock records of one file.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Seen {
     digests: BTreeSet<Digest>,
     primaries: BTreeSet<String>,
@@ -178,7 +185,7 @@ struct Seen {
 }
 
 impl Seen {
-    fn add(&mut self, pin: &Pin) {
+    fn add(&mut self, pin: &Pin<'_>) {
         self.digests.extend(pin.digests.iter().cloned());
         self.primaries.extend(pin.primary.iter().cloned());
         self.owns.extend(pin.own.iter().cloned());
@@ -197,7 +204,7 @@ impl Seen {
     }
 }
 
-impl Pin {
+impl Pin<'_> {
     /// The file, as the bytes rule identifies it: a system file's path is
     /// the project's, not a repository's.
     fn file_key(&self) -> String {
@@ -224,7 +231,7 @@ fn shown(origin: &str) -> String {
     }
 }
 
-fn pin_listed(pin: &Pin) -> Vec<String> {
+fn pin_listed(pin: &Pin<'_>) -> Vec<String> {
     let rest =
         (pin.recorded.iter()).filter(|origin| Some(*origin) != pin.recorded_primary.as_ref());
     (pin.recorded_primary.iter().chain(rest)).cloned().collect()
@@ -233,7 +240,7 @@ fn pin_listed(pin: &Pin) -> Vec<String> {
 /// Each file `platform` pins: every artifact row's file and companion POM,
 /// plugin rows included, every support POM, and every build extension jar,
 /// with the modules and plugin sets that read it.
-fn pins(platform: &LockPlatform) -> Vec<Pin> {
+fn for_each_pin(platform: &LockPlatform, mut visit: impl FnMut(Pin<'_>)) {
     let id = platform.platform.to_string();
     let place = |module: Option<&str>, plugin: Option<String>| Place {
         platform: id.clone(),
@@ -247,135 +254,85 @@ fn pins(platform: &LockPlatform) -> Vec<Pin> {
         .as_ref()
         .map(|tables| (&tables.shared_origins, &tables.shared_without_pom));
     let shared_poms = (platform.plugins.as_ref()).map(|tables| &tables.shared_pom_origins);
-    // Who reads each row, indexed once: a lock has thousands of rows.
-    let mut readers: HashMap<&rv_maven_types::ArtifactCoord, Vec<(&str, PackageRead)>> =
-        HashMap::new();
-    let mut support_readers: HashMap<&str, Vec<Place>> = HashMap::new();
-    for module in &platform.modules {
-        for package in &module.packages {
-            if let Some(coordinate) = package.repository_file() {
-                readers.entry(coordinate).or_default().push((
-                    module.path.as_str(),
-                    PackageRead {
-                        platform: id.clone(),
-                        module: module.path.clone(),
-                        package: PackageKey::of(package).coordinate(),
-                        version: package.coordinate.version().to_string(),
-                        purl: crate::commands::lock_adapter::vulnerability_purl(package),
-                    },
-                ));
+    let index = OnceCell::new();
+    let readers = || {
+        index.get_or_init(|| {
+            // Who reads each row, indexed once: a lock has thousands of rows.
+            let mut readers: HashMap<
+                &rv_maven_types::ArtifactCoord,
+                Vec<(&str, &rv_lock::LockModulePackage)>,
+            > = HashMap::new();
+            let mut support_readers: HashMap<&str, Vec<Place>> = HashMap::new();
+            for module in &platform.modules {
+                for package in &module.packages {
+                    if let Some(coordinate) = package.repository_file() {
+                        readers
+                            .entry(coordinate)
+                            .or_default()
+                            .push((module.path.as_str(), package));
+                    }
+                }
+                for key in &module.support_poms {
+                    (support_readers.entry(key.as_str()).or_default())
+                        .push(place(Some(&module.path), None));
+                }
             }
-        }
-        for key in &module.support_poms {
-            (support_readers.entry(key.as_str()).or_default())
-                .push(place(Some(&module.path), None));
-        }
-    }
-    let mut set_readers: HashMap<&rv_maven_types::ArtifactCoord, Vec<Place>> = HashMap::new();
-    for set in sets {
-        // A recording names no coordinates, so its key names it.
-        let name = match set.coordinates.is_empty() {
-            true => format!("{} {}", set.role.as_str(), set.key),
-            false => format!("{} {}", set.role.as_str(), set.coordinates.join(", ")),
-        };
-        for coordinate in &set.artifacts {
-            (set_readers.entry(coordinate).or_default()).push(place(None, Some(name.clone())));
-        }
-        for key in &set.poms {
-            (support_readers.entry(key.as_str()).or_default())
-                .push(place(None, Some(name.clone())));
-        }
-    }
-    let mut found = Vec::new();
+            let mut set_readers: HashMap<&rv_maven_types::ArtifactCoord, Vec<Place>> =
+                HashMap::new();
+            for set in sets {
+                // A recording names no coordinates, so its key names it.
+                let name = match set.coordinates.is_empty() {
+                    true => format!("{} {}", set.role.as_str(), set.key),
+                    false => format!("{} {}", set.role.as_str(), set.coordinates.join(", ")),
+                };
+                for coordinate in &set.artifacts {
+                    (set_readers.entry(coordinate).or_default())
+                        .push(place(None, Some(name.clone())));
+                }
+                for key in &set.poms {
+                    (support_readers.entry(key.as_str()).or_default())
+                        .push(place(None, Some(name.clone())));
+                }
+            }
+            (readers, support_readers, set_readers)
+        })
+    };
     for file in platform.pinned_files() {
         let own: BTreeSet<String> = file.origins.iter().map(|o| recorded_key(o)).collect();
         let mut recorded = own.clone();
-        let (kind, row_id, primary, digests, places, packages, purl) =
-            match file.row {
-                PinnedRow::File(row) | PinnedRow::Pom(row) => {
-                    let pom = matches!(file.row, PinnedRow::Pom(_));
-                    if let Some((all, without_pom)) = shared
-                        && let Some(extra) = all.get(&row.coordinate)
-                    {
-                        let skip = (without_pom.get(&row.coordinate)).filter(|_| pom);
-                        recorded.extend(
-                            (extra.iter())
-                                .filter(|origin| skip.is_none_or(|skip| !skip.contains(*origin)))
-                                .map(|origin| recorded_key(origin)),
-                        );
-                    }
-                    let primary =
-                        (!pom || row.pom_repo_urls.is_empty()).then(|| recorded_key(&row.repo_url));
-                    let digests: BTreeSet<Digest> = if pom {
-                        BTreeSet::from([Digest::Sha256(file.pin.clone())])
-                    } else {
-                        row.checksums.iter().cloned().collect()
-                    };
-                    let reads = readers.get(&row.coordinate).map_or(&[][..], Vec::as_slice);
-                    let mut places: Vec<Place> = (reads.iter())
-                        .map(|(module, _)| place(Some(module), None))
-                        .collect();
-                    places.extend(set_readers.get(&row.coordinate).into_iter().flatten().map(
-                        |set| Place {
-                            platform: set.platform.clone(),
-                            module: None,
-                            plugin: set.plugin.clone(),
-                        },
-                    ));
-                    // The diff names a package by the version of its file.
-                    let packages: Vec<PackageRead> = (reads.iter())
-                        .map(|(_, read)| PackageRead {
-                            version: row.file_version(),
-                            ..read.clone()
-                        })
-                        .collect();
-                    let purl = (packages.iter())
-                        .find_map(|read| read.purl.clone())
-                        .or_else(|| file_purl(&row.coordinate));
-                    let kind = if pom { "pom" } else { "file" };
-                    (
-                        kind,
-                        row.coordinate.to_string(),
-                        primary,
-                        digests,
-                        places,
-                        packages,
-                        purl,
-                    )
+        let (kind, row_id, primary, digests) = match file.row {
+            PinnedRow::File(row) | PinnedRow::Pom(row) => {
+                let pom = matches!(file.row, PinnedRow::Pom(_));
+                if let Some((all, without_pom)) = shared
+                    && let Some(extra) = all.get(&row.coordinate)
+                {
+                    let skip = (without_pom.get(&row.coordinate)).filter(|_| pom);
+                    recorded.extend(
+                        (extra.iter())
+                            .filter(|origin| skip.is_none_or(|skip| !skip.contains(*origin)))
+                            .map(|origin| recorded_key(origin)),
+                    );
                 }
-                PinnedRow::Support(key, pin) => {
-                    let extra = shared_poms.and_then(|all| all.get(key));
-                    recorded.extend(extra.into_iter().flatten().map(|o| recorded_key(o)));
-                    let places = (support_readers.get(key).into_iter().flatten())
-                        .map(|reader| Place {
-                            platform: reader.platform.clone(),
-                            module: reader.module.clone(),
-                            plugin: reader.plugin.clone(),
-                        })
-                        .collect();
-                    let primary = Some(recorded_key(&pin.repo_url));
-                    let digests = BTreeSet::from([Digest::Sha256(file.pin.clone())]);
-                    let purl = match key.split(':').collect::<Vec<_>>()[..] {
-                        [group, artifact, version] => {
-                            file_purl(&rv_maven_types::ArtifactCoord::new(
-                                group, artifact, version, "pom", None,
-                            ))
-                        }
-                        _ => None,
-                    };
-                    (
-                        "support_pom",
-                        key.to_string(),
-                        primary,
-                        digests,
-                        places,
-                        Vec::new(),
-                        purl,
-                    )
-                }
-            };
+                let primary =
+                    (!pom || row.pom_repo_urls.is_empty()).then(|| recorded_key(&row.repo_url));
+                let digests: BTreeSet<Digest> = if pom {
+                    BTreeSet::from([Digest::Sha256(file.pin.clone())])
+                } else {
+                    row.checksums.iter().cloned().collect()
+                };
+                let kind = if pom { "pom" } else { "file" };
+                (kind, row.coordinate.to_string(), primary, digests)
+            }
+            PinnedRow::Support(key, pin) => {
+                let extra = shared_poms.and_then(|all| all.get(key));
+                recorded.extend(extra.into_iter().flatten().map(|o| recorded_key(o)));
+                let primary = Some(recorded_key(&pin.repo_url));
+                let digests = BTreeSet::from([Digest::Sha256(file.pin.clone())]);
+                ("support_pom", key.to_string(), primary, digests)
+            }
+        };
         let path = file.path();
-        found.push(Pin {
+        visit(Pin {
             snapshot: rv_maven_types::layout::is_mutable_snapshot_path(&path),
             path,
             row: row_id,
@@ -391,9 +348,53 @@ fn pins(platform: &LockPlatform) -> Vec<Pin> {
             recorded_primary: primary,
             recorded_own: own,
             recorded,
-            places,
-            packages,
-            purl,
+            details: &|| {
+                let (modules, support, plugins) = readers();
+                match file.row {
+                    PinnedRow::File(row) | PinnedRow::Pom(row) => {
+                        let reads = modules.get(&row.coordinate).map_or(&[][..], Vec::as_slice);
+                        let mut places: Vec<_> = reads
+                            .iter()
+                            .map(|(module, _)| place(Some(module), None))
+                            .collect();
+                        places.extend(plugins.get(&row.coordinate).into_iter().flatten().cloned());
+                        let packages: Vec<_> = reads
+                            .iter()
+                            .map(|(module, package)| PackageRead {
+                                platform: id.clone(),
+                                module: (*module).to_owned(),
+                                package: PackageKey::of(package).coordinate(),
+                                version: row.file_version(),
+                                purl: crate::commands::lock_adapter::vulnerability_purl(package),
+                            })
+                            .collect();
+                        let purl = packages
+                            .iter()
+                            .find_map(|read| read.purl.clone())
+                            .or_else(|| file_purl(&row.coordinate));
+                        Details {
+                            places,
+                            packages,
+                            purl,
+                        }
+                    }
+                    PinnedRow::Support(key, _) => {
+                        let purl = match key.split(':').collect::<Vec<_>>()[..] {
+                            [group, artifact, version] => {
+                                file_purl(&rv_maven_types::ArtifactCoord::new(
+                                    group, artifact, version, "pom", None,
+                                ))
+                            }
+                            _ => None,
+                        };
+                        Details {
+                            places: support.get(key).cloned().unwrap_or_default(),
+                            packages: Vec::new(),
+                            purl,
+                        }
+                    }
+                }
+            },
         });
     }
     for module in &platform.modules {
@@ -401,7 +402,7 @@ fn pins(platform: &LockPlatform) -> Vec<Pin> {
             let (Some(path), Some(sha256)) = (&package.system_path, &package.system_sha256) else {
                 continue;
             };
-            found.push(Pin {
+            visit(Pin {
                 path: path.clone(),
                 row: path.clone(),
                 coordinate: package.coordinate.to_string(),
@@ -415,18 +416,16 @@ fn pins(platform: &LockPlatform) -> Vec<Pin> {
                 recorded: BTreeSet::new(),
                 // The project's file, which no repository deploys again.
                 snapshot: false,
-                places: vec![place(Some(&module.path), None)],
-                packages: Vec::new(),
-                purl: crate::commands::lock_adapter::vulnerability_purl(package),
+                details: &|| Details {
+                    places: vec![place(Some(&module.path), None)],
+                    packages: Vec::new(),
+                    purl: crate::commands::lock_adapter::vulnerability_purl(package),
+                },
             });
         }
     }
     for (path, jar) in platform.extension_jars() {
-        let places = (platform.modules.iter())
-            .filter(|module| module.extensions.contains(jar))
-            .map(|module| place(Some(&module.path), None))
-            .collect();
-        found.push(Pin {
+        visit(Pin {
             path,
             row: jar.to_string(),
             coordinate: jar.coord().to_string(),
@@ -439,12 +438,19 @@ fn pins(platform: &LockPlatform) -> Vec<Pin> {
             recorded_own: BTreeSet::new(),
             recorded: BTreeSet::new(),
             snapshot: false,
-            places,
-            packages: Vec::new(),
-            purl: file_purl(&jar.coord()),
+            details: &|| {
+                let places = (platform.modules.iter())
+                    .filter(|module| module.extensions.contains(jar))
+                    .map(|module| place(Some(&module.path), None))
+                    .collect();
+                Details {
+                    places,
+                    packages: Vec::new(),
+                    purl: file_purl(&jar.coord()),
+                }
+            },
         });
     }
-    found
 }
 
 /// The repository path of the release file a `repinned` entry names: two
@@ -536,31 +542,50 @@ pub(super) fn check(
     policy_path: Option<String>,
     report: &LockDiffReport,
 ) -> CheckReport {
-    let mut by_platform: HashMap<String, HashMap<RowKey, Seen>> = HashMap::new();
-    let mut by_row: HashMap<RowKey, Seen> = HashMap::new();
-    let mut by_file: HashMap<String, Seen> = HashMap::new();
-    let mut by_platform_file: HashMap<(String, String), Seen> = HashMap::new();
-    let mut by_platform_pin: HashMap<(String, RowKey, String), Seen> = HashMap::new();
-    let mut known: BTreeSet<String> = BTreeSet::new();
-    // Every origin of the two locks as recorded.
-    let mut origins: BTreeSet<String> = BTreeSet::new();
+    // A single pin normally supplies all five lookups. Split the shared
+    // evidence only when a second row contributes to the same key.
+    fn index<K: Eq + std::hash::Hash>(
+        map: &mut HashMap<K, Rc<Seen>>,
+        key: K,
+        record: &Rc<Seen>,
+        pin: &Pin<'_>,
+    ) {
+        map.entry(key)
+            .and_modify(|seen| Rc::make_mut(seen).add(pin))
+            .or_insert_with(|| Rc::clone(record));
+    }
+    let mut by_platform: HashMap<String, HashMap<RowKey, Rc<Seen>>> = HashMap::new();
+    let mut by_row = HashMap::new();
+    let mut by_file = HashMap::new();
+    let mut by_platform_file = HashMap::new();
+    let mut by_platform_pin = HashMap::new();
+    let mut known = BTreeSet::new();
+    let mut origins = BTreeSet::new();
     for platform in &base.platforms {
-        let seen = by_platform
-            .entry(platform.platform.to_string())
-            .or_default();
-        for pin in pins(platform) {
+        let id = platform.platform.to_string();
+        let seen = by_platform.entry(id.clone()).or_default();
+        for_each_pin(platform, |pin| {
             known.extend(pin.origins.iter().cloned());
             origins.extend(pin.recorded.iter().cloned());
-            seen.entry(pin.row_key()).or_default().add(&pin);
-            by_row.entry(pin.row_key()).or_default().add(&pin);
-            by_file.entry(pin.file_key()).or_default().add(&pin);
-            (by_platform_file.entry((platform.platform.to_string(), pin.file_key())))
-                .or_default()
-                .add(&pin);
-            (by_platform_pin.entry((platform.platform.to_string(), pin.row_key(), pin.file_key())))
-                .or_default()
-                .add(&pin);
-        }
+            let mut record = Seen::default();
+            record.add(&pin);
+            let record = Rc::new(record);
+            index(seen, pin.row_key(), &record, &pin);
+            index(&mut by_row, pin.row_key(), &record, &pin);
+            index(&mut by_file, pin.file_key(), &record, &pin);
+            index(
+                &mut by_platform_file,
+                (id.clone(), pin.file_key()),
+                &record,
+                &pin,
+            );
+            index(
+                &mut by_platform_pin,
+                (id.clone(), pin.row_key(), pin.file_key()),
+                &record,
+                &pin,
+            );
+        });
     }
     let allowed: BTreeSet<String> = (policy.allow_origins.iter())
         .map(|origin| compared_origin(origin))
@@ -570,9 +595,10 @@ pub(super) fn check(
     let mut found: BTreeMap<ViolationKey, Found> = BTreeMap::new();
     let mut add = |rule: PolicyRule,
                    outcome: &'static str,
-                   pin: &Pin,
+                   pin: &Pin<'_>,
                    (old, new): (Vec<String>, Vec<String>),
                    before: Option<&Seen>| {
+        let details = (pin.details)();
         let entry = found
             .entry((rule_index(rule), pin.file_key(), outcome, old, new))
             .or_insert_with(|| Found {
@@ -582,17 +608,13 @@ pub(super) fn check(
                 coordinate: pin.coordinate.clone(),
                 coordinates: Vec::new(),
                 file: pin.file,
-                purl: pin.purl.clone(),
+                purl: details.purl,
                 sha256: BTreeSet::new(),
                 old_origins: Vec::new(),
                 new_origins: Vec::new(),
             });
-        entry.places.extend(pin.places.iter().map(|place| Place {
-            platform: place.platform.clone(),
-            module: place.module.clone(),
-            plugin: place.plugin.clone(),
-        }));
-        entry.packages.extend(pin.packages.iter().cloned());
+        entry.places.extend(details.places);
+        entry.packages.extend(details.packages);
         push_new(&mut entry.coordinates, [pin.coordinate.clone()]);
         entry
             .sha256
@@ -610,7 +632,7 @@ pub(super) fn check(
     for platform in &new.platforms {
         let id = platform.platform.to_string();
         let here = by_platform.get(&id);
-        for pin in pins(platform) {
+        for_each_pin(platform, |pin| {
             origins.extend(pin.recorded.iter().cloned());
             let file = by_file.get(&pin.file_key());
             // Two rows of one path, such as a dependency's jar that a build
@@ -655,7 +677,8 @@ pub(super) fn check(
             let base_row = (here.and_then(|seen| seen.get(&row)))
                 .or(this_file)
                 .or_else(|| by_row.get(&row))
-                .or(file);
+                .or(file)
+                .map(Rc::as_ref);
             if policy.applies(PolicyRule::NewOrigin) {
                 for origin in &pin.origins {
                     if !known.contains(origin) && !allowed.contains(origin) {
@@ -722,7 +745,7 @@ pub(super) fn check(
                     }
                 }
             }
-        }
+        });
     }
 
     // Origins are compared as recorded and printed redacted, with the
@@ -1469,6 +1492,7 @@ mod tests {
             gav: Gav::new("com.example", "ext", "1"),
             classifier: None,
             sha256: Sha256::from_bytes(b"ext"),
+            role: rv_lock::ExtensionRole::Build,
         });
         let mut new = old.clone();
         let platform = &mut new.platforms[0];
@@ -1552,6 +1576,7 @@ mod tests {
             gav: Gav::new("com.example", "ext", "1"),
             classifier: None,
             sha256: Sha256::from_bytes(b"ext"),
+            role: rv_lock::ExtensionRole::Build,
         });
         let mut new = old.clone();
         new.platforms[0].artifacts.push(row("ext", "1", B, b"ext"));
@@ -1805,6 +1830,7 @@ mod tests {
             gav: Gav::new("com.example", "ext", "1"),
             classifier: None,
             sha256: Sha256::from_bytes(b"ext"),
+            role: rv_lock::ExtensionRole::Build,
         });
         assert_eq!(violations(&old, &old), []);
     }

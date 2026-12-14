@@ -31,6 +31,13 @@ const DOCS: &str = concat!(
 /// fifty nested BOM imports take over 1 MiB in a release build.
 const STACK_SIZE: usize = 8 << 20;
 
+/// musl's own malloc takes one lock for every call, which made a sync of a
+/// large project several times slower than on glibc and grows with the
+/// number of threads.
+#[cfg(all(target_env = "musl", target_pointer_width = "64"))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn main() -> ExitCode {
     // The shell that sourced the mavenrc files runs raeva to read back
     // what they left.
@@ -45,6 +52,8 @@ fn main() -> ExitCode {
     }
     #[cfg(unix)]
     raise_open_file_limit();
+    #[cfg(all(target_env = "musl", target_pointer_width = "64"))]
+    purge_freed_memory_at_once();
     let cli = std::thread::Builder::new()
         .name("main".to_string())
         .stack_size(STACK_SIZE)
@@ -77,6 +86,20 @@ fn raise_open_file_limit() {
     }
 }
 
+/// Have mimalloc return freed memory to the system at once rather than
+/// after a delay, which lowers the peak memory of a large sync. A
+/// `MIMALLOC_PURGE_DELAY` in the environment still wins: mimalloc reads it
+/// before `main`, and a default does not replace a value read from there.
+#[cfg(all(target_env = "musl", target_pointer_width = "64"))]
+#[allow(unsafe_code)]
+fn purge_freed_memory_at_once() {
+    // `mi_option_purge_delay` in the mimalloc.h of the pinned
+    // libmimalloc-sys, which names no constant for it.
+    const PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+    // SAFETY: no other thread runs yet to read the option as it changes.
+    unsafe { libmimalloc_sys::mi_option_set_default(PURGE_DELAY, 0) };
+}
+
 /// Owns the tokio runtime, signal handling, and final exit-envelope
 /// rendering.
 fn run() -> ExitCode {
@@ -91,6 +114,8 @@ fn run() -> ExitCode {
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
     rv_config::prime_secrets(&args);
+    // Clap handles help and version before the async workers start.
+    let command = dispatch::raeva();
 
     if let Err(err) = rustls::crypto::ring::default_provider().install_default() {
         // A startup failure has its own status, so CI tooling can tell
@@ -113,6 +138,9 @@ fn run() -> ExitCode {
             return error::ExitStatus::Startup.into();
         }
     };
+    if let Some(secs) = rv_config::left_blocking_secs() {
+        runtime.spawn_blocking(move || std::thread::sleep(std::time::Duration::from_secs(secs)));
+    }
 
     // The select below sees a signal only when the command awaits, and
     // building a costly model does not, so a watcher on a worker thread
@@ -125,33 +153,23 @@ fn run() -> ExitCode {
         let Some(notes) = restore::stop() else {
             std::process::exit(0);
         };
-        say(&format!("\n{said}"));
+        say_stopped(said);
         for note in notes {
-            say(note);
+            say(&note);
         }
         std::process::exit(code.into());
     });
 
-    let outcome = runtime.block_on(async {
-        // On Ctrl-C or SIGTERM, drop the in-flight main future so tokio
-        // cancels its tasks and RAII guards (file locks, temp files, SQLite
-        // WAL) get a chance to run. A brief grace window after the runtime
-        // stops lets those drops complete before we exit. A command that
-        // has kept what it wrote finishes instead.
-        let command = dispatch::raeva();
-        tokio::pin!(command);
-        tokio::select! {
-            biased;
-            result = &mut command => Ok(result),
-            (code, said) = stopped() => match restore::kept() {
-                true => Ok(command.await),
-                false => {
-                    say(&format!("\n{said}"));
-                    Err(code)
-                }
-            },
-        }
-    });
+    // On Ctrl-C, SIGTERM or SIGHUP, drop the in-flight main future so tokio
+    // cancels its tasks and RAII guards (file locks, temp files, SQLite
+    // WAL) get a chance to run. A brief grace window after the runtime
+    // stops lets those drops complete before we exit.
+    let outcome = runtime.block_on(until_stopped(
+        command,
+        stopped(),
+        |(result, _, _)| result.is_err(),
+        restore::kept,
+    ));
     restore::settle();
 
     let (result, output, session) = match outcome {
@@ -165,7 +183,48 @@ fn run() -> ExitCode {
     let hints = session
         .map(|session| session.hint_env())
         .unwrap_or_else(error::HintEnv::discover);
-    output.finish(result, &hints)
+    let code = output.finish(result, &hints);
+    drop((hints, output));
+    // A blocking task the command gave up on, such as a read on a hung
+    // file system, would otherwise keep the process from exiting.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(2));
+    code
+}
+
+/// What ends the run: `command`'s output, or the status of the signal
+/// `stop` resolves with, whose line is said before the command is dropped.
+/// A command that fails as the signal comes, as one does where the signal
+/// also ends a child it waits for, ends with the signal. One that has kept
+/// what it wrote (`kept`) finishes.
+async fn until_stopped<T>(
+    command: impl Future<Output = T>,
+    stop: impl Future<Output = (u8, &'static str)>,
+    failed: impl Fn(&T) -> bool,
+    kept: impl Fn() -> bool,
+) -> Result<T, u8> {
+    tokio::pin!(command, stop);
+    let (code, said) = tokio::select! {
+        biased;
+        result = &mut command => match futures::FutureExt::now_or_never(&mut stop) {
+            Some(stopped) if failed(&result) && !kept() => stopped,
+            _ => return Ok(result),
+        },
+        stopped = &mut stop => match kept() {
+            true => return Ok(command.await),
+            false => stopped,
+        },
+    };
+    say_stopped(said);
+    Err(code)
+}
+
+/// Print the line of the stop once: the watcher, which ends a command
+/// still putting files back, may come after the command said it.
+fn say_stopped(said: &str) {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        say(&format!("\n{said}"));
+    }
 }
 
 /// Print `line` on stderr. eprintln! panics when stderr is closed, and a
@@ -175,11 +234,12 @@ fn say(line: &str) {
     let _ = writeln!(std::io::stderr().lock(), "{line}");
 }
 
-/// The status and the line of the first Ctrl-C or SIGTERM.
+/// The status and the line of the first Ctrl-C, SIGTERM or SIGHUP.
 async fn stopped() -> (u8, &'static str) {
     tokio::select! {
         () = interrupted() => (130, "Interrupted."),
         () = terminated() => (143, "Terminated."),
+        () = hung_up() => (129, "Hangup."),
     }
 }
 
@@ -194,6 +254,38 @@ async fn interrupted() {
             return;
         }
     }
+}
+
+/// Resolves on SIGHUP, which a closed terminal or a dropped SSH session
+/// sends, except while a Maven `raeva mvn` runs, which raeva passes it on
+/// to and waits for. Never resolves where SIGHUP was ignored when
+/// raeva started, as under nohup.
+async fn hung_up() {
+    #[cfg(unix)]
+    if !hangup_ignored() {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut hangup) = signal(SignalKind::hangup()) {
+            while hangup.recv().await.is_some() {
+                if !commands::mvn::maven_in_foreground() {
+                    return;
+                }
+            }
+        }
+    }
+    std::future::pending().await
+}
+
+/// Whether SIGHUP is ignored, as nohup leaves it, which a handler would undo.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub(crate) fn hangup_ignored() -> bool {
+    // musl writes only some fields of the current action, so the rest start
+    // as zeros.
+    let mut current = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
+    // SAFETY: with no new action, sigaction only writes the current one.
+    let read = unsafe { libc::sigaction(libc::SIGHUP, std::ptr::null(), current.as_mut_ptr()) };
+    // SAFETY: zeros are a valid sigaction, whatever fields sigaction wrote.
+    read == 0 && unsafe { current.assume_init() }.sa_sigaction == libc::SIG_IGN
 }
 
 /// Resolves on SIGTERM, which CI runners and `timeout` send to cancel a job,
@@ -217,4 +309,29 @@ async fn terminated() {
         }
     }
     std::future::pending().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::until_stopped;
+    use std::future::ready;
+
+    #[tokio::test]
+    async fn a_command_that_fails_as_a_signal_comes_ends_with_the_signal() {
+        let hangup = (129, "Hangup.");
+        let failed = |result: &Result<(), ()>| result.is_err();
+        let run = |result: Result<(), ()>, signal: bool, kept: bool| {
+            let stop = async move {
+                match signal {
+                    true => hangup,
+                    false => std::future::pending().await,
+                }
+            };
+            until_stopped(ready(result), stop, failed, move || kept)
+        };
+        assert_eq!(run(Err(()), true, false).await, Err(129));
+        assert_eq!(run(Ok(()), true, false).await, Ok(Ok(())));
+        assert_eq!(run(Err(()), false, false).await, Ok(Err(())));
+        assert_eq!(run(Err(()), true, true).await, Ok(Err(())));
+    }
 }

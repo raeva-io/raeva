@@ -562,7 +562,7 @@ mod tests {
     ) -> Vec<Option<String>> {
         let mut parent = Pom::parse(&format!(
             "<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version>\
-             {parent}</project>"
+             <packaging>pom</packaging>{parent}</project>"
         ))
         .unwrap();
         for (name, value) in [("v", "1"), ("unused", "original")] {
@@ -743,7 +743,7 @@ mod tests {
             let parent = Pom::parse(&format!(
                 "<project><parent><groupId>remote</groupId><artifactId>base</artifactId>\
                  <version>{version}</version><relativePath/></parent><groupId>g</groupId>\
-                 <artifactId>parent</artifactId><version>1</version>\
+                 <artifactId>parent</artifactId><version>1</version><packaging>pom</packaging>\
                  <properties><read.only.by.remote>{property}</read.only.by.remote></properties></project>"
             ))
             .unwrap();

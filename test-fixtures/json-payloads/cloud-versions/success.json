@@ -1,0 +1,25 @@
+{
+  "exit_code": 0,
+  "stdout": {
+    "data": {
+      "matches": [
+        {
+          "direct": true,
+          "kinds": [
+            "dependency"
+          ],
+          "modules": 2,
+          "project": "payments",
+          "push_id": "b",
+          "version": "1.0"
+        }
+      ],
+      "next_cursor": null,
+      "query": "org.example:lib",
+      "remaining_on_page": 1,
+      "target": "2.0",
+      "warnings": []
+    },
+    "success": true
+  }
+}

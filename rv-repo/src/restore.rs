@@ -118,19 +118,8 @@ async fn restore_pass(
         .iter()
         .zip(&clients)
         .map(|(context, client)| SyncInputs {
-            config: context.config,
-            store,
             client,
-            selector: LockRepositorySelector::new(
-                context.config,
-                &LockOrigins::for_root(&context.config.project_root),
-                context.trusted_repositories,
-            ),
-            trusted_repositories: context.trusted_repositories,
-            pom_pins: &pom_pins,
-            file_origins: &file_origins,
-            routes: OnceLock::new(),
-            filtered: OnceLock::new(),
+            ..SyncInputs::of(store, context, &pom_pins, &file_origins)
         })
         .collect();
     let mut packages = Vec::new();
@@ -161,7 +150,7 @@ async fn restore_pass(
                     })
                     .map(|artifact| (artifact, input)),
             );
-            for (coord, pin) in &entry.support_poms {
+            for (coord, pin) in (entry.support_poms.iter()).filter(|(_, pin)| !pin.lost) {
                 let owners = support.entry(coord.as_str()).or_default();
                 if !owners.iter().any(|(owner, _)| std::ptr::eq(*owner, input)) {
                     owners.push((input, pin));
@@ -193,7 +182,7 @@ async fn restore_pass(
     {
         *uses.entry(blob).or_default() += 1;
     }
-    let packages_done = in_order(&packages, concurrency, |&(pkg, input)| {
+    let packages_done = crate::in_order(&packages, concurrency, |&(pkg, input)| {
         let dedup = &dedup;
         // A POM that serves another restore too waits for its artifact: when
         // the artifact fails, that other restore restores and logs it in its
@@ -221,7 +210,7 @@ async fn restore_pass(
     });
     // Once any work holds its logs, the support POMs that follow it do.
     let restore_support = |entries| {
-        in_order(
+        crate::in_order(
             entries,
             concurrency,
             |(index, (coord, owners)): (usize, (&str, Vec<_>))| async move {
@@ -392,26 +381,6 @@ async fn record_checks(store: &Store, checks: &Checks) -> Result<()> {
     Ok(store.record_checks_async(checks).await?)
 }
 
-/// `task` for every item, `concurrency` at a time, with the results in
-/// input order: the caller reports the first failure and lists the others,
-/// so completion order would make both differ between runs.
-async fn in_order<T, R, F: std::future::Future<Output = R>>(
-    items: impl IntoIterator<Item = T>,
-    concurrency: usize,
-    task: impl Fn(T) -> F,
-) -> Vec<R> {
-    let mut results: Vec<(usize, R)> = stream::iter(items.into_iter().enumerate())
-        .map(|(index, item)| {
-            let result = task(item);
-            async move { (index, result.await) }
-        })
-        .buffer_unordered(concurrency)
-        .collect()
-        .await;
-    results.sort_unstable_by_key(|(index, _)| *index);
-    results.into_iter().map(|(_, result)| result).collect()
-}
-
 /// The `pom` key of the file a support POM pins: a SNAPSHOT parent's
 /// timestamped build when the lock records one. `None` for a coordinate
 /// that is not `group:artifact:version`, which the strict decoder refuses.
@@ -439,9 +408,41 @@ pub async fn ensure_support_pom(
         .collect();
     let owners: Vec<_> = inputs.iter().map(|input| (input, pin)).collect();
     let key = support_pom_key(coord, pin).ok_or_else(|| RepoError::InvalidCoord(coord.into()))?;
+    if owners.is_empty() {
+        return Err(RepoError::UntrustedRepoUrl(rv_lock::redact_origin(
+            &pin.repo_url,
+        )));
+    }
     let checks = Checks::default();
     restore_support_pom(store, &checks, &owners, &key).await?;
     record_checks(store, &checks).await
+}
+
+/// Best-effort seeding before offline resolution. All POMs on the platform
+/// share its repository selection and route caches. A missing POM is reported
+/// by resolution only if it is needed.
+pub async fn seed_support_poms(
+    store: &Store,
+    context: &RestoreContext<'_>,
+    poms: &BTreeMap<String, SupportPom>,
+) {
+    if poms.is_empty() {
+        return;
+    }
+    let (pins, origins) = (PomPins::new(), FileOrigins::new());
+    let input = &SyncInputs::of(store, context, &pins, &origins);
+    let checks = &Checks::default();
+    stream::iter(poms)
+        .for_each_concurrent(
+            context.config.network.fetch_concurrency(),
+            |(coord, pin)| async move {
+                if let Some(key) = support_pom_key(coord, pin) {
+                    let _ = restore_support_pom(store, checks, &[(input, pin)], &key).await;
+                }
+            },
+        )
+        .await;
+    let _ = record_checks(store, checks).await;
 }
 
 /// Restore the file at `key` that raeva.lock pins to `pin` and records as
@@ -870,6 +871,18 @@ impl PinnedSearch {
     }
 }
 
+impl RestoreContext<'_> {
+    /// The repository or mirror a restore asks, after mirror substitution,
+    /// whose URL `url`, a redacted request URL, is under: the id and
+    /// endpoint whose credentials a request refused there needed.
+    pub fn repository_at(&self, url: &str) -> Option<Repository> {
+        (unique_repositories(self.config, self.trusted_repositories, |_| true).iter())
+            .map(|repo| self.client.effective_repository(repo))
+            .filter(|repo| url.starts_with(&rv_config::redact_url(&repo.url)))
+            .max_by_key(|repo| repo.url.len())
+    }
+}
+
 /// Configured, then trusted, repositories that `keep` accepts, one per id
 /// and URL.
 fn unique_repositories(
@@ -932,7 +945,8 @@ pub async fn restore_complete(
 
 /// How many of the files `lock` pins the store lacks, how many of those it
 /// holds from a repository no row or one of `contexts` allows, and how many
-/// it pins. Each file is a stat, not a hash: `raeva lock verify` hashes
+/// it pins, less the POMs only pins marked lost name that it lacks. Each
+/// file is a stat, not a hash: `raeva lock verify` hashes
 /// them. A stored file counts only where restoring it through one of
 /// `contexts` would take it.
 ///
@@ -944,37 +958,56 @@ pub async fn count_missing(
     lock: &Lockfile,
     contexts: &[RestoreContext<'_>],
 ) -> Result<(usize, usize, usize)> {
+    scan_store(store, lock, contexts, |_, _, _| {}).await
+}
+
+/// Visit present files outside every allowed route. A platform's owners all
+/// see the same recorded origins, in the order used by a normal restore.
+async fn scan_store(
+    store: &Store,
+    lock: &Lockfile,
+    contexts: &[RestoreContext<'_>],
+    mut unserved: impl FnMut(&ArtifactCoord, &[(&SyncInputs<'_>, &str)], &[ServedRoute]),
+) -> Result<(usize, usize, usize)> {
     let files = lock.pinned_files();
-    let total = files.len();
-    let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 64));
+    let lost = lock.lost_pins();
     let pom_pins = PomPins::new();
-    let inputs: Vec<_> = (contexts.iter())
+    let inputs: Vec<_> = contexts
+        .iter()
         .map(|context| SyncInputs::of(store, context, &pom_pins, &files))
         .collect();
-    let inputs = &inputs;
-    let owners = &Owners::of(lock, contexts);
-    // Whether each file is stored, and when it is not, whether its bytes are.
-    let mut checks = stream::iter(files.iter())
-        .map(|((key, pin), origins)| async move {
-            let exists = store.exists_async(pin).await;
-            if exists {
-                let served_by = store.served_by(key, pin).await?;
-                let admitted = owners.inputs(inputs, key, pin).any(|input| {
-                    let owners: Vec<_> = origins.iter().map(|origin| (input, *origin)).collect();
-                    admits(&owners, key, pin, &served_by)
-                });
-                return Ok((admitted, !admitted));
+    let owners = Owners::of(lock, contexts);
+    let (mut missing, mut refused, mut total) = (0, 0, 0);
+    let mut remaining = files.iter();
+    // Bound both the temporary route list and the time one scan monopolizes
+    // a store connection, even on a lock with many thousands of pins.
+    while remaining.len() > 0 {
+        let rows = remaining
+            .clone()
+            .take(512)
+            .map(|(file, _)| file.clone())
+            .collect();
+        for stored in store.existing_served_by(rows).await? {
+            let (file @ (key, pin), origins) = remaining.next().expect("one result per file");
+            let Some(served) = stored else {
+                if !lost.contains(file) {
+                    missing += 1;
+                    total += 1;
+                }
+                continue;
+            };
+            total += 1;
+            let routes: Vec<_> = owners
+                .inputs(&inputs, file)
+                .flat_map(|input| origins.iter().map(move |origin| (input, *origin)))
+                .collect();
+            if !admits(&routes, key, pin, &served) {
+                refused += 1;
+                unserved(key, &routes, &served);
             }
-            Ok::<_, RepoError>((exists, false))
-        })
-        .buffer_unordered(parallelism);
-    let (mut missing, mut unserved) = (0, 0);
-    while let Some(checked) = checks.next().await {
-        let (stored, held) = checked?;
-        missing += usize::from(!stored);
-        unserved += usize::from(held);
+        }
     }
-    Ok((missing, unserved, total))
+    Ok((missing + refused, refused, total))
 }
 
 /// Pinned files the store holds as one route of a repository fetched them,
@@ -995,8 +1028,8 @@ pub struct Rerouted {
 /// restore through one of `contexts` takes them, because the route that
 /// fetched them reaches the repository the lock records by another endpoint
 /// or id than these settings do, grouped by the endpoints and ids of the
-/// two routes. Each file is a stat and an index read, as in
-/// [`count_missing`]; `admits` decides.
+/// two routes. The store batches each file stat and index read; `admits`
+/// decides.
 ///
 /// # Errors
 ///
@@ -1006,54 +1039,29 @@ pub async fn rerouted(
     lock: &Lockfile,
     contexts: &[RestoreContext<'_>],
 ) -> Result<Vec<Rerouted>> {
-    let files = lock.pinned_files();
-    let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 64));
-    let pom_pins = PomPins::new();
-    let inputs: Vec<_> = (contexts.iter())
-        .map(|context| SyncInputs::of(store, context, &pom_pins, &files))
-        .collect();
-    let inputs = &inputs;
-    let owners = &Owners::of(lock, contexts);
-    let mut checks = stream::iter(files.iter())
-        .map(|((key, pin), origins)| async move {
-            if !store.exists_async(pin).await {
-                return Ok(None);
-            }
-            let served_by = store.served_by(key, pin).await?;
-            let mut pair = None;
-            for input in owners.inputs(inputs, key, pin) {
-                let owned: Vec<_> = origins.iter().map(|origin| (input, *origin)).collect();
-                if admits(&owned, key, pin, &served_by) {
-                    return Ok(None);
-                }
-                // Of several routes that fetched it, the one closest to the
-                // current: the same endpoint, then the same id.
-                pair = pair.or_else(|| {
-                    origins.iter().find_map(|origin| {
-                        let repo = input
-                            .selector
-                            .select(origin, Some(key.version()))
-                            .declared()?;
-                        let current = normalized_route(&input.client.served_route(&repo));
-                        (served_by.iter().map(normalized_route))
-                            .filter(|stored| stored.repo_url == current.repo_url)
-                            .min_by_key(|stored| {
-                                (
-                                    stored.endpoint_url != current.endpoint_url,
-                                    stored.endpoint_id != current.endpoint_id,
-                                )
-                            })
-                            .map(|stored| (stored, current))
-                    })
-                });
-            }
-            Ok::<_, RepoError>(pair.map(|pair| (pair, key)))
-        })
-        .buffer_unordered(parallelism);
     // By the endpoints and ids, as one mirror serves many repositories.
     let mut groups: BTreeMap<_, Rerouted> = BTreeMap::new();
-    while let Some(checked) = checks.next().await {
-        if let Some(((stored, current), key)) = checked? {
+    scan_store(store, lock, contexts, |key, routes, served| {
+        let pair = routes.iter().find_map(|(input, origin)| {
+            let repo = input
+                .selector
+                .select(origin, Some(key.version()))
+                .declared()?;
+            let current = normalized_route(&input.client.served_route(&repo));
+            // Prefer the same endpoint, then the same id.
+            served
+                .iter()
+                .map(normalized_route)
+                .filter(|stored| stored.repo_url == current.repo_url)
+                .min_by_key(|stored| {
+                    (
+                        stored.endpoint_url != current.endpoint_url,
+                        stored.endpoint_id != current.endpoint_id,
+                    )
+                })
+                .map(|stored| (stored, current))
+        });
+        if let Some((stored, current)) = pair {
             let endpoints = [&stored, &current]
                 .map(|route| (route.endpoint_url.clone(), route.endpoint_id.clone()));
             (groups.entry(endpoints))
@@ -1065,7 +1073,8 @@ pub async fn rerouted(
                 .files
                 .push(key.clone());
         }
-    }
+    })
+    .await?;
     Ok((groups.into_values())
         .map(|mut group| {
             group.files.sort_unstable_by_key(ToString::to_string);
@@ -1091,11 +1100,12 @@ pub fn admitted_routes(
         .collect();
     let owners = Owners::of(lock, contexts);
     let admitted = |key: &ArtifactCoord, pin: &Sha256, route: &ServedRoute| {
-        let origins = pinned.get(&(key.clone(), pin.clone()));
-        owners.inputs(&inputs, key, pin).any(|input| {
-            let owners: Vec<_> = (origins.into_iter().flatten())
-                .map(|origin| (input, *origin))
-                .collect();
+        let file = (key.clone(), pin.clone());
+        let Some(origins) = pinned.get(&file) else {
+            return false;
+        };
+        owners.inputs(&inputs, &file).any(|input| {
+            let owners: Vec<_> = origins.iter().map(|origin| (input, *origin)).collect();
             admits(&owners, key, pin, std::slice::from_ref(route))
         })
     };
@@ -1118,6 +1128,11 @@ struct Owners(Vec<HashSet<(ArtifactCoord, Sha256)>>);
 
 impl Owners {
     fn of(lock: &Lockfile, contexts: &[RestoreContext<'_>]) -> Self {
+        // With a single context it is selected whether it owns the pin
+        // or no context does. There is no need to index the platform again.
+        if contexts.len() <= 1 {
+            return Self(Vec::new());
+        }
         Self(
             (contexts.iter())
                 .map(|context| {
@@ -1132,15 +1147,15 @@ impl Owners {
     }
 
     fn inputs<'i, 's>(
-        &self,
+        &'i self,
         inputs: &'i [SyncInputs<'s>],
-        key: &ArtifactCoord,
-        pin: &Sha256,
+        file: &'i (ArtifactCoord, Sha256),
     ) -> impl Iterator<Item = &'i SyncInputs<'s>> {
-        let file = (key.clone(), pin.clone());
-        let owning: Vec<bool> = self.0.iter().map(|pins| pins.contains(&file)).collect();
-        let any = owning.iter().any(|owns| *owns);
-        (inputs.iter().zip(owning)).filter_map(move |(input, owns)| (owns || !any).then_some(input))
+        let all = !self.0.iter().any(|pins| pins.contains(file));
+        inputs
+            .iter()
+            .enumerate()
+            .filter_map(move |(i, input)| (all || self.0[i].contains(file)).then_some(input))
     }
 }
 
@@ -1177,6 +1192,8 @@ async fn all_stored<'a>(
 
 /// The files `entries` pin from repositories `include` accepts, each once
 /// (platforms share most rows), with the origins the rows record for them.
+/// A POM only a losing node read is no file to restore: a resolution reads
+/// it if a repository still serves it, and the build takes nothing from it.
 fn pinned_files<'a>(
     entries: impl IntoIterator<Item = &'a rv_lock::LockPlatform>,
     include: impl Fn(&str) -> bool,
@@ -1185,6 +1202,7 @@ fn pinned_files<'a>(
         (entries
             .into_iter()
             .flat_map(rv_lock::LockPlatform::pinned_files))
+        .filter(|file| !matches!(file.row, rv_lock::PinnedRow::Support(_, pin) if pin.lost))
         .filter(|file| file.origins.iter().any(|origin| include(origin))),
     )
 }
@@ -3165,6 +3183,11 @@ mod tests {
             },
         ];
         if one_by_one {
+            assert!(matches!(
+                ensure_support_pom(&store, &[], coord, &lock.platforms[0].support_poms[coord])
+                    .await,
+                Err(RepoError::UntrustedRepoUrl(_))
+            ));
             let restore = |index: usize| {
                 let pin = &lock.platforms[index].support_poms[coord];
                 ensure_support_pom(&store, &contexts[index..=index], coord, pin)

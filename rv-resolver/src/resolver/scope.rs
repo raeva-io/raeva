@@ -2449,7 +2449,7 @@ mod tests {
             let base = tmp.path().join("child");
             std::fs::create_dir(&base).unwrap();
             let xml = if local_parent {
-                std::fs::write(tmp.path().join("pom.xml"), format!("<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version>{declarations}</project>")).unwrap();
+                std::fs::write(tmp.path().join("pom.xml"), format!("<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version><packaging>pom</packaging>{declarations}</project>")).unwrap();
                 "<project><parent><groupId>g</groupId><artifactId>parent</artifactId><version>1</version></parent><artifactId>child</artifactId></project>".to_string()
             } else {
                 format!(

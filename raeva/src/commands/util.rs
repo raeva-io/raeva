@@ -24,47 +24,198 @@ pub(crate) fn help_examples(examples: &[(&str, &str)]) -> String {
     out
 }
 
-/// `word` as one literal argument for a POSIX shell, or for PowerShell on
-/// Windows, quoted when it holds anything but path characters.
+/// The shell a command raeva prints is pasted into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shell {
+    Posix,
+    /// cmd or PowerShell, which raeva cannot tell apart.
+    Windows,
+}
+
+impl Shell {
+    /// The shell of this platform.
+    pub(crate) const HERE: Self = match cfg!(windows) {
+        true => Self::Windows,
+        false => Self::Posix,
+    };
+}
+
+/// `word` as one literal argument for the shell of this platform, quoted
+/// when it holds anything but path characters.
 pub(crate) fn shell_word(word: &str) -> String {
-    quote_word(word, cfg!(windows))
+    quote_word(word, Shell::HERE)
 }
 
 /// `path` as [`quote_word`] gives it, with `./` before one that starts with
 /// `-`, which would read as an option: a forward slash, which every shell
-/// takes unquoted.
-pub(crate) fn path_word(path: &Path, powershell: bool) -> String {
+/// takes unquoted. A name that is not UTF-8 has an escape for each byte that
+/// is not ([`escaped_word`]).
+pub(crate) fn path_word(path: &Path, shell: Shell) -> String {
+    #[cfg(unix)]
+    if path.to_str().is_none() {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = path.as_os_str().as_bytes();
+        let pieces = (bytes.starts_with(b"-").then_some("./").into_iter())
+            .flat_map(|dot| dot.chars().map(Piece::Char).collect::<Vec<_>>())
+            .chain(bytes.utf8_chunks().flat_map(|chunk| {
+                (chunk.valid().chars().map(Piece::Char))
+                    .chain(chunk.invalid().iter().map(|byte| Piece::Byte(*byte)))
+                    .collect::<Vec<_>>()
+            }));
+        return escaped_word(pieces, shell == Shell::Windows);
+    }
     let text = path.to_string_lossy();
     match text.starts_with('-') {
-        true => quote_word(&format!("./{text}"), powershell),
-        false => quote_word(&text, powershell),
+        true => quote_word(&format!("./{text}"), shell),
+        false => quote_word(&text, shell),
     }
 }
 
-pub(crate) fn quote_word(word: &str, powershell: bool) -> String {
-    let safe = if powershell {
-        "\\/._-:=+@,"
-    } else {
-        "/._-:=+@,%"
-    };
-    if (word.chars()).all(|c| c.is_ascii_alphanumeric() || safe.contains(c)) {
+/// A character of a word to quote, or a byte of a file name that is not
+/// UTF-8.
+enum Piece {
+    Char(char),
+    #[cfg(unix)]
+    Byte(u8),
+}
+
+/// Whether a terminal would not show `c` as itself, which raeva then
+/// prints escaped.
+fn unshown(c: char) -> bool {
+    c.is_control() || crate::output::is_bidi_control(c)
+}
+
+/// `pieces` as one word with each character a terminal would not show as
+/// itself, and each byte that is not UTF-8, written as an escape, so the
+/// word is printed as text and pasted as the bytes it stands for. For a
+/// POSIX shell that is an ANSI-C quoted string, `$'...'`, which bash, zsh
+/// and ksh read (as POSIX.1-2024 does), and which fish and csh refuse
+/// rather than read as another name; for PowerShell a double-quoted string
+/// with `$([char]0x...)` in it.
+fn escaped_word(pieces: impl Iterator<Item = Piece>, powershell: bool) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from(match powershell {
+        true => "\"",
+        false => "$'",
+    });
+    for piece in pieces {
+        let _ = match (piece, powershell) {
+            #[cfg(unix)]
+            (Piece::Byte(byte), false) => write!(out, "\\x{byte:02x}"),
+            #[cfg(unix)]
+            (Piece::Byte(byte), true) => write!(out, "$([char]0x{byte:04x})"),
+            (Piece::Char(c @ ('\\' | '\'')), false) => write!(out, "\\{c}"),
+            (Piece::Char(c), false) if unshown(c) && c.is_ascii() => {
+                write!(out, "\\x{:02x}", u32::from(c))
+            }
+            (Piece::Char(c), false) if unshown(c) => write!(out, "\\u{:04x}", u32::from(c)),
+            // PowerShell ends a double-quoted string at any of the quotes,
+            // and expands after `$` and the backtick.
+            (Piece::Char(c @ ('`' | '$' | '"' | '\u{201C}' | '\u{201D}' | '\u{201E}')), true) => {
+                write!(out, "`{c}")
+            }
+            (Piece::Char(c), true) if unshown(c) => {
+                write!(out, "$([char]0x{:04x})", u32::from(c))
+            }
+            (Piece::Char(c), _) => write!(out, "{c}"),
+        };
+    }
+    out.push(match powershell {
+        true => '"',
+        false => '\'',
+    });
+    out
+}
+
+/// `word` as one literal argument for `shell`. On Windows a word that
+/// cmd and PowerShell would read differently in any quotes is written for
+/// PowerShell, and the run says so ([`crate::output::written_for_powershell`]).
+pub(crate) fn quote_word(word: &str, shell: Shell) -> String {
+    // A withheld value stays unquoted, where every shell refuses it.
+    if let Some(head) = word.strip_suffix(crate::output::WITHHELD) {
+        match head.strip_suffix('=') {
+            Some(name) if !name.is_empty() => {
+                return format!("{}={}", quote_word(name, shell), crate::output::WITHHELD);
+            }
+            Some(_) => {}
+            None if head.is_empty() => return word.to_string(),
+            None => return format!("{}{}", quote_word(head, shell), crate::output::WITHHELD),
+        }
+    }
+    match shell {
+        Shell::Posix => posix_word(word),
+        Shell::Windows => match windows_word(word) {
+            WindowsWord::Both(word) => word,
+            WindowsWord::PowerShell(word) => {
+                crate::output::written_for_powershell(&word);
+                word
+            }
+        },
+    }
+}
+
+fn posix_word(word: &str) -> String {
+    if word.chars().any(unshown) {
+        return escaped_word(word.chars().map(Piece::Char), false);
+    }
+    if word.is_empty() {
+        return "''".to_string();
+    }
+    if (word.chars()).all(|c| c.is_ascii_alphanumeric() || "/._-:=+@,%".contains(c)) {
         return word.to_string();
     }
     let mut quoted = String::from("'");
     for c in word.chars() {
         match c {
-            '\'' if !powershell => quoted.push_str("'\\''"),
-            // PowerShell ends a single-quoted string at any of these, and
-            // reads one doubled as the character itself.
-            '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' if powershell => {
-                quoted.push(c);
-                quoted.push(c);
-            }
+            '\'' => quoted.push_str("'\\''"),
             c => quoted.push(c),
         }
     }
     quoted.push('\'');
     quoted
+}
+
+/// A word as a command raeva prints on Windows shows it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WindowsWord {
+    /// As cmd and PowerShell both read it.
+    Both(String),
+    /// As PowerShell reads it, where no form reads the same in cmd.
+    PowerShell(String),
+}
+
+/// `word` for a command pasted into cmd or into PowerShell. Both take a
+/// word in double quotes as it is, unless it has a character that one of
+/// them reads otherwise there: `$`, the backtick and the typographic double
+/// quotes in PowerShell, `%` and `^` in cmd, `"` in both, and a backslash
+/// at the end, which escapes the closing quote for the program. Such a
+/// word, or one with a character the terminal would not show, has no form
+/// for both, and is written for PowerShell.
+pub(crate) fn windows_word(word: &str) -> WindowsWord {
+    if word.is_empty() {
+        return WindowsWord::Both("\"\"".to_string());
+    }
+    if (word.chars()).all(|c| c.is_ascii_alphanumeric() || "\\/._-:=+@".contains(c)) {
+        return WindowsWord::Both(word.to_string());
+    }
+    if word.chars().any(unshown) {
+        return WindowsWord::PowerShell(escaped_word(word.chars().map(Piece::Char), true));
+    }
+    let differs = |c: char| "$`%^\"\u{201C}\u{201D}\u{201E}".contains(c);
+    if !word.chars().any(differs) && !word.ends_with('\\') {
+        return WindowsWord::Both(format!("\"{word}\""));
+    }
+    let mut quoted = String::from("'");
+    for c in word.chars() {
+        // PowerShell ends a single-quoted string at any of these, and
+        // reads one doubled as the character itself.
+        if let '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' = c {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    quoted.push('\'');
+    WindowsWord::PowerShell(quoted)
 }
 
 /// Writes `contents` to `path` through a temporary file beside it, so a
@@ -92,6 +243,21 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> crate::error::Result
             .map_err(io_error);
     }
     rv_fs::write_file_atomic(path, contents, rv_fs::NewFileAccess::Shared).map_err(io_error)
+}
+
+/// Writes `contents` to `path`, a file a user named as a command's output,
+/// as [`write_atomic`] does. A link there is written at the file it names,
+/// as a shell's `>` would, unless it names one of this process's open
+/// files, which [`write_atomic`] appends to: resolved, `/dev/stdout` would
+/// name the file stdout was redirected to, which a rename would replace.
+pub(crate) fn write_output(path: &Path, contents: &[u8]) -> crate::error::Result<()> {
+    let target = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() && !names_open_file(path) => {
+            std::fs::canonicalize(path).map_err(crate::error::CliError::io_at(path))?
+        }
+        _ => path.to_path_buf(),
+    };
+    write_atomic(&target, contents)
 }
 
 /// Whether `path` names a file descriptor of this process, as `/dev/stdout`,
@@ -291,21 +457,34 @@ pub(crate) fn read_lockfile(config: &rv_config::Config) -> crate::error::Result<
 /// Missing, dangling, and non-file lockfiles each get their own diagnostic
 /// before `Lockfile::read` runs. Both follow symlinks.
 pub(crate) fn read_lockfile_at(path: &std::path::Path) -> crate::error::Result<rv_lock::Lockfile> {
+    read_lockfile_with_source(path).map(|(lock, _)| lock)
+}
+
+fn require_lock_file(path: &Path, project: bool) -> crate::error::Result<()> {
     use crate::error::CliError;
     let path_buf = path.to_path_buf();
     match path.metadata() {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Err(CliError::LockfileMissing {
-                sync_creates: path.with_file_name("pom.xml").is_file(),
+                sync_creates: project && path.with_file_name("pom.xml").is_file(),
                 path: path_buf,
-                reactor: None,
+                project: None,
             });
         }
         Err(source) => return Err(CliError::io_at(path_buf)(source)),
         Ok(meta) if !meta.is_file() => return Err(CliError::LockfileNotAFile { path: path_buf }),
         Ok(_) => {}
     }
-    rv_lock::Lockfile::read(path).map_err(|err| {
+    Ok(())
+}
+
+pub(crate) fn read_lockfile_with_source(
+    path: &std::path::Path,
+) -> crate::error::Result<(rv_lock::Lockfile, String)> {
+    use crate::error::CliError;
+    require_lock_file(path, true)?;
+    let path_buf = path.to_path_buf();
+    rv_lock::Lockfile::read_with_source(path).map_err(|err| {
         if let rv_lock::LockError::UnsupportedSchema { found, expected } = err
             && found > expected
         {
@@ -339,15 +518,14 @@ pub(crate) fn read_lockfile_at(path: &std::path::Path) -> crate::error::Result<r
                     String::from_utf8(bytes).ok()
                 })
                 .flatten();
-            let regenerate = text.map(|text| {
-                rv_lock::conflict::recover_pins(&text).is_ok_and(|versions| {
-                    let locks: Vec<_> = versions.iter().map(|(_, lock)| lock).collect();
-                    rv_lock::conflict::disagreements(&locks).is_empty()
-                })
+            let conflict = (text.as_deref()).is_some_and(|text| {
+                rv_lock::conflict::sides(text) != rv_lock::conflict::Sides::Clean
             });
+            let regenerate = text.map(|text| crate::commands::sync::keeps_pins(path, &text));
             CliError::LockfileIncompatible {
                 reason: err.to_string(),
                 regenerate,
+                conflict,
             }
         } else {
             // The only non-incompatible LockError is Io. Surface it as IO so
@@ -358,6 +536,104 @@ pub(crate) fn read_lockfile_at(path: &std::path::Path) -> crate::error::Result<r
             }
         }
     })
+}
+
+/// Only the old side of a comparison may lack evidence needed for replay.
+/// Preserve the original schema for the text check in `lock diff`.
+pub(super) fn read_baseline(
+    path: &Path,
+    session: &crate::session::Session,
+    check_policy: bool,
+) -> crate::error::Result<(rv_lock::Lockfile, u32)> {
+    use crate::error::CliError;
+    use crate::output::{Warning, WarningCode};
+    use rv_lock::LockError;
+    require_lock_file(path, false)?;
+    let (lock, version) = rv_lock::Lockfile::read_baseline(path).map_err(|err| {
+        let schema = match err {
+            LockError::Io { source, .. } => return CliError::io_at(path.to_owned())(source),
+            LockError::UnsupportedSchema { found, .. } => Some(found),
+            _ => newer_schema(path),
+        };
+        let expected = rv_lock::LOCKFILE_SCHEMA_VERSION;
+        match schema {
+            Some(found) if check_policy => CliError::BaseLockSchema {
+                lock: path_to_forward_slashes(path),
+                found,
+                expected,
+            },
+            Some(found) if found > expected => CliError::LockfileTooNew {
+                found,
+                expected,
+                path: Some(path.to_owned()),
+            },
+            _ => CliError::LockInput {
+                path: path.to_owned(),
+                reason: err.to_string(),
+            },
+        }
+    })?;
+    if version != rv_lock::LOCKFILE_SCHEMA_VERSION {
+        session.output().warn(
+            Warning::new(
+                WarningCode::OlderLockBaseline,
+                format!(
+                    "The schema {version} base can omit POMs of rejected versions and core \
+                    extension roles. Only recorded entries can be compared."
+                ),
+            )
+            .with_context(serde_json::json!({"schema_version": version})),
+        );
+    }
+    Ok((lock, version))
+}
+
+/// Name an external input in diagnostics. Only suggest syncing if it
+/// would create or repair the lock being read.
+pub(super) fn read_lock_input(
+    path: &Path,
+    project: bool,
+) -> crate::error::Result<rv_lock::Lockfile> {
+    use crate::error::CliError;
+    read_lockfile_at(path).map_err(|err| match err {
+        CliError::LockfileMissing {
+            path,
+            sync_creates,
+            project: above,
+        } => CliError::LockfileMissing {
+            path,
+            sync_creates: project && sync_creates,
+            project: above,
+        },
+        CliError::LockfileIncompatible { reason, .. }
+        | CliError::LockfileUnreplaced { reason, .. }
+        | CliError::LockfileDefect { details: reason }
+            if !project =>
+        {
+            CliError::LockInput {
+                path: path.to_path_buf(),
+                reason,
+            }
+        }
+        CliError::LockfileTooNew {
+            found, expected, ..
+        } if !project => CliError::LockfileTooNew {
+            found,
+            expected,
+            path: Some(path.to_path_buf()),
+        },
+        err => err,
+    })
+}
+
+/// What to do about a raeva.lock in a merge conflict whose sides a sync
+/// cannot keep the pins of.
+pub(crate) fn conflict_hint() -> String {
+    format!(
+        "Resolve the merge conflict in raeva.lock or take one side's lock ('git checkout --ours \
+         raeva.lock' or '--theirs'), then run '{}'",
+        crate::output::command_line("sync")
+    )
 }
 
 /// Whether raeva.lock at `path` holds the text raeva writes for `lock`,
@@ -532,19 +808,31 @@ fn platform_suggestion(value: &str) -> Option<String> {
     Some(format!("{os}-{arch}"))
 }
 
+/// The position among `sections` of the one a build on this machine reads:
+/// this OS and architecture, and, where the sections record a JDK, the one
+/// `host_jdk` matches. `[lock] jdks` lists no two entries one JDK matches,
+/// so at most one section is this machine's.
+pub(crate) fn host_section<'a>(
+    sections: impl IntoIterator<Item = &'a rv_lock::Platform>,
+    host_jdk: Option<&str>,
+) -> Result<Option<usize>, crate::error::CliError> {
+    let current = rv_lock::Platform::current()?;
+    Ok(sections.into_iter().position(|section| {
+        section.without_jdk() == current
+            && section.jdk().is_none_or(|jdk| {
+                host_jdk.is_some_and(|host| rv_config::jdk_matches_target(jdk, host))
+            })
+    }))
+}
+
 pub(crate) fn select_platform<'a>(
     lock: &'a rv_lock::Lockfile,
     host_jdk: Option<&str>,
 ) -> Result<&'a rv_lock::LockPlatform, crate::error::CliError> {
     let current = rv_lock::Platform::current()?;
-    if let Some(entry) = lock.platforms.iter().find(|entry| {
-        entry.platform == current
-            || (entry.platform.without_jdk() == current
-                && entry.platform.jdk().is_some_and(|jdk| {
-                    host_jdk.is_some_and(|host| rv_config::jdk_matches_target(jdk, host))
-                }))
-    }) {
-        return Ok(entry);
+    let sections = lock.platforms.iter().map(|entry| &entry.platform);
+    if let Some(at) = host_section(sections, host_jdk)? {
+        return Ok(&lock.platforms[at]);
     }
     if let Some(fallback) = lock
         .platforms
@@ -565,7 +853,7 @@ pub(crate) fn select_platform<'a>(
             sec_code = "PLATFORM_FALLBACK",
             current = %current_str,
             fallback = %fallback_str,
-            "platform '{current_str}' not found in lockfile; using '{fallback_str}'"
+            "raeva.lock has no section for {current_str}; this shows its section for {fallback_str}"
         );
         return Ok(fallback);
     }
@@ -573,6 +861,7 @@ pub(crate) fn select_platform<'a>(
         platform: current.to_string(),
         recorded: Vec::new(),
         frozen: false,
+        offline: false,
     })
 }
 
@@ -691,22 +980,134 @@ mod tests {
 #[cfg(test)]
 mod parse_tests {
     #[test]
-    fn shell_words_quote_what_the_shell_would_expand() {
+    fn a_word_the_terminal_would_not_show_is_escaped_in_its_quotes() {
+        use super::Shell::{Posix, Windows};
         use super::quote_word;
-        for powershell in [false, true] {
+        assert_eq!(quote_word("e\u{1b}[31mred", Posix), r"$'e\x1b[31mred'");
+        assert_eq!(
+            quote_word("a'b\\\u{7}\u{202e}", Posix),
+            r"$'a\'b\\\x07\u202e'"
+        );
+        assert_eq!(
+            quote_word("e\u{1b}`$\"\u{201c}", Windows),
+            "\"e$([char]0x001b)```$`\"`\u{201c}\""
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let path = std::path::Path::new(std::ffi::OsStr::from_bytes(b"-a\xffb"));
+            assert_eq!(super::path_word(path, Posix), r"$'./-a\xffb'");
+        }
+    }
+
+    /// Each word as pasted into bash is the argument it stands for.
+    #[cfg(unix)]
+    #[test]
+    fn a_quoted_word_pastes_as_itself() {
+        let words = [
+            "plain",
+            "",
+            "it's",
+            "a\"b",
+            "two words",
+            "$HOME",
+            "back\\slash",
+            "line\nbreak",
+            "tab\tstop",
+            "caf\u{e9}",
+            "e\u{1b}[31mred",
+            "!bang",
+            "*",
+            "~",
+            "-Dk=v",
+            "=eq",
+            "@at",
+            "semi;colon",
+            "`tick`",
+        ];
+        let quoted: Vec<String> = (words.iter())
+            .map(|word| super::quote_word(word, super::Shell::Posix))
+            .collect();
+        let Ok(output) = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!("printf '%s\\0' {}", quoted.join(" ")))
+            .output()
+        else {
+            eprintln!("skipped: no bash");
+            return;
+        };
+        let pasted: Vec<&[u8]> = output.stdout.split(|byte| *byte == 0).collect();
+        let expected: Vec<&[u8]> = (words.iter().map(|word| word.as_bytes()))
+            .chain([&b""[..]])
+            .collect();
+        assert_eq!(pasted, expected, "{quoted:?}");
+        let path = std::path::Path::new(
+            <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"a\xff\x1bb"),
+        );
+        let output = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!(
+                "printf '%s' {}",
+                super::path_word(path, super::Shell::Posix)
+            ))
+            .output()
+            .expect("bash");
+        assert_eq!(output.stdout, b"a\xff\x1bb");
+    }
+
+    #[test]
+    fn shell_words_quote_what_the_shell_would_expand() {
+        use super::Shell::{Posix, Windows};
+        use super::quote_word;
+        for shell in [Posix, Windows] {
             assert_eq!(
-                quote_word("-Dmaven.repo.local=/a/b", powershell),
+                quote_word("-Dmaven.repo.local=/a/b", shell),
                 "-Dmaven.repo.local=/a/b"
             );
+            assert_eq!(quote_word("-Dk=<value>", shell), "-Dk=<value>");
         }
-        assert_eq!(quote_word("/my repo/$(x)", false), "'/my repo/$(x)'");
-        assert_eq!(quote_word(r"/it's\", false), r"'/it'\''s\'");
-        assert_eq!(quote_word(r"C:\a\b", true), r"C:\a\b");
-        assert_eq!(quote_word(r"C:\it's $(x)", true), r"'C:\it''s $(x)'");
-        assert_eq!(
-            quote_word("C:\\\u{2019}$(x)\u{2018}", true),
-            "'C:\\\u{2019}\u{2019}$(x)\u{2018}\u{2018}'"
-        );
+        assert_eq!(quote_word("/my repo/$(x)", Posix), "'/my repo/$(x)'");
+        assert_eq!(quote_word("-Dmy k=<value>", Posix), "'-Dmy k'=<value>");
+        assert_eq!(quote_word("-Dmy k=<value>", Windows), "\"-Dmy k\"=<value>");
+        assert_eq!(quote_word("=<value>", Posix), "'=<value>'");
+        assert_eq!(quote_word("=<value>", Windows), "\"=<value>\"");
+        assert_eq!(quote_word("", Posix), "''");
+        assert_eq!(quote_word(r"/it's\", Posix), r"'/it'\''s\'");
+    }
+
+    /// On Windows a word is pasted into cmd or into PowerShell: in double
+    /// quotes where both read it as itself, else written for PowerShell.
+    #[test]
+    fn a_word_on_windows_is_written_for_cmd_and_powershell_both_where_it_can_be() {
+        use super::WindowsWord::{Both, PowerShell};
+        let both = |text: &str| Both(text.to_string());
+        let ps = |text: &str| PowerShell(text.to_string());
+        let cases = [
+            (r"C:\plain\p", both(r"C:\plain\p")),
+            (r"C:\a b\p", both(r#""C:\a b\p""#)),
+            ("C:\\\u{e9}\\p", both("\"C:\\\u{e9}\\p\"")),
+            (r"C:\it's\p", both(r#""C:\it's\p""#)),
+            (r"C:\a&b\p", both(r#""C:\a&b\p""#)),
+            (r"C:\a,b\p", both(r#""C:\a,b\p""#)),
+            (r"C:\(1) !x;y\p", both(r#""C:\(1) !x;y\p""#)),
+            ("", both(r#""""#)),
+            (r"C:\a$b\p", ps(r"'C:\a$b\p'")),
+            (r"C:\100%\p", ps(r"'C:\100%\p'")),
+            (r"C:\a^b\p", ps(r"'C:\a^b\p'")),
+            (r"C:\a`b\p", ps(r"'C:\a`b\p'")),
+            (r#"C:\a"b\p"#, ps(r#"'C:\a"b\p'"#)),
+            ("C:\\a\u{201c}b", ps("'C:\\a\u{201c}b'")),
+            (r"C:\it's $x\", ps(r"'C:\it''s $x\'")),
+            (r"C:\a b\", ps(r"'C:\a b\'")),
+            (
+                "C:\\\u{2019}$(x)\u{2018}",
+                ps("'C:\\\u{2019}\u{2019}$(x)\u{2018}\u{2018}'"),
+            ),
+            ("C:\\e\u{1b}x", ps("\"C:\\e$([char]0x001b)x\"")),
+        ];
+        for (word, expected) in cases {
+            assert_eq!(super::windows_word(word), expected, "{word}");
+        }
     }
 
     #[test]

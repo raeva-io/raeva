@@ -1580,6 +1580,44 @@ fn an_unneeded_refusal_fails_no_later_pair() {
     }
 }
 
+/// At a repository that let a `.sha256` request go unanswered, the
+/// `.sha256` asked for where a file has no `.sha1` is optional, as Maven
+/// reads none: a `Retry-After` longer than raeva waits on it refuses no
+/// other request, and the `.md5` decides.
+#[test]
+fn a_busy_sha256_after_a_missing_sha1_at_a_marked_repository_refuses_nothing() {
+    let server = late_server(|artifact, sidecar| match (artifact, sidecar) {
+        ("slow", ".sha256") => Some(Response::new(200, "").delayed(Duration::from_secs(30))),
+        ("busy", ".sha1") => Some(Response::new(404, "")),
+        ("busy", ".sha256") => Some(Response::new(429, "").header("Retry-After", "600")),
+        ("busy", ".md5") => {
+            let body = late_pom("busy");
+            let md5 = rv_maven_types::Digest::of_bytes(HashAlgorithm::Md5, body.as_bytes());
+            Some(Response::new(200, md5.hex().to_string()))
+        }
+        _ => None,
+    });
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (_tmp, mut client) = test_client();
+    client.fetch.retries = 0;
+    client.fetch.timeout = Duration::from_secs(1);
+    let repo = http_repo(&server);
+    runtime.block_on(async {
+        let slow = client.fetch_pom(&repo, &late_request("slow")).await;
+        assert!(slow.is_ok(), "{:?}", slow.map(|_| ()));
+        let busy = client.fetch_pom(&repo, &late_request("busy")).await;
+        assert!(busy.is_ok(), "{:?}", busy.map(|_| ()));
+    });
+    let asked: Vec<String> = (server.requests().into_iter())
+        .map(|request| request.path)
+        .filter(|path| path.contains("busy"))
+        .collect();
+    assert!(
+        asked.iter().any(|path| path.ends_with(".pom.sha256")),
+        "{asked:?}"
+    );
+}
+
 /// A read fails with the same message whether it met the refusing answer
 /// itself or a prefetch of its POM met it first and the read was refused
 /// unsent: the error names the answer, not the request kept unsent.
@@ -3622,13 +3660,20 @@ async fn a_miss_is_kept_across_runs(status: u16) {
     // raeva.lock pins the POM another repository served.
     let mut pinned = anonymous();
     pinned.lock_pins = unserved_pins([(pom_path.clone(), pin.clone())]);
-    assert_eq!(read(pinned, repo.clone(), "a").await, live);
+    // A kept 404 says so; a kept refusal reads as the live one.
+    let remembered =
+        |answer: String| answer.replace("(HTTP 404)", "(HTTP 404, remembered from an earlier run)");
+    let kept = live.clone().map(remembered);
+    assert_eq!(read(pinned, repo.clone(), "a").await, kept);
     assert_eq!(asked(), before, "{status}: a later run reads the kept miss");
 
     let mut served = anonymous();
     let origin = std::collections::BTreeSet::from([repo.url.clone()]);
     served.lock_pins = Arc::new([(pom_path, (pin, origin))].into());
-    assert_eq!(read(served, repo.clone(), "a").await, live);
+    assert_eq!(
+        read(served, repo.clone(), "a").await,
+        [live[0].clone(), kept[1].clone()]
+    );
     assert!(asked() > before, "{status}: the lock's origin asks again");
     let before = asked();
     assert_eq!(
@@ -3659,7 +3704,7 @@ async fn a_miss_is_kept_across_runs(status: u16) {
         before,
         "{status}: the same credential reads its miss"
     );
-    assert_eq!(kept.to_string(), err.to_string());
+    assert_eq!(kept.to_string(), remembered(err.to_string()));
     assert!(
         status == 404 || matches!(kept, RepoError::Unauthorized { sent: Some(_), .. }),
         "{kept:?}"
@@ -3933,6 +3978,74 @@ async fn a_cached_pom_that_differs_from_the_pin_is_fetched_again() {
         server.answered() > answered,
         "{pin}: the differing row is not served"
     );
+}
+
+/// A POM only a `lost` pin names is checked against that pin as a pinned
+/// one is: matching bytes ask for no sidecar, and a later run takes the
+/// cached copy, offline too. Other bytes there are no replaced file: they
+/// are read with their sidecar, as an unpinned POM's are.
+#[tokio::test]
+async fn a_lost_pin_spares_matching_bytes_their_sidecar() {
+    const POM: &str = "<project><version>1</version></project>";
+    const OTHER: &str = "<project><version>1</version><name>other</name></project>";
+    let changed = Arc::new(AtomicBool::new(false));
+    let serves = changed.clone();
+    let server = StubServer::start(move |request| {
+        let body = if serves.load(Ordering::SeqCst) {
+            OTHER
+        } else {
+            POM
+        };
+        match request.path.as_str() {
+            "/g/a/1/a-1.pom" => Response::new(200, body),
+            "/g/a/1/a-1.pom.sha256" => Response::new(200, sha256_hex(body)),
+            _ => Response::new(404, ""),
+        }
+    });
+    let repo = http_repo(&server);
+    let req = ArtifactRequest::new("g", "a", "1");
+    let lost = || {
+        let pin = rv_maven_types::Sha256::from_bytes(POM.as_bytes());
+        Arc::new([("g/a/1/a-1.pom".to_string(), pin)].into())
+    };
+    let sidecars = || {
+        (server.requests().iter())
+            .filter(|request| request.path.ends_with(".sha256"))
+            .count()
+    };
+    let (_cache, mut client) = test_client();
+    client.lock_lost = lost();
+    assert_eq!(
+        client.fetch_pom(&repo, &req).await.unwrap().as_ref(),
+        POM.as_bytes()
+    );
+    assert_eq!(sidecars(), 0, "the lost pin checks the bytes");
+    let answered = server.answered();
+    client.pom_memo = Arc::default();
+    let offline = client.clone().with_offline(true);
+    assert_eq!(
+        offline.fetch_pom(&repo, &req).await.unwrap().as_ref(),
+        POM.as_bytes()
+    );
+    client.pom_memo = Arc::default();
+    assert_eq!(
+        client.fetch_pom(&repo, &req).await.unwrap().as_ref(),
+        POM.as_bytes()
+    );
+    assert_eq!(
+        server.answered(),
+        answered,
+        "a later run reads the cached copy"
+    );
+
+    changed.store(true, Ordering::SeqCst);
+    let (_cache, mut client) = test_client();
+    client.lock_lost = lost();
+    assert_eq!(
+        client.fetch_pom(&repo, &req).await.unwrap().as_ref(),
+        OTHER.as_bytes()
+    );
+    assert_eq!(sidecars(), 1, "other bytes are read with their sidecar");
 }
 
 /// A file raeva.lock pins is checked against the pin alone: its sidecars are

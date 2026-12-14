@@ -20,8 +20,8 @@ failed run sets `success` to false and adds:
 | `exit_code` | Process exit status ([Exit codes](#exit-codes)). |
 | `error` | The error message, as text output prints it, without the suggestions. |
 | `code` | A stable code from the [error table](#error-codes). |
-| `hints` | The suggestions text output lists, one string each. |
-| `location` | For a failure in a module's dependencies: `module`, the reactor module's POM path, and `via`, the `group:artifact:version` of each POM from the module's direct dependency down to the one that declares the failed dependency or whose own model failed, such as through a missing parent (empty when the module declares the failed dependency, or for a failure of the whole graph). Text output prints it as an `In <module>, through <via>` line. |
+| `hints` | The suggestions text output lists, one string each. A command in a suggestion, as in `lock_command` of `raeva mvn`, repeats the run's arguments but shows as `<value>`, which a shell refuses, each that may be a secret: a `-D` value other than `true` or `false`, the password of `-emp` or `-ep`, a URL's user info or query, and an argument that is no option, phase, plugin goal or existing file. The last suggestion then says what to write in. |
+| `location` | For a failure in a module's dependencies: `module`, the reactor module's POM path, and `via`, the `group:artifact:version` of each POM from the module's direct dependency down to the one that declares the failed dependency or whose own model failed, such as through a missing parent (empty when the module declares the failed dependency, or for a failure of the whole graph), and, when the run resolves several platforms, `platform`, the one whose resolution failed. Text output prints it as an `In <module> on <platform>, through <via>` line. |
 
 If the command produced a result before failing, that result stays in
 `data`. `raeva --json why` reports `found: false` and fails with `NOT_FOUND`.
@@ -29,11 +29,11 @@ If the command produced a result before failing, that result stays in
 `raeva sbom` without `-o`, and `raeva vuln --format sarif`, print their
 document instead of an envelope, `--json` included. Warnings and errors go
 to stderr. `raeva sbom -o` writes the document to that file and prints an
-envelope. A failure before a document exists prints the envelope. A rejected
-option (exit 2), a Ctrl-C or SIGTERM that stops the run (130 or 143), and a
-startup failure print no envelope. A `raeva sync` stopped once it has kept
-`raeva.toml` and `raeva.lock` exits 0 and may leave its envelope unprinted
-or cut short ([Exit codes](#exit-codes)).
+envelope. A failure before a document exists prints the envelope. A SIGHUP,
+Ctrl-C or SIGTERM that stops the run (129, 130 or 143), and a startup
+failure print no envelope. A `raeva sync` stopped
+once it has kept `raeva.toml` and `raeva.lock` exits 0 and may leave its
+envelope unprinted or cut short ([Exit codes](#exit-codes)).
 
 A warning has a `code` from the [warning table](#warning-codes), a
 `message`, and a `context` object (details such as a coordinate or a
@@ -76,8 +76,9 @@ appeared has `repeated` true and empty `children`. A dependency without
 dependencies is listed again, without `repeated`. An edge back into the
 current path has `cycle` true and empty `children`. `repeated` and `cycle`
 are present only when true. `--depth 1` lists only direct dependencies.
-A tree more than 256 levels deep is a usage error (exit 2); `--depth`
-prints it in part.
+With `--json`, a tree more than 256 levels deep is a usage error (exit 2),
+since JSON nests one level per tree level; `--depth` prints it in part. The
+text output prints every level.
 
 `raeva --json why` returns `target`, `platform`, `jdk` (when the lock section
 has a target JDK), `found`, `truncated`, and
@@ -89,6 +90,18 @@ corresponding flag is true.
 
 Tree's `coordinate` and each element of why's paths use
 `group:artifact:version:type[:classifier]`, without workspace or system labels.
+
+## `raeva try`
+
+`targets` contains one entry for each resolved `platform`. Each entry counts
+`modules`, distinct external `packages` (group and artifact) and how many
+of those appear as `direct` dependencies in at least one module.
+Where available, `transitive_example` names a `module`, a direct
+`dependency` and the transitive package it `brings_in`.
+`snapshots` lists coordinates that can change on the repository.
+Each entry in `multiple_versions` names a `package` and maps each resolved
+version to one module path under `examples`. Different modules can
+intentionally use different versions.
 
 ## `raeva sync`
 
@@ -160,6 +173,42 @@ these and writes no file.
 `total_packages`, and `unique_artifacts`. Each platform has `platform`, `jdk`
 (when set), `modules`, `packages`, and `external_artifacts`.
 
+## `raeva lock find`
+
+`raeva --json lock find log4j` searches the project's lock. Supply paths
+to search other locks, for example
+`raeva --json lock find org.slf4j:slf4j-api ../orders ../billing/raeva.lock`.
+Relative paths start at the project root (`-C`). A directory names its
+own `raeva.lock`. The command reads local files and needs no POM, store,
+network, or Cloud account.
+
+Use a case-insensitive substring of a group or artifact name, or an exact
+`GROUP:ARTIFACT` or `GROUP:ARTIFACT:VERSION`. The result has `query` and
+`locks` in input order. Each lock has a `path` and the matching `platforms`.
+Each platform has `platform`, an optional `jdk` and matching `modules`.
+Each module has `path`, `group`, `artifact`, `version`, `packaging` and
+matching `packages`. Each package has `group`, `artifact`, `version`, `type`,
+optional `classifier`, `kind`, `scope`, `direct`, optional `sha256`, and
+`repositories` with repository IDs. Build tools have a null scope.
+
+No match is a success with an empty `platforms` array for that lock.
+A missing or unreadable lock fails the search as a whole.
+
+## `raeva lock check-versions`
+
+`raeva --json lock check-versions org.slf4j:slf4j-api:2.0.16` returns
+`failed`, the number of failed targets, and `targets`. Each entry gives
+`group`, `artifact`, the exact target `version`, `uses` (distinct combinations
+of module, platform, JDK and classpath), and `mismatches`. Each mismatch
+gives the `module` path, `platform`, optional `jdk`, `classpath` (`project`
+or `build`), other resolved `versions` and `preexisting`. With `--base`, the
+report includes the `base` path. Only combinations with no previous
+mismatch fail. Without it, `preexisting` is always false.
+
+`--cloud` reads the team's exact version targets. Both modes return the
+same report, including on exit 1. The check reads the recorded lock.
+Run `raeva sync --frozen` first to check freshness.
+
 ## `raeva lock verify`
 
 `raeva --json lock verify` returns `verified`, `downloaded`, `missing`,
@@ -186,28 +235,38 @@ one.
 `raeva --json lock diff` returns `old` and `new` (the paths), `changed`,
 `causes`, `platforms_added` and `platforms_removed` (platforms only one lock
 records), `module_changes`, `profile_changes`, `changes`, `edge_changes`,
-`pom_changes`, `plugin_changes`, `checksum_markers`, `maven_release`,
-`changed_inputs`, and `via_limited`. Hashes and order alone do
+`pom_changes`, `plugin_changes`, `repo_id_changes`, `checksum_markers`,
+`maven_release`, `maven_mode`, `changed_inputs`, `via_limited`, and `not_written`. Hashes and order alone do
 not set `changed`. `changed_inputs` lists the inputs whose recorded hashes
 differ, so an edit that leaves the dependencies alone (a POM comment, say)
 still shows: `config_hash` for the configuration, then each reactor POM path
 whose hash differs on a platform both locks record, then each host input
-name in `[resolution] ambient_inputs` that only one lock records. When
+name in `[resolution] ambient_inputs` that only one lock records, then
+each command line option name (`-DNAME`, `-PID`) that only one lock's
+`[resolution] command_line` records. When
 nothing else changed, text says `no dependency changes` and prints them on a
 `changed inputs:` line, which `raeva sync` also prints when it updates
 raeva.lock; more than three POMs, or host inputs, are a count. Other
 bookkeeping, such as a module's `graph` digest, can still differ. Text also
-counts the support POMs (parents and BOMs) added or removed along with
-dependency changes; `-v` lists each one.
+counts the support POMs (parents, BOMs and the versions a range or
+mediation did not take) added or removed along with dependency changes;
+`-v` lists each one.
 A lock section for a `[lock] jdks` entry is its own platform, named
 `os-arch (JDK n)` there and in each item's `platform`.
 
 Each `module_changes` item is one reactor module on a platform both locks
-record whose coordinates changed, as a project version bump does:
-`platform`, `module` (the POM path), `change` (`added`, `removed`, or
-`coordinate`), `old` and `new` (`group:artifact:version`), and
+record whose coordinates changed, as a project version bump does, or
+whose reads of parents and BOMs changed in a way no other item shows:
+`platform`, `module` (the POM path), `change` (`added`, `removed`,
+`coordinate`, `support_poms` or `parents`), `old` and `new`, and
 `old_packaging` and `new_packaging`; `null` on the side that lacks the
-module. Each `profile_changes` item is a platform whose active profiles
+module. For `added`, `removed` and `coordinate`, `old` and `new` are
+`group:artifact:version`. For `support_poms`, they list the support POMs
+only the old or only the new module reads, other than one the platform
+gained or lost, which a `pom_changes` item shows; `null` when there is
+none. For `parents`, they are the module's parents from a repository,
+nearest first, when the list changed other than by such a support POM,
+its order included. Each `profile_changes` item is a platform whose active profiles
 changed, for example a JDK-activated profile: `platform`, and `old` and
 `new` (profile ids).
 
@@ -219,17 +278,28 @@ one module: `platform`, `module` (the POM path), `coordinate`
 for a coordinate no purl can spell), `change`, `old_version` and
 `new_version` (file versions, `null` on the side that lacks the package),
 `old` and `new`, `via`, and `via_truncated`. `change` is the first of `added`, `removed`, `version`,
-`snapshot`, `checksum`, `origin`, and `scope` that applies; `old` and `new`
+`snapshot`, `checksum`, `origin`, `scope` and `managed` that applies; `old` and `new`
 hold the SNAPSHOT build, the redacted origin (the file path for `system`),
-or the scope the package resolves to for the last three, after `transitive `
+the scope the package resolves to, after `transitive `
 when the package is not direct and as `<direct scope> resolving to <scope>`
-when its direct declaration says otherwise, else
+when its direct declaration says otherwise, or the source of its managed
+version (`pom`, `import` or `property`, the `group:artifact`, and the
+property in `${}`, or `none`) for the last four, else
 `null`. `via` holds
 up to three shortest paths from a direct dependency of the module to the
 package, in the spelling of `why`'s paths, from `NEW` (from `OLD` for a
 removed package); `via_truncated` is true when more exist or a search limit
 was reached. Only the first 500 changes get paths, and `via_limited` is true
-when there were more.
+when there were more. `not_written` lists `OLD` or `NEW`, as given, when
+its text is not what raeva writes for what it holds (a comment, another
+order or spelling): the comparison reads neither, and `raeva sync --frozen`
+and `raeva lock verify` refuse such a file. Text names each on a line of
+its own. With a schema 11 baseline, `not_written` only checks the new
+lock. Raeva 0.8 does not reproduce the previous writer's formatting.
+
+Each `repo_id_changes` item is a repository id that only one lock's
+`[metadata] repo_ids` records: `origin` (redacted), `id`, and `change`
+(`added` or `removed`).
 
 Each `causes` item is a parent or BOM bump behind `version` changes that
 dependency management supplied, or that a property of a parent from a
@@ -301,9 +371,12 @@ Each `plugin_changes` item is one set of the plugin tables on a platform
 both locks record: `platform`, `role` (`plugin`, `build-extension`,
 `core-extension`, `processor-path`, `test-provider`, or `record`), `name`
 (its coordinates, `group:artifact` for a `version` change, or a recording's
-key), `change` (`added`, `removed`, `version`, or `files` when a set with
-the same coordinates pins other files), `old` and `new` (the versions of
-a `version` change, else `null`), and `files`. The plugin tables' artifact
+key), `change` (`added`, `removed`, `version`, `files` when a set with
+the same coordinates pins other files, or `repositories` when it resolves
+from other repositories), `old` and `new` (the versions of a `version`
+change, or the redacted repositories in Maven's order of a `repositories`
+change, `, ` between repositories and `; ` between copies of the set, else
+`null`), and `files`. The plugin tables' artifact
 rows and support POMs show only here, not in `changes` or `pom_changes`.
 `files` lists, for a `files` change, each file of the set that one lock
 pins and the other does not, or pins otherwise, over every copy of the set;
@@ -349,7 +422,10 @@ record: `platform`, `coordinate`, `change` (`pom` for an artifact's POM,
 `support_pom_removed`), `old` and `new` (SHA-256 digests, or redacted origins
 for `support_pom_origin`; `null` on the side that lacks the pin), and
 `old_snapshot` and `new_snapshot` (the companion POM, parent, or BOM SNAPSHOT
-build stamps, also shown in text).
+build stamps, also shown in text). `lost: true` marks a support POM pin the
+lock marks `lost`, on the new side or, when removed, the old: a POM Maven
+takes nothing from, which text shows as `(lost, not in the build)`. A pin
+whose `lost` mark alone changed is not listed.
 
 A `pom_changes` item with `change: "parent_range"` records a selected-parent
 change, even when every POM pin is unchanged. `coordinate` is the declared
@@ -361,8 +437,16 @@ records a change in what a module's version ranges listed, which the
 export lists for `mvn -o`: `coordinate` is the ranged `group:artifact`,
 `module` the module POM path, or `plugins` for the plugin tables, and `old` and `new` the version each range
 took and the versions of each range that lost, with the redacted
-repository whose list named them, or `null` when none. Other POM changes
-omit `module` and `model`.
+repository whose list named them, or `null` when none. A
+`change: "metadata_version"` item records a change in the versions a module
+took from repository metadata that the pins alone do not give `mvn -o`:
+`coordinate` is the `group:artifact`, `module` the module POM path, and
+`old` and `new` each kind and version (`release 2`, `latest 3` or `range
+1.0`), or `null` when none. The `extension_jar` and `core_extension_jar` changes
+identify jars that supply artifact handlers through a build extension
+or `.mvn/extensions.xml`, respectively. Each role has its own entry.
+`coordinate` identifies the jar, `module` gives the module POM path,
+and `old` and `new` give the SHA-256 or `null` for a missing role. Other POM changes omit `module` and `model`.
 
 Each `checksum_markers` item is a locked file whose `missing_checksum`
 marker changed on one platform, as each platform's row keeps its own:
@@ -379,9 +463,15 @@ lock without plugin tables or the lock's `[maven_release]`: `version`,
 and text shows it as one line, such as `Maven release: 3.9.12 -> 3.9.16`.
 No `--check` rule reads it: the release's jars are no pinned file.
 
+`maven_mode` is `null` when both locks were resolved for the same Maven
+line, `[lock] maven`. Otherwise it has `old` and `new`, `3.9` or `3.10`.
+It sets `changed`, and text shows it as one line, such as
+`Maven mode: 3.9 -> 3.10`, beside the changes of the dependencies it
+brings.
+
 Text groups modules with the same platform set, as `sync` does, with the
 first path for a package that is not a direct dependency, and shows digests
-by their first 12 hex digits.
+by their first 12 hex digits, or as many more as tell the two sides apart.
 
 With `--check` (see [Check a pull request](ci.md#check-a-pull-request)),
 `data` also has `check`: `policy` (the `--policy` path, or `null` for the
@@ -398,7 +488,7 @@ Without `--check` there is no `check` key. A violation has `rule`
 fails it too), `coordinate` (`group:artifact:version:extension[:classifier]`,
 with the timestamped version of a snapshot build), `path` (the file below a
 repository root), `file` (`file` for an artifact row's file, `pom` for its
-companion POM, `support_pom` for a parent or BOM, `extension_jar` for a build
+companion POM, `support_pom` for a parent or BOM, `extension_jar` for an
 extension's jar, `system` for a system-scoped file, whose `path` is the
 project's), `purl` (the package as `raeva vuln` and `changes[].purl` name
 it: a companion POM has its artifact's, and a file no module package reads,
@@ -447,6 +537,48 @@ would exit 1 exits 2.
 of `branch` now), and `url` (relative to the API base). `--dry-run` prints
 the document it would send instead of an envelope
 ([CI](ci.md#send-the-inventory-to-raeva-cloud)).
+
+## `raeva cloud projects`
+
+`raeva --json cloud projects` returns `projects`, in name order. Each project
+has `name`, `default_branch`, `branches`, `created_at` and `current`. The
+`current` value is `null` when the project has no head for its default branch;
+otherwise it has `push_id`, `commit` and `committed_at`. Servers that record
+the first receipt of this snapshot also return `received_at`.
+
+## `raeva cloud find`
+
+`raeva --json cloud find PACKAGE` accepts part of a name or an exact
+`GROUP:ARTIFACT[:VERSION]`. It returns `query`, `history`,
+`project`, `limit`, `coverage`, `matches`, `truncated` and `next_cursor`. Each match
+contains `project`, `branch`, `commit`, `committed_at`, `push_id`, `current`,
+`platform`, `jdk`, the `module` (`path`, `group`, `artifact`, `version`), the
+package `group`, `artifact`, `version`, `type`, `classifier`, `kind`, `scope`
+and `direct`. Matches also include `sha256` and `repository_ids` when
+provided by Cloud. `branch` is `null` in a history search.
+
+In `coverage`, `known_projects` counts the projects in the
+selection and `missing` names the ones without a default-branch
+lock. Projects that have never pushed a lock are unknown to Cloud. History
+searches return `coverage: null`. A search with no matches succeeds with
+an empty `matches` array.
+
+When `truncated` is true, repeat the same query with `--cursor` and the
+opaque `next_cursor` value. There may be more results to check. The CLI
+discards prefix matches for other versions on older servers.
+
+## `raeva cloud versions`
+
+`raeva --json cloud versions GROUP:ARTIFACT [--target VERSION]` returns
+`query`, `target`, `remaining_on_page`, `matches` and `next_cursor`. Each
+match describes one version in a project's current default-branch lock
+with `project`, `push_id`, `version`, `modules`, `direct` and `kinds`.
+
+With a target, `remaining_on_page` counts distinct projects on this page
+using any other version. Without a target, both fields are `null`.
+For a complete list, pass a non-null `next_cursor` as `--cursor` with
+the same query. A project can span pages. Deduplicate its name before
+counting across pages. New pushes can change the results between calls.
 
 ## `raeva export-m2`
 
@@ -500,9 +632,11 @@ and `maven_properties` (the `-D` flags that make Maven enforce the file).
 `raeva --json seed restore` return `key`, `path` (the seed directory),
 `files` (the files raeva.lock pins that the seed holds), `blobs` (the
 distinct files among them), `bytes` (their size), `metadata` (the
-metadata cache rows), and `left_out` (the coordinates of the
+metadata cache rows), `left_out` (the coordinates of the
 `[maven_release]` jars of a Maven release raeva carries the data of, which
-the seed does not hold and no check reads).
+the seed does not hold and no check reads), and `left_out_lost` (the POMs
+raeva.lock marks `lost` that the store does not hold, which no check
+compares).
 
 ## `raeva store gc`
 
@@ -596,6 +730,9 @@ version unless `--product-version` was given), and `justification`.
 ## `raeva sbom`
 
 `raeva --json sbom` without `-o` prints a CycloneDX document, as above.
+With `--artifact FILE`, `metadata.component.hashes` includes the SHA-256
+of that file and `metadata.properties` includes `raeva:lock:sha256` for
+the exact lockfile bytes. Both hashes contribute to the document identity.
 With `-o`, it writes the document to that file and the envelope's `data`
 has `format` (`cyclonedx`), `path`, and `targets`. Each target has `platform`
 (the OS and architecture) and, when recorded, `jdk` (the exact target JDK
@@ -629,7 +766,7 @@ remain errors. See [SBOMs](vulnerabilities-and-sboms.md#raeva-sbom).
 | --- | --- |
 | 0 | Success. |
 | 1 | General error, such as a local store or file that cannot be used, or an internal error in `raeva`. `raeva why` found no path. `raeva vuln` found unsuppressed vulnerabilities at or above `--fail-on`. `raeva lock diff --check` found violations. The build `[plugins] record` runs failed. |
-| 2 | Usage error, such as an unknown option, a `--module` that matches no module, or `--offline` with `raeva vuln`. Also a `raeva vuln` scan or a `raeva lock diff --check` that failed for a cause no other code describes. Both keep 1 for findings. |
+| 2 | Usage error, such as an unknown option, a `--module` that matches no module, or `--offline` with `raeva vuln`. Also a `raeva vuln` scan or a `raeva lock diff --check` that failed for a cause that would exit 1, such as a base lock it cannot read (`IO`), or a `raeva why` whose output cannot be written. Both keep 1 for findings. |
 | 3 | Configuration error, such as an invalid `raeva.toml`, credentials a repository or proxy refused (401, 403, or 407), an untrusted server certificate, or a missing or invalid `raeva.lock` that must be regenerated. |
 | 4 | Network error, such as a timeout, a refused connection, a stalled download, or a 429, 502, 503, or 504 answer. |
 | 5 | Resolution failed, such as an artifact no repository has, no cached copy under `--offline`, invalid repository metadata, or a 500 or other answer `raeva` does not retry. |
@@ -637,14 +774,15 @@ remain errors. See [SBOMs](vulnerabilities-and-sboms.md#raeva-sbom).
 | 7 | `raeva.lock` is out of date or does not match: POM edits that change the locked result or a configuration change since the last sync, `--frozen` drift, a download or stored file that does not match its pin, or a failed `raeva lock verify`. `raeva mvn` on a project whose plugins are not locked, or with a launcher that runs another Maven than the lock was resolved for. |
 | 8 | `raeva doctor`: some checks passed and others failed. |
 | 9 | A repository file does not match the checksum published next to it. The file was altered or damaged on the way, or the repository published a wrong checksum. |
+| 129 | Stopped by SIGHUP, as a closed terminal or a dropped SSH session sends (Unix). Under `nohup`, which ignores SIGHUP, raeva goes on. |
 | 130 | Interrupted with Ctrl-C. |
 | 143 | Stopped by SIGTERM, as CI runners and `timeout` send to cancel a job (Unix). |
 
-A Ctrl-C or SIGTERM that comes once `raeva sync` has kept `raeva.toml`
-and `raeva.lock`, at the end of its resolution and any recorded build,
-does not make it 130 or 143: the sync finishes, or exits 0 a second
-later, and keeps both files. Exiting then, it may leave its summary, or
-under `--json` its envelope, unprinted or cut short.
+A Ctrl-C, SIGTERM or SIGHUP that comes once `raeva sync` has kept
+`raeva.toml` and `raeva.lock`, at the end of its resolution and any
+recorded build, does not make it 130, 143 or 129: the sync finishes, or
+exits 0 a second later, and keeps both files. Exiting then, it may leave
+its summary, or under `--json` its envelope, unprinted or cut short.
 
 `raeva mvn` uses these codes until it starts Maven, and then exits with
 Maven's own status, or on Unix 128 plus the signal that stopped Maven,
@@ -660,19 +798,18 @@ since their 1 means findings.
 
 | Code | Exit | Meaning |
 | --- | --- | --- |
-| `USAGE` | 2 | An option or argument `raeva` refuses, such as a `--module` that matches no module. |
-| `CONFIG` | 3 | Invalid configuration, such as `raeva.toml`, `config.toml`, `settings.xml`, an environment variable, or a platform name. Also a launcher whose Maven `raeva` cannot tell, such as a `--version` that fails or names no Maven home. An unreadable `raeva.lock` is `IO`. |
+| `USAGE` | 2 | An option or argument `raeva` refuses, such as an unknown option, a value it does not take, as an unknown platform in `--platforms`, or a `--module` that matches no module. |
+| `CONFIG` | 3 | Invalid configuration, such as `raeva.toml`, `config.toml`, `settings.xml`, or an environment variable. Also a launcher whose Maven `raeva` cannot tell, such as a `--version` that fails or names no Maven home. An unreadable `raeva.lock` is `IO`. |
 | `AUTH` | 3 | A repository refused the credentials (401 or 403), or they could not be set up. |
 | `PROXY_AUTH` | 3 | A proxy wants credentials or refused the ones sent: a 407. |
 | `TLS` | 3 | A server certificate failed verification. |
 | `REPOSITORY_CONFIG` | 3 | A repository `raeva` refuses: a rejected URL, snapshots disabled for a snapshot, releases disabled for a release, a checksum policy Maven does not support, an origin no configuration declares, or a mirrored repository whose URL `raeva.lock` cannot record that served a version list or a plugin file, or that another such repository shares the empty origin with. |
-| `NO_REPOSITORIES` | 3 | No repository is configured. |
 | `INVALID_POM` | 3 or 5 | A POM `raeva` cannot use. 3: a refused project model, such as coordinates Maven rejects, a dependency or build plugin dependency without a version, a missing, blank, or relative `<systemPath>`, a property cycle, a repository URL scheme other than `http`, `https`, or `file`, a dependency scope `raeva.lock` cannot record, such as one with a space, or a dependency coordinate that holds a `${...}` of a JVM system property raeva does not answer, such as `${java.vendor}`, or one that takes a `-D` value, settings.xml property or environment variable named like a secret, in the project or a dependency's POM, or a model of the project or of a dependency that Maven builds and raeva cannot lock the same way, such as one with a relevant profile whose activation tests a value raeva does not read. 5: a malformed or invalid POM from a repository, and other model errors. |
 | `INVALID_PROJECT_INPUT` | 3 | Refused project input, such as a malformed project POM, a module that does not exist or lies outside the project, a `<systemPath>` outside it, or a `--vex` file `raeva` does not read or whose statements disagree. |
 | `JDK_VERSION_UNNAMED` | 3 | The resolution reads the JDK version (a `<jdk>` or `java.version` profile condition, or `${java.version}`), and neither the `release` file of the JDK (`JAVA_HOME`, else the `java` on `PATH`) nor `JAVA_VERSION` names it. The error names the profile and its POM, or what raeva.lock records; no `JAVA_VERSION_DEFAULTED` warning comes with it. Set `JAVA_HOME` or `JAVA_VERSION`, or list the JDKs in `[lock] jdks`. |
 | `PROJECT_FILE_MISSING` | 3 | There is no `pom.xml`. |
 | `REPOSITORY_ORIGIN_ALIAS` | 3 | Two `file:` repositories that `raeva.lock` would record as one origin name different directories. |
-| `LOCAL_REPOSITORY` | 3 | The export destination cannot hold the lock: no Maven user home for the default `~/.m2/repository`, a configured path `raeva` cannot expand, a directory `raeva` cannot create or write to, names that collide on the volume, or a link that leads out of it. |
+| `LOCAL_REPOSITORY` | 3 | The export destination cannot hold the lock: no Maven user home for the default `~/.m2/repository`, a configured path `raeva` cannot expand, a directory `raeva` cannot create or write to, names that collide on the volume, or a link on the way to a file it writes, below the destination. |
 | `LOCKFILE_MISSING` | 3 | There is no `raeva.lock`. Run `raeva sync` in the directory of the root `pom.xml`. |
 | `LOCKFILE_NOT_A_FILE` | 3 | `raeva.lock` is not a regular file. |
 | `LOCKFILE_INVALID` | 3 | Another schema, or a value `raeva` refuses or cannot export. The error says what to change. For the project's `raeva.lock`: an older schema, or a malformed lock whose rows read, takes `raeva sync` without `--frozen`; a row that does not read, such as an empty `checksums` list, takes `raeva sync --update`. A newer schema: upgrade `raeva`. A lock `raeva lock diff` was given that is not the project's `raeva.lock` is named by its path, and no sync of the project replaces it. A base or new lock of `raeva lock diff --check` that records no platform. |
@@ -680,9 +817,10 @@ since their 1 means findings.
 | `OTHER_PLATFORM_ORIGIN` | 3 | A `--platforms` run must fetch a file the lock pins from a repository that only a platform it does not check trusts, as a remote parent's profile declares it. `raeva sync --frozen` without `--platforms` checks it. |
 | `NETWORK` | 4 | A repository or OSV could not be reached: a timeout, a refused connection, a stalled download, a 429, 502, 503, or 504 answer after retries, or a proxy that refused the `CONNECT` of an `https:` URL other than with a 407 or closed the connection. |
 | `RESOLUTION` | 5 | Dependency resolution failed, such as a version range nothing satisfies, a dependency coordinate that holds a `${...}` no property defines and the JVM does not own, or one repository id that lists different versions of an artifact at two URLs. |
+| `UNREPLAYED_LOCK` | 5 | `raeva sync` resolved the project and then, as a check of the lock it was about to write, resolved it again with each range, `LATEST` and `RELEASE` held at the version it took, as `raeva sync --frozen` does. The two results differ, or the second fails, so no lock is written and `raeva.lock` stays as it was. The error names the module, the versions held and the entries that differ. It is a limit of `raeva`; a single version in place of the range avoids it. |
 | `ARTIFACT_NOT_FOUND` | 5 | No repository has a dependency. |
 | `VERSION_CONFLICT` | 5 | A selected version does not satisfy a requirement. |
-| `NOT_FOUND` | 5 or 1 | 5: a repository answered 404. 1: `raeva why` found no path to the coordinate. |
+| `NOT_FOUND` | 5 or 1 | 5: no repository has a file `raeva.lock` pins, as `raeva lock verify --download` finds, or a frozen check found that the repository raeva.lock records no longer serves a POM it pins. 1: `raeva why` found no path to the coordinate. |
 | `OFFLINE_NOT_CACHED` | 5 | `--offline`, and a needed file is not cached. The hint says to run `raeva sync` online once; for the plugin check of `raeva sync --frozen`, which a plain sync that keeps the plugin tables does not prepare, to run `raeva sync --frozen` online once or restore a seed. |
 | `REPOSITORY` | 5 | Another repository failure, such as invalid metadata, a refused redirect, an address that is not public, or a 500 answer. |
 | `LOCKFILE_MISMATCH` | 7 | `raeva.lock` is valid but out of date for the project, its configuration, a fresh resolution, or the stored files. `hints` gives the update command, usually `raeva sync`; when a repository served other bytes than a pin, it says to check with the publisher before `raeva sync --update`. Offline, a POM `raeva.lock` records as missing from a remote repository that no kept 404 from that repository confirms fails here too, and `hints` says to run `raeva sync --frozen` online once or restore a seed saved after one. |
@@ -694,9 +832,10 @@ since their 1 means findings.
 | `SBOM` | 1 | `raeva sbom` could not build the document. |
 | `LOCKFILE_BUSY` | 1 | Another `raeva` process is using `raeva.lock`. Wait and run the command again. |
 | `LOCK_CHECK_FAILED` | 1 | `raeva lock diff --check` found violations of the policy. |
+| `VERSION_TARGET_MISSED` | 1 | `raeva lock check-versions` found a version outside the requested targets. |
 | `LOCK_CHECK_SCHEMA` | 3 | The base lock of `raeva lock diff --check` has a schema this raeva does not read. See [Check a pull request](ci.md#check-a-pull-request). |
 | `VULNERABILITIES_FOUND` | 1 | `raeva vuln` found unsuppressed vulnerabilities at or above `--fail-on`, restricted to new findings with `--baseline`. |
-| `CLOUD` | 5 | raeva Cloud refused `raeva lock push` with a 4xx other than 401, 403, 407, 408 or 429, failed with a 500 or another answer `raeva` does not retry, or answered with a body `raeva` cannot use; or the lock holds a value Cloud does not take, and nothing was sent. The error quotes the server's `code` and the start of its message when it sent them. A 401 or 403 is `AUTH`, a 408, 429, 502, 503 or 504 after retries `NETWORK`, and a missing token, URL or org, or a token `raeva` refuses before sending it (shorter than 16 characters, or with a character other than visible ASCII), `CONFIG`. |
+| `CLOUD` | 5 | raeva Cloud refused a command with a 4xx other than 401, 403, 407, 408 or 429, failed with a 500 or another answer `raeva` does not retry, or answered with a body `raeva` cannot use; for `lock push`, it also covers a lock value Cloud does not take, and nothing was sent. The error quotes the server's `code` and the start of its message when it sent them. A 401 or 403 is `AUTH`, a 408, 429, 502, 503 or 504 after retries `NETWORK`, and a missing token, URL or org, or a token `raeva` refuses before sending it (shorter than 16 characters, or with a character other than visible ASCII), `CONFIG`. |
 | `VULNERABILITY_SERVICE` | 2 | OSV returned an error other than 429, 502, 503, or 504, or a response `raeva` cannot use, or the missed records of an incomplete scan failed with causes that exit differently. |
 | `INTERNAL` | 1 | A bug in `raeva`, or a sync that made no progress for `RAEVA_WORKSPACE_STALL_TIMEOUT_SECS`. |
 | `ERROR` | 1 | Another failure, such as a link where `raeva export-checksums` writes. |
@@ -736,6 +875,7 @@ A warning does not change the exit status. Codes are stable. Messages may change
 | `FROZEN_CHECK_FAILED` | `raeva sync --build` ended with the check `raeva sync --frozen` makes of the `raeva.lock` it wrote, and that check refused it: a raeva defect, or a build whose inputs change as it runs. The message gives the check's first line. The sync's exit status is unchanged, but CI's `raeva sync --frozen` and `raeva mvn` would refuse this lock too. |
 | `FROZEN_RESOLUTION_FAILED` | `raeva lock verify --download` could not resolve `raeva.lock` again as `raeva sync --frozen` does, so `raeva --offline sync --frozen` fails until it can. The message gives the error; the command still checks and repairs the store as the lock is written. |
 | `GC_LOCK_UNREADABLE` | `raeva store gc` could not read the `raeva.lock` of a project that used the store, such as one with a merge conflict or another schema, so the files of the project's last recorded use stay. |
+| `GLOBAL_SETTINGS_UNREAD` | `raeva sync --build` or `raeva mvn` found that the `conf/settings.xml` of the Maven home the launcher runs sets more than the stock file, named by kind and id, which Maven reads as the global settings and raeva does not. |
 | `HOST_JDK_JAVA4SHELL` | A `raeva doctor` check of the JDK `mvn` runs: on an x86-64 CPU with avx512f, avx512bw, avx512vbmi and bmi2, a JDK of 17.0.6 or later whose `release` file does not name OpenJ9 and has a `JAVA_VERSION_DATE` before 2026-11-17 may be affected by CVE-2026-114938 (Java4Shell), unless it carries that day's security update. `warn` with such a date, `info` without one, and `info` when the options of the JVM `mvn` starts already turn the intrinsic off with `-XX:-UseBASE64Intrinsics` or `-XX:UseAVX=` 0 to 2: `.mvn/jvm.config`, `MAVEN_OPTS`, `MAVEN_DEBUG_OPTS` and `_JAVA_OPTIONS`, the last option that sets a flag winning. The details say to update the JDK or add `-XX:-UseBASE64Intrinsics` to `MAVEN_OPTS` or `.mvn/jvm.config`, or, when it is off, name the option ([Java4Shell](ci.md#java4shell)). |
 | `HOST_JDK_NOT_LOCKED` | A `raeva doctor` check: `raeva.toml` sets `[lock] jdks` and lists no JDK that matches this one, or this JDK's version is unknown, so `raeva sync --frozen` fails here. The details say which JDK to use or what to add to `[lock] jdks`. |
 | `HOST_PLATFORM_NOT_LOCKED` | A `raeva doctor` check: `raeva.lock` records no section for this machine's OS and architecture, or no platform at all, so `raeva sync --frozen` and `raeva export-m2` fail here. The details name the `raeva sync --platforms` command that adds it. |
@@ -745,16 +885,17 @@ A warning does not change the exit status. Codes are stable. Messages may change
 | `JAVA_VERSION_DEFAULTED` | A POM, a `settings.xml` profile, a `.mvn/maven.config` value or the version check of a plugin without a version reads `java.version` where it can change resolution, and neither the `release` file of the JDK (`JAVA_HOME`, else the `java` on `PATH`) nor `JAVA_VERSION` names a version, so `raeva` used 17. `context.pom` names the POM when a POM profile condition read it. Where the read changes what is locked, the run fails with `JDK_VERSION_UNNAMED` instead, without this warning. Set `JAVA_HOME`, or list the JDKs in `[lock] jdks`. |
 | `JDK_NOT_LOCKED` | `raeva sync` ran on a host JDK that matches no entry in `[lock] jdks`, or whose version neither a `release` file nor `JAVA_VERSION` names. It resolved the listed JDKs. |
 | `LISTING_REPO_SKIPPED` | A version range, `RELEASE` or `LATEST`, or the version or prefix of a plugin, was resolved without a repository that failed, other than with a 404 or a failure reported by `AUTH_FALLBACK` or `REPOSITORY_FALLBACK`, while another repository answered. |
-| `LOCKFILE_REGENERATED` | `raeva sync` replaced a `raeva.lock` it cannot read, such as an older schema or one with merge conflict markers, keeping the platforms it names and the pins of each side and of the `raeva.lock` at git `HEAD`, or no pins under `--update`. The message says whether the change list compares with the `raeva.lock` at git `HEAD`, or why it cannot, as for a lock at `HEAD` from an older raeva. |
+| `LOCKFILE_REGENERATED` | `raeva sync` replaced a `raeva.lock` it cannot read, such as an older schema or one with merge conflict markers, keeping the platforms it names and the pins of each side and of the `raeva.lock` at git `HEAD`, or no pins under `--update`. The message says whether the change list compares with the `raeva.lock` at git `HEAD`, or why it cannot and compares with the pins kept. For an older schema it names the release that wrote it. A schema 11 lock at `HEAD` can still supply the change list. |
 | `LOCK_MERGE_DISABLED` | A `raeva doctor` check: a `.gitattributes` line marks `raeva.lock` `-merge` or `binary`, which keeps git from merging it ([CI](ci.md#merge-the-lock)). |
 | `LOCK_NOT_MARKED_GENERATED` | A `raeva doctor` check, as `info`: no `.gitattributes` marks `raeva.lock` `linguist-generated`. A snippet gives the line. |
 | `LOCK_UNREADABLE` | A `raeva doctor` check: `raeva.lock` does not read, for example after a merge left conflict markers in it, so `raeva sync --frozen` fails. The details give the error and what to do, as `raeva sync --frozen` does: run `raeva sync`, which regenerates it; for a lock too large or not UTF-8, delete it and run `raeva sync`; for a lock of a newer schema, upgrade `raeva`. |
 | `LOW_DISK_SPACE` | Less than 100 MiB free on the store volume. |
 | `METADATA_CHECKSUM_MISMATCH` | `maven-metadata.xml` still mismatched its checksum after a second download, and the repository's checksum policy accepted it. |
 | `MVN_REPOSITORY_LEFT` | `raeva mvn` could not remove the local repository of its run, as when a plugin left a directory it may not write; it is in the cache directory as `mvn-*`, to delete by hand. |
+| `OLDER_LOCK_BASELINE` | `lock diff`, `lock check-versions --base` or `vuln --baseline` compared the recorded entries of a [0.7.0 base](ci.md#upgrade-from-070). Its `context.schema_version` is 11. The base may omit support POMs for rejected versions and core extension roles. |
 | `PLATFORM_DROPPED` | `raeva sync --platforms` dropped an unselected platform whose pins no longer match. The warning names the command that restores it. |
 | `PLATFORM_FALLBACK` | No lock section matches this machine's platform and JDK, and no `--platform` or `--jdk` was given. The command used another section from the lock. |
-| `PLUGINS_NOT_LOCKED` | A `raeva doctor` check, as `info`: `raeva.lock` holds no plugin tables, so it does not pin Maven plugins or what they fetch, and pins a module's build extensions only when it resolves a dependency type Maven's core does not define; `raeva sync --build test` locks them, writing `[plugins] lock = true` and `[lock] maven` into `raeva.toml` ([Locked plugins](offline-builds.md#locked-plugins)). |
+| `PLUGINS_NOT_LOCKED` | A `raeva doctor` check, as `info`: `raeva.lock` holds no plugin tables, so it does not pin Maven plugins or what they fetch, and pins a module's build extensions only when it resolves a dependency type Maven's core does not define, or there is no `raeva.lock` yet; `raeva sync --build test` locks them, writing `[plugins] lock = true` and `[lock] maven` into `raeva.toml` ([Locked plugins](offline-builds.md#locked-plugins)). |
 | `PLUGIN_TABLES_STALE` | A `raeva doctor` check: `raeva.toml` sets `[plugins] lock = true` and a platform of `raeva.lock` has no plugin tables, or `raeva.toml` does not set it and `raeva.lock` holds some, or `[plugins] record` is set and an OS and architecture of `raeva.lock` has no recording of that build, so `raeva sync --frozen` fails until `raeva sync` rewrites the lock, online on that OS for a recording. |
 | `POLYGLOT_MAVEN` | A `raeva doctor` check: `.mvn/extensions.xml` loads a Maven Polyglot extension, or the project has a polyglot POM such as `pom.yaml` and no `pom.xml`. `raeva` reads `pom.xml` files only. |
 | `POM_PROBLEM` | Invalid POM, unreadable local parent, a scope of a project dependency or managed dependency that Maven's validator does not know, which Maven warns of in the same words and builds with, in the Maven 3.9 mode a repository id of the project's effective model that is `local` or holds one of `\/:"<>|?*`, which Maven 3.10 refuses, or, in the Maven 3.10 mode, version or snapshot metadata with a version, timestamp or plugin name that Maven 3.10 refuses, such as one with `/`, `\`, `:` or a control character. `raeva` drops that POM's dependencies, looks the parent up in the repositories, or takes no version from that metadata, so a `-SNAPSHOT` no other repository names a build of stays at its base version. An invalid dependency POM is reported only when the resolution selects its version, not for each version a range reads. |
@@ -769,8 +910,9 @@ A warning does not change the exit status. Codes are stable. Messages may change
 | `REPO_URL_SECRET_REFUSED` | A fetched POM's repository URL has userinfo, a query, or a fragment, or the value of an input named like a secret in its path, or its id holds such a value (see [Configuration](configuration.md#repositories-and-mirrors)), which may hold a credential. Ignored, so `raeva` resolves without that repository, and the URL is not shown, nor an id that holds the value. `context` holds `repository` (the id) and `declared_by` (the declaring POM, when known). |
 | `SETTING_IGNORED` | An unusable setting was ignored: an environment variable such as `RAEVA_MAX_ARTIFACT_SIZE`, `RAEVA_HOME`, `SSL_CERT_FILE`, or `SSL_CERT_DIR` with a value `raeva` cannot use; `settings-security.xml` that is not valid XML or that `raeva` cannot read; a `settings.xml` proxy protocol other than `http`, `https`, or `all`, or a proxy `<port>` that is not a number, read as 0 as Maven reads it; a `settings.xml` repository or mirror URL that does not parse or is not `http`, `https` or `file`, which Maven skips too unless a mirror serves the repository; a `<mirrorOf>` pattern Maven does not know; or `-pl`, `-am`, `-amd`, `-rf` or `-N` in `.mvn/maven.config`, `MAVEN_ARGS`, or a `MAVEN_CONFIG` a Maven Wrapper script passes, since `raeva` locks the whole reactor; or, in the Maven 3.10 mode, a remote repository prefixes file without the `## repository-prefixes/2.0` header. `context.env` names the variable. |
 | `SHA256_FILE_MISMATCH` | A file did not match its `.sha256` while its `.sha1`, or its `.md5` without one, the file Maven checks, did, so raeva used it under any checksum policy; metadata only after a second download ([Checksum policy](configuration.md#checksum-policy)). `context` has the `repository_url` and the `path`. |
+| `SHA256_UNANSWERED` | A repository did not answer a request for a `.sha256` file, or did not send its body, within the network `timeout`, so for the rest of the run raeva asked it for no `.sha256` file before the `.sha1` and accepted its files on a matching `.sha1`, as Maven does; a file whose `.sha1` does not match, or holds no digest, still has its `.sha256` asked for ([Checksum policy](configuration.md#checksum-policy)). One warning per repository: `context` has the `repository_url`. |
 | `STORE_FILE_REFETCHED` | A stored file was missing, though the store's index lists it, or did not match its checksum, and was downloaded again. Every mode reports it, including `--frozen`. |
-| `SYSTEM_SCOPE` | A `system` dependency names a local file. |
+| `SYSTEM_SCOPE` | A `system` dependency names a local file; for a plugin's dependency, which `raeva.lock` does not pin, it names the plugin too. |
 | `TRANSITIVE_REPO_DROPPED` | A repository dependency POMs declare was ignored. Not reported for Maven Central, which is searched anyway, or for a snapshot-only repository that a release POM declares. One warning per repository: `context` holds `url` (redacted) and `declared_by`, the POMs that declare it, sorted. See `security.transitive_repository_allowlist` in [Configuration](configuration.md). |
 | `UNTRUSTED_CLASSIFIER_ORIGIN` | `raeva export-m2` skipped a sources or Javadoc jar whose recorded origin no configured repository or mirror names and no project POM declares at a URL raeva works out without reading a fetched parent. |
 | `VEX_STATEMENT_UNUSED` | A `--vex` statement matched no finding (`raeva vuln`) or no dependency (`raeva sbom`), for example because the dependency changed version, and every module it names, in any version, was covered. `context` has `path`, `statement` and `vulnerability`. |

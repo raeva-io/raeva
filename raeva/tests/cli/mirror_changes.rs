@@ -11,7 +11,9 @@ use std::path::Path;
 use rv_test_support::http::{Response, StubServer};
 use tempfile::TempDir;
 
-use crate::common::{assert_status, assert_success, publish, run_raeva, write_with_sha256};
+use crate::common::{
+    assert_status, assert_success, envelope, publish, run_raeva, stderr, write_with_sha256,
+};
 
 /// Serves the files below `root`, each with its `.sha256` file.
 fn serve(root: &Path) -> (StubServer, String) {
@@ -263,10 +265,12 @@ fn a_range_listed_by_central_only_where_the_lock_was_written_passes() {
     assert_eq!(file_repository_range("central", Manager::Same), 0);
 }
 
+/// A frozen check reads no listing: one that names a higher version
+/// leaves the version the lock took, whose files are still served.
 #[test]
-fn a_listing_that_changes_the_pick_is_drift() {
-    assert_eq!(file_repository_range("*", Manager::HigherVersion), 7);
-    assert_eq!(file_repository_range("central", Manager::HigherVersion), 7);
+fn a_listing_that_would_change_the_pick_holds_the_locked_version() {
+    assert_eq!(file_repository_range("*", Manager::HigherVersion), 0);
+    assert_eq!(file_repository_range("central", Manager::HigherVersion), 0);
 }
 
 #[test]
@@ -380,9 +384,15 @@ fn a_range_through_a_remote_parents_repository_passes_without_the_star_mirror() 
 }
 
 #[test]
-fn a_range_through_a_remote_parents_repository_with_other_bytes_or_versions_is_drift() {
+fn a_range_through_a_remote_parents_repository_with_other_bytes_is_drift() {
     assert_eq!(remote_parent_repository_range(Manager::OtherBytes), 7);
-    assert_eq!(remote_parent_repository_range(Manager::HigherVersion), 7);
+}
+
+/// Where the lock was written a list named a higher version than CI's
+/// does; CI still serves its files, and the check reads no list.
+#[test]
+fn a_range_through_a_remote_parents_repository_holds_a_version_ci_does_not_list() {
+    assert_eq!(remote_parent_repository_range(Manager::HigherVersion), 0);
 }
 
 /// The lock took `x:lib` 1.5. CI's mirror also lists 1.7, which a fresh
@@ -428,10 +438,70 @@ fn a_replay_the_server_fails_keeps_its_error() {
     );
     let ci_home = home("central", &ci_url, config);
     let frozen = run_raeva(project.path(), ci_home.path(), &["sync", "--frozen"]);
-    let stderr = String::from_utf8_lossy(&frozen.stderr);
-    assert_ne!(frozen.status.code(), Some(7), "{stderr}");
-    assert_ne!(frozen.status.code(), Some(0), "{stderr}");
-    assert!(stderr.contains("503"), "{stderr}");
+    assert_status(&frozen, 4, "frozen check behind a server that fails");
+    assert!(stderr(&frozen).contains("503"), "{}", stderr(&frozen));
+    let frozen = run_raeva(
+        project.path(),
+        ci_home.path(),
+        &["--json", "sync", "--frozen"],
+    );
+    assert_status(
+        &frozen,
+        4,
+        "frozen check behind a server that fails, in JSON",
+    );
+    assert_eq!(envelope(&frozen)["code"], "NETWORK");
+}
+
+/// The project's parent is a range. A frozen check in a fresh home reads
+/// no list for it, and an offline export from that home, which reads the
+/// modules' plugins, takes the version raeva.lock recorded too, without a
+/// warning, as from the home that wrote the lock.
+#[test]
+fn an_offline_export_after_a_frozen_check_takes_the_locked_parent() {
+    let repos = TempDir::new().unwrap();
+    let repo = repos.path().join("repo");
+    publish(&repo, "x:parent:1", "<packaging>pom</packaging>");
+    list(&repo, "x", "parent", &["1"]);
+    publish(&repo, "x:lib:1", "");
+    let (_server, url) = serve(&repo);
+    let project = TempDir::new().unwrap();
+    fs::write(
+        project.path().join("pom.xml"),
+        "<project><modelVersion>4.0.0</modelVersion><parent><groupId>x</groupId>\
+         <artifactId>parent</artifactId><version>[1,2)</version></parent>\
+         <groupId>app</groupId><artifactId>app</artifactId><version>1</version>\
+         <dependencies><dependency><groupId>x</groupId><artifactId>lib</artifactId>\
+         <version>1</version></dependency></dependencies></project>",
+    )
+    .unwrap();
+    let config = "[network]\nretries = 0\n";
+    let wrote = home("central", &url, config);
+    assert_success(&run_raeva(project.path(), wrote.path(), &["sync"]), "sync");
+    let fresh = home("central", &url, config);
+    assert_success(
+        &run_raeva(project.path(), fresh.path(), &["sync", "--frozen"]),
+        "frozen check in a fresh home",
+    );
+    for (name, home) in [
+        ("the home that wrote the lock", &wrote),
+        ("the fresh home", &fresh),
+    ] {
+        let m2 = repos.path().join("m2");
+        let _ = fs::remove_dir_all(&m2);
+        let export = run_raeva(
+            project.path(),
+            home.path(),
+            &["--offline", "export-m2", "--m2-path", m2.to_str().unwrap()],
+        );
+        assert_success(&export, name);
+        assert!(
+            !stderr(&export).contains("warning"),
+            "{name}: {}",
+            stderr(&export)
+        );
+        assert!(m2.join("x/lib/1/lib-1.jar").is_file(), "{name}");
+    }
 }
 
 /// How the plugin or project repository `r` answers a home that reaches it
@@ -773,24 +843,20 @@ fn a_parent_from_two_repositories_passes_between_two_mirror_setups() {
     );
 }
 
-/// A range in a plugin's dependencies passes where both homes read its
-/// list from one repository, and fails where `r` listed no version in one
-/// home:
-/// the lock records the list under Central there, and the export lists the
-/// version under the recorded repository for every set.
+/// A range in a plugin's dependencies passes between two mirror setups,
+/// also where `r` listed no version in one home: the lock records the list
+/// under Central there, the export lists the version under the recorded
+/// repository for every set, and the check reads no list. Not where `r`
+/// lists the version and lacks its jar: Maven asks the jar of the
+/// repository that listed it alone, and fails.
 #[test]
-fn a_plugin_range_fails_between_two_mirror_setups_where_another_repository_listed_it() {
+fn a_plugin_range_passes_between_two_mirror_setups_where_another_repository_listed_it() {
     each_of(
         Read::PluginRange,
-        &[
-            Reached::Answers,
-            Reached::LacksPoms,
-            Reached::LacksJars,
-            Reached::OtherBytes,
-        ],
+        &[Reached::Answers, Reached::LacksPoms, Reached::OtherBytes],
     );
     for reached in [Reached::Refuses, Reached::Lacks] {
         let [(_, from_star), (_, from_only)] = two_homes(Read::PluginRange, reached);
-        assert_eq!((from_star, from_only), (7, 7), "{reached:?}");
+        assert_eq!((from_star, from_only), (0, 0), "{reached:?}");
     }
 }

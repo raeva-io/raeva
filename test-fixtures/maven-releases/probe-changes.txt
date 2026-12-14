@@ -22,5 +22,8 @@ RepositoryProfilesWithoutOwnProperties  -                   3.10.1  -
 FullInterpolationActivatesProfiles      -                   3.10.1  -
 UninheritedPluginNeedsExecution         -                   3.10.2  -
 DependencyImportsApart                  -                   3.10.2  -
+VersionedBfSkipper                       -                   3.10.3  -
+ReactorBomAsProject                      -                   3.10.3  -
 CoreMappingsBeatExtensions              lifecycle-mapping   3.10.1  3.10.2
 RootDirectoryPrefixedOnly               root-directory      3.10.1  -
+OptionalProfileIds                      -                   3.10.2  -

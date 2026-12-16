@@ -1686,7 +1686,7 @@ dependencies = [
 
 [[package]]
 name = "raeva"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "bytes",
  "chrono",
@@ -2028,7 +2028,7 @@ checksum = "b39cdef0fa800fc44525c84ccb54a029961a8215f9619753635a9c0d2538d46d"
 
 [[package]]
 name = "rv-config"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -2057,7 +2057,7 @@ dependencies = [
 
 [[package]]
 name = "rv-export"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "dunce",
  "futures",
@@ -2089,7 +2089,7 @@ dependencies = [
 
 [[package]]
 name = "rv-fs"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "dunce",
  "libc",
@@ -2100,7 +2100,7 @@ dependencies = [
 
 [[package]]
 name = "rv-http"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "backon",
  "bytes",
@@ -2122,7 +2122,7 @@ dependencies = [
 
 [[package]]
 name = "rv-lock"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "dunce",
  "foldhash 0.2.0",
@@ -2145,7 +2145,7 @@ dependencies = [
 
 [[package]]
 name = "rv-maven-model"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "fancy-regex",
  "foldhash 0.2.0",
@@ -2166,7 +2166,7 @@ dependencies = [
 
 [[package]]
 name = "rv-maven-types"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "derive_more",
  "hex",
@@ -2181,7 +2181,7 @@ dependencies = [
 
 [[package]]
 name = "rv-repo"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2218,7 +2218,7 @@ dependencies = [
 
 [[package]]
 name = "rv-resolver"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "bytes",
  "foldhash 0.2.0",
@@ -2247,7 +2247,7 @@ dependencies = [
 
 [[package]]
 name = "rv-sbom"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "rv-maven-types",
  "serde",
@@ -2259,7 +2259,7 @@ dependencies = [
 
 [[package]]
 name = "rv-store"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2286,7 +2286,7 @@ dependencies = [
 
 [[package]]
 name = "rv-test-support"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2298,7 +2298,7 @@ dependencies = [
 
 [[package]]
 name = "rv-vuln"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "cvss",
  "futures",

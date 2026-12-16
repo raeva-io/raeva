@@ -6,7 +6,7 @@ body:
     attributes:
       label: raeva version
       description: What `raeva --version` prints.
-      placeholder: raeva 0.8.0
+      placeholder: raeva 0.8.1
     validations:
       required: true
   - type: input

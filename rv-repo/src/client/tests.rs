@@ -2027,6 +2027,121 @@ async fn a_missing_or_refused_file_is_asked_for_once() {
     }
 }
 
+/// A frozen sync can cache a POM by pin alone. A later online run can
+/// verify the same file through Central's other URL. Both names should
+/// then work offline, even after the in-memory cache is gone.
+#[tokio::test]
+async fn offline_uses_the_checked_central_copy_when_a_pinned_copy_shadows_it() {
+    let body = b"<project/>";
+    let (_, server) = body_stub(body);
+    let url = format!("http://{}/", server.addr());
+    let (_tmp, client) = mirrored_client(vec![mirror("proxy", &url, "central")]);
+    let repo = |url: &str| Repository::new(Some("central".into()), url, true, false);
+    let first = repo("https://repo1.maven.org/maven2/");
+    let other = repo("https://repo.maven.apache.org/maven2/");
+    let request = ArtifactRequest::new("com.example", "lib", "1");
+    let pin = rv_maven_types::Sha256::from_bytes(body);
+    client
+        .fetch_pinned_pom_with_path(&first, &request, &pin)
+        .await
+        .unwrap();
+    let offline = || client.with_fresh_memory().with_offline(true);
+    let err = offline().fetch_pom(&first, &request).await.unwrap_err();
+    assert!(err.to_string().contains("a checked copy"), "{err}");
+
+    client
+        .with_fresh_memory()
+        .fetch_pom(&other, &request)
+        .await
+        .unwrap();
+    let asked = server.requests().len();
+    let reader = offline();
+    for name in [&first, &other] {
+        let pom = reader.fetch_pom(name, &request).await.unwrap();
+        assert_eq!(pom.as_ref(), body);
+    }
+    assert_eq!(server.requests().len(), asked);
+}
+
+#[tokio::test]
+async fn offline_central_alias_respects_the_repository_id_and_checksum() {
+    use rv_store::metadata_cache::Expiry;
+    let (_tmp, client) = test_client();
+    let client = client.with_offline(true);
+    let repo = |id: &str, url: &str| Repository::new(Some(id.into()), url, true, false);
+    let first = repo("central", "https://repo.maven.apache.org/maven2/");
+    let other = repo("central", "https://repo1.maven.org/maven2/");
+    let request = ArtifactRequest::new("g", "a", "1");
+    let put = |repo: &Repository, bytes: &[u8], checked| {
+        let scope = client.router.route(repo).scope;
+        client
+            .cache
+            .insert(
+                CacheTable::Pom,
+                &scope,
+                "g/a/1/a-1.pom",
+                bytes,
+                Expiry::NEVER,
+                checked,
+            )
+            .unwrap();
+    };
+    put(&first, b"pinned", false);
+    put(&other, b"unchecked", false);
+    let err = client.fetch_pom(&first, &request).await.unwrap_err();
+    assert!(err.to_string().contains("a checked copy"), "{err}");
+    put(&other, b"checked", true);
+    let pom = client.fetch_pom(&first, &request).await.unwrap();
+    assert_eq!(pom.as_ref(), b"checked");
+    let wrong_id = repo("other", &first.url);
+    put(&wrong_id, b"pinned", false);
+    let err = client.fetch_pom(&wrong_id, &request).await.unwrap_err();
+    assert!(err.to_string().contains("a checked copy"), "{err}");
+}
+
+/// A read must adopt both the bytes and the checks from its prefetch,
+/// even when Central's other URL has a verified cache entry.
+#[tokio::test]
+async fn a_checked_prefetch_precedes_centrals_alternate_cache() {
+    use rv_store::metadata_cache::Expiry;
+    let (_, server) = body_stub(b"prefetched");
+    let url = format!("http://{}/", server.addr());
+    let (_tmp, client) = mirrored_client(vec![mirror("proxy", &url, "central")]);
+    let repo = Repository::new(
+        Some("central".into()),
+        "https://repo1.maven.org/maven2/",
+        true,
+        false,
+    );
+    let request = ArtifactRequest::new("com.example", "lib", "1");
+    let held = client.prefetch_pom(&repo, &request).await.unwrap().unwrap();
+    let route = client.router.route(&repo);
+    let other = client.router.central_twin(&route).unwrap();
+    let path = "com/example/lib/1/lib-1.pom";
+    for (scope, checked) in [(&route.scope, false), (&other.scope, true)] {
+        client
+            .cache
+            .insert(
+                CacheTable::Pom,
+                scope,
+                path,
+                b"alternate",
+                Expiry::NEVER,
+                checked,
+            )
+            .unwrap();
+    }
+    let offline = client.clone().with_offline(true);
+    assert_eq!(offline.fetch_pom(&repo, &request).await.unwrap(), held);
+    let entry = client
+        .cache
+        .get(CacheTable::Pom, &route.scope, path)
+        .unwrap()
+        .unwrap();
+    assert!(entry.checksum_checked);
+    assert_eq!(entry.content, held);
+}
+
 /// Maven Central's two names under one id share their files, as Maven's
 /// local repository tracks them by the id that served them: a POM and a jar
 /// fetched for `central` at repo1 are not asked for again for `central` at

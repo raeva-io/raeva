@@ -918,15 +918,18 @@ impl RepoClient {
         if fixed_content && let Some(bytes) = self.memo().get(&flight_key) {
             return Ok(Ok((bytes, path)));
         }
-        if let Some((bytes, expires_at)) = self
-            .cache_get_entry(CacheTable::Pom, cache_scope, &path, pin, read)
-            .await?
-        {
-            // The memo answers without noting the admission.
-            if read == PomRead::Use && fixed_content && expires_at == i64::MAX {
-                self.memo().insert(&flight_key, &bytes);
+        let primary = || self.cache_get_entry(CacheTable::Pom, cache_scope, &path, pin, read);
+        match primary().await {
+            Ok(Some((bytes, expires_at))) => {
+                // The memo answers without noting the admission.
+                if read == PomRead::Use && fixed_content && expires_at == i64::MAX {
+                    self.memo().insert(&flight_key, &bytes);
+                }
+                return Ok(Ok((bytes, path)));
             }
-            return Ok(Ok((bytes, path)));
+            // A checked prefetch or Central's other name can still supply a copy.
+            Ok(None) | Err(RepoError::OfflineNotCached(_)) => {}
+            Err(error) => return Err(error),
         }
         // Bound first, so the guard is released before the adoption locks
         // the held POMs again.
@@ -952,12 +955,14 @@ impl RepoClient {
             .get_or_try_init(|| async {
                 // Another initializer may fill the cache, or hold a prefetched
                 // copy, before this caller acquires the cell.
-                if let Some((bytes, _)) = self
-                    .cache_get_entry(CacheTable::Pom, cache_scope, &path, pin, read)
-                    .await?
-                {
-                    return Ok((bytes, None));
-                }
+                let unchecked = match primary().await {
+                    Ok(Some((bytes, _))) => return Ok((bytes, None)),
+                    Ok(None) => None,
+                    Err(error @ RepoError::OfflineNotCached(_)) => Some(error),
+                    Err(error) => return Err(error),
+                };
+                // A reader adopts the held bytes and their deferred checks together.
+                // Never answer from a different cache while that copy is waiting.
                 let held = self.held().get(&flight_key);
                 if let Some(held) = held {
                     return Ok(held);
@@ -968,6 +973,9 @@ impl RepoClient {
                     if let Some((bytes, _)) = cached.await? {
                         return Ok((bytes, None));
                     }
+                }
+                if let Some(error) = unchecked {
+                    return Err(error);
                 }
                 let mut warnings = DeferredWarnings::default();
                 let fetched = self

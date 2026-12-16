@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1] - 2026-12-16
+
+### Fixed
+
+- Fixed an offline cache miss that could persist after a successful online
+  retry. If Raeva cached a POM using a lock pin under one Maven Central URL
+  and verified it under the other, offline runs now find the verified copy.
+  The same repository and checksum rules apply. You can keep your 0.8.0
+  lockfile and cache.
+
 ## [0.8.0] - 2026-12-14
 
 ### Breaking
@@ -1039,6 +1049,7 @@ Initial public release.
 - TLS trust is delegated to the OS trust store on every platform via
   `rustls-tls-native-roots`.
 
+[0.8.1]: https://github.com/raeva-io/raeva/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/raeva-io/raeva/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/raeva-io/raeva/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/raeva-io/raeva/compare/v0.6.0...v0.6.1
